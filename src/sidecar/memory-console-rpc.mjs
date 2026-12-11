@@ -6,6 +6,19 @@
  * - 会改宿主目录的操作（立即生成技能、接入或撤销常驻规则、收归技能）要求 confirm: true，否则返回 requiresConfirmation
  */
 
+import { readFileSync, statSync } from 'node:fs';
+import { applyMemoryChangeDirect } from '../core/evolution-engine.mjs';
+import {
+  listMemoryEvents,
+  listMemoryRevisions,
+  listProjectMemories,
+  listRecentMemoryRevisions
+} from '../core/evolution-store.mjs';
+import { readMemoryFile } from '../core/memory-files.mjs';
+import { validateMemoryPatch } from '../core/memory-routing.mjs';
+import { acknowledgeRepoMigration, readMigrationStatus } from '../core/migration-status.mjs';
+import { resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
+import { resolveTiangongHomeForData } from '../core/tiangong-home.mjs';
 import {
   EXTERNAL_SOURCE_IDS,
   dismissExternalSourceHint,
@@ -15,7 +28,12 @@ import {
   setExternalSourceEnabled,
   syncExternalSource
 } from '../core/external-sources.mjs';
-import { convertExternalMemory, markMemoryDuplicate } from '../core/memory-service.mjs';
+import {
+  applyMemoryPatch,
+  convertExternalMemory,
+  markMemoryDuplicate,
+  rollbackMemoryRevision
+} from '../core/memory-service.mjs';
 import { addProjectClaudeMdReference, listProjectClaudeMdHints } from '../core/project-rule-hints.mjs';
 import {
   cancelPendingResidentRuleChange,
@@ -52,8 +70,66 @@ export const MEMORY_CONSOLE_RPC_METHODS = Object.freeze([
   'rules.getStatus',
   'rules.connect',
   'rules.disconnect',
-  'rules.cancelPending'
+  'rules.cancelPending',
+  'evolution.getConsoleState',
+  'evolution.getMemoryDetail',
+  'evolution.editMemory',
+  'evolution.deleteMemory',
+  'evolution.setMemoryPinned',
+  'evolution.setMemoryTier',
+  'evolution.rollbackRevision',
+  'migration.getStatus',
+  'migration.acknowledgeRepo',
+  'review.getChecklist'
 ]);
+
+const DAY_MS = 24 * 3600 * 1000;
+const RECENT_SAVED_DAYS = 14;
+const RECENT_AUTO_DAYS = 30;
+const SOFT_TIERS = new Set(['T0', 'T1', 'T2']);
+const REVISION_TEXT_LIMIT = 2000;
+const MAX_CHECKLIST_BYTES = 256 * 1024;
+const CONTENT_KEYS = Object.freeze(['title', 'body', 'why', 'howToApply', 'description', 'memoryType']);
+
+function trimSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  const cut = (v) => (typeof v === 'string' && v.length > REVISION_TEXT_LIMIT ? `${v.slice(0, REVISION_TEXT_LIMIT)}…` : v);
+  return {
+    title: snap.title,
+    memoryType: snap.memoryType,
+    scope: snap.scope,
+    description: cut(snap.description),
+    body: cut(snap.body),
+    why: cut(snap.why),
+    howToApply: cut(snap.howToApply),
+    tier: snap.tier,
+    pinned: snap.pinned,
+    status: snap.status,
+    hosts: snap.hosts,
+    triggers: Array.isArray(snap.triggers) ? snap.triggers.slice(0, 40) : [],
+    ...(snap.duplicateOf ? { duplicateOf: snap.duplicateOf } : {})
+  };
+}
+
+/**
+ * 审查清单解析：按「## 小节」分组列出「- 」条目
+ */
+export function parseChecklistText(text) {
+  const sections = [];
+  let cur = { heading: '', items: [] };
+  for (const raw of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+    const h = /^#{2,3}\s+(.+)$/.exec(raw);
+    if (h) {
+      if (cur.heading || cur.items.length > 0) sections.push(cur);
+      cur = { heading: h[1].trim(), items: [] };
+      continue;
+    }
+    const li = /^\s*[-*]\s+(.+)$/.exec(raw);
+    if (li) cur.items.push(li[1].trim());
+  }
+  if (cur.heading || cur.items.length > 0) sections.push(cur);
+  return sections;
+}
 
 const METHOD_SET = new Set(MEMORY_CONSOLE_RPC_METHODS);
 
@@ -284,8 +360,258 @@ export function createMemoryConsoleRpc(ctx) {
         const res = cancelPendingResidentRuleChange(hostOpts());
         return { ...res, status: getResidentRuleStatus(hostOpts()) };
       }
-      default:
+      default: {
+        const handled = await dispatchConsole(method, params);
+        if (handled !== null) return handled;
         throw createCodedError(`不支持的桥接方法：${String(method)}`, 'UNKNOWN_METHOD', 400);
+      }
+    }
+  }
+
+  function loadMemory(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) throw createInvalidParamsError('记忆编号 id 必须为正整数。');
+    const mem = listProjectMemories({ dataDir, ids: [numId] })[0];
+    if (!mem) throw createCodedError(`未找到记忆 #${numId}`, 'NOT_FOUND', 404);
+    return mem;
+  }
+
+  function enrichMemory(mem) {
+    try {
+      const { lookup } = ctx.buildWorkspaceMetaContext();
+      return ctx.enrichEvolutionWorkspaceMeta(mem, lookup);
+    } catch {
+      return mem;
+    }
+  }
+
+  function requireRepoWriteConfirm(mem, params, verb) {
+    if (mem.scope !== 'project_shared' || params?.confirmSharedWrite === true) return null;
+    return {
+      ok: false,
+      requiresConfirmation: true,
+      targetPath: '.tiangong/memory.json',
+      message: `${verb}仓库共享经验会改写仓库文件 .tiangong/memory.json，改动留在工作区由你提交。`
+    };
+  }
+
+  function changeResult(res) {
+    if (!res.ok) {
+      throw createCodedError(res.error || '记忆修订失败', res.reason === 'read_only_memory' ? 'READ_ONLY' : 'MEMORY_CHANGE_FAILED', 400);
+    }
+    broadcastEvolutionUpdated({ action: 'memoryChanged', memoryId: res.memoryId });
+    return res;
+  }
+
+  async function dispatchConsole(method, params = {}) {
+    switch (method) {
+      case 'evolution.getConsoleState': {
+        const settings = typeof getSettings === 'function' ? getSettings() : null;
+        const now = Date.now();
+        const ws = typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '';
+        const recentSaved = listRecentMemoryRevisions({ dataDir, kind: 'saved', sinceMs: now - RECENT_SAVED_DAYS * DAY_MS, limit: 20, workspaceHash: ws });
+        const recentAuto = listRecentMemoryRevisions({ dataDir, kind: 'auto', sinceMs: now - RECENT_AUTO_DAYS * DAY_MS, limit: 30, workspaceHash: ws });
+        let externalHints = [];
+        try {
+          externalHints = listExternalSourceStatuses({ dataDir, adapterOpts })
+            .filter((st) => st?.hint?.show)
+            .map((st) => ({ sourceId: st.id, label: st.label, projects: st.hint.projects }));
+        } catch {
+          externalHints = [];
+        }
+        return {
+          ok: true,
+          instantMemoryEnabled: settings?.modules?.quotaGuard?.evolution?.instantMemoryEnabled !== false,
+          recentSaved,
+          recentAuto,
+          externalHints
+        };
+      }
+      case 'evolution.getMemoryDetail': {
+        const mem = enrichMemory(loadMemory(params?.id));
+        let file = null;
+        if (mem.sourceType !== 'external' && mem.filePath) {
+          const parsed = readMemoryFile(mem.filePath);
+          file = parsed
+            ? { exists: true, path: mem.filePath, body: parsed.body, why: parsed.why, howToApply: parsed.howToApply }
+            : { exists: false, path: mem.filePath };
+        }
+        const revisions = listMemoryRevisions(mem.id, { dataDir, limit: 50 }).map((r) => ({
+          id: r.id,
+          ts: r.ts,
+          action: r.action,
+          actor: r.actor,
+          reason: r.reason,
+          rolledBackMs: r.rolledBackMs,
+          before: trimSnapshot(r.before),
+          after: trimSnapshot(r.after),
+          evidence: r.evidence
+        }));
+        const events = listMemoryEvents(mem.id, { dataDir, limit: 100 });
+        let duplicateTarget = null;
+        if (mem.duplicateOf?.memoryId) {
+          const t = listProjectMemories({ dataDir, ids: [mem.duplicateOf.memoryId] })[0];
+          duplicateTarget = t ? { id: t.id, title: t.title, sourceType: t.sourceType, externalRef: t.externalRef } : null;
+        }
+        return {
+          ok: true,
+          memory: mem,
+          file,
+          revisions,
+          events,
+          duplicateTarget,
+          external: mem.sourceType === 'external'
+            ? {
+                importer: String(mem.sourceEvidence?.importer || ''),
+                state: mem.externalState || 'active',
+                sourceFile: String(mem.sourceEvidence?.sourceFile || ''),
+                path: mem.externalRef,
+                projectKey: String(mem.sourceEvidence?.projectKey || '')
+              }
+            : null
+        };
+      }
+      case 'evolution.editMemory':
+      case 'evolution.deleteMemory': {
+        const mem = loadMemory(params?.id);
+        if (mem.sourceType === 'external') {
+          throw createCodedError('外部记忆只读，需要修改时先「转为天工记忆」。', 'READ_ONLY', 400);
+        }
+        const isDelete = method === 'evolution.deleteMemory';
+        const reasonRaw = typeof params?.reason === 'string' && params.reason.trim() ? params.reason.trim() : (isDelete ? '面板删除' : '面板编辑');
+        let patch = {};
+        if (!isDelete) {
+          const checked = validateMemoryPatch({
+            reason: reasonRaw,
+            ...(params?.title !== undefined ? { title: params.title } : {}),
+            ...(params?.body !== undefined ? { body: params.body } : {}),
+            ...(params?.why !== undefined ? { why: params.why } : {}),
+            ...(params?.howToApply !== undefined ? { howToApply: params.howToApply } : {}),
+            ...(params?.description !== undefined ? { description: params.description } : {}),
+            ...(params?.type !== undefined ? { type: params.type } : {})
+          }, { currentType: mem.memoryType });
+          if (!checked.ok) throw createCodedError(checked.message || '修订内容不合法', checked.code || 'INVALID_PARAMS', 400);
+          patch = checked.value.patch;
+        }
+        const confirm = requireRepoWriteConfirm(mem, params, isDelete ? '删除' : '修改');
+        if (confirm) return confirm;
+        return changeResult(applyMemoryChangeDirect({
+          dataDir,
+          memoryId: mem.id,
+          action: isDelete ? 'forget' : 'update',
+          patch,
+          reason: reasonRaw,
+          actor: 'panel',
+          workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : ''
+        }));
+      }
+      case 'evolution.setMemoryPinned':
+      case 'evolution.setMemoryTier': {
+        const mem = loadMemory(params?.id);
+        let patch;
+        let reason;
+        if (method === 'evolution.setMemoryPinned') {
+          if (typeof params?.pinned !== 'boolean') throw createInvalidParamsError('参数 pinned 必须为布尔值。');
+          patch = { pinned: params.pinned };
+          reason = params.pinned ? '面板置顶' : '面板取消置顶';
+        } else {
+          const tier = typeof params?.tier === 'string' ? params.tier.trim() : '';
+          if (!SOFT_TIERS.has(tier)) {
+            throw createCodedError('面板只能在 T0–T2 之间调整档位；T3、T4 需要走升档提案。', 'INVALID_TIER', 400);
+          }
+          patch = { tier };
+          reason = `面板调整档位：${mem.tier} -> ${tier}`;
+        }
+        const res = applyMemoryPatch(mem.id, patch, { reason, actor: 'panel', source: 'panel' }, { dataDir });
+        if (!res.ok) throw createCodedError(res.message || '更新失败', res.code || 'UPDATE_FAILED', res.code === 'LOCKED' ? 409 : 400);
+        broadcastEvolutionUpdated({ action: 'memoryChanged', memoryId: mem.id });
+        return { ok: true, memoryId: mem.id, revisionId: res.revisionId, ...patch };
+      }
+      case 'evolution.rollbackRevision': {
+        const revisionId = Number(params?.revisionId);
+        if (!Number.isInteger(revisionId) || revisionId <= 0) throw createInvalidParamsError('修订编号 revisionId 必须为正整数。');
+        const memId = Number(params?.memoryId);
+        if (Number.isInteger(memId) && memId > 0) {
+          const mem = listProjectMemories({ dataDir, ids: [memId] })[0];
+          if (mem?.scope === 'project_shared') {
+            const rev = listMemoryRevisions(memId, { dataDir, limit: 200 }).find((r) => r.id === revisionId);
+            const changesContent = rev && CONTENT_KEYS.some((k) => JSON.stringify(rev.before?.[k] ?? null) !== JSON.stringify(rev.after?.[k] ?? null));
+            if (!rev || !rev.before || !rev.after || changesContent) {
+              throw createCodedError('仓库共享经验的内容以仓库 .tiangong/memory.json 为准，请在仓库里恢复并提交。', 'REPO_SHARED', 400);
+            }
+          }
+        }
+        const res = rollbackMemoryRevision(revisionId, { dataDir, actor: 'panel' });
+        if (!res.ok) throw createCodedError(res.message || '撤销失败', res.code || 'ROLLBACK_FAILED', res.code === 'LOCKED' ? 409 : 400);
+        broadcastEvolutionUpdated({ action: 'memoryChanged', memoryId: res.memoryId });
+        return res;
+      }
+      case 'migration.getStatus': {
+        const home = resolveTiangongHomeForData(dataDir);
+        const status = readMigrationStatus(home);
+        const workers = getServiceWorkers() || {};
+        const maintainer = typeof workers.evolutionMaintainer?.getStatus === 'function' ? workers.evolutionMaintainer.getStatus() : null;
+        let wsLookup = new Map();
+        try {
+          wsLookup = ctx.buildWorkspaceMetaContext().lookup;
+        } catch {
+          wsLookup = new Map();
+        }
+        const repos = Object.entries(status.repos || {}).map(([hash, r]) => ({
+          workspaceHash: hash,
+          workspaceName: wsLookup.get(hash)?.name || '',
+          ...r
+        })).sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
+        return {
+          ok: true,
+          evolutionDb: status.evolutionDb,
+          product: status.product,
+          relocation: status.relocation,
+          repos,
+          maintainer: maintainer ? { productMigration: maintainer.productMigration || null, relocation: maintainer.relocation || null } : null
+        };
+      }
+      case 'migration.acknowledgeRepo': {
+        const hash = typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '';
+        if (!hash) throw createInvalidParamsError('缺少工作区哈希 workspaceHash。');
+        acknowledgeRepoMigration(hash, resolveTiangongHomeForData(dataDir));
+        return { ok: true, workspaceHash: hash };
+      }
+      case 'review.getChecklist': {
+        const root = typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()
+          ? params.workspaceRoot.trim()
+          : (knownRoots()[0] || '');
+        if (!root) return { ok: true, workspaceRoot: '', exists: false, sections: [], itemCount: 0 };
+        const resolved = resolveReviewChecklistPath(root);
+        if (!resolved.path || !resolved.exists) {
+          const planned = resolveReviewChecklistPath(root, { forWrite: true });
+          return { ok: true, workspaceRoot: root, exists: false, rel: planned.rel, source: '', sections: [], itemCount: 0 };
+        }
+        let text = '';
+        let truncated = false;
+        try {
+          const st = statSync(resolved.path);
+          const buf = readFileSync(resolved.path);
+          truncated = st.size > MAX_CHECKLIST_BYTES;
+          text = buf.subarray(0, MAX_CHECKLIST_BYTES).toString('utf8').replace(/^\uFEFF/, '');
+        } catch (err) {
+          throw createCodedError(`读取审查清单失败：${String(err?.message || err)}`, 'READ_FAILED', 500);
+        }
+        const sections = parseChecklistText(text);
+        return {
+          ok: true,
+          workspaceRoot: root,
+          exists: true,
+          path: resolved.path,
+          rel: resolved.rel,
+          source: resolved.source,
+          sections,
+          itemCount: sections.reduce((n, sec) => n + sec.items.length, 0),
+          truncated
+        };
+      }
+      default:
+        return null;
     }
   }
 

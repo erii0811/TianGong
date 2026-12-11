@@ -1147,7 +1147,35 @@ export type EvolutionRpcMethod =
   | 'evolution.updateMemoryStatus'
   | 'evolution.runMiningNow'
   | 'evolution.runSemanticEvolveNow'
-  | 'evolution.syncMemoriesNow';
+  | 'evolution.syncMemoriesNow'
+  | 'evolution.getConsoleState'
+  | 'evolution.getMemoryDetail'
+  | 'evolution.editMemory'
+  | 'evolution.deleteMemory'
+  | 'evolution.setMemoryPinned'
+  | 'evolution.setMemoryTier'
+  | 'evolution.rollbackRevision'
+  | 'evolution.convertExternalMemory'
+  | 'evolution.markExternalDuplicate'
+  | 'external.getStatus'
+  | 'external.setEnabled'
+  | 'external.linkProject'
+  | 'external.dismissHint'
+  | 'external.syncNow'
+  | 'external.listProjectRuleHints'
+  | 'external.addProjectRuleReference'
+  | 'skills.getStatus'
+  | 'skills.setHostEnabled'
+  | 'skills.generateNow'
+  | 'skills.adopt'
+  | 'skills.preview'
+  | 'rules.getStatus'
+  | 'rules.connect'
+  | 'rules.disconnect'
+  | 'rules.cancelPending'
+  | 'migration.getStatus'
+  | 'migration.acknowledgeRepo'
+  | 'review.getChecklist';
 
 export type PolicyRpcMethod =
   | 'policy.getEffective'
@@ -1220,6 +1248,38 @@ export interface EvolutionInboxItem {
   estimatedTokenTax: number | null;
   status: EvolutionInboxStatus;
   decidedMs: number | null;
+  /** 记忆修订提案（memory_update）附带的目标记忆当前内容，用于显示 diff */
+  memoryBefore?: EvolutionMemorySnapshot | null;
+}
+
+export interface EvolutionMemoryTrigger {
+  kind: string;
+  value: string;
+  evidence?: Record<string, unknown>;
+}
+
+export interface EvolutionMemorySnapshot {
+  id?: number;
+  title?: string;
+  memoryType?: string;
+  scope?: string;
+  description?: string;
+  body?: string;
+  why?: string;
+  howToApply?: string;
+  hosts?: string[];
+  triggers?: EvolutionMemoryTrigger[];
+  tier?: string;
+  pinned?: boolean;
+  status?: string;
+}
+
+export interface EvolutionDuplicateOf {
+  memoryId?: number;
+  filePath?: string;
+  section?: string;
+  note?: string;
+  markedAt?: number;
 }
 
 export interface EvolutionMemoryItem {
@@ -1243,6 +1303,22 @@ export interface EvolutionMemoryItem {
   lastHitMs: number | null;
   createdMs: number;
   updatedMs: number;
+  memoryType?: string;
+  description?: string;
+  why?: string;
+  howToApply?: string;
+  hosts?: string[];
+  tier?: string;
+  pinned?: boolean;
+  health?: string;
+  governance?: string;
+  filePath?: string;
+  externalRef?: string;
+  externalState?: string;
+  duplicateOf?: EvolutionDuplicateOf | null;
+  reviewDueMs?: number | null;
+  triggers?: EvolutionMemoryTrigger[];
+  snippet?: string;
 }
 
 export interface EvolutionSignalsBreakdown {

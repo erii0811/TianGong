@@ -5985,3 +5985,376 @@ dialog::backdrop {
     transition: none;
   }
 }
+
+/* ============================================================================
+ * 演进与记忆：统一记忆台、技能库、迁移与导入、审查清单、收件箱批量与修订 diff
+ * ============================================================================ */
+
+.btn-link {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.btn-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.btn-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.btn-link:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.evo-mc-top {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem 0.95rem;
+  margin-block-end: 0.85rem;
+}
+
+.evo-mc-top-row,
+.evo-sk-host-row,
+.evo-sk-gen-row,
+.evo-mi-source-head,
+.evo-mc-tier-row,
+.evo-mc-dup-row,
+.evo-batch-bar,
+.evo-evidence-convs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.evo-mc-switch-label {
+  font-weight: 600;
+}
+
+.evo-mc-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+}
+
+.evo-mc-recent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.75rem;
+}
+
+.evo-mc-recent-title,
+.evo-mc-subtitle {
+  margin: 0 0 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.evo-mc-recent-list,
+.evo-mc-trigger-list,
+.evo-mc-timeline-list,
+.evo-mi-list,
+.evo-sk-adopt-list,
+.evo-rc-list {
+  margin: 0;
+  padding-inline-start: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.evo-mc-recent-item,
+.evo-mc-timeline-item,
+.evo-sk-adopt-item,
+.evo-mi-claudemd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.evo-mc-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-block-end: 0.9rem;
+}
+
+.evo-mc-group-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.evo-mc-type-label {
+  margin: 0.35rem 0 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.evo-mc-title-btn {
+  font-weight: 650;
+}
+
+.evo-mc-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.evo-mc-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-block-start: 0.6rem;
+  padding-block-start: 0.6rem;
+  border-top: 0.5px solid var(--border-secondary);
+  min-inline-size: 0;
+}
+
+.evo-mc-fields,
+.evo-evidence-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.3rem 0.75rem;
+  margin: 0;
+}
+
+.evo-mc-fields dt,
+.evo-evidence-fields dt {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.evo-mc-fields dd,
+.evo-evidence-fields dd {
+  margin: 0;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.evo-mc-text {
+  white-space: pre-wrap;
+}
+
+.evo-mc-quote,
+.evo-evidence-quote {
+  display: block;
+  margin: 0;
+  padding: 0.3rem 0.6rem;
+  border-inline-start: 3px solid var(--border-secondary);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.evo-mc-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.evo-mc-actions {
+  flex-wrap: wrap;
+}
+
+.evo-sk-hosts,
+.evo-sk-adopt,
+.evo-mi-section,
+.evo-rc-head,
+.evo-rc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.8rem 0.95rem;
+  margin-block-end: 0.85rem;
+}
+
+.evo-sk-host {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.evo-sk-states {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.evo-sk-pending {
+  margin: 0;
+  color: var(--warning);
+}
+
+.evo-mi-source {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.6rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+}
+
+.evo-mi-kv {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.evo-mi-k {
+  color: var(--text-secondary);
+}
+
+.evo-mi-v {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.evo-mi-unlinked-row,
+.evo-mi-repo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.evo-mi-code {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.evo-mi-details summary,
+.evo-evidence-summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.evo-mi-details summary:focus-visible,
+.evo-evidence-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.evo-evidence-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+
+.evo-batch-pick {
+  margin-inline-end: 0.35rem;
+}
+
+.evo-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  min-inline-size: 0;
+}
+
+.evo-diff-title {
+  margin: 0;
+  font-weight: 650;
+  font-size: 0.82rem;
+}
+
+.evo-diff-row {
+  display: grid;
+  grid-template-columns: 5rem minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.evo-diff-label {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.evo-diff-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-inline-size: 0;
+}
+
+.evo-diff-before,
+.evo-diff-after {
+  display: block;
+  padding: 0.15rem 0.4rem;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.evo-diff-before {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.evo-diff-after {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  text-decoration: none;
+}
+
+.evo-choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0 0 0.95rem;
+  padding: 0;
+  border: 0;
+}
+
+.evo-choice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+
+.evo-choice-dialog {
+  max-block-size: min(86vh, 640px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.evo-rc-meta {
+  margin: 0;
+  font-size: 0.82rem;
+}

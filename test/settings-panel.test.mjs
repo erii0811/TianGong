@@ -616,7 +616,7 @@ function createMockDomSandbox() {
   };
 }
 
-async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenReleaseNotes, extraGlobals = {} }) {
+async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenReleaseNotes, extraGlobals = {}, mountOptions = {} }) {
   const { pkgVersion, cssText, panelTemplateAst } = loadTemplateAstAndStyles();
   const built = await esbuild.build({
     entryPoints: [join(ROOT_DIR, 'src/ui/app.ts')],
@@ -668,6 +668,7 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenRe
     stylesCss: cssText,
     initialTab: 'settings',
     ...(typeof onOpenReleaseNotes === 'function' ? { onOpenReleaseNotes } : {}),
+    ...mountOptions,
     callHost: async (method, params) => {
       rpcCalls.push({ method, params: params ? structuredClone(params) : {} });
       if (typeof callHostImpl === 'function') {
@@ -5185,7 +5186,7 @@ test('演进与记忆视图：默认隐藏已审批与已归档、提案推荐�
       );
       assert.equal(decide501.params.targetKind, 'memory_private');
 
-      // 3) 仓库共享提案 502 默认推荐并主按钮为「写入仓库共享」；固定落点提案 504 不出现范围下拉且仅「生成私有草案」+「驳回」
+      // 3) 仓库共享提案 502 默认推荐并主按钮为「写入仓库共享」；技能草案 504 不出现范围下拉且仅「加入技能库」+「驳回」
       const card502 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="502"]');
       assert.equal(card502.querySelector('[data-evo-target-select="502"]').value, 'memory_shared');
       assert.equal(card502.querySelector('[data-evo-action="approve_shared"]').textContent, '写入仓库共享');
@@ -5193,7 +5194,7 @@ test('演进与记忆视图：默认隐藏已审批与已归档、提案推荐�
       const card504 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="504"]');
       assert.equal(card504.querySelector('[data-evo-target-select="504"]'), null, '固定落点提案不应出现范围选择器');
       const btns504 = card504.querySelectorAll('button').map((b) => b.textContent);
-      assert.deepEqual(btns504, ['生成私有草案', '驳回']);
+      assert.deepEqual(btns504, ['加入技能库', '驳回']);
 
       // 3.5) 无本地路径的孤儿哈希提案 505 兜底标注短哈希且不暴露 memory_shared 选项
       const card505 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="505"]');
@@ -5302,6 +5303,250 @@ test('演进与记忆视图：默认隐藏已审批与已归档、提案推荐�
       );
       assert.equal(upsertWcs.params.workspaceRoot, 'D:/Projects/WcsCore');
       assert.equal(upsertWcs.params.workspaceHash, 'hash-wcs');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 diff 与批量审批、证据跳转会话、技能库、迁移与导入、审查清单', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-w1c-'));
+  const navigated = [];
+  const now = Date.now();
+  let memories = [
+    {
+      id: 701, scope: 'project_private', workspaceHash: 'hash-tg', stackTag: '', sourceType: 'native', memoryType: 'feedback',
+      category: 'feedback', title: '先回答再动手', guidance: '用户提问时先回答。', description: '', why: '多次纠正', howToApply: '用户最后一条是提问时',
+      pathGlobs: [], errorSignatures: [], keywords: [], codeAnchors: [], sourceEvidence: { conversationId: 'conv-origin-1', quote: '先回答我的问题' },
+      status: 'active', hitCount: 3, lastHitMs: now - 3600000, createdMs: now - 86400000, updatedMs: now - 3600000,
+      tier: 'T1', pinned: false, health: 'observing', triggers: [], filePath: 'C:/tg/memory/projects/TianGong-hash/701.md'
+    },
+    {
+      id: 702, scope: 'project_private', workspaceHash: 'hash-tg', stackTag: '', sourceType: 'external', memoryType: 'reference',
+      category: 'reference', title: '外部导入的服务器地址', guidance: '测试服务器在内网。', description: '', why: '', howToApply: '',
+      pathGlobs: [], errorSignatures: [], keywords: [], codeAnchors: [], sourceEvidence: { importer: 'claude', sourceFile: 'claude/projects/x/memory/a.md' },
+      status: 'active', hitCount: 0, lastHitMs: null, createdMs: now - 86400000, updatedMs: now - 86400000,
+      tier: 'T1', pinned: false, health: 'observing', triggers: [], externalRef: 'C:/c/projects/x/memory/a.md', externalState: 'deleted'
+    },
+    {
+      id: 703, scope: 'global', workspaceHash: '', stackTag: '', sourceType: 'native', memoryType: 'user',
+      category: 'user', title: '全程中文', guidance: '用中文沟通。', description: '', why: '', howToApply: '',
+      pathGlobs: [], errorSignatures: [], keywords: [], codeAnchors: [], sourceEvidence: {},
+      status: 'active', hitCount: 1, lastHitMs: now - 1000, createdMs: now - 86400000, updatedMs: now - 1000,
+      tier: 'T1', pinned: true, health: 'effective', triggers: []
+    }
+  ];
+  let inbox = [
+    {
+      id: 801, createdMs: now - 1000, workspaceHash: '', targetKind: 'memory_update', title: '修订全局记忆 #703：全程中文', rationale: '补充汇报语言',
+      evidence: { conversationId: 'conv-evi-9', quote: '汇报也要中文' }, draftPayload: { memoryId: 703, action: 'update', patch: { body: '全程用中文沟通与汇报。' }, reason: '补充' },
+      dedupeKey: 'k801', estimatedTokenTax: null, status: 'pending', decidedMs: null,
+      memoryBefore: { id: 703, title: '全程中文', memoryType: 'user', scope: 'global', body: '用中文沟通。', why: '', howToApply: '', hosts: [], triggers: [] }
+    },
+    {
+      id: 802, createdMs: now - 2000, workspaceHash: 'hash-tg', targetKind: 'memory_global', title: '跨项目偏好', rationale: '多次出现',
+      evidence: {}, draftPayload: { title: '跨项目偏好', guidance: '默认完整方案' }, dedupeKey: 'k802', estimatedTokenTax: null, status: 'pending', decidedMs: null
+    }
+  ];
+  try {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      mountOptions: { onNavigateConversation: (id) => navigated.push(id) },
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.23.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.23.0' },
+            catalog: { models: [], effortLabels: {}, researchSubagentModels: [] }
+          };
+        }
+        if (method === 'evolution.getSummary') {
+          return {
+            dbExists: true, signalsTotal: 0, signalsUnprocessed: 0,
+            memoriesByStatus: { active: memories.length, stale: 0, archived: 0 },
+            inboxByStatus: { pending: inbox.filter((i) => i.status === 'pending').length, approved: 0, rejected: 0 },
+            exclusiveLockActive: false,
+            observedWorkspaces: [{ workspaceRoot: 'D:/Projects/TianGong', workspaceHash: 'hash-tg', name: 'TianGong' }]
+          };
+        }
+        if (method === 'evolution.listInbox') return { items: inbox.filter((i) => !params?.status || i.status === params.status) };
+        if (method === 'evolution.decideProposal') {
+          inbox = inbox.map((i) => (i.id === params.proposalId ? { ...i, status: params.action === 'reject' ? 'rejected' : 'approved' } : i));
+          return { ok: true };
+        }
+        if (method === 'evolution.getConsoleState') {
+          return {
+            instantMemoryEnabled: true,
+            recentSaved: [{ revisionId: 91, memoryId: 701, ts: now - 600000, action: 'create', actor: 'model', reason: '即时记忆写入', rolledBackMs: null, memoryExists: true, title: '先回答再动手', scope: 'project_private', workspaceHash: 'hash-tg', memoryType: 'feedback' }],
+            recentAuto: [{ revisionId: 92, memoryId: 703, ts: now - 700000, action: 'migrate', actor: 'migration', reason: '产品迁移：进入情境提醒档', rolledBackMs: null, memoryExists: true, title: '全程中文', scope: 'global', workspaceHash: '', memoryType: 'user' }],
+            externalHints: [{ sourceId: 'claude', label: 'Claude', projects: 3 }]
+          };
+        }
+        if (method === 'evolution.listMemories') return { items: memories };
+        if (method === 'evolution.getMemoryDetail') {
+          const m = memories.find((x) => x.id === params.id);
+          return {
+            ok: true,
+            memory: m,
+            file: m.sourceType === 'external' ? null : { exists: true, path: m.filePath || '', body: m.guidance, why: m.why, howToApply: m.howToApply },
+            revisions: [{ id: 93, ts: now - 5000, action: 'update', actor: 'panel', reason: '面板编辑', rolledBackMs: null, before: { body: '旧' }, after: { body: m.guidance } }],
+            events: [{ id: 1, ts: now - 4000, eventType: 'delivered', channel: 'session_start', conversationId: 'conv-deliv-2', isSubsession: false, detail: {} }],
+            duplicateTarget: null,
+            external: m.sourceType === 'external' ? { importer: 'claude', state: 'deleted', sourceFile: 'claude/projects/x/memory/a.md', path: m.externalRef, projectKey: 'x' } : null
+          };
+        }
+        if (method === 'evolution.setMemoryTier' || method === 'evolution.setMemoryPinned') return { ok: true };
+        if (method === 'evolution.rollbackRevision') return { ok: true, memoryId: params.memoryId };
+        if (method === 'evolution.convertExternalMemory') {
+          memories = memories.map((m) => (m.id === params.id ? { ...m, sourceType: 'native', externalState: '' } : m));
+          return { ok: true };
+        }
+        if (method === 'external.dismissHint') return { ok: true };
+        if (method === 'skills.getStatus') {
+          return {
+            ok: true, libraryDir: 'C:/tg/skills', cacheNote: '运行中的会话下一轮会重建一次提示缓存。',
+            hosts: [{ id: 'antigravity', label: 'Antigravity', enabled: true, available: true, reason: '', root: 'C:/ag/skills' }, { id: 'claude', label: 'Claude', enabled: false, available: false, reason: 'no_config_dir', root: 'C:/c/skills' }],
+            skills: [{ name: 'plan-run', description: '按计划执行', overlays: ['antigravity'], files: 1, origin: { origin: 'adopt' }, error: '', hostStates: { antigravity: { state: 'conflict_modified', message: '被改过' }, claude: { state: 'unavailable' } } }],
+            adoptable: [{ name: 'weekly', hosts: ['antigravity'], description: '周报' }],
+            pendingRemovals: [], pending: { antigravity: { since: now, names: ['plan-run'], reason: 'running' } }, lastSync: null
+          };
+        }
+        if (method === 'skills.generateNow') return { ok: true, sync: { written: 1, removed: 0, conflicts: 0 } };
+        if (method === 'skills.adopt') return { ok: true, overlays: [] };
+        if (method === 'migration.getStatus') {
+          return { ok: true, evolutionDb: { status: 'migrated', at: now }, product: { status: 'done', at: now, memories: { convertedToFiles: 3 }, redaction: { redacted: 0 } }, relocation: { status: 'done', evolutionDb: { state: 'moved' } }, repos: [] };
+        }
+        if (method === 'external.getStatus') {
+          return { ok: true, sources: [{ id: 'claude', label: 'Claude', enabled: true, available: true, configDir: 'C:/c', hasProjectMemories: true, lastSyncAt: now, lastSyncOkAt: now, counts: { imported: 5, skipped: 1, unlinked: 1, deleted: 1, converted: 0 }, skipped: [{ file: 'claude/projects/x/memory/bad.md', reason: 'encoding', reasonText: '编码不对（不是 UTF-8 文本）', at: now }], deleted: [], unlinked: [{ projectKey: 'D--unknown-proj', status: 'unlinked', candidates: [], files: 2 }], projects: [], readFailure: null, detection: { projects: 3, memoryFiles: 9 } }] };
+        }
+        if (method === 'external.linkProject') return { ok: true };
+        if (method === 'rules.getStatus') {
+          return { ok: true, rulesFilePath: 'C:/ag/AGENTS.md', rulesFileExists: true, globalPath: 'C:/tg/rules/global.md', globalExists: false, referenceLine: '@[天工常驻规则](~/.tiangong/rules/global.md)', connected: false, inlineOnly: false, pending: null, lastAction: null, cacheNote: '运行中的会话下一轮会重建一次提示缓存。' };
+        }
+        if (method === 'rules.connect') {
+          if (params?.confirm !== true) return { ok: false, requiresConfirmation: true, targetPath: 'C:/ag/AGENTS.md', line: '@[天工常驻规则](~/.tiangong/rules/global.md)', note: 'x' };
+          return { ok: true, queued: params.mode !== 'now', applied: params.mode === 'now' };
+        }
+        if (method === 'external.listProjectRuleHints') return { ok: true, items: [] };
+        if (method === 'review.getChecklist') {
+          return { ok: true, workspaceRoot: 'D:/Projects/TianGong', exists: true, rel: '.tiangong/review-checklist.md', source: 'tiangong', sections: [{ heading: '并发与锁', items: ['写库前检查独占锁'] }], itemCount: 1 };
+        }
+        return {};
+      }
+    });
+    const sr = session.shadowRoot;
+    try {
+      session.panel.selectTab('evolution');
+      // 收件箱：记忆修订显示 diff，证据可展开并跳转会话
+      await waitFor(() => sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-diff="801"]'));
+      const diff = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-diff="801"]');
+      assert.match(diff.textContent, /用中文沟通。/);
+      assert.match(diff.textContent, /全程用中文沟通与汇报。/);
+      const evi = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-evidence="801"]');
+      assert.match(evi.textContent, /汇报也要中文/);
+      evi.querySelector('[data-conversation-id="conv-evi-9"]').click();
+      assert.deepEqual(navigated, ['conv-evi-9']);
+
+      // 批量审批：全选后批量驳回（先弹确认）
+      const selAll = sr.getElementById('evo-batch-select-all');
+      selAll.checked = true;
+      selAll.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-batch-count').textContent.includes('已选 2 条'));
+      sr.getElementById('btn-evo-batch-reject').click();
+      await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'evolution.decideProposal' && c.params.action === 'reject').length === 2);
+
+      // 记忆台：顶部开关、外部一次性提示、最近记下与最近自动调整
+      sr.getElementById('evo-subtab-memories').click();
+      await waitFor(() => sr.getElementById('evo-mc-recent-saved')?.querySelector('[data-revision-id="91"]'));
+      assert.equal(sr.getElementById('evo-mc-instant').checked, true);
+      assert.match(sr.getElementById('evo-mc-external-hint-claude').textContent, /检测到 3 个项目的 Claude 记忆/);
+      assert.match(sr.getElementById('evo-mc-recent-auto').textContent, /全程中文/);
+      sr.getElementById('evo-mc-recent-auto').querySelector('[data-evo-undo-revision="92"]').click();
+      await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.rollbackRevision' && c.params.revisionId === 92));
+
+      // 自动记忆开关写设置
+      const sw = sr.getElementById('evo-mc-instant');
+      sw.checked = false;
+      sw.dispatch('change');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.saveSettings' && c.params.patch?.modules?.quotaGuard?.evolution?.instantMemoryEnabled === false));
+
+      // 分组：全局、项目、外部；每条显示类型、来源、档位、健康状态
+      await waitFor(() => sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="701"]'));
+      const groups = sr.getElementById('evo-panel-memories').querySelectorAll('[data-memory-group]').map((g) => g.getAttribute('data-memory-group'));
+      assert.deepEqual(groups, ['global', 'project:hash-tg', 'ext:hash-tg']);
+      const row702 = sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="702"]');
+      assert.equal(row702.querySelector('[data-memory-source]').textContent, 'Claude');
+      assert.equal(row702.querySelector('[data-memory-source-state]').getAttribute('data-memory-source-state'), 'deleted');
+      const row703 = sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="703"]');
+      assert.equal(row703.querySelector('[data-memory-health]').textContent, '有效');
+      assert.equal(row703.querySelector('[data-memory-tier]').textContent, 'T1');
+
+      // 详情：字段、时间线跳转会话、软档位调整
+      sr.getElementById('evo-panel-memories').querySelector('[data-memory-toggle="701"]').click();
+      await waitFor(() => sr.getElementById('evo-mc-detail-701')?.querySelector('[data-detail-field="why"]'));
+      const det = sr.getElementById('evo-mc-detail-701');
+      assert.equal(det.querySelector('[data-detail-field="howToApply"]').textContent, '用户最后一条是提问时');
+      assert.match(det.querySelector('[data-detail-field="origin"]').textContent, /先回答我的问题/);
+      det.querySelector('[data-conversation-id="conv-deliv-2"]').click();
+      assert.deepEqual(navigated, ['conv-evi-9', 'conv-deliv-2']);
+      const tierSel = sr.getElementById('evo-mc-tier-701');
+      assert.equal(tierSel.querySelectorAll('option').filter((o) => o.disabled).length, 2, 'T3、T4 不可在面板直接调整');
+      tierSel.value = 'T2';
+      tierSel.dispatch('change');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.setMemoryTier' && c.params.tier === 'T2'));
+
+      // 外部记忆：只读，可转为天工记忆
+      sr.getElementById('evo-panel-memories').querySelector('[data-memory-toggle="702"]').click();
+      await waitFor(() => sr.getElementById('evo-mc-detail-702')?.querySelector('[data-mem-action="convert"]'));
+      const det702 = sr.getElementById('evo-mc-detail-702');
+      assert.equal(det702.querySelector('[data-mem-action="edit"]'), null, '外部记忆不能直接编辑');
+      det702.querySelector('[data-mem-action="convert"]').click();
+      await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.convertExternalMemory' && c.params.id === 702));
+
+      // 技能库：冲突提示、待生成、立即生成需确认
+      sr.getElementById('evo-subtab-skills').click();
+      await waitFor(() => sr.getElementById('evo-panel-skills').querySelector('[data-skill-name="plan-run"]'));
+      assert.ok(sr.getElementById('evo-panel-skills').querySelector('[data-skill-host-state="antigravity:conflict_modified"]'));
+      assert.match(sr.getElementById('evo-sk-pending').textContent, /plan-run/);
+      assert.equal(sr.getElementById('evo-sk-host-claude').disabled, true, '没有 Claude 目录时开关置灰');
+      sr.getElementById('btn-evo-skills-generate').click();
+      await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'skills.generateNow' && c.params.confirm === true));
+
+      // 迁移与导入：导入统计、已跳过原因、未关联可指定工作区、常驻规则接入排队
+      sr.getElementById('evo-subtab-migration').click();
+      await waitFor(() => sr.getElementById('evo-mi-external')?.querySelector('[data-mi-field="imported"]'));
+      assert.equal(sr.getElementById('evo-mi-external').querySelector('[data-mi-field="imported"]').textContent, '5');
+      assert.match(sr.getElementById('evo-mi-external').textContent, /编码不对/);
+      const unl = sr.getElementById('evo-mi-external').querySelector('[data-unlinked-project="D--unknown-proj"]');
+      const sel = unl.querySelector('select');
+      sel.value = 'D:/Projects/TianGong';
+      unl.querySelector('[data-link-project="D--unknown-proj"]').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'external.linkProject' && c.params.workspaceRoot === 'D:/Projects/TianGong'));
+      await waitFor(() => sr.getElementById('btn-evo-rules-connect'));
+      sr.getElementById('btn-evo-rules-connect').click();
+      await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'rules.connect' && c.params.confirm === true && c.params.mode === 'auto'));
+
+      // 审查清单单独视图
+      sr.getElementById('evo-subtab-review').click();
+      await waitFor(() => sr.getElementById('evo-rc-meta'));
+      assert.match(sr.getElementById('evo-panel-review').textContent, /写库前检查独占锁/);
     } finally {
       session.panel.unmount();
     }

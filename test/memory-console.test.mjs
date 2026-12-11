@@ -1,0 +1,180 @@
+/**
+ * 天工（TianGong）记忆台与迁移视图后端 RPC 单元测试（经 cdp-bridge 转发，真实库与临时目录）
+ */
+
+import './helpers/isolate-tiangong-home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
+import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
+import { createInboxProposal, listProjectMemories, recordWorkspaceMeta, upsertProjectMemory, updateMemoryContent } from '../src/core/evolution-store.mjs';
+import { saveMemory, updateMemory } from '../src/core/memory-service.mjs';
+import { setMigrationSection, setRepoMigrationStatus } from '../src/core/migration-status.mjs';
+import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
+import { normalizeWorkspaceRoot, workspaceHash } from '../src/core/workspace-key.mjs';
+
+const tempDirs = [];
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+test.after(() => {
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
+
+async function withBridge(fn) {
+  const base = makeTempDir('tg-console-rpc-');
+  const dataDir = join(base, 'plugin-data');
+  mkdirSync(dataDir, { recursive: true });
+  const ws = join(base, 'ws-console');
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
+  const wsNorm = normalizeWorkspaceRoot(ws, { collapseWorktree: true, requireExists: true });
+  const wsHash = workspaceHash(wsNorm);
+  recordWorkspaceMeta(wsHash, { workspaceRoot: wsNorm, dataDir });
+  const supervisor = createServerSupervisor({ dataDir });
+  const bridge = createCdpBridge({
+    dataDir,
+    appDataDir: join(base, 'antigravity'),
+    claudeConfigDir: join(base, 'no-claude'),
+    supervisor,
+    portFile: join(base, 'missing-port')
+  });
+  try {
+    await fn({ base, dataDir, ws, wsNorm, wsHash, bridge });
+  } finally {
+    await bridge.stop();
+    await supervisor.stopAll();
+  }
+}
+
+test('记忆台：最近记下与撤销、详情（文件、修订、事件）、编辑写文件并记修订、置顶与软档位、删除后撤销恢复', async () => {
+  await withBridge(async ({ dataDir, ws, wsHash, bridge }) => {
+    const saved = saveMemory({ type: 'feedback', title: '先回答再动手', body: '用户提问时先回答。', why: '用户多次纠正', howToApply: '用户最后一条消息是提问时', workspaceRoot: ws }, { dataDir, actor: 'model', source: 'memory_save' });
+    assert.equal(saved.ok, true);
+    const state = await bridge.dispatchRpc('evolution.getConsoleState', { workspaceHash: wsHash });
+    assert.equal(state.instantMemoryEnabled, true);
+    assert.equal(state.recentSaved[0].memoryId, saved.id);
+    assert.equal(state.recentSaved[0].action, 'create');
+    assert.deepEqual(state.externalHints, [], '没有 Claude 目录时不提示');
+
+    const detail = await bridge.dispatchRpc('evolution.getMemoryDetail', { id: saved.id });
+    assert.equal(detail.file.exists, true);
+    assert.equal(detail.file.body, '用户提问时先回答。');
+    assert.equal(detail.revisions[0].action, 'create');
+    assert.ok(detail.events.some((e) => e.eventType === 'created'));
+    assert.equal(detail.memory.workspaceRoot !== undefined, true);
+
+    const edited = await bridge.dispatchRpc('evolution.editMemory', { id: saved.id, body: '用户提问时先回答，再动手。' });
+    assert.equal(edited.ok, true);
+    assert.ok(readFileSync(edited.revisionId ? listProjectMemories({ dataDir, ids: [saved.id] })[0].filePath : '', 'utf8').includes('再动手'));
+
+    await bridge.dispatchRpc('evolution.setMemoryPinned', { id: saved.id, pinned: true });
+    await bridge.dispatchRpc('evolution.setMemoryTier', { id: saved.id, tier: 'T2' });
+    const after = listProjectMemories({ dataDir, ids: [saved.id] })[0];
+    assert.equal(after.pinned, true);
+    assert.equal(after.tier, 'T2');
+    await assert.rejects(() => bridge.dispatchRpc('evolution.setMemoryTier', { id: saved.id, tier: 'T3' }), (e) => e.code === 'INVALID_TIER');
+
+    // 撤销编辑：恢复编辑前正文
+    const editRev = (await bridge.dispatchRpc('evolution.getMemoryDetail', { id: saved.id })).revisions.find((r) => r.reason === '面板编辑');
+    await bridge.dispatchRpc('evolution.rollbackRevision', { revisionId: editRev.id, memoryId: saved.id });
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] })[0].guidance, '用户提问时先回答。');
+
+    // 删除后撤销恢复
+    await bridge.dispatchRpc('evolution.deleteMemory', { id: saved.id });
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] }).length, 0);
+    const recent = await bridge.dispatchRpc('evolution.getConsoleState', {});
+    assert.equal(recent.recentSaved[0].memoryExists, false);
+    const { listMemoryRevisions } = await import('../src/core/evolution-store.mjs');
+    const forgetRev = listMemoryRevisions(saved.id, { dataDir }).find((r) => r.action === 'forget');
+    await bridge.dispatchRpc('evolution.rollbackRevision', { revisionId: forgetRev.id });
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] }).length, 1);
+  });
+});
+
+test('记忆台：仓库共享经验编辑需确认并写回仓库文件；关键词检索跨工作区走全文索引；修订提案附当前内容', async () => {
+  await withBridge(async ({ dataDir, ws, wsHash, bridge }) => {
+    writeFileSync(join(ws, '.tiangong', 'memory.json'), JSON.stringify({ version: 1, entries: [{ title: '共享经验甲', guidance: '写库前检查独占锁。', category: 'lesson' }] }));
+    const up = upsertProjectMemory({ scope: 'project_shared', workspaceHash: wsHash, sourceType: 'native', category: 'lesson', title: '共享经验甲', guidance: '写库前检查独占锁。' }, { dataDir });
+    const need = await bridge.dispatchRpc('evolution.editMemory', { id: up.id, body: '写库前检查 CLI 独占锁。' });
+    assert.equal(need.requiresConfirmation, true);
+    assert.equal(need.targetPath, '.tiangong/memory.json');
+    const done = await bridge.dispatchRpc('evolution.editMemory', { id: up.id, body: '写库前检查 CLI 独占锁。', confirmSharedWrite: true });
+    assert.equal(done.ok, true);
+    assert.ok(readFileSync(join(ws, '.tiangong', 'memory.json'), 'utf8').includes('CLI 独占锁'));
+
+    // 关键词检索：不选工作区也能检索到项目记忆
+    saveMemory({ type: 'lesson', title: '模拟器串口超时', body: '串口读超时设为 3 秒。', workspaceRoot: ws }, { dataDir });
+    const found = await bridge.dispatchRpc('evolution.listMemories', { query: '串口读超时' });
+    assert.ok(found.items.some((m) => m.title === '模拟器串口超时'));
+    const typed = await bridge.dispatchRpc('evolution.listMemories', { memoryType: 'lesson', sourceType: 'native' });
+    assert.ok(typed.items.every((m) => m.memoryType === 'lesson'));
+
+    // 全局记忆修订提案：收件箱附目标记忆当前内容
+    const g = upsertProjectMemory({ scope: 'global', workspaceHash: '', sourceType: 'native', memoryType: 'user', category: 'user', title: '全程中文', guidance: '用中文沟通。' }, { dataDir });
+    const prop = updateMemory({ id: g.id, reason: '补充', body: '全程用中文沟通与汇报。' }, { dataDir, actor: 'model' });
+    assert.equal(prop.governance, 'inbox');
+    const inbox = await bridge.dispatchRpc('evolution.listInbox', { status: 'pending' });
+    const item = inbox.items.find((i) => i.id === prop.proposalId);
+    assert.equal(item.memoryBefore.body, '用中文沟通。');
+    assert.equal(item.draftPayload.patch.body, '全程用中文沟通与汇报。');
+  });
+});
+
+test('最近自动调整：迁移升档与补触发器的修订可查看与撤销', async () => {
+  await withBridge(async ({ dataDir, ws, wsHash, bridge }) => {
+    const saved = saveMemory({ type: 'lesson', title: '内联脚本引号', body: 'PowerShell 内联脚本注意引号。', workspaceRoot: ws }, { dataDir });
+    const res = updateMemoryContent(saved.id, { tier: 'T2' }, { dataDir, action: 'migrate', actor: 'migration', reason: '产品迁移：进入情境提醒档' });
+    assert.equal(res.ok, true);
+    const state = await bridge.dispatchRpc('evolution.getConsoleState', { workspaceHash: wsHash });
+    const auto = state.recentAuto.find((r) => r.memoryId === saved.id);
+    assert.ok(auto);
+    await bridge.dispatchRpc('evolution.rollbackRevision', { revisionId: auto.revisionId, memoryId: saved.id });
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] })[0].tier, 'T1');
+    const state2 = await bridge.dispatchRpc('evolution.getConsoleState', { workspaceHash: wsHash });
+    assert.ok(state2.recentAuto.find((r) => r.revisionId === auto.revisionId).rolledBackMs > 0);
+  });
+});
+
+test('迁移与导入、审查清单 RPC：迁移状态含数据归位与仓库迁移、确认已读；审查清单按小节解析', async () => {
+  await withBridge(async ({ dataDir, ws, wsNorm, wsHash, bridge }) => {
+    const home = resolveTiangongHomeForData(dataDir);
+    setMigrationSection('product', { status: 'done', at: 1, memories: { convertedToFiles: 2 } }, home);
+    setMigrationSection('relocation', { status: 'done', at: 2, evolutionDb: { state: 'moved' } }, home);
+    setRepoMigrationStatus(wsHash, { workspaceRoot: wsNorm, at: 3, moved: [{ from: '.claude/tiangong.json', to: '.tiangong/policy.json' }], needsCommit: true }, home);
+    const st = await bridge.dispatchRpc('migration.getStatus', {});
+    assert.equal(st.product.status, 'done');
+    assert.equal(st.relocation.evolutionDb.state, 'moved');
+    assert.equal(st.repos[0].workspaceHash, wsHash);
+    assert.equal(st.repos[0].workspaceName, 'ws-console');
+    await bridge.dispatchRpc('migration.acknowledgeRepo', { workspaceHash: wsHash });
+    assert.ok((await bridge.dispatchRpc('migration.getStatus', {})).repos[0].acknowledgedAt > 0);
+
+    const none = await bridge.dispatchRpc('review.getChecklist', { workspaceRoot: ws });
+    assert.equal(none.exists, false);
+    assert.equal(none.rel, '.tiangong/review-checklist.md');
+    writeFileSync(join(ws, '.tiangong', 'review-checklist.md'), '# 清单\n\n## 并发与锁\n\n- **写库前检查独占锁**\n- 重试要有上限\n\n## 界面\n\n- 弹窗关闭后归还焦点\n');
+    const cl = await bridge.dispatchRpc('review.getChecklist', { workspaceRoot: ws });
+    assert.equal(cl.exists, true);
+    assert.equal(cl.itemCount, 3);
+    assert.deepEqual(cl.sections.map((s) => s.heading), ['并发与锁', '界面']);
+    assert.ok(existsSync(cl.path));
+  });
+});
+
+test('技能草案提案在收件箱以「加入技能库」落地；外部来源状态在没有 Claude 目录时只报未检测到', async () => {
+  await withBridge(async ({ dataDir, bridge }) => {
+    const st = await bridge.dispatchRpc('external.getStatus', {});
+    assert.equal(st.sources[0].available, false);
+    assert.equal(st.sources[0].hint.show, false);
+    const p = createInboxProposal({ targetKind: 'skill_draft', title: '周报汇总', rationale: '多次重复', draftPayload: { name: 'weekly-sum', content: '# 周报汇总\n\n步骤\n' } }, { dataDir });
+    const res = await bridge.dispatchRpc('evolution.decideProposal', { proposalId: p.id, action: 'approve_private' });
+    assert.equal(res.ok, true);
+    const skills = await bridge.dispatchRpc('skills.getStatus', {});
+    assert.ok(skills.skills.some((s) => s.name === 'weekly-sum'));
+  });
+});

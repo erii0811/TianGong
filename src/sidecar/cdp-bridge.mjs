@@ -18,10 +18,13 @@ import { clearEvents, readEvents } from '../core/events.mjs';
 import {
   INBOX_STATUSES,
   INBOX_TARGET_KINDS,
-  MAX_FULL_GUIDANCE_CHARS,
+  MAX_MEMORY_BODY_CHARS,
+  MAX_MEMORY_HOW_CHARS,
   MAX_MEMORY_TITLE_CHARS,
+  MAX_MEMORY_WHY_CHARS,
   MAX_STACK_TAG_LEN,
   MEMORY_SCOPES,
+  MEMORY_TYPES,
   MEMORY_STATUSES,
   PROJECT_PROFILES
 } from '../core/evolution-contract.mjs';
@@ -49,6 +52,7 @@ import {
   readMemoryIndex,
   rebuildMemoryIndex,
   recordWorkspaceMeta,
+  searchMemories,
   updateMemoryStatus,
   upsertProjectMemory
 } from '../core/evolution-store.mjs';
@@ -2567,13 +2571,43 @@ export function createCdpBridge(options = {}) {
           ? Math.min(500, params.limit)
           : 200;
         const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
-        const items = listInboxProposals({
+        const rawItems = listInboxProposals({
           dataDir,
           ...(wsHashFilter ? { workspaceHash: wsHashFilter } : {}),
           ...(rawStatus ? { status: rawStatus } : {}),
           ...(rawKind ? { targetKind: rawKind } : {}),
           limit
-        }).map((item) => enrichEvolutionWorkspaceMeta(item, wsLookup));
+        });
+        // 记忆修订提案附上目标记忆的当前内容，供收件箱显示 diff
+        const updateIds = [...new Set(rawItems
+          .filter((p) => p.targetKind === 'memory_update')
+          .map((p) => Number(p.draftPayload?.memoryId))
+          .filter((n) => Number.isInteger(n) && n > 0))];
+        const currentById = new Map(updateIds.length > 0
+          ? listProjectMemories({ dataDir, ids: updateIds }).map((m) => [m.id, m])
+          : []);
+        const items = rawItems.map((item) => {
+          const enriched = enrichEvolutionWorkspaceMeta(item, wsLookup);
+          if (item.targetKind !== 'memory_update') return enriched;
+          const cur = currentById.get(Number(item.draftPayload?.memoryId));
+          return {
+            ...enriched,
+            memoryBefore: cur
+              ? {
+                  id: cur.id,
+                  title: cur.title,
+                  memoryType: cur.memoryType,
+                  scope: cur.scope,
+                  description: cur.description,
+                  body: cur.guidance,
+                  why: cur.why,
+                  howToApply: cur.howToApply,
+                  hosts: cur.hosts,
+                  triggers: cur.triggers.filter((t) => t.kind !== 'fingerprint').map((t) => ({ kind: t.kind, value: t.value }))
+                }
+              : null
+          };
+        });
         const summary = buildEvolutionSummaryPayload(Date.now(), { knownWorkspaces });
         return {
           items,
@@ -2749,7 +2783,13 @@ export function createCdpBridge(options = {}) {
         }
         const excludeArchived = params?.excludeArchived === true;
         const stackTag = typeof params?.stackTag === 'string' ? params.stackTag.trim() : '';
-        const query = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : '';
+        const query = typeof params?.query === 'string' ? params.query.trim() : '';
+        const memoryTypeFilter = typeof params?.memoryType === 'string' ? params.memoryType.trim() : '';
+        const healthFilter = typeof params?.health === 'string' ? params.health.trim() : '';
+        const sourceFilter = typeof params?.sourceType === 'string' ? params.sourceType.trim() : '';
+        const changedSinceMs = Number.isFinite(Number(params?.changedSinceMs)) && Number(params.changedSinceMs) > 0
+          ? Number(params.changedSinceMs)
+          : 0;
         let wsHashFilter = '';
         if (typeof params?.workspaceHash === 'string' && params.workspaceHash.trim()) {
           wsHashFilter = params.workspaceHash.trim();
@@ -2758,12 +2798,46 @@ export function createCdpBridge(options = {}) {
         }
 
         const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
-        let items = listProjectMemories({
-          dataDir,
-          ...(rawScope ? { scope: rawScope } : {}),
-          ...(rawStatus ? { status: rawStatus } : {}),
-          excludeArchived
-        }).map((m) => enrichEvolutionWorkspaceMeta(m, wsLookup));
+        // 关键词检索走 FTS5 trigram（短词或不可用时 LIKE 降级），跨全部工作区并包含未送达的外部记忆；
+        // 另按项目名匹配（项目名是元信息，不在全文索引里）
+        let baseItems;
+        if (query) {
+          const hits = searchMemories({
+            dataDir,
+            query,
+            workspaceHash: wsHashFilter,
+            allWorkspaces: true,
+            includeInactiveExternal: true,
+            includeArchived: !excludeArchived,
+            ...(rawScope ? { scopes: [rawScope] } : {}),
+            limit: 50
+          }).items;
+          const qLower = query.toLowerCase();
+          const nameHashes = [...wsLookup.entries()]
+            .filter(([, meta]) => String(meta?.name || '').toLowerCase().includes(qLower))
+            .map(([hash]) => hash);
+          const byName = nameHashes.length > 0
+            ? listProjectMemories({ dataDir, ...(rawScope ? { scope: rawScope } : {}), excludeArchived })
+                .filter((m) => nameHashes.includes(m.workspaceHash))
+            : [];
+          const seenIds = new Set();
+          baseItems = [...hits, ...byName]
+            .filter((m) => (seenIds.has(m.id) ? false : (seenIds.add(m.id), true)))
+            .filter((m) => !rawStatus || m.status === rawStatus);
+        } else {
+          baseItems = listProjectMemories({
+            dataDir,
+            ...(rawScope ? { scope: rawScope } : {}),
+            ...(rawStatus ? { status: rawStatus } : {}),
+            excludeArchived
+          });
+        }
+        let items = baseItems
+          .filter((m) => !memoryTypeFilter || m.memoryType === memoryTypeFilter)
+          .filter((m) => !healthFilter || m.health === healthFilter)
+          .filter((m) => !sourceFilter || (sourceFilter === 'external' ? m.sourceType === 'external' : m.sourceType !== 'external'))
+          .filter((m) => !changedSinceMs || Number(m.updatedMs || 0) >= changedSinceMs || Number(m.lastHitMs || 0) >= changedSinceMs)
+          .map((m) => enrichEvolutionWorkspaceMeta(m, wsLookup));
 
         if (stackTag) {
           const stackLower = stackTag.toLowerCase();
@@ -2776,22 +2850,6 @@ export function createCdpBridge(options = {}) {
           } else if (!rawScope) {
             items = items.filter((m) => m.workspaceHash === wsHashFilter || m.scope === 'global' || m.scope === 'stack');
           }
-        }
-
-        if (query) {
-          items = items.filter((m) => {
-            const hay = [
-              m.title,
-              m.guidance,
-              m.category,
-              m.stackTag,
-              m.workspaceName,
-              ...(Array.isArray(m.keywords) ? m.keywords : []),
-              ...(Array.isArray(m.pathGlobs) ? m.pathGlobs : []),
-              ...(Array.isArray(m.errorSignatures) ? m.errorSignatures : [])
-            ].join('\n').toLowerCase();
-            return hay.includes(query);
-          });
         }
 
         const limit = Number.isInteger(params?.limit) && params.limit > 0
@@ -2830,8 +2888,20 @@ export function createCdpBridge(options = {}) {
         if (!guidance) {
           throw createInvalidParamsError('记忆指导内容 guidance 不能为空。');
         }
-        if (guidance.length > MAX_FULL_GUIDANCE_CHARS) {
-          throw createInvalidParamsError(`记忆指导内容 guidance 不能超过 ${MAX_FULL_GUIDANCE_CHARS} 字。`);
+        if (guidance.length > MAX_MEMORY_BODY_CHARS) {
+          throw createInvalidParamsError(`记忆正文 guidance 不能超过 ${MAX_MEMORY_BODY_CHARS} 字。`);
+        }
+        const memoryType = typeof params?.memoryType === 'string' && params.memoryType.trim() ? params.memoryType.trim() : '';
+        if (memoryType && !MEMORY_TYPES.includes(memoryType)) {
+          throw createInvalidParamsError(`无效的记忆类型 memoryType：${memoryType}`);
+        }
+        const why = typeof params?.why === 'string' ? params.why.trim() : '';
+        const howToApply = typeof params?.howToApply === 'string' ? params.howToApply.trim() : '';
+        if (why.length > MAX_MEMORY_WHY_CHARS || howToApply.length > MAX_MEMORY_HOW_CHARS) {
+          throw createInvalidParamsError('「为什么」与「适用条件」各不能超过 1000 字。');
+        }
+        if ((memoryType === 'feedback' || memoryType === 'project') && (!why || !howToApply)) {
+          throw createInvalidParamsError('feedback 与 project 类型需要填写「为什么」与「适用条件」。');
         }
 
         const rawStatus = typeof params?.status === 'string' ? params.status.trim() : 'active';
@@ -2872,8 +2942,11 @@ export function createCdpBridge(options = {}) {
             scope: rawScope,
             workspaceHash: wsHash,
             stackTag: rawScope === 'stack' ? stackTag : '',
-            sourceType: typeof params?.sourceType === 'string' && params.sourceType.trim() ? params.sourceType.trim() : 'native',
-            category: typeof params?.category === 'string' && params.category.trim() ? params.category.trim() : 'general',
+            sourceType: 'native',
+            category: memoryType || (typeof params?.category === 'string' && params.category.trim() ? params.category.trim() : 'general'),
+            ...(memoryType ? { memoryType } : {}),
+            ...(why ? { why } : {}),
+            ...(howToApply ? { howToApply } : {}),
             title,
             guidance,
             pathGlobs: Array.isArray(params?.pathGlobs) ? params.pathGlobs : [],

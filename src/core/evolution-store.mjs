@@ -3405,6 +3405,58 @@ export function listMemoryRevisions(memoryId, { dataDir, limit = 50 } = {}) {
 }
 
 /**
+ * 最近的修订（面板顶部）：kind 为 saved（模型当场记下或修订的项目记忆）或 auto（迁移与自动调整，如升档、补触发器）
+ * 返回 [{ revisionId, memoryId, ts, action, actor, reason, rolledBackMs, memoryExists, title, scope, workspaceHash, memoryType }]
+ */
+export function listRecentMemoryRevisions({ dataDir, kind = 'saved', sinceMs = 0, limit = 20, workspaceHash = '' } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return [];
+    const where = kind === 'auto'
+      ? "(r.action = 'migrate' OR r.actor = 'auto')"
+      : "(r.actor = 'model' AND r.action IN ('create', 'update'))";
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
+    const rows = db.prepare(`
+      SELECT r.*, m.id AS live_id, m.title AS live_title, m.scope AS live_scope, m.workspace_hash AS live_ws, m.memory_type AS live_type
+      FROM memory_revisions r LEFT JOIN project_memories m ON m.id = r.memory_id
+      WHERE ${where} AND r.ts >= ?
+      ORDER BY r.ts DESC, r.id DESC
+      LIMIT ?
+    `).all(Math.trunc(Number(sinceMs) || 0), safeLimit * 3);
+    const ws = String(workspaceHash || '').trim();
+    const out = [];
+    for (const r of rows) {
+      const snap = safeParseJson(r.after_json, null) || safeParseJson(r.before_json, null) || {};
+      const scope = String(r.live_scope || snap.scope || '');
+      const rowWs = String(r.live_ws ?? snap.workspaceHash ?? '');
+      if (kind === 'saved' && scope !== 'project_private') continue;
+      if (ws && (scope === 'project_private' || scope === 'project_shared') && rowWs !== ws) continue;
+      out.push({
+        revisionId: Number(r.id),
+        memoryId: Number(r.memory_id),
+        ts: Number(r.ts || 0),
+        action: String(r.action || ''),
+        actor: String(r.actor || ''),
+        reason: String(r.reason || ''),
+        rolledBackMs: r.rolled_back_ms !== null && r.rolled_back_ms !== undefined ? Number(r.rolled_back_ms) : null,
+        memoryExists: r.live_id !== null && r.live_id !== undefined,
+        title: String(r.live_title || snap.title || ''),
+        scope,
+        workspaceHash: rowWs,
+        memoryType: String(r.live_type || snap.memoryType || '')
+      });
+      if (out.length >= safeLimit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
  * 读取单条修订（只读 Fail-Open）
  */
 export function getMemoryRevision(revisionId, { dataDir } = {}) {
@@ -4098,6 +4150,8 @@ export function searchMemories({
   memoryType = '',
   scopes = null,
   includeArchived = false,
+  allWorkspaces = false,
+  includeInactiveExternal = false,
   limit = 10
 } = {}) {
   const q = String(query ?? '').trim();
@@ -4112,13 +4166,18 @@ export function searchMemories({
     const clauses = [];
     const params = [];
     if (!includeArchived) clauses.push("m.status <> 'archived'");
-    // 外部记忆只有来源状态为 active 时可检索（来源已删除、导入关闭、连续读不到的不再送达）
-    clauses.push("(m.source_type <> 'external' OR m.external_state = 'active')");
-    clauses.push(`(
-      m.scope IN ('global', 'stack')
-      OR (m.scope IN ('project_private', 'project_shared') AND ? <> '' AND m.workspace_hash = ?)
-    )`);
-    params.push(ws, ws);
+    // 外部记忆只有来源状态为 active 时可检索（来源已删除、导入关闭、连续读不到的不再送达）；面板记忆台可检索全部
+    if (!includeInactiveExternal) clauses.push("(m.source_type <> 'external' OR m.external_state = 'active')");
+    if (!allWorkspaces) {
+      clauses.push(`(
+        m.scope IN ('global', 'stack')
+        OR (m.scope IN ('project_private', 'project_shared') AND ? <> '' AND m.workspace_hash = ?)
+      )`);
+      params.push(ws, ws);
+    } else if (ws) {
+      clauses.push("(m.scope IN ('global', 'stack') OR m.workspace_hash = ?)");
+      params.push(ws);
+    }
     if (memoryType && VALID_MEMORY_TYPES.has(String(memoryType))) {
       clauses.push('m.memory_type = ?');
       params.push(String(memoryType));
@@ -4130,7 +4189,7 @@ export function searchMemories({
         params.push(...cleanScopes);
       }
     }
-    const where = clauses.join(' AND ');
+    const where = clauses.length > 0 ? clauses.join(' AND ') : '1 = 1';
     const useFts = Array.from(q).length >= 3 && isMemoriesFtsReady(db);
     let rows;
     if (useFts) {
@@ -4395,6 +4454,8 @@ export function backfillErrorCategoriesFromSignals({ dataDir, ids = null, skipIf
         }
       }
       for (const [memId, catMap] of perMemory.entries()) {
+        const before = readSnapshotInTx(db, memId);
+        const addedHere = [];
         for (const [category, info] of catMap.entries()) {
           const res = insStmt.run(memId, 'error_category', category, JSON.stringify({
             from: 'fingerprint_signal',
@@ -4403,10 +4464,24 @@ export function backfillErrorCategoriesFromSignals({ dataDir, ids = null, skipIf
           }), nowMs);
           if (Number(res?.changes || 0) > 0) {
             added += 1;
+            addedHere.push(category);
             byMemory[memId] = [...(byMemory[memId] || []), category];
           }
         }
         refreshMemoryFtsInTx(db, memId);
+        if (before && addedHere.length > 0) {
+          // 自动补出的触发器记一条修订：面板「最近自动调整」可查看与撤销
+          insertMemoryRevisionInTx(db, {
+            memoryId: memId,
+            action: 'migrate',
+            actor: 'migration',
+            reason: `按指纹对应的命令失败补报错类别触发器：${addedHere.join('、')}`,
+            before,
+            after: readSnapshotInTx(db, memId),
+            evidence: { from: 'fingerprint_signal', categories: addedHere },
+            now: nowMs
+          });
+        }
       }
       return { ok: true, added, byMemory };
     });

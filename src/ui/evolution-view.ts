@@ -1,19 +1,17 @@
 /**
- * 天工（TianGong）演进、记忆与项目画像控制台视图
+ * 天工（TianGong）「演进与记忆」控制台：收件箱、记忆台、技能库、迁移与导入、审查清单、画像与策略
  *
  * 设计基线：
  * - 零受限 DOM 注入 API，全量使用 createElement / createTextNode
  * - 遵循请求 seq 竞态丢弃、150ms 延迟加载态防闪烁、四态（Normal / Loading / Empty / Error）
  * - 原生 <dialog> 共享写入确认弹窗配跨 ShadowRoot 焦点采集与关闭安全归还
+ * - 记忆台、技能库、迁移与导入、审查清单各自在独立模块实现，本文件负责顶栏、子页签、收件箱与画像策略
  */
 
 import type {
   EffectivePolicySourceEntry,
   EvolutionInboxItem,
   EvolutionInboxStatus,
-  EvolutionMemoryItem,
-  EvolutionMemoryScope,
-  EvolutionMemoryStatus,
   EvolutionSummaryPayload,
   EvolutionTargetKind,
   InsightsHostCaller,
@@ -21,8 +19,18 @@ import type {
   ProjectProfileName,
   WorkspacePolicySnapshot
 } from './insights-types';
+import {
+  MEMORY_TYPE_LABELS,
+  createChoiceDialog,
+  extractConversationIds,
+  extractQuotes
+} from './evolution-common';
+import { mountMemoryConsole } from './memory-console-view';
+import { mountMigrationImport } from './migration-import-view';
+import { mountReviewChecklist } from './review-checklist-view';
+import { mountSkillLibrary } from './skill-library-view';
 
-export type EvolutionSubtabId = 'inbox' | 'memories' | 'policy';
+export type EvolutionSubtabId = 'inbox' | 'memories' | 'skills' | 'migration' | 'review' | 'policy';
 
 export interface EvolutionWorkspaceOption {
   workspaceRoot: string;
@@ -36,6 +44,7 @@ export interface EvolutionViewOptions {
   onPendingCountChange?: (pendingCount: number) => void;
   onStatus?: (text: string, isError?: boolean) => void;
   onOpenSettingsSection?: (section: 'ui' | 'services' | 'agent' | 'about') => void;
+  onNavigateConversation?: (conversationId: string) => void;
 }
 
 export interface EvolutionViewController {
@@ -87,27 +96,7 @@ const INBOX_STATUS_META: Record<EvolutionInboxStatus, { label: string; tone: str
   rejected: { label: '已驳回', tone: 'is-muted' }
 };
 
-const MEMORY_SCOPE_LABELS: Record<EvolutionMemoryScope, string> = {
-  project_private: '项目私有（private）',
-  project_shared: '仓库共享（shared）',
-  stack: '技术栈（stack）',
-  global: '全局（global）'
-};
-
-const MEMORY_SCOPE_DESCRIPTIONS: Record<EvolutionMemoryScope, string> = {
-  project_private: '存在天工目录的项目记忆文件，只在当前仓库送达，不提交 Git',
-  project_shared: '双写至仓库 .tiangong/memory.json，随 Git 团队共享，仅当前仓库生效',
-  stack: '仅存本机，绑定技术栈标签后跨仓库对同类项目自动生效',
-  global: '存在天工目录的全局记忆文件，跨所有仓库送达'
-};
-
 const DEFAULT_EVOLVE_SUGGEST_THRESHOLD = 20;
-
-const MEMORY_STATUS_META: Record<EvolutionMemoryStatus, { label: string; tone: string }> = {
-  active: { label: '生效中', tone: 'is-ok' },
-  stale: { label: '待复核', tone: 'is-warn' },
-  archived: { label: '已归档', tone: 'is-muted' }
-};
 
 const POLICY_SOURCE_META: Record<PolicySourceLayer, { label: string; tone: string }> = {
   global: { label: '全局默认', tone: 'is-muted' },
@@ -234,7 +223,7 @@ function getApproveButtonMeta(kind: EvolutionTargetKind): {
     case 'checklist_item':
       return { label: '写入仓库共享', action: 'approve_shared' };
     case 'skill_draft':
-      return { label: '生成私有草案', action: 'approve_private' };
+      return { label: '加入技能库', action: 'approve_private' };
     case 'tiangong_calibration':
       return { label: '确认校准建议', action: 'approve_private' };
     case 'stale_cleanup':
@@ -291,9 +280,16 @@ function buildRecommendationInfo(
       };
     case 'skill_draft':
       return {
-        summary: '技能草案（本机私有草案目录 · 不修改仓库文件）',
+        summary: '技能草案（批准后进天工技能库，并在没有热缓存时生成到已启用的宿主 · 不修改仓库文件）',
         reason: rawReason
       };
+    case 'memory_update': {
+      const action = draft.action === 'forget' ? '删除' : '修订';
+      return {
+        summary: `记忆${action}（#${String(draft.memoryId || '')} · 批准后按修订历史可撤销）`,
+        reason: rawReason
+      };
+    }
     case 'tiangong_calibration': {
       const settingPath = typeof draft.settingPath === 'string' && draft.settingPath.trim()
         ? draft.settingPath.trim()
@@ -404,38 +400,8 @@ export function mountEvolutionView(
   const decidingIds = new Set<number>();
   const selectedProposalTargets = new Map<number, EvolutionTargetKind>();
 
-  // 记忆库状态（默认排除已归档，展示生效中与待复核）
-  let memoryItems: EvolutionMemoryItem[] = [];
-  let memoryScopeFilter = '';
-  let memoryStatusFilter = 'not_archived';
-  let memoryStackFilter = '';
-  let memoryQuery = '';
-  let memoryLoading = false;
-  let memoryShowLoading = false;
-  let memoryError = '';
-  let memoryLoadedOnce = false;
-  let memorySeq = 0;
-  let memoryLoadingTimer: number | null = null;
-  let addMemoryOpen = false;
-  let addMemorySubmitting = false;
-  let addMemoryError = '';
-  const createDefaultAddMemoryDraft = (): {
-    scope: EvolutionMemoryScope;
-    workspaceRoot: string;
-    stackTag: string;
-    category: string;
-    title: string;
-    guidance: string;
-  } => ({
-    scope: 'project_private',
-    workspaceRoot: selectedWorkspaceRoot || observedWorkspaces[0]?.workspaceRoot || '',
-    stackTag: '',
-    category: 'pitfall',
-    title: '',
-    guidance: ''
-  });
-  let addMemoryDraft = createDefaultAddMemoryDraft();
-  const updatingMemoryIds = new Set<number>();
+  const decidingBatch = { active: false };
+  const batchSelected = new Set<number>();
 
   // 画像与策略状态
   let policyData: WorkspacePolicySnapshot | null = null;
@@ -523,21 +489,28 @@ export function mountEvolutionView(
   inboxSubBadge.id = 'evo-subtab-inbox-badge';
   btnSubInbox.append(inboxSubLabel, inboxSubBadge);
 
-  const btnSubMemories = createEl('button', 'subtab-btn', '记忆库') as HTMLButtonElement;
+  const btnSubMemories = createEl('button', 'subtab-btn', '记忆台') as HTMLButtonElement;
   btnSubMemories.id = 'evo-subtab-memories';
   btnSubMemories.type = 'button';
   btnSubMemories.setAttribute('role', 'tab');
   btnSubMemories.setAttribute('aria-selected', 'false');
   btnSubMemories.setAttribute('tabindex', '-1');
 
-  const btnSubPolicy = createEl('button', 'subtab-btn', '画像与策略') as HTMLButtonElement;
-  btnSubPolicy.id = 'evo-subtab-policy';
-  btnSubPolicy.type = 'button';
-  btnSubPolicy.setAttribute('role', 'tab');
-  btnSubPolicy.setAttribute('aria-selected', 'false');
-  btnSubPolicy.setAttribute('tabindex', '-1');
+  const makeSubtab = (id: string, label: string) => {
+    const btn = createEl('button', 'subtab-btn', label) as HTMLButtonElement;
+    btn.id = id;
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', 'false');
+    btn.setAttribute('tabindex', '-1');
+    return btn;
+  };
+  const btnSubSkills = makeSubtab('evo-subtab-skills', '技能库');
+  const btnSubMigration = makeSubtab('evo-subtab-migration', '迁移与导入');
+  const btnSubReview = makeSubtab('evo-subtab-review', '审查清单');
+  const btnSubPolicy = makeSubtab('evo-subtab-policy', '画像与策略');
 
-  subtabGroup.append(btnSubInbox, btnSubMemories, btnSubPolicy);
+  subtabGroup.append(btnSubInbox, btnSubMemories, btnSubSkills, btnSubMigration, btnSubReview, btnSubPolicy);
   subbar.appendChild(subtabGroup);
 
   // 三个子视图面板
@@ -552,11 +525,18 @@ export function mountEvolutionView(
   panelMemories.setAttribute('aria-labelledby', 'evo-subtab-memories');
   panelMemories.setAttribute('hidden', '');
 
-  const panelPolicy = createEl('section', 'evo-subpanel') as HTMLElement;
-  panelPolicy.id = 'evo-panel-policy';
-  panelPolicy.setAttribute('role', 'tabpanel');
-  panelPolicy.setAttribute('aria-labelledby', 'evo-subtab-policy');
-  panelPolicy.setAttribute('hidden', '');
+  const makePanel = (id: string, labelledBy: string) => {
+    const el = createEl('section', 'evo-subpanel') as HTMLElement;
+    el.id = id;
+    el.setAttribute('role', 'tabpanel');
+    el.setAttribute('aria-labelledby', labelledBy);
+    el.setAttribute('hidden', '');
+    return el;
+  };
+  const panelSkills = makePanel('evo-panel-skills', 'evo-subtab-skills');
+  const panelMigration = makePanel('evo-panel-migration', 'evo-subtab-migration');
+  const panelReview = makePanel('evo-panel-review', 'evo-subtab-review');
+  const panelPolicy = makePanel('evo-panel-policy', 'evo-subtab-policy');
 
   // 原生确认弹窗（用于高风险仓库写入二次确认，含跨 Shadow DOM 焦点安全归还）
   const confirmDlg = createEl('dialog', 'confirm-dialog evo-confirm-dialog') as HTMLDialogElement;
@@ -581,7 +561,8 @@ export function mountEvolutionView(
   confirmActions.append(confirmCancelBtn, confirmOkBtn);
   confirmDlg.append(confirmTitleEl, confirmMsgEl, confirmPathBox, confirmActions);
 
-  root.append(summaryBar, subbar, panelInbox, panelMemories, panelPolicy, confirmDlg);
+  const choiceDialog = createChoiceDialog('evo-choice');
+  root.append(summaryBar, subbar, panelInbox, panelMemories, panelSkills, panelMigration, panelReview, panelPolicy, confirmDlg, choiceDialog.element);
   container.appendChild(root);
 
   // ---------------- 弹窗焦点管理 ----------------
@@ -895,42 +876,14 @@ export function mountEvolutionView(
         renderInbox();
       }
     }
-    if (
-      !memoryLoading &&
-      !memoryError &&
-      memoryItems.length === 0 &&
-      memoryStatusFilter === 'not_archived' &&
-      !memoryScopeFilter &&
-      !memoryStackFilter &&
-      !memoryQuery.trim()
-    ) {
-      const existingMemEmptyHint = panelMemories.querySelector('#evo-mem-empty-hint');
-      if (existingMemEmptyHint) {
-        const archivedCount = Number(summaryData?.memoriesByStatus?.archived ?? 0);
-        existingMemEmptyHint.textContent = archivedCount > 0
-          ? `当前暂无生效中或待复核记忆条目，另有 ${archivedCount} 条已归档记忆已默认隐藏。`
-          : '当前工作区暂无长期记忆条目，可点击右上角「新增记忆」或等待挖掘生成。';
-        const showArchBtn = panelMemories.querySelector('#btn-evo-show-archived-memories') as HTMLButtonElement | null;
-        if (showArchBtn) {
-          if (archivedCount > 0) {
-            showArchBtn.textContent = `查看已归档（${archivedCount}）`;
-            showArchBtn.removeAttribute('hidden');
-          } else {
-            showArchBtn.setAttribute('hidden', '');
-          }
-        }
-      }
-    }
+    memoryConsole.updateEmptyHint();
     syncQuickTaskButtons();
   }
 
-  function clearLoadingTimer(kind: 'inbox' | 'memories' | 'policy') {
+  function clearLoadingTimer(kind: 'inbox' | 'policy') {
     if (kind === 'inbox' && inboxLoadingTimer !== null) {
       window.clearTimeout(inboxLoadingTimer);
       inboxLoadingTimer = null;
-    } else if (kind === 'memories' && memoryLoadingTimer !== null) {
-      window.clearTimeout(memoryLoadingTimer);
-      memoryLoadingTimer = null;
     } else if (kind === 'policy' && policyLoadingTimer !== null) {
       window.clearTimeout(policyLoadingTimer);
       policyLoadingTimer = null;
@@ -1001,6 +954,41 @@ export function mountEvolutionView(
     filterGroup.append(statusItem, kindItem);
     const metaRight = createEl('div', 'toolbar-right');
     metaRight.appendChild(createEl('span', 'events-summary evo-tabular', `当前展示 ${visibleItems.length} 条提案`));
+    const pendingVisible = visibleItems.filter((i) => i.status === 'pending');
+    for (const id of [...batchSelected]) {
+      if (!pendingVisible.some((i) => i.id === id)) batchSelected.delete(id);
+    }
+    if (pendingVisible.length > 1) {
+      const selectedCount = batchSelected.size;
+      const batchBox = createEl('div', 'evo-batch-bar');
+      batchBox.setAttribute('aria-label', '批量审批');
+      const selAll = createEl('input') as HTMLInputElement;
+      selAll.type = 'checkbox';
+      selAll.id = 'evo-batch-select-all';
+      selAll.checked = selectedCount > 0 && selectedCount === pendingVisible.length;
+      selAll.disabled = decidingBatch.active;
+      const selAllLabel = createEl('label', 'evo-inline-label', '全选');
+      selAllLabel.setAttribute('for', 'evo-batch-select-all');
+      selAll.addEventListener('change', () => {
+        batchSelected.clear();
+        if (selAll.checked) pendingVisible.forEach((i) => batchSelected.add(i.id));
+        renderInbox();
+      });
+      const countEl = createEl('span', 'events-summary evo-tabular', `已选 ${selectedCount} 条`);
+      countEl.id = 'evo-batch-count';
+      const btnBatchApprove = createEl('button', 'btn btn-sm btn-accent', '批量采纳') as HTMLButtonElement;
+      btnBatchApprove.id = 'btn-evo-batch-approve';
+      btnBatchApprove.type = 'button';
+      btnBatchApprove.disabled = selectedCount === 0 || decidingBatch.active;
+      btnBatchApprove.addEventListener('click', () => { void handleBatchDecision('approve'); });
+      const btnBatchReject = createEl('button', 'btn btn-sm btn-danger', '批量驳回') as HTMLButtonElement;
+      btnBatchReject.id = 'btn-evo-batch-reject';
+      btnBatchReject.type = 'button';
+      btnBatchReject.disabled = selectedCount === 0 || decidingBatch.active;
+      btnBatchReject.addEventListener('click', () => { void handleBatchDecision('reject'); });
+      batchBox.append(selAll, selAllLabel, countEl, btnBatchApprove, btnBatchReject);
+      metaRight.appendChild(batchBox);
+    }
     toolbar.append(filterGroup, metaRight);
     panelInbox.appendChild(toolbar);
 
@@ -1088,6 +1076,20 @@ export function mountEvolutionView(
 
       const head = createEl('div', 'evo-item-head');
       const titleWrap = createEl('div', 'evo-item-title-wrap');
+      if (item.status === 'pending' && visibleItems.filter((i) => i.status === 'pending').length > 1) {
+        const pick = createEl('input', 'evo-batch-pick') as HTMLInputElement;
+        pick.type = 'checkbox';
+        pick.setAttribute('data-evo-select', String(item.id));
+        pick.setAttribute('aria-label', `选中提案「${item.title || item.id}」`);
+        pick.checked = batchSelected.has(item.id);
+        pick.disabled = decidingBatch.active;
+        pick.addEventListener('change', () => {
+          if (pick.checked) batchSelected.add(item.id);
+          else batchSelected.delete(item.id);
+          renderInbox();
+        });
+        titleWrap.appendChild(pick);
+      }
       titleWrap.appendChild(createEl('h3', 'evo-item-title', item.title || `提案 #${item.id}`));
 
       const badges = createEl('div', 'evo-badges');
@@ -1115,6 +1117,9 @@ export function mountEvolutionView(
       if (item.rationale) {
         card.appendChild(createEl('p', 'evo-item-rationale', item.rationale));
       }
+      if (item.targetKind === 'memory_update') {
+        card.appendChild(renderMemoryUpdateDiff(item));
+      }
 
       const rec = buildRecommendationInfo(item, wsInfo?.name || '');
       const recLine = createEl('div', 'evo-recommend-line');
@@ -1130,6 +1135,8 @@ export function mountEvolutionView(
       evidenceBox.appendChild(createEl('span', 'evo-evidence-label', '依据摘要：'));
       evidenceBox.appendChild(createEl('span', 'evo-evidence-text', summarizeEvidence(item.evidence)));
       card.appendChild(evidenceBox);
+      const evidenceDetails = renderEvidenceDetails(item);
+      if (evidenceDetails) card.appendChild(evidenceDetails);
 
       const metaFoot = createEl('div', 'evo-item-foot');
       const timeMeta = createEl(
@@ -1267,6 +1274,188 @@ export function mountEvolutionView(
     panelInbox.appendChild(list);
   }
 
+  const DIFF_FIELDS: Array<[string, string]> = [
+    ['title', '标题'],
+    ['memoryType', '类型'],
+    ['description', '摘要'],
+    ['body', '正文'],
+    ['why', '为什么'],
+    ['howToApply', '适用条件'],
+    ['hosts', '宿主'],
+    ['triggers', '触发器']
+  ];
+
+  function diffValueText(key: string, val: unknown): string {
+    if (val === undefined || val === null) return '';
+    if (key === 'memoryType') return `${MEMORY_TYPE_LABELS[String(val)] || String(val)}（${String(val)}）`;
+    if (Array.isArray(val)) {
+      return val.map((v) => (v && typeof v === 'object' && 'kind' in (v as Record<string, unknown>)
+        ? `${String((v as Record<string, unknown>).kind)}:${String((v as Record<string, unknown>).value)}`
+        : String(v))).join('、');
+    }
+    return String(val);
+  }
+
+  function renderMemoryUpdateDiff(item: EvolutionInboxItem): HTMLElement {
+    const box = createEl('div', 'evo-diff');
+    box.setAttribute('data-proposal-diff', String(item.id));
+    const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
+    const before = item.memoryBefore || null;
+    const isForget = draft.action === 'forget';
+    if (!before) {
+      box.appendChild(createEl('p', 'hint', `目标记忆 #${String(draft.memoryId || '')} 已不存在，批准会失败，可直接驳回。`));
+      return box;
+    }
+    if (isForget) {
+      box.appendChild(createEl('p', 'evo-diff-title', `删除记忆 #${before.id}「${before.title || ''}」`));
+      const del = createEl('div', 'evo-diff-row');
+      del.appendChild(createEl('span', 'evo-diff-label', '正文'));
+      del.appendChild(createEl('del', 'evo-diff-before', before.body || ''));
+      box.appendChild(del);
+      return box;
+    }
+    const patch = draft.patch && typeof draft.patch === 'object' ? draft.patch as Record<string, unknown> : {};
+    box.appendChild(createEl('p', 'evo-diff-title', `修订记忆 #${before.id}「${before.title || ''}」`));
+    let changed = 0;
+    for (const [key, label] of DIFF_FIELDS) {
+      if (patch[key] === undefined) continue;
+      const beforeText = diffValueText(key, (before as Record<string, unknown>)[key]);
+      const afterText = diffValueText(key, patch[key]);
+      if (beforeText === afterText) continue;
+      changed += 1;
+      const row = createEl('div', 'evo-diff-row');
+      row.setAttribute('data-diff-field', key);
+      row.appendChild(createEl('span', 'evo-diff-label', label));
+      const pair = createEl('div', 'evo-diff-pair');
+      pair.appendChild(createEl('del', 'evo-diff-before', beforeText || '（空）'));
+      pair.appendChild(createEl('ins', 'evo-diff-after', afterText || '（空）'));
+      row.appendChild(pair);
+      box.appendChild(row);
+    }
+    if (changed === 0) box.appendChild(createEl('p', 'hint', '与当前内容相同。'));
+    return box;
+  }
+
+  function renderEvidenceDetails(item: EvolutionInboxItem): HTMLElement | null {
+    const evidence = item.evidence && typeof item.evidence === 'object' ? item.evidence : {};
+    const convIds = extractConversationIds(evidence);
+    const quotes = extractQuotes(evidence);
+    const keys = Object.keys(evidence).filter((k) => evidence[k] !== undefined && evidence[k] !== null);
+    if (convIds.length === 0 && quotes.length === 0 && keys.length === 0) return null;
+    const det = createEl('details', 'evo-evidence-details');
+    det.setAttribute('data-proposal-evidence', String(item.id));
+    det.appendChild(createEl('summary', 'evo-evidence-summary', `展开证据${convIds.length > 0 ? `（${convIds.length} 个会话）` : ''}`));
+    for (const q of quotes) det.appendChild(createEl('blockquote', 'evo-evidence-quote', q));
+    if (convIds.length > 0) {
+      const row = createEl('div', 'evo-evidence-convs');
+      for (const id of convIds) {
+        const btn = createEl('button', 'btn btn-sm btn-ghost', `会话 ${id.slice(0, 8)}`) as HTMLButtonElement;
+        btn.type = 'button';
+        btn.title = id;
+        btn.setAttribute('data-conversation-id', id);
+        btn.disabled = typeof options.onNavigateConversation !== 'function';
+        btn.addEventListener('click', () => options.onNavigateConversation?.(id));
+        row.appendChild(btn);
+      }
+      det.appendChild(row);
+    }
+    const dl = createEl('dl', 'evo-evidence-fields');
+    for (const k of keys.slice(0, 12)) {
+      const v = evidence[k];
+      let text = '';
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') text = String(v);
+      else {
+        try {
+          text = JSON.stringify(v);
+        } catch {
+          text = String(v);
+        }
+      }
+      if (text.length > 400) text = `${text.slice(0, 400)}…`;
+      dl.append(createEl('dt', '', k), createEl('dd', '', text));
+    }
+    det.appendChild(dl);
+    return det;
+  }
+
+  async function handleBatchDecision(kind: 'approve' | 'reject') {
+    if (decidingBatch.active) return;
+    const targets = inboxItems.filter((i) => batchSelected.has(i.id) && i.status === 'pending');
+    if (targets.length === 0) return;
+    const plan = targets.map((item) => {
+      const effectiveKind: EvolutionTargetKind = kind === 'reject'
+        ? item.targetKind
+        : (selectedProposalTargets.get(item.id) || item.targetKind);
+      const repoWrite = kind === 'approve' && (
+        REPO_SHARED_WRITE_KINDS.has(effectiveKind) ||
+        (effectiveKind === 'memory_update' && item.memoryBefore?.scope === 'project_shared')
+      );
+      const meta = getApproveButtonMeta(effectiveKind);
+      return {
+        item,
+        effectiveKind,
+        repoWrite,
+        action: kind === 'reject' ? 'reject' : (repoWrite && REPO_SHARED_WRITE_KINDS.has(effectiveKind) ? 'approve_shared' : meta.action),
+        path: repoWrite ? (effectiveKind === 'memory_update' ? '.tiangong/memory.json' : resolveProposalSharedPath(item, effectiveKind)) : ''
+      };
+    });
+    if (kind === 'reject') {
+      const answer = await choiceDialog.ask({
+        title: '批量驳回',
+        message: `驳回选中的 ${plan.length} 条提案？驳回后不再出现在待审列表。`,
+        okLabel: '驳回',
+        danger: true
+      });
+      if (!answer.ok) return;
+    } else if (plan.some((p) => p.repoWrite)) {
+      const paths = [...new Set(plan.filter((p) => p.repoWrite).map((p) => p.path))];
+      const confirmed = await confirmSharedWrite(
+        '确认批量写入仓库共享文件',
+        `将批准 ${plan.length} 条提案，其中 ${plan.filter((p) => p.repoWrite).length} 条会写入以下仓库文件（随 Git 共享）：`,
+        paths.join('、')
+      );
+      if (disposed || !confirmed) return;
+    }
+    decidingBatch.active = true;
+    renderInbox();
+    let ok = 0;
+    const failed: string[] = [];
+    for (const p of plan) {
+      const matchedWs = p.item.workspaceHash
+        ? (observedWorkspaces.find((w) => w.workspaceHash === p.item.workspaceHash)?.workspaceRoot || p.item.workspaceRoot || '')
+        : '';
+      try {
+        const res = await options.callHost('evolution.decideProposal', {
+          id: p.item.id,
+          proposalId: p.item.id,
+          action: p.action,
+          workspaceRoot: (matchedWs || selectedWorkspaceRoot) || undefined,
+          ...(kind === 'approve' && MEMORY_TARGET_KINDS.has(p.item.targetKind) ? { targetKind: p.effectiveKind } : {}),
+          ...(p.repoWrite ? { confirmSharedWrite: true } : {})
+        }) as Record<string, unknown> | null;
+        if (res && res.requiresConfirmation === true) {
+          failed.push(`${p.item.title}（需要单独确认写入路径）`);
+        } else {
+          ok += 1;
+          selectedProposalTargets.delete(p.item.id);
+        }
+      } catch (err: any) {
+        failed.push(`${p.item.title}（${err?.message || '处理失败'}）`);
+      }
+      if (disposed) return;
+    }
+    decidingBatch.active = false;
+    batchSelected.clear();
+    const verb = kind === 'reject' ? '驳回' : '采纳';
+    options.onStatus?.(
+      failed.length > 0 ? `批量${verb}：成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join('；')}` : `已批量${verb} ${ok} 条提案`,
+      failed.length > 0
+    );
+    memoryConsole.markStale();
+    skillLibrary.markStale();
+    await Promise.all([loadSummary(), loadInbox()]);
+  }
+
   async function loadInbox() {
     const seq = ++inboxSeq;
     inboxLoading = true;
@@ -1377,7 +1566,9 @@ export function mountEvolutionView(
         ? '已驳回提案'
         : `已按「${TARGET_KIND_META[effectiveKind]?.label || effectiveKind}」采纳提案`;
       options.onStatus?.(`${label}：${item.title}`);
-      await Promise.all([loadSummary(), loadInbox(), loadMemories()]);
+      memoryConsole.markStale();
+      skillLibrary.markStale();
+      await Promise.all([loadSummary(), loadInbox()]);
     } catch (err: any) {
       if (!disposed) {
         options.onStatus?.(`提案处理失败：${err?.message || '请重试'}`, true);
@@ -1407,602 +1598,40 @@ export function mountEvolutionView(
     }
   }
 
-  // ---------------- 记忆库渲染与请求 ----------------
-  function renderMemories() {
-    panelMemories.textContent = '';
-
-    const qLower = memoryQuery.trim().toLowerCase();
-    const stackLower = memoryStackFilter.trim().toLowerCase();
-    const visibleMemories = memoryItems.filter((item) => {
-      if (memoryScopeFilter && item.scope !== memoryScopeFilter) return false;
-      if (memoryStatusFilter === 'not_archived') {
-        if (item.status === 'archived') return false;
-      } else if (memoryStatusFilter && item.status !== memoryStatusFilter) {
-        return false;
-      }
-      if (stackLower && !(item.stackTag || '').toLowerCase().includes(stackLower)) return false;
-      if (qLower) {
-        const wsInfo = resolveWorkspaceDisplay(item.workspaceHash, item.workspaceName, item.workspaceRoot);
-        const haystack = [
-          item.title,
-          item.guidance,
-          item.category,
-          item.stackTag,
-          wsInfo?.name || '',
-          ...(item.keywords || []),
-          ...(item.pathGlobs || []),
-          ...(item.errorSignatures || [])
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(qLower)) return false;
-      }
-      return true;
-    });
-
-    const toolbar = createEl('search', 'evo-toolbar');
-    toolbar.setAttribute('aria-label', '筛选与检索项目记忆库');
-
-    const filterGroup = createEl('div', 'filter-group');
-
-    const scopeItem = createEl('div', 'filter-item');
-    const scopeLabel = createEl('label', '', '作用域');
-    scopeLabel.setAttribute('for', 'evo-mem-scope');
-    scopeLabel.title =
-      '项目私有：仅本机当前仓库；仓库共享：写入仓库随 Git 共享；技术栈：跨仓库按技术栈自动生效；全局：跨全部仓库按需召回。';
-    const scopeSel = createEl('select', 'evo-select') as HTMLSelectElement;
-    scopeSel.id = 'evo-mem-scope';
-    scopeSel.title = scopeLabel.title;
-    for (const [v, lbl] of [
-      ['', '全部作用域'],
-      ['project_private', '项目私有（project_private）'],
-      ['project_shared', '仓库共享（project_shared）'],
-      ['stack', '技术栈（stack）'],
-      ['global', '全局（global）']
-    ]) {
-      const opt = document.createElement('option');
-      opt.value = v;
-      opt.textContent = lbl;
-      if (v && v in MEMORY_SCOPE_DESCRIPTIONS) {
-        opt.title = MEMORY_SCOPE_DESCRIPTIONS[v as EvolutionMemoryScope];
-      }
-      scopeSel.appendChild(opt);
+  // ---------------- 记忆台、技能库、迁移与导入、审查清单（独立模块） ----------------
+  const memoryConsole = mountMemoryConsole(panelMemories, {
+    callHost: options.callHost,
+    getWorkspaces: () => observedWorkspaces,
+    getSelectedWorkspace: () => ({ root: selectedWorkspaceRoot, hash: getSelectedWorkspaceHash() }),
+    getArchivedCount: () => Number(summaryData?.memoriesByStatus?.archived ?? 0),
+    resolveWorkspaceDisplay: (hash, name, rootPath) => resolveWorkspaceDisplay(hash, name, rootPath),
+    dialog: choiceDialog,
+    onStatus: (text, isError) => options.onStatus?.(text, isError),
+    onNavigateConversation: options.onNavigateConversation,
+    onOpenImportSettings: () => setActiveSubtab('migration'),
+    onDataChanged: () => { void loadSummary(); }
+  });
+  const skillLibrary = mountSkillLibrary(panelSkills, {
+    callHost: options.callHost,
+    dialog: choiceDialog,
+    onStatus: (text, isError) => options.onStatus?.(text, isError)
+  });
+  const migrationImport = mountMigrationImport(panelMigration, {
+    callHost: options.callHost,
+    dialog: choiceDialog,
+    getWorkspaces: () => observedWorkspaces,
+    onStatus: (text, isError) => options.onStatus?.(text, isError),
+    onDataChanged: () => {
+      void loadSummary();
+      memoryConsole.markStale();
     }
-    scopeSel.value = memoryScopeFilter;
-    scopeSel.addEventListener('change', () => {
-      memoryScopeFilter = scopeSel.value;
-      void loadMemories();
-    });
-    scopeItem.append(scopeLabel, scopeSel);
+  });
+  const reviewChecklist = mountReviewChecklist(panelReview, {
+    callHost: options.callHost,
+    getWorkspaceRoot: () => getSelectedWorkspaceEffectiveRoot()
+  });
 
-    const statusItem = createEl('div', 'filter-item');
-    const statusLabel = createEl('label', '', '状态');
-    statusLabel.setAttribute('for', 'evo-mem-status');
-    const statusSel = createEl('select', 'evo-select') as HTMLSelectElement;
-    statusSel.id = 'evo-mem-status';
-    for (const [v, lbl] of [
-      ['not_archived', '生效中与待复核（默认）'],
-      ['active', '仅生效中（active）'],
-      ['stale', '仅待复核（stale）'],
-      ['archived', '已归档（archived）'],
-      ['', '全部状态（含已归档）']
-    ]) {
-      const opt = document.createElement('option');
-      opt.value = v;
-      opt.textContent = lbl;
-      statusSel.appendChild(opt);
-    }
-    statusSel.value = memoryStatusFilter;
-    statusSel.addEventListener('change', () => {
-      memoryStatusFilter = statusSel.value;
-      void loadMemories();
-    });
-    statusItem.append(statusLabel, statusSel);
-
-    const stackItem = createEl('div', 'filter-item');
-    const stackLabel = createEl('label', '', '技术栈');
-    stackLabel.setAttribute('for', 'evo-mem-stack');
-    const stackInput = createEl('input', 'evo-input-sm') as HTMLInputElement;
-    stackInput.id = 'evo-mem-stack';
-    stackInput.type = 'text';
-    stackInput.placeholder = '如 react / dotnet';
-    stackInput.value = memoryStackFilter;
-    stackInput.addEventListener('change', () => {
-      memoryStackFilter = stackInput.value.trim();
-      void loadMemories();
-    });
-    stackItem.append(stackLabel, stackInput);
-
-    const queryItem = createEl('div', 'filter-item');
-    const queryLabel = createEl('label', '', '关键词');
-    queryLabel.setAttribute('for', 'evo-mem-query');
-    const queryInput = createEl('input', 'evo-input-sm') as HTMLInputElement;
-    queryInput.id = 'evo-mem-query';
-    queryInput.type = 'search';
-    queryInput.placeholder = '按标题、指引、项目或锚点过滤';
-    queryInput.value = memoryQuery;
-    queryInput.addEventListener('input', () => {
-      memoryQuery = queryInput.value;
-    });
-    queryInput.addEventListener('change', () => {
-      memoryQuery = queryInput.value.trim();
-      void loadMemories();
-    });
-    queryItem.append(queryLabel, queryInput);
-
-    filterGroup.append(scopeItem, statusItem, stackItem, queryItem);
-
-    const rightBar = createEl('div', 'toolbar-right');
-    rightBar.appendChild(createEl('span', 'events-summary evo-tabular', `共 ${visibleMemories.length} 条记忆`));
-    const toggleAddBtn = createEl(
-      'button',
-      'btn btn-sm btn-accent',
-      addMemoryOpen ? '收起新增表单' : '新增记忆'
-    ) as HTMLButtonElement;
-    toggleAddBtn.id = 'btn-evo-toggle-add-memory';
-    toggleAddBtn.type = 'button';
-    toggleAddBtn.setAttribute('aria-expanded', String(addMemoryOpen));
-    toggleAddBtn.addEventListener('click', () => {
-      addMemoryOpen = !addMemoryOpen;
-      addMemoryError = '';
-      if (addMemoryOpen && !addMemoryDraft.workspaceRoot) {
-        addMemoryDraft.workspaceRoot = selectedWorkspaceRoot || observedWorkspaces[0]?.workspaceRoot || '';
-      }
-      renderMemories();
-    });
-    rightBar.appendChild(toggleAddBtn);
-
-    toolbar.append(filterGroup, rightBar);
-    panelMemories.appendChild(toolbar);
-
-    // 折叠「新增记忆」表单（禁止预禁提交按钮，仅在途 disabled）
-    if (addMemoryOpen) {
-      const formCard = createEl('form', 'card evo-add-memory-form') as HTMLFormElement;
-      formCard.id = 'evo-add-memory-form';
-      formCard.setAttribute('novalidate', '');
-      formCard.appendChild(createEl('h3', 'evo-form-heading', '新增长期记忆条目'));
-
-      const formGrid = createEl('div', 'evo-form-grid');
-
-      const fScope = createEl('div', 'field-col');
-      const lScope = createEl('label', '', '作用域（Scope）');
-      lScope.setAttribute('for', 'evo-new-mem-scope');
-      const sScope = createEl('select', 'evo-select') as HTMLSelectElement;
-      sScope.id = 'evo-new-mem-scope';
-      sScope.name = 'scope';
-      for (const [v, lbl] of Object.entries(MEMORY_SCOPE_LABELS)) {
-        const opt = document.createElement('option');
-        opt.value = v;
-        opt.textContent = lbl;
-        opt.title = MEMORY_SCOPE_DESCRIPTIONS[v as EvolutionMemoryScope] || '';
-        sScope.appendChild(opt);
-      }
-      const scopeHintEl = createEl(
-        'span',
-        'hint evo-scope-hint',
-        MEMORY_SCOPE_DESCRIPTIONS[addMemoryDraft.scope] || ''
-      );
-      scopeHintEl.id = 'evo-new-mem-scope-hint';
-      fScope.append(lScope, sScope, scopeHintEl);
-
-      const isProjectScoped = (sc: EvolutionMemoryScope) => sc === 'project_private' || sc === 'project_shared';
-      const fWorkspace = createEl('div', 'field-col');
-      fWorkspace.id = 'evo-new-mem-workspace-field';
-      const lWorkspace = createEl('label', '', '归属项目（项目级作用域生效）');
-      lWorkspace.setAttribute('for', 'evo-new-mem-workspace');
-      const sWorkspace = createEl('select', 'evo-select') as HTMLSelectElement;
-      sWorkspace.id = 'evo-new-mem-workspace';
-      sWorkspace.name = 'workspaceRoot';
-      if (observedWorkspaces.length === 0) {
-        const emptyWsOpt = document.createElement('option');
-        emptyWsOpt.value = '';
-        emptyWsOpt.textContent = '暂无已观察工作区';
-        sWorkspace.appendChild(emptyWsOpt);
-      } else {
-        for (const ws of observedWorkspaces) {
-          const opt = document.createElement('option');
-          opt.value = ws.workspaceRoot;
-          opt.textContent = ws.name ? `${ws.name} (${ws.workspaceHash.slice(0, 6)})` : ws.workspaceRoot;
-          opt.title = ws.workspaceRoot;
-          sWorkspace.appendChild(opt);
-        }
-      }
-      const preferredWsRoot =
-        (addMemoryDraft.workspaceRoot && observedWorkspaces.some((w) => w.workspaceRoot === addMemoryDraft.workspaceRoot)
-          ? addMemoryDraft.workspaceRoot
-          : '') ||
-        selectedWorkspaceRoot ||
-        observedWorkspaces[0]?.workspaceRoot ||
-        '';
-      addMemoryDraft.workspaceRoot = preferredWsRoot;
-      sWorkspace.value = preferredWsRoot;
-      if (!isProjectScoped(addMemoryDraft.scope)) {
-        fWorkspace.setAttribute('hidden', '');
-      }
-      fWorkspace.append(lWorkspace, sWorkspace);
-
-      const fStack = createEl('div', 'field-col');
-      const lStack = createEl('label', '', '技术栈标签（scope 选 stack 时必填）');
-      lStack.setAttribute('for', 'evo-new-mem-stack');
-      const iStack = createEl('input', 'evo-input') as HTMLInputElement;
-      iStack.id = 'evo-new-mem-stack';
-      iStack.name = 'stackTag';
-      iStack.type = 'text';
-      iStack.placeholder = '例如 typescript / dotnet / unity';
-      fStack.append(lStack, iStack);
-
-      const fCat = createEl('div', 'field-col');
-      const lCat = createEl('label', '', '分类（Category）');
-      lCat.setAttribute('for', 'evo-new-mem-category');
-      const iCat = createEl('input', 'evo-input') as HTMLInputElement;
-      iCat.id = 'evo-new-mem-category';
-      iCat.name = 'category';
-      iCat.type = 'text';
-      fCat.append(lCat, iCat);
-
-      formGrid.append(fScope, fWorkspace, fStack, fCat);
-
-      const fTitle = createEl('div', 'field-col');
-      const lTitle = createEl('label', '', '记忆标题');
-      lTitle.setAttribute('for', 'evo-new-mem-title');
-      const iTitle = createEl('input', 'evo-input') as HTMLInputElement;
-      iTitle.id = 'evo-new-mem-title';
-      iTitle.name = 'title';
-      iTitle.type = 'text';
-      iTitle.placeholder = '简洁说明经验或坑点标题';
-      fTitle.append(lTitle, iTitle);
-
-      const fGuidance = createEl('div', 'field-col');
-      const lGuidance = createEl('label', '', '可执行指引内容');
-      lGuidance.setAttribute('for', 'evo-new-mem-guidance');
-      const tGuidance = createEl('textarea', 'evo-textarea') as HTMLTextAreaElement;
-      tGuidance.id = 'evo-new-mem-guidance';
-      tGuidance.name = 'guidance';
-      tGuidance.rows = 3;
-      tGuidance.placeholder = '写入精确可执行的规避方法或步骤';
-      fGuidance.append(lGuidance, tGuidance);
-
-      sScope.value = addMemoryDraft.scope;
-      iStack.value = addMemoryDraft.stackTag;
-      iCat.value = addMemoryDraft.category;
-      iTitle.value = addMemoryDraft.title;
-      tGuidance.value = addMemoryDraft.guidance;
-      sScope.addEventListener('change', () => {
-        const nextScope = sScope.value as EvolutionMemoryScope;
-        addMemoryDraft.scope = nextScope;
-        scopeHintEl.textContent = MEMORY_SCOPE_DESCRIPTIONS[nextScope] || '';
-        if (isProjectScoped(nextScope)) {
-          fWorkspace.removeAttribute('hidden');
-        } else {
-          fWorkspace.setAttribute('hidden', '');
-        }
-      });
-      sWorkspace.addEventListener('change', () => { addMemoryDraft.workspaceRoot = sWorkspace.value; });
-      iStack.addEventListener('input', () => { addMemoryDraft.stackTag = iStack.value; });
-      iCat.addEventListener('input', () => { addMemoryDraft.category = iCat.value; });
-      iTitle.addEventListener('input', () => { addMemoryDraft.title = iTitle.value; });
-      tGuidance.addEventListener('input', () => { addMemoryDraft.guidance = tGuidance.value; });
-
-      const errLine = createEl('p', 'evo-error-text', addMemoryError);
-      errLine.id = 'evo-new-mem-error';
-      if (!addMemoryError) errLine.setAttribute('hidden', '');
-
-      const formFoot = createEl('div', 'evo-form-actions');
-      const submitBtn = createEl('button', 'btn btn-sm btn-accent', addMemorySubmitting ? '提交中…' : '保存记忆') as HTMLButtonElement;
-      submitBtn.id = 'btn-evo-submit-memory';
-      submitBtn.type = 'submit';
-      if (addMemorySubmitting) {
-        submitBtn.disabled = true;
-        submitBtn.setAttribute('aria-busy', 'true');
-      }
-      const cancelBtn = createEl('button', 'btn btn-sm btn-ghost', '取消') as HTMLButtonElement;
-      cancelBtn.type = 'button';
-      cancelBtn.addEventListener('click', () => {
-        addMemoryOpen = false;
-        addMemoryError = '';
-        addMemoryDraft = createDefaultAddMemoryDraft();
-        renderMemories();
-      });
-      formFoot.append(submitBtn, cancelBtn);
-
-      formCard.addEventListener('submit', (e) => {
-        e.preventDefault();
-        addMemoryDraft = {
-          scope: sScope.value as EvolutionMemoryScope,
-          workspaceRoot: sWorkspace.value,
-          stackTag: iStack.value,
-          category: iCat.value,
-          title: iTitle.value,
-          guidance: tGuidance.value
-        };
-        const scope = sScope.value as EvolutionMemoryScope;
-        const workspaceRoot = sWorkspace.value.trim();
-        const stackTag = iStack.value.trim();
-        const category = iCat.value.trim() || 'pitfall';
-        const title = iTitle.value.trim();
-        const guidance = tGuidance.value.trim();
-        if (isProjectScoped(scope) && !workspaceRoot && !getSelectedWorkspaceEffectiveRoot()) {
-          addMemoryError = '项目级记忆需要选定一个归属项目；当前尚未检测到已观察工作区。';
-          errLine.textContent = addMemoryError;
-          errLine.removeAttribute('hidden');
-          sWorkspace.focus();
-          return;
-        }
-        if (scope === 'stack' && !stackTag) {
-          addMemoryError = '作用域为 stack 时必须填写技术栈标签（stackTag）。';
-          errLine.textContent = addMemoryError;
-          errLine.removeAttribute('hidden');
-          iStack.focus();
-          return;
-        }
-        if (!title) {
-          addMemoryError = '请填写记忆标题。';
-          errLine.textContent = addMemoryError;
-          errLine.removeAttribute('hidden');
-          iTitle.focus();
-          return;
-        }
-        if (!guidance) {
-          addMemoryError = '请填写可执行指引内容。';
-          errLine.textContent = addMemoryError;
-          errLine.removeAttribute('hidden');
-          tGuidance.focus();
-          return;
-        }
-        addMemoryError = '';
-        errLine.setAttribute('hidden', '');
-        void submitNewMemory({ scope, workspaceRoot, stackTag, category, title, guidance });
-      });
-
-      formCard.append(formGrid, fTitle, fGuidance, errLine, formFoot);
-      panelMemories.appendChild(formCard);
-    }
-
-    if (memoryShowLoading && !memoryLoadedOnce) {
-      const box = createEl('div', 'evo-state-box');
-      box.appendChild(createEl('p', 'hint', '正在加载长期记忆库…'));
-      panelMemories.appendChild(box);
-      return;
-    }
-
-    if (memoryError) {
-      const errBox = createEl('div', 'evo-state-box is-error');
-      errBox.appendChild(createEl('p', 'evo-error-text', `记忆库加载失败：${memoryError}`));
-      const retryBtn = createEl('button', 'btn btn-sm', '重试') as HTMLButtonElement;
-      retryBtn.type = 'button';
-      retryBtn.addEventListener('click', () => { void loadMemories(); });
-      errBox.appendChild(retryBtn);
-      panelMemories.appendChild(errBox);
-      return;
-    }
-
-    const hasFilters = Boolean(memoryScopeFilter || memoryStatusFilter !== 'not_archived' || stackLower || qLower);
-    if (visibleMemories.length === 0) {
-      const emptyBox = createEl('div', 'evo-state-box');
-      const archivedCount = Number(summaryData?.memoriesByStatus?.archived ?? 0);
-      const emptyText = hasFilters
-        ? '当前筛选或搜索条件下无匹配记忆条目。'
-        : (archivedCount > 0
-          ? `当前暂无生效中或待复核记忆条目，另有 ${archivedCount} 条已归档记忆已默认隐藏。`
-          : '当前工作区暂无长期记忆条目，可点击右上角「新增记忆」或等待挖掘生成。');
-      const emptyHintEl = createEl('p', 'hint', emptyText);
-      emptyHintEl.id = 'evo-mem-empty-hint';
-      emptyBox.appendChild(emptyHintEl);
-      if (hasFilters) {
-        const clearBtn = createEl('button', 'btn btn-sm', '清除筛选') as HTMLButtonElement;
-        clearBtn.id = 'btn-evo-reset-mem-filter';
-        clearBtn.type = 'button';
-        clearBtn.addEventListener('click', () => {
-          memoryScopeFilter = '';
-          memoryStatusFilter = 'not_archived';
-          memoryStackFilter = '';
-          memoryQuery = '';
-          void loadMemories().then(() => {
-            const firstSel = panelMemories.querySelector('#evo-mem-scope') as HTMLElement | null;
-            if (firstSel && isElementFocusableSafe(firstSel)) firstSel.focus();
-          });
-        });
-        emptyBox.appendChild(clearBtn);
-      } else {
-        const showArchBtn = createEl(
-          'button',
-          'btn btn-sm btn-ghost',
-          `查看已归档（${archivedCount}）`
-        ) as HTMLButtonElement;
-        showArchBtn.id = 'btn-evo-show-archived-memories';
-        showArchBtn.type = 'button';
-        if (archivedCount <= 0) {
-          showArchBtn.setAttribute('hidden', '');
-        }
-        showArchBtn.addEventListener('click', () => {
-          memoryStatusFilter = 'archived';
-          void loadMemories();
-        });
-        emptyBox.appendChild(showArchBtn);
-      }
-      panelMemories.appendChild(emptyBox);
-      return;
-    }
-
-    const list = createEl('div', 'evo-cards-list');
-    for (const mem of visibleMemories) {
-      const card = createEl('article', 'card evo-item-card');
-      card.setAttribute('data-memory-id', String(mem.id));
-      const isProjectScopedMem = mem.scope === 'project_private' || mem.scope === 'project_shared';
-      const wsInfo = (isProjectScopedMem || Boolean(mem.workspaceHash))
-        ? resolveWorkspaceDisplay(mem.workspaceHash, mem.workspaceName, mem.workspaceRoot)
-        : null;
-
-      const head = createEl('div', 'evo-item-head');
-      const titleWrap = createEl('div', 'evo-item-title-wrap');
-      titleWrap.appendChild(createEl('h3', 'evo-item-title', mem.title || `记忆 #${mem.id}`));
-
-      const badges = createEl('div', 'evo-badges');
-      const scopeBadge = createEl('span', 'status-pill is-info', MEMORY_SCOPE_LABELS[mem.scope] || mem.scope);
-      scopeBadge.title = MEMORY_SCOPE_DESCRIPTIONS[mem.scope] || '';
-      badges.appendChild(scopeBadge);
-      if (wsInfo) {
-        const projectBadge = createEl('span', 'inline-metric-chip evo-project-chip', `项目：${wsInfo.name}`);
-        projectBadge.setAttribute('data-memory-project', wsInfo.name);
-        projectBadge.title = wsInfo.root
-          ? `归属项目路径：${wsInfo.root}`
-          : `归属项目哈希：${wsInfo.hash}`;
-        badges.appendChild(projectBadge);
-      } else if (isProjectScopedMem) {
-        const missingProjectBadge = createEl('span', 'inline-metric-chip evo-project-chip', '项目：未关联');
-        missingProjectBadge.setAttribute('data-memory-project', '');
-        badges.appendChild(missingProjectBadge);
-      }
-      if (mem.stackTag) {
-        badges.appendChild(createEl('span', 'inline-metric-chip', mem.stackTag));
-      }
-      const mStatus = MEMORY_STATUS_META[mem.status] || { label: mem.status, tone: 'is-muted' };
-      badges.appendChild(createEl('span', `status-pill ${mStatus.tone}`, mStatus.label));
-      badges.appendChild(createEl('span', 'inline-metric-chip evo-tabular', `命中 ${mem.hitCount ?? 0} 次`));
-      head.append(titleWrap, badges);
-      card.appendChild(head);
-
-      card.appendChild(createEl('p', 'evo-item-rationale', mem.guidance || '-'));
-
-      const foot = createEl('div', 'evo-item-foot');
-      foot.appendChild(createEl(
-        'span',
-        'hint evo-tabular',
-        `分类 ${mem.category || 'general'} · 更新于 ${formatDateTime(mem.updatedMs)}`
-      ));
-
-      const actions = createEl('div', 'evo-item-actions');
-      const busy = updatingMemoryIds.has(mem.id);
-      const nextStatus: EvolutionMemoryStatus = mem.status === 'archived' ? 'active' : 'archived';
-      const btnToggle = createEl(
-        'button',
-        `btn btn-sm ${nextStatus === 'active' ? 'btn-accent' : 'btn-ghost'}`,
-        nextStatus === 'active' ? '恢复生效' : '归档'
-      ) as HTMLButtonElement;
-      btnToggle.type = 'button';
-      btnToggle.setAttribute('data-mem-action', nextStatus === 'active' ? 'restore' : 'archive');
-      btnToggle.disabled = busy;
-      if (busy) btnToggle.setAttribute('aria-busy', 'true');
-      btnToggle.addEventListener('click', () => {
-        void handleUpdateMemoryStatus(mem, nextStatus);
-      });
-      actions.appendChild(btnToggle);
-      foot.appendChild(actions);
-
-      card.appendChild(foot);
-      list.appendChild(card);
-    }
-
-    panelMemories.appendChild(list);
-  }
-
-  async function loadMemories() {
-    const seq = ++memorySeq;
-    memoryLoading = true;
-    memoryError = '';
-    clearLoadingTimer('memories');
-    memoryLoadingTimer = window.setTimeout(() => {
-      memoryLoadingTimer = null;
-      if (!disposed && seq === memorySeq && memoryLoading) {
-        memoryShowLoading = true;
-        renderMemories();
-      }
-    }, 150);
-
-    try {
-      const wsHash = getSelectedWorkspaceHash();
-      const excludeArchived = memoryStatusFilter === 'not_archived';
-      const explicitStatus = memoryStatusFilter && memoryStatusFilter !== 'not_archived'
-        ? memoryStatusFilter
-        : undefined;
-      const res = await options.callHost('evolution.listMemories', {
-        workspaceHash: wsHash || undefined,
-        scope: memoryScopeFilter || undefined,
-        status: explicitStatus,
-        ...(excludeArchived ? { excludeArchived: true } : {}),
-        stackTag: memoryStackFilter || undefined,
-        query: memoryQuery.trim() || undefined,
-        limit: 100
-      });
-      if (disposed || seq !== memorySeq) return;
-      memoryItems = normalizeListResponse<EvolutionMemoryItem>(res, ['items', 'memories']);
-      memoryLoadedOnce = true;
-      memoryError = '';
-    } catch (err: any) {
-      if (disposed || seq !== memorySeq) return;
-      memoryError = err?.message || '读取记忆库失败';
-    } finally {
-      clearLoadingTimer('memories');
-      if (!disposed && seq === memorySeq) {
-        memoryLoading = false;
-        memoryShowLoading = false;
-        renderMemories();
-      }
-    }
-  }
-
-  async function submitNewMemory(payload: {
-    scope: EvolutionMemoryScope;
-    workspaceRoot: string;
-    stackTag: string;
-    category: string;
-    title: string;
-    guidance: string;
-  }) {
-    addMemorySubmitting = true;
-    renderMemories();
-    try {
-      const isProjectScoped = payload.scope === 'project_private' || payload.scope === 'project_shared';
-      const wsRoot = isProjectScoped ? (payload.workspaceRoot || getSelectedWorkspaceEffectiveRoot()) : '';
-      const matchedWs = wsRoot ? observedWorkspaces.find((w) => w.workspaceRoot === wsRoot) : null;
-      const wsHash = isProjectScoped ? (matchedWs?.workspaceHash || getSelectedWorkspaceHash()) : '';
-      await options.callHost('evolution.upsertMemory', {
-        scope: payload.scope,
-        workspaceHash: wsHash || undefined,
-        workspaceRoot: wsRoot || undefined,
-        stackTag: payload.stackTag || undefined,
-        category: payload.category,
-        title: payload.title,
-        guidance: payload.guidance
-      });
-      if (disposed) return;
-      addMemoryOpen = false;
-      addMemoryError = '';
-      addMemoryDraft = createDefaultAddMemoryDraft();
-      options.onStatus?.(`已保存记忆条目：${payload.title}`);
-      await Promise.all([loadSummary(), loadMemories()]);
-    } catch (err: any) {
-      if (!disposed) {
-        addMemoryError = err?.message || '保存记忆失败，请重试';
-      }
-    } finally {
-      addMemorySubmitting = false;
-      if (!disposed) renderMemories();
-    }
-  }
-
-  async function handleUpdateMemoryStatus(mem: EvolutionMemoryItem, nextStatus: EvolutionMemoryStatus) {
-    updatingMemoryIds.add(mem.id);
-    renderMemories();
-    try {
-      await options.callHost('evolution.updateMemoryStatus', {
-        id: mem.id,
-        status: nextStatus
-      });
-      if (disposed) return;
-      options.onStatus?.(nextStatus === 'archived' ? `已归档记忆：${mem.title}` : `已恢复记忆：${mem.title}`);
-      await Promise.all([loadSummary(), loadMemories()]);
-    } catch (err: any) {
-      if (!disposed) {
-        options.onStatus?.(`更新记忆状态失败：${err?.message || '请重试'}`, true);
-      }
-    } finally {
-      updatingMemoryIds.delete(mem.id);
-      if (!disposed) renderMemories();
-    }
-  }
-
-  // ---------------- 画像与策略渲染与请求 ----------------
+  // ---------------- 画像与策略渲染与请求 ----------------  // ---------------- 画像与策略渲染与请求 ----------------
   function renderPolicy() {
     panelPolicy.textContent = '';
 
@@ -2388,15 +2017,27 @@ export function mountEvolutionView(
     }
   }
 
+  function markAllSubviewsStale() {
+    inboxLoadedOnce = false;
+    policyLoadedOnce = false;
+    memoryConsole.markStale();
+    skillLibrary.markStale();
+    migrationImport.markStale();
+    reviewChecklist.markStale();
+  }
+
+  async function loadActiveSubview() {
+    if (activeSubtab === 'inbox') await loadInbox();
+    else if (activeSubtab === 'memories') await memoryConsole.load();
+    else if (activeSubtab === 'skills') await skillLibrary.load();
+    else if (activeSubtab === 'migration') await migrationImport.load();
+    else if (activeSubtab === 'review') await reviewChecklist.load();
+    else await loadPolicy();
+  }
+
   async function refreshAllData() {
     await loadSummary();
-    if (activeSubtab === 'inbox') {
-      await loadInbox();
-    } else if (activeSubtab === 'memories') {
-      await loadMemories();
-    } else {
-      await loadPolicy();
-    }
+    await loadActiveSubview();
   }
 
   function setActiveSubtab(tab: EvolutionSubtabId) {
@@ -2404,6 +2045,9 @@ export function mountEvolutionView(
     const pairs: Array<[EvolutionSubtabId, HTMLButtonElement, HTMLElement]> = [
       ['inbox', btnSubInbox, panelInbox],
       ['memories', btnSubMemories, panelMemories],
+      ['skills', btnSubSkills, panelSkills],
+      ['migration', btnSubMigration, panelMigration],
+      ['review', btnSubReview, panelReview],
       ['policy', btnSubPolicy, panelPolicy]
     ];
     for (const [id, btn, panel] of pairs) {
@@ -2418,23 +2062,31 @@ export function mountEvolutionView(
     }
     if (tab === 'inbox' && !inboxLoadedOnce) {
       void loadInbox();
-    } else if (tab === 'memories' && !memoryLoadedOnce) {
-      void loadMemories();
+    } else if (tab === 'memories' && !memoryConsole.isLoadedOnce()) {
+      void memoryConsole.load();
+    } else if (tab === 'skills' && !skillLibrary.isLoadedOnce()) {
+      void skillLibrary.load();
+    } else if (tab === 'migration' && !migrationImport.isLoadedOnce()) {
+      void migrationImport.load();
+    } else if (tab === 'review' && !reviewChecklist.isLoadedOnce()) {
+      void reviewChecklist.load();
     } else if (tab === 'policy' && !policyLoadedOnce) {
       void loadPolicy();
     }
   }
 
   // 绑定顶栏与子页签事件
-  btnSubInbox.addEventListener('click', () => setActiveSubtab('inbox'));
-  btnSubMemories.addEventListener('click', () => setActiveSubtab('memories'));
-  btnSubPolicy.addEventListener('click', () => setActiveSubtab('policy'));
-
   const subtabBtns: Array<[EvolutionSubtabId, HTMLButtonElement]> = [
     ['inbox', btnSubInbox],
     ['memories', btnSubMemories],
+    ['skills', btnSubSkills],
+    ['migration', btnSubMigration],
+    ['review', btnSubReview],
     ['policy', btnSubPolicy]
   ];
+  for (const [id, btn] of subtabBtns) {
+    btn.addEventListener('click', () => setActiveSubtab(id));
+  }
   subtabBtns.forEach(([, btn], idx) => {
     btn.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
@@ -2453,10 +2105,8 @@ export function mountEvolutionView(
   wsSelect.addEventListener('change', () => {
     selectedWorkspaceRoot = wsSelect.value;
     selectedProposalTargets.clear();
-    addMemoryDraft.workspaceRoot = selectedWorkspaceRoot || observedWorkspaces[0]?.workspaceRoot || '';
-    inboxLoadedOnce = false;
-    memoryLoadedOnce = false;
-    policyLoadedOnce = false;
+    batchSelected.clear();
+    markAllSubviewsStale();
     void refreshAllData();
   });
 
@@ -2468,17 +2118,13 @@ export function mountEvolutionView(
   // 初始骨架渲染与首次加载
   updateSummaryDom();
   renderInbox();
-  renderMemories();
+  memoryConsole.render();
   renderPolicy();
 
   return {
     refresh: async (opts) => {
       if (disposed) return;
-      if (opts?.force) {
-        inboxLoadedOnce = false;
-        memoryLoadedOnce = false;
-        policyLoadedOnce = false;
-      }
+      if (opts?.force) markAllSubviewsStale();
       await refreshAllData();
     },
     setActiveSubtab,
@@ -2514,13 +2160,13 @@ export function mountEvolutionView(
       } else {
         void loadSummary();
       }
-      if (activeSubtab === 'inbox') {
-        void loadInbox();
-      } else if (activeSubtab === 'memories') {
-        void loadMemories();
-      } else {
-        inboxLoadedOnce = false;
-        memoryLoadedOnce = false;
+      const activeBefore = activeSubtab;
+      inboxLoadedOnce = activeBefore === 'inbox' ? inboxLoadedOnce : false;
+      if (activeBefore !== 'memories') memoryConsole.markStale();
+      if (activeBefore !== 'skills') skillLibrary.markStale();
+      if (activeBefore !== 'migration') migrationImport.markStale();
+      if (activeBefore === 'inbox' || activeBefore === 'memories' || activeBefore === 'skills' || activeBefore === 'migration') {
+        void loadActiveSubview();
       }
     },
     notifyPolicyUpdated: () => {
@@ -2531,18 +2177,21 @@ export function mountEvolutionView(
         policyLoadedOnce = false;
       }
     },
-    hasOpenDialog: () => Boolean(confirmDlg.open),
+    hasOpenDialog: () => Boolean(confirmDlg.open) || choiceDialog.isOpen(),
     unmount: () => {
       if (disposed) return;
       disposed = true;
       summarySeq += 1;
       inboxSeq += 1;
-      memorySeq += 1;
       policySeq += 1;
       clearLoadingTimer('inbox');
-      clearLoadingTimer('memories');
       clearLoadingTimer('policy');
+      memoryConsole.dispose();
+      skillLibrary.dispose();
+      migrationImport.dispose();
+      reviewChecklist.dispose();
       if (confirmDlg.open) confirmDlg.close();
+      choiceDialog.close();
       container.textContent = '';
     }
   };

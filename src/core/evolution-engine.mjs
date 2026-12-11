@@ -2598,43 +2598,63 @@ function archiveSupersededMemories(ids, newId, { dataDir, now }) {
 /**
  * 记忆修订 / 删除提案的落地：仓库共享经验同步改写 .tiangong/memory.json，其余作用域改写天工记忆文件
  */
-function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedWsRoot, resolvedDataDir, stackTags, nowMs }) {
-  const validation = validateProposalInput({ ...proposal, targetKind: 'memory_update', draftPayload: draft });
-  if (!validation.ok) {
-    return { ok: false, skipped: false, reason: 'invalid_proposal', error: validation.reason };
-  }
-  const vd = validation.value.draftPayload;
-  const mem = listProjectMemories({ dataDir: resolvedDataDir, ids: [vd.memoryId] })[0] || null;
+/**
+ * 直接修订或删除一条天工记忆（审批落地与面板编辑共用）：仓库共享经验先改写仓库 .tiangong/memory.json（失败回滚），
+ * 再写库、记忆文件与修订历史，最后重建受影响的送达索引。外部记忆只读
+ * 返回 { ok, memoryId, memoryScope, action, revisionId, filePath?, rebuiltWorkspaces } 或 { ok: false, reason, error }
+ */
+export function applyMemoryChangeDirect({
+  dataDir,
+  memoryId,
+  action = 'update',
+  patch = {},
+  reason = '',
+  actor = 'panel',
+  workspaceRoot = '',
+  stackTags = null,
+  now = Date.now()
+} = {}) {
+  const nowMs = normalizeNowMs(now);
+  const resolvedDataDir = resolvePluginDataDir(dataDir);
+  const mem = listProjectMemories({ dataDir: resolvedDataDir, ids: [memoryId] })[0] || null;
   if (!mem) {
-    return { ok: false, skipped: false, reason: 'memory_not_found', error: `记忆 #${vd.memoryId} 已不存在` };
+    return { ok: false, reason: 'memory_not_found', error: `记忆 #${memoryId} 已不存在` };
   }
   if (mem.sourceType === 'external') {
-    return { ok: false, skipped: false, reason: 'read_only_memory', error: '外部导入的记忆只读，需先转为天工记忆' };
+    return { ok: false, reason: 'read_only_memory', error: '外部导入的记忆只读，需先转为天工记忆' };
+  }
+  let normalizedWsRoot = '';
+  if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+    try {
+      normalizedWsRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: true, requireExists: false });
+    } catch {
+      normalizedWsRoot = '';
+    }
   }
 
   let fileRes = null;
   if (mem.scope === 'project_shared') {
     const meta = readWorkspaceMeta(mem.workspaceHash, { dataDir: resolvedDataDir });
-    const repoRoot = (typeof workspaceRoot === 'string' && workspaceRoot.trim()) ? workspaceRoot.trim() : (meta?.workspaceRoot || '');
+    const repoRoot = normalizedWsRoot || (meta?.workspaceRoot || '');
     if (!repoRoot) {
-      return { ok: false, skipped: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
+      return { ok: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
     }
-    const patch = vd.patch || {};
+    const p = patch || {};
     // 与库内修订同一语义：只替换列出的类别，保留精确指纹与原有取值
-    const triggers = Array.isArray(patch.triggers)
-      ? mergeTriggerUpdate(mem.triggers, patch.triggers, Array.isArray(patch.triggerKinds) ? patch.triggerKinds : null)
+    const triggers = Array.isArray(p.triggers)
+      ? mergeTriggerUpdate(mem.triggers, p.triggers, Array.isArray(p.triggerKinds) ? p.triggerKinds : null)
           .map((t) => ({ kind: t.kind, value: t.value }))
       : null;
     const entry = {
       matchTitle: mem.title,
       category: mem.category,
-      title: patch.title || mem.title,
-      guidance: patch.body || mem.guidance,
-      memoryType: patch.memoryType || mem.memoryType,
-      ...(patch.description !== undefined ? { description: patch.description } : (mem.description ? { description: mem.description } : {})),
-      ...(patch.why !== undefined ? { why: patch.why } : (mem.why ? { why: mem.why } : {})),
-      ...(patch.howToApply !== undefined ? { howToApply: patch.howToApply } : (mem.howToApply ? { howToApply: mem.howToApply } : {})),
-      ...(patch.hosts !== undefined ? { hosts: patch.hosts } : (mem.hosts.length > 0 ? { hosts: mem.hosts } : {})),
+      title: p.title || mem.title,
+      guidance: p.body || mem.guidance,
+      memoryType: p.memoryType || mem.memoryType,
+      ...(p.description !== undefined ? { description: p.description } : (mem.description ? { description: mem.description } : {})),
+      ...(p.why !== undefined ? { why: p.why } : (mem.why ? { why: mem.why } : {})),
+      ...(p.howToApply !== undefined ? { howToApply: p.howToApply } : (mem.howToApply ? { howToApply: mem.howToApply } : {})),
+      ...(p.hosts !== undefined ? { hosts: p.hosts } : (mem.hosts.length > 0 ? { hosts: mem.hosts } : {})),
       ...(triggers ? {
         replaceTriggers: true,
         triggers,
@@ -2643,22 +2663,19 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
         errorSignatures: triggers.filter((t) => t.kind === 'fingerprint').map((t) => t.value)
       } : {})
     };
-    fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, remove: vd.action === 'forget' });
+    fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, remove: action === 'forget' });
     if (!fileRes.ok) {
-      return { ok: false, skipped: false, reason: fileRes.reason, error: fileRes.error };
+      return { ok: false, reason: fileRes.reason, error: fileRes.error };
     }
   }
 
   const ctx = { dataDir: resolvedDataDir, now: nowMs };
-  const res = vd.action === 'forget'
-    ? applyMemoryForget(mem.id, { reason: vd.reason, actor: 'approval', source: 'approval' }, ctx)
-    : applyMemoryPatch(mem.id, vd.patch, { reason: vd.reason, actor: 'approval', source: 'approval' }, ctx);
+  const res = action === 'forget'
+    ? applyMemoryForget(mem.id, { reason, actor, source: actor }, ctx)
+    : applyMemoryPatch(mem.id, patch, { reason, actor, source: actor }, ctx);
   if (!res.ok) {
     if (fileRes?.ok && fileRes.snapshot) rollbackSharedMemoryMirror(fileRes.filePath, fileRes.snapshot);
-    return { ok: false, skipped: false, reason: 'memory_update_failed', error: res.message || '记忆修订失败' };
-  }
-  if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-    return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
+    return { ok: false, reason: 'memory_update_failed', error: res.message || '记忆修订失败' };
   }
   const rebuilt = rebuildAffectedWorkspaceIndexes({
     dataDir: resolvedDataDir,
@@ -2670,16 +2687,48 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
   });
   return {
     ok: true,
+    memoryId: mem.id,
+    memoryScope: mem.scope,
+    action,
+    revisionId: res.revisionId || null,
+    ...(fileRes?.filePath ? { filePath: fileRes.filePath } : {}),
+    rebuiltWorkspaces: rebuilt
+  };
+}
+
+function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedWsRoot, resolvedDataDir, stackTags, nowMs }) {
+  const validation = validateProposalInput({ ...proposal, targetKind: 'memory_update', draftPayload: draft });
+  if (!validation.ok) {
+    return { ok: false, skipped: false, reason: 'invalid_proposal', error: validation.reason };
+  }
+  const vd = validation.value.draftPayload;
+  const res = applyMemoryChangeDirect({
+    dataDir: resolvedDataDir,
+    memoryId: vd.memoryId,
+    action: vd.action === 'forget' ? 'forget' : 'update',
+    patch: vd.patch || {},
+    reason: vd.reason,
+    actor: 'approval',
+    workspaceRoot: normalizedWsRoot || workspaceRoot || '',
+    stackTags,
+    now: nowMs
+  });
+  if (!res.ok) return { ok: false, skipped: false, reason: res.reason, error: res.error };
+  if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
+    return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
+  }
+  return {
+    ok: true,
     skipped: false,
     proposalId: proposal.id,
     decision: 'approved',
     targetKind: 'memory_update',
-    memoryId: mem.id,
-    memoryScope: mem.scope,
-    action: vd.action,
-    revisionId: res.revisionId || null,
-    ...(fileRes?.filePath ? { filePath: fileRes.filePath } : {}),
-    rebuiltWorkspaces: rebuilt
+    memoryId: res.memoryId,
+    memoryScope: res.memoryScope,
+    action: res.action,
+    revisionId: res.revisionId,
+    ...(res.filePath ? { filePath: res.filePath } : {}),
+    rebuiltWorkspaces: res.rebuiltWorkspaces
   };
 }
 

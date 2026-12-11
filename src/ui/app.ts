@@ -1539,7 +1539,8 @@ function ensureEvolutionMounted() {
     callHost: options.callHost,
     onPendingCountChange: updateEvolutionBadge,
     onStatus: setStatus,
-    onOpenSettingsSection: openSettingsSection
+    onOpenSettingsSection: openSettingsSection,
+    onNavigateConversation: options.onNavigateConversation
   });
   if (lastEvolutionSummary) {
     evolutionView.setInitialSummary(lastEvolutionSummary);
