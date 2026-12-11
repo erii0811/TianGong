@@ -451,7 +451,7 @@ test('settings v7: 仍停留在旧默认 350 的 memoryRecallMaxChars 平滑迁�
 
 test('evolution-contract: 冻结契约常量完备且不可变', () => {
   assert.equal(EVOLUTION_SCHEMA_VERSION, 1);
-  assert.equal(EVOLUTION_DB_SCHEMA_VERSION, 2);
+  assert.equal(EVOLUTION_DB_SCHEMA_VERSION, 3);
   assert.equal(Object.isFrozen(SIGNAL_TYPES), true);
   assert.equal(SIGNAL_TYPES.length, 12);
   assert.ok(SIGNAL_TYPES.includes('memory_intent') && SIGNAL_TYPES.includes('user_feedback') && SIGNAL_TYPES.includes('memory_delivery'));

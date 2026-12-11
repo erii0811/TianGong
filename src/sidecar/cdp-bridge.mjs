@@ -55,7 +55,7 @@ import {
 import { readSessionFleetAsync } from '../core/fleet-view.mjs';
 import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok.mjs';
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
-import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
+import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
 import { resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
 import { applyMemoryPatch, materializeMemoryFile } from '../core/memory-service.mjs';
 import {
@@ -141,6 +141,7 @@ import {
   openExternalUrlInBrowser,
   openUrlInBrowser
 } from './control-server.mjs';
+import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
@@ -713,7 +714,7 @@ export function createCdpBridge(options = {}) {
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const appDataDir = options.appDataDir;
   const effectiveSearchAppDataDir = options.searchAppDataDir ?? appDataDir;
-  const claudeProjectsDir = options.claudeProjectsDir;
+  const claudeConfigDir = options.claudeConfigDir;
   const getSearchIndexerState = typeof options.getSearchIndexerState === 'function'
     ? options.getSearchIndexerState
     : () => ({ indexing: false });
@@ -1125,6 +1126,22 @@ export function createCdpBridge(options = {}) {
     });
     return summary;
   }
+
+  const memoryConsoleRpc = createMemoryConsoleRpc({
+    dataDir,
+    appDataDir,
+    claudeConfigDir,
+    getServiceWorkers,
+    getSettings,
+    collectKnownWorkspaces: () => collectKnownWorkspaces(),
+    buildWorkspaceMetaContext: () => buildWorkspaceMetaContext(),
+    enrichEvolutionWorkspaceMeta: (item, lookup) => enrichEvolutionWorkspaceMeta(item, lookup),
+    rebuildIndexesForScope: (opts) => rebuildIndexesForScope(opts),
+    resolveObservedWorkspaceRootByHash: (hash) => resolveObservedWorkspaceRootByHash(hash),
+    broadcastEvolutionUpdated: (meta, now) => broadcastEvolutionUpdated(meta, now),
+    createInvalidParamsError,
+    createCodedError
+  });
 
   function buildWorkspacePolicySnapshot(rawWorkspaceRoot, now = Date.now()) {
     const settings = loadSettings({ dataDir });
@@ -3092,15 +3109,15 @@ export function createCdpBridge(options = {}) {
         };
       }
 
-      case 'evolution.runBridgeNow': {
+      case 'evolution.syncMemoriesNow': {
         if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
-          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步跨端记忆。', 'EXCLUSIVE_LOCK', 409);
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步记忆。', 'EXCLUSIVE_LOCK', 409);
         }
         const workers = getServiceWorkers() || {};
         const now = Date.now();
         let res;
-        if (typeof workers.evolutionMaintainer?.runBridgeNow === 'function') {
-          res = await workers.evolutionMaintainer.runBridgeNow({
+        if (typeof workers.evolutionMaintainer?.runMemorySyncNow === 'function') {
+          res = await workers.evolutionMaintainer.runMemorySyncNow({
             now,
             workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '',
             forceRebuild: params?.forceRebuild !== false
@@ -3120,9 +3137,8 @@ export function createCdpBridge(options = {}) {
             }
             const policy = resolveEffectivePolicy(settings, item.workspaceRoot, { dataDir, now, emitEvents: false });
             const stackTags = Array.isArray(policy?.stackTags) ? policy.stackTags : [];
-            const bRes = await syncLegacyMemoriesForWorkspace(item.workspaceRoot, {
+            const bRes = await syncRepoSharedMemories(item.workspaceRoot, {
               dataDir,
-              claudeProjectsDir,
               upsertMemory: upsertProjectMemory,
               rebuildIndex: rebuildMemoryIndex,
               stackTags,
@@ -3162,10 +3178,10 @@ export function createCdpBridge(options = {}) {
         }
 
         if (res?.skipped && res.reason === 'exclusive_lock') {
-          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步跨端记忆。', 'EXCLUSIVE_LOCK', 409);
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步记忆。', 'EXCLUSIVE_LOCK', 409);
         }
         broadcastEvolutionUpdated({
-          action: 'runBridgeNow'
+          action: 'syncMemoriesNow'
         }, now);
         return res;
       }
@@ -3404,6 +3420,9 @@ export function createCdpBridge(options = {}) {
       }
 
       default: {
+        if (memoryConsoleRpc.handles(method)) {
+          return memoryConsoleRpc.dispatch(method, params);
+        }
         const err = new Error(`不支持的桥接方法：${String(method)}`);
         err.code = 'UNKNOWN_METHOD';
         throw err;

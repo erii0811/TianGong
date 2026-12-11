@@ -34,7 +34,13 @@ import {
 import { GLOBAL_MEMORY_INDEX_KEY } from '../core/evolution-contract.mjs';
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
-import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
+import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
+import {
+  EXTERNAL_DETECT_INTERVAL_MS,
+  EXTERNAL_SOURCE_IDS,
+  detectExternalSource,
+  syncExternalSource
+} from '../core/external-sources.mjs';
 import { reconcileMemoryFiles } from '../core/memory-service.mjs';
 import { runProductMigration } from '../core/product-migration.mjs';
 import { ensureRepoTiangongMigrated } from '../core/repo-tiangong.mjs';
@@ -147,7 +153,7 @@ function isFrictionCollectionEnabledFromSettings(settings) {
 function createEvolutionMaintainer({
   dataDir,
   appDataDir,
-  claudeProjectsDir,
+  claudeConfigDir,
   workspaceRoots: initialWorkspaceRoots,
   workspaceRoot: initialWorkspaceRoot,
   getSettings,
@@ -199,6 +205,9 @@ function createEvolutionMaintainer({
   let globalIndexReady = false;
   let lastProductMigration = null;
   let lastReconcile = null;
+  // 外部来源：每个来源最近一次同步结果与低频检测时间（进程内，Sidecar 启动时检测一次，之后每天一次）
+  const lastExternalSyncById = new Map();
+  const lastExternalDetectAtById = new Map();
 
   const observedWorkspaces = new Map();
   const observedWorkspaceLastSeen = new Map();
@@ -719,7 +728,10 @@ function createEvolutionMaintainer({
     const targets = collectObservedWorkspaces(targetWorkspaces, { onlyExplicit, now });
     if (targets.length === 0) {
       lastBridgeAt = now;
-      return { ok: true, skipped: false, reason: '', workspaces: [] };
+      const externalImports = !onlyExplicit && !stopped && !checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })
+        ? runExternalImports({ now, workspaceRoots: [] })
+        : null;
+      return { ok: true, skipped: false, reason: '', workspaces: [], externalImports };
     }
 
     let skippedLocked = checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now });
@@ -771,9 +783,8 @@ function createEvolutionMaintainer({
         continue;
       }
 
-      const bridgeRes = await syncLegacyMemoriesForWorkspace(wsRoot, {
+      const bridgeRes = await syncRepoSharedMemories(wsRoot, {
         dataDir,
-        claudeProjectsDir,
         upsertMemory: upsertProjectMemory,
         rebuildIndex: rebuildMemoryIndex,
         stackTags,
@@ -825,11 +836,20 @@ function createEvolutionMaintainer({
       });
     }
 
+    let externalImports = null;
+    if (!skippedLocked && !stopped && !onlyExplicit) {
+      externalImports = runExternalImports({
+        now,
+        workspaceRoots: targets.map((t) => t.wsRoot)
+      });
+    }
+
     if (!skippedLocked) {
       lastBridgeAt = now;
     }
 
-    const totalUpserted = results.reduce((sum, item) => sum + Number(item?.upsertedCount || 0), 0);
+    const totalUpserted = results.reduce((sum, item) => sum + Number(item?.upsertedCount || 0), 0) +
+      Number(externalImports?.changed || 0);
     if (totalUpserted > 0) {
       emitUpdated({
         action: 'backgroundTask2',
@@ -841,8 +861,56 @@ function createEvolutionMaintainer({
       ok: true,
       skipped: skippedLocked,
       reason: skippedLocked ? 'exclusive_lock' : '',
-      workspaces: results
+      workspaces: results,
+      externalImports
     };
+  }
+
+  /**
+   * 外部来源（§2.7）：开启导入的来源增量同步；未开启或目录不存在的来源只在启动时与每天一次做低频检测
+   * （没有目录时只有一次存在性检查，不创建、不读取、不写日志）
+   */
+  function runExternalImports({ now = Date.now(), workspaceRoots = [], sourceId = '', forceDetect = false } = {}) {
+    const out = { changed: 0, sources: {} };
+    const ids = sourceId ? [sourceId] : EXTERNAL_SOURCE_IDS;
+    for (const id of ids) {
+      let res;
+      try {
+        res = syncExternalSource(id, {
+          dataDir,
+          now,
+          workspaceRoots,
+          adapterOpts: claudeConfigDir ? { claudeConfigDir } : {}
+        });
+      } catch (err) {
+        res = { ok: false, skipped: true, reason: 'error', error: String(err?.message || err) };
+      }
+      const imported = Number(res?.counts?.imported || 0) + Number(res?.counts?.updated || 0) + Number(res?.counts?.stateChanges || 0);
+      out.changed += imported;
+      if (res?.skipped && (res.reason === 'disabled' || res.reason === 'missing')) {
+        const lastDetect = lastExternalDetectAtById.get(id) || 0;
+        if (forceDetect || lastDetect === 0 || Math.abs(now - lastDetect) >= EXTERNAL_DETECT_INTERVAL_MS) {
+          lastExternalDetectAtById.set(id, now);
+          try {
+            res = { ...res, detection: detectExternalSource(id, { dataDir, now, adapterOpts: claudeConfigDir ? { claudeConfigDir } : {} }) };
+          } catch {
+            // 检测失败不影响维护主流程
+          }
+        }
+      }
+      lastExternalSyncById.set(id, { at: now, ok: res?.ok !== false, reason: res?.reason || '', counts: res?.counts || null });
+      out.sources[id] = res;
+    }
+    return out;
+  }
+
+  function runExternalSyncNow({ now = Date.now(), sourceId = '' } = {}) {
+    return runSerializedStep(async () => {
+      const targets = collectObservedWorkspaces(null, { now });
+      const res = runExternalImports({ now, sourceId, forceDetect: true, workspaceRoots: targets.map((t) => t.wsRoot) });
+      if (res.changed > 0) emitUpdated({ action: 'externalImport', changed: res.changed });
+      return { ok: true, skipped: false, summary: `外部来源同步完成（变化 ${res.changed} 条）`, ...res };
+    }, { skipIfBusy: false });
   }
 
   async function runSerializedStep(fn, { skipIfBusy = false } = {}) {
@@ -963,7 +1031,7 @@ function createEvolutionMaintainer({
         ok: true,
         skipped,
         reason,
-        summary: `归并/采集 ${insertedSignals} 条信号，桥接 ${bridgedWorkspaces} 个工作区`,
+        summary: `归并/采集 ${insertedSignals} 条信号，同步 ${bridgedWorkspaces} 个工作区的记忆`,
         task1,
         task2,
         lightModeSuggestions: getLightModeSuggestions()
@@ -1084,7 +1152,7 @@ function createEvolutionMaintainer({
     }, { skipIfBusy: false });
   }
 
-  function runBridgeNow({
+  function runMemorySyncNow({
     now = Date.now(),
     workspaceRoot = '',
     targetWorkspaces = null,
@@ -1104,8 +1172,8 @@ function createEvolutionMaintainer({
       return {
         ...res,
         summary: res?.skipped
-          ? (res.reason === 'exclusive_lock' ? 'CLI 持有独占锁，已跳过跨端桥接' : '演进模块已关闭，已跳过跨端桥接')
-          : `跨端记忆桥接完成（${bridgedCount} 个工作区）`
+          ? (res.reason === 'exclusive_lock' ? 'CLI 持有独占锁，已跳过记忆同步' : '演进模块已关闭，已跳过记忆同步')
+          : `记忆同步完成（${bridgedCount} 个工作区）`
       };
     }, { skipIfBusy: false });
   }
@@ -1277,7 +1345,8 @@ function createEvolutionMaintainer({
       productMigration: lastProductMigration
         ? { ok: lastProductMigration.ok !== false, state: lastProductMigration.state || '' }
         : null,
-      memoryReconcile: lastReconcile
+      memoryReconcile: lastReconcile,
+      externalImports: Object.fromEntries(lastExternalSyncById.entries())
     };
   }
 
@@ -1288,7 +1357,8 @@ function createEvolutionMaintainer({
     runTask1Once,
     runTask2Once,
     runMiningNow,
-    runBridgeNow,
+    runMemorySyncNow,
+    runExternalSyncNow,
     observeWorkspace,
     notifyWorkspaceChanged,
     getLightModeSuggestion,
@@ -1381,7 +1451,6 @@ export async function startSidecar(options = {}) {
 
   const effectiveEvolutionAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
   const effectiveSearchAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
-  const effectiveSearchClaudeDir = options.claudeProjectsDir || (options.dataDir ? join(dataDir, '.isolated-claude-projects') : undefined);
   function getFreshSettingsForEvolution() {
     const fp = readFileFingerprint(settingsPath);
     if (fp !== lastSettingsFingerprint) {
@@ -1394,7 +1463,7 @@ export async function startSidecar(options = {}) {
     dataDir,
     appDataDir: options.appDataDir,
     searchAppDataDir: effectiveSearchAppDataDir,
-    claudeProjectsDir: options.claudeProjectsDir,
+    claudeConfigDir: options.claudeConfigDir,
     pluginRoot,
     version,
     startedAt,
@@ -1507,7 +1576,7 @@ export async function startSidecar(options = {}) {
     evolutionMaintainer = createEvolutionMaintainer({
       dataDir,
       appDataDir: effectiveEvolutionAppDataDir,
-      claudeProjectsDir: options.claudeProjectsDir,
+      claudeConfigDir: options.claudeConfigDir,
       workspaceRoots: options.workspaceRoots,
       workspaceRoot: options.workspaceRoot,
       getSettings: getFreshSettingsForEvolution,
@@ -1551,7 +1620,7 @@ export async function startSidecar(options = {}) {
     sessionSearchIndexer = startSessionSearchIndexer({
       dataDir,
       appDataDir: effectiveSearchAppDataDir,
-      claudeProjectsDir: effectiveSearchClaudeDir,
+      claudeConfigDir: options.claudeConfigDir,
       getSettings: getFreshSettingsForEvolution,
       initialDelayMs: options.searchInitialDelayMs ?? 60000,
       intervalMs: options.searchIntervalMs ?? 5 * 60 * 1000,

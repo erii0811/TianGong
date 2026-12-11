@@ -489,7 +489,7 @@ export function mountEvolutionView(
   btnSemanticEvolve.title =
     '拉起隔离轻量（flash）会话运行 /evolve，将命令失败、反复编辑、门禁拦截等原始摩擦线索提炼为待审提案写入收件箱，严禁直接修改仓库源码。';
 
-  const btnBridgeNow = createEl('button', 'btn btn-sm btn-ghost', '同步跨端记忆') as HTMLButtonElement;
+  const btnBridgeNow = createEl('button', 'btn btn-sm btn-ghost', '同步记忆') as HTMLButtonElement;
   btnBridgeNow.id = 'btn-evo-bridge-now';
   btnBridgeNow.type = 'button';
 
@@ -2346,8 +2346,8 @@ export function mountEvolutionView(
     const seq = ++quickTaskSeq;
     const method = kind === 'mining'
       ? 'evolution.runMiningNow'
-      : (kind === 'evolve' ? 'evolution.runSemanticEvolveNow' : 'evolution.runBridgeNow');
-    const label = kind === 'mining' ? '演进挖掘' : (kind === 'evolve' ? '语义提炼' : '跨端记忆同步');
+      : (kind === 'evolve' ? 'evolution.runSemanticEvolveNow' : 'evolution.syncMemoriesNow');
+    const label = kind === 'mining' ? '演进挖掘' : (kind === 'evolve' ? '语义提炼' : '记忆同步');
     activeQuickTaskKind = kind;
     syncQuickTaskButtons();
     setTaskFeedback(`正在执行${label}…`, false);

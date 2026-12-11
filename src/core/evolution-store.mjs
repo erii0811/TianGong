@@ -38,6 +38,7 @@ import {
   EVOLUTION_DB_SCHEMA_VERSION,
   EVOLUTION_SCHEMA_VERSION,
   EVOLVE_SIGNAL_TYPES,
+  EXTERNAL_MEMORY_STATES,
   GLOBAL_MEMORY_INDEX_KEY,
   INBOX_STATUSES,
   INBOX_TARGET_KINDS,
@@ -89,6 +90,7 @@ const VALID_MEMORY_TIERS = new Set(MEMORY_TIERS);
 const VALID_MEMORY_HEALTH = new Set(MEMORY_HEALTH_STATES);
 const VALID_MEMORY_GOVERNANCE = new Set(MEMORY_GOVERNANCE);
 const VALID_TRIGGER_KINDS = new Set(MEMORY_TRIGGER_KINDS);
+const VALID_EXTERNAL_STATES = new Set(EXTERNAL_MEMORY_STATES);
 const VALID_INBOX_TARGETS = new Set(INBOX_TARGET_KINDS);
 const VALID_INBOX_STATUSES = new Set(INBOX_STATUSES);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -773,10 +775,17 @@ const MEMORY_V2_COLUMNS = [
   ['health', "TEXT NOT NULL DEFAULT 'observing'"],
   ['confidence', 'REAL NOT NULL DEFAULT 0.5'],
   ['review_due_ms', 'INTEGER'],
-  ['governance', "TEXT NOT NULL DEFAULT 'approved'"]
+  ['governance', "TEXT NOT NULL DEFAULT 'approved'"],
+  ['external_state', "TEXT NOT NULL DEFAULT ''"],
+  ['duplicate_of_json', "TEXT NOT NULL DEFAULT ''"]
 ];
 
 const LEGACY_TRIGGER_COLUMNS = ['path_globs_json', 'error_signatures_json', 'keywords_json'];
+
+/**
+ * 记忆唯一键（v3）：同一工作区、作用域内标题唯一；外部记忆按来源文件（external_ref）区分，不与同名天工记忆冲突
+ */
+const MEMORY_UNIQUE_INDEX_COLUMNS = ['workspace_hash', 'scope', 'title', 'external_ref'];
 
 const EVOLUTION_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -818,8 +827,6 @@ const EVOLUTION_SCHEMA_DDL = `
     updated_ms INTEGER NOT NULL,
     ${MEMORY_V2_COLUMNS.map(([name, def]) => `${name} ${def}`).join(',\n    ')}
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS uq_mem
-    ON project_memories(workspace_hash, scope, title);
   CREATE INDEX IF NOT EXISTS idx_mem_ws ON project_memories(workspace_hash, status, updated_ms DESC);
   CREATE INDEX IF NOT EXISTS idx_mem_stack ON project_memories(stack_tag, status);
 
@@ -1013,6 +1020,24 @@ function ensureMemoriesFts(db) {
   }
 }
 
+/**
+ * 记忆唯一键升级到 v3（唯一键加入 external_ref）：旧定义存在时重建，缺失时新建；返回是否改动
+ */
+function ensureMemoryUniqueIndex(db) {
+  let current = [];
+  try {
+    current = db.prepare('PRAGMA index_info(uq_mem)').all()
+      .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+      .map((r) => String(r.name));
+  } catch {
+    current = [];
+  }
+  if (current.join(',') === MEMORY_UNIQUE_INDEX_COLUMNS.join(',')) return false;
+  db.exec('DROP INDEX IF EXISTS uq_mem;');
+  db.exec(`CREATE UNIQUE INDEX uq_mem ON project_memories(${MEMORY_UNIQUE_INDEX_COLUMNS.join(', ')});`);
+  return true;
+}
+
 function initEvolutionSchema(db) {
   try {
     const existing = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
@@ -1043,6 +1068,7 @@ function initEvolutionSchema(db) {
       const report = hadMemoriesTable
         ? upgradeMemoriesToV2(db, nowMs)
         : (db.exec(EVOLUTION_V2_TABLES_DDL), null);
+      ensureMemoryUniqueIndex(db);
       const ftsReady = ensureMemoriesFts(db);
       if (ftsReady && report && report.memories > 0) {
         rebuildMemoriesFtsInTx(db);
@@ -1050,7 +1076,8 @@ function initEvolutionSchema(db) {
       const upsertMeta = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
       upsertMeta.run('schema_version', String(EVOLUTION_DB_SCHEMA_VERSION));
       upsertMeta.run('memories_fts', ftsReady ? 'ready' : 'unavailable');
-      if (report) {
+      // v1 -> v2 的触发器搬迁报告只在从 v1 升级时写入（v2 -> v3 只重建唯一键与补列，不覆盖已有报告）
+      if (report && (current === '' || current === '1')) {
         upsertMeta.run('v2_upgrade_report', JSON.stringify({ ...report, at: nowMs, fromVersion: current || '1' }));
       }
       db.exec('COMMIT;');
@@ -1500,6 +1527,32 @@ export function mergePendingSignalsFile({
 // 5. 项目记忆与演进收件箱（C2 / C4 / D4）
 // =============================================================================
 
+/**
+ * 「与外部来源重复」标注（§8.3 合并的落点）：指向一条外部记忆（memoryId）或某个文件的某一节（filePath + section）
+ */
+export function normalizeDuplicateOf(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const memoryId = Math.trunc(Number(raw.memoryId));
+  const filePath = typeof raw.filePath === 'string' ? raw.filePath.trim().slice(0, 400) : '';
+  if (!(Number.isInteger(memoryId) && memoryId > 0) && !filePath) return null;
+  const out = {};
+  if (Number.isInteger(memoryId) && memoryId > 0) out.memoryId = memoryId;
+  if (filePath) out.filePath = filePath;
+  const section = typeof raw.section === 'string' ? raw.section.trim().slice(0, 120) : '';
+  if (section) out.section = section;
+  const note = typeof raw.note === 'string' ? redactCredentials(raw.note.trim()).text.slice(0, 300) : '';
+  if (note) out.note = note;
+  const markedAt = Math.trunc(Number(raw.markedAt));
+  if (Number.isFinite(markedAt) && markedAt > 0) out.markedAt = markedAt;
+  if (typeof raw.actor === 'string' && raw.actor.trim()) out.actor = raw.actor.trim().slice(0, 32);
+  return out;
+}
+
+function parseDuplicateOf(rawJson) {
+  if (!rawJson) return null;
+  return normalizeDuplicateOf(safeParseJsonObject(rawJson));
+}
+
 function mapMemoryRow(row, triggers = []) {
   if (!row) return null;
   const trigList = Array.isArray(triggers) ? triggers : [];
@@ -1521,6 +1574,8 @@ function mapMemoryRow(row, triggers = []) {
     filePath: String(row.file_path || ''),
     contentHash: String(row.content_hash || ''),
     externalRef: String(row.external_ref || ''),
+    externalState: String(row.external_state || ''),
+    duplicateOf: parseDuplicateOf(row.duplicate_of_json),
     tier: String(row.tier || DEFAULT_MEMORY_TIER),
     rankScore: Number(row.rank_score || 0),
     pinned: Number(row.pinned || 0) === 1,
@@ -1761,9 +1816,10 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
     }
 
     const outcome = runWriteTransaction(dataDir, (db) => {
+      // 唯一键含 external_ref：天工记忆（external_ref 为空）只与天工记忆合并，外部记忆按来源文件区分
       const existing = db.prepare(
-        'SELECT * FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ?'
-      ).get(n.workspaceHash, n.scope, n.title);
+        'SELECT * FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ?'
+      ).get(n.workspaceHash, n.scope, n.title, n.externalRef);
 
       if (!existing) {
         const id = insertNormalizedMemoryInTx(db, n, nowMs);
@@ -1797,7 +1853,7 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
             hit_count = ?, last_hit_ms = ?, updated_ms = ?,
             memory_type = ?, description = ?, why = ?, how_to_apply = ?, hosts_json = ?,
             file_path = ?, content_hash = ?, external_ref = ?, tier = ?, pinned = ?, health = ?,
-            confidence = ?, review_due_ms = ?, governance = ?
+            confidence = ?, review_due_ms = ?, governance = ?, external_state = ?
         WHERE id = ?
       `).run(
         nextStackTag,
@@ -1824,6 +1880,7 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
         n.confidence.has ? n.confidence.value : Number(existing.confidence ?? 0.5),
         n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : (existing.review_due_ms ?? null),
         pick(n.has.governance, n.governance, String(existing.governance || 'approved')),
+        pick(n.has.externalState, n.externalState, String(existing.external_state || '')),
         existing.id
       );
       if (memory.replaceTriggers === true) {
@@ -1872,6 +1929,9 @@ export function normalizeMemoryWrite(memory) {
     filePath: String(memory.filePath ?? memory.file_path ?? '').trim(),
     contentHash: String(memory.contentHash ?? memory.content_hash ?? '').trim(),
     externalRef: String(memory.externalRef ?? memory.external_ref ?? '').trim(),
+    externalState: VALID_EXTERNAL_STATES.has(String(memory.externalState ?? memory.external_state ?? ''))
+      ? String(memory.externalState ?? memory.external_state)
+      : '',
     // 未显式指定档位时：带触发器的记忆进情境提醒档（T2），否则为开局索引档（T1）
     tier: pickEnum(memory.tier, VALID_MEMORY_TIERS, triggers.length > 0 ? 'T2' : DEFAULT_MEMORY_TIER),
     health: pickEnum(memory.health, VALID_MEMORY_HEALTH, 'observing'),
@@ -1902,6 +1962,7 @@ export function normalizeMemoryWrite(memory) {
       filePath: has('filePath', 'file_path'),
       contentHash: has('contentHash', 'content_hash'),
       externalRef: has('externalRef', 'external_ref'),
+      externalState: has('externalState', 'external_state'),
       tier: has('tier'),
       pinned: has('pinned'),
       health: has('health'),
@@ -1915,7 +1976,7 @@ function insertNormalizedMemoryInTx(db, n, nowMs, { useExplicitId = false } = {}
     'scope', 'workspace_hash', 'stack_tag', 'source_type', 'category', 'title', 'guidance',
     'code_anchors_json', 'source_evidence_json', 'status', 'hit_count', 'last_hit_ms', 'created_ms', 'updated_ms',
     'memory_type', 'description', 'why', 'how_to_apply', 'hosts_json', 'file_path', 'content_hash', 'external_ref',
-    'tier', 'pinned', 'health', 'confidence', 'review_due_ms', 'governance'
+    'tier', 'pinned', 'health', 'confidence', 'review_due_ms', 'governance', 'external_state'
   ];
   const values = [
     n.scope,
@@ -1945,7 +2006,8 @@ function insertNormalizedMemoryInTx(db, n, nowMs, { useExplicitId = false } = {}
     n.health,
     n.confidence.has ? n.confidence.value : 0.5,
     n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : null,
-    n.governance
+    n.governance,
+    n.sourceType === 'external' ? (n.externalState || 'active') : ''
   ];
   if (useExplicitId && n.explicitId > 0) {
     columns.unshift('id');
@@ -3035,6 +3097,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
         FROM project_memories
         WHERE status = 'active'
           AND tier <> 'T0'
+          AND (source_type <> 'external' OR external_state = 'active')
           AND (
             (? <> '' AND workspace_hash = ? AND scope IN ('project_private', 'project_shared'))
             OR scope = 'global'
@@ -3248,6 +3311,7 @@ function snapshotMemoryRow(row, triggers) {
     scope: String(row.scope || ''),
     workspaceHash: String(row.workspace_hash || ''),
     stackTag: String(row.stack_tag || ''),
+    sourceType: String(row.source_type || 'native'),
     memoryType: String(row.memory_type || 'lesson'),
     category: String(row.category || ''),
     title: String(row.title || ''),
@@ -3262,7 +3326,8 @@ function snapshotMemoryRow(row, triggers) {
     pinned: Number(row.pinned || 0) === 1,
     filePath: String(row.file_path || ''),
     contentHash: String(row.content_hash || ''),
-    reviewDueMs: row.review_due_ms !== null && row.review_due_ms !== undefined ? Number(row.review_due_ms) : null
+    reviewDueMs: row.review_due_ms !== null && row.review_due_ms !== undefined ? Number(row.review_due_ms) : null,
+    duplicateOf: parseDuplicateOf(row.duplicate_of_json)
   };
 }
 
@@ -3598,7 +3663,11 @@ const CONTENT_PATCH_FIELDS = Object.freeze({
   reviewDueMs: 'review_due_ms',
   scope: 'scope',
   workspaceHash: 'workspace_hash',
-  stackTag: 'stack_tag'
+  stackTag: 'stack_tag',
+  sourceType: 'source_type',
+  externalRef: 'external_ref',
+  externalState: 'external_state',
+  governance: 'governance'
 });
 
 /**
@@ -3622,6 +3691,9 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
     if (key === 'status' && !VALID_MEMORY_STATUSES.has(String(value))) continue;
     if (key === 'tier' && !VALID_MEMORY_TIERS.has(String(value))) continue;
     if (key === 'scope' && !VALID_MEMORY_SCOPES.has(String(value))) continue;
+    if (key === 'sourceType' && !VALID_MEMORY_SOURCES.has(String(value))) continue;
+    if (key === 'externalState' && value !== '' && !VALID_EXTERNAL_STATES.has(String(value))) continue;
+    if (key === 'governance' && !VALID_MEMORY_GOVERNANCE.has(String(value))) continue;
     if (key === 'reviewDueMs') {
       value = value === null ? null : (Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : null);
     } else if (['title', 'description', 'body', 'why', 'howToApply'].includes(key)) {
@@ -3641,6 +3713,15 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
   if (patch.hosts !== undefined) {
     sets.push('hosts_json = ?');
     params.push(JSON.stringify(normalizeStringArrayUnique(patch.hosts).slice(0, 8)));
+  }
+  if (patch.duplicateOf !== undefined) {
+    const dup = normalizeDuplicateOf(patch.duplicateOf);
+    sets.push('duplicate_of_json = ?');
+    params.push(dup ? JSON.stringify(dup) : '');
+  }
+  if (patch.sourceEvidence !== undefined && patch.sourceEvidence && typeof patch.sourceEvidence === 'object') {
+    sets.push('source_evidence_json = ?');
+    params.push(JSON.stringify(redactCredentialsDeep(sanitizePlainObject(patch.sourceEvidence)).value));
   }
   sets.push('updated_ms = ?');
   params.push(nowMs);
@@ -3763,6 +3844,229 @@ export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true
   return { skipped: false, value: runWriteTransaction(dataDir, fn) };
 }
 
+// =============================================================================
+// 外部记忆导入（§2.7）：按来源文件（external_ref）幂等写入、来源状态切换、改挂工作区
+// =============================================================================
+
+function externalRefKey(ref) {
+  const norm = String(ref || '').replace(/\\/g, '/');
+  return /^[A-Za-z]:\//.test(norm) || process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+/**
+ * 列出某个导入器写入的外部记忆（只读 Fail-Open）：返回 Map<规范化来源路径, { id, workspaceHash, externalState, contentHash,
+ * title, externalRef, projectKey }>；converted 为已「转为天工记忆」的来源路径集合（之后不再跟随源文件）
+ */
+export function listExternalMemoryRows({ dataDir, importer } = {}) {
+  const rows = new Map();
+  const converted = new Set();
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return { rows, converted };
+    for (const r of db.prepare(
+      "SELECT id, workspace_hash, external_state, content_hash, title, external_ref, source_evidence_json FROM project_memories WHERE source_type = 'external'"
+    ).all()) {
+      const ev = safeParseJsonObject(r.source_evidence_json);
+      if (importer && ev.importer !== importer) continue;
+      rows.set(externalRefKey(r.external_ref), {
+        id: Number(r.id),
+        workspaceHash: String(r.workspace_hash || ''),
+        externalState: String(r.external_state || ''),
+        contentHash: String(r.content_hash || ''),
+        title: String(r.title || ''),
+        externalRef: String(r.external_ref || ''),
+        projectKey: typeof ev.projectKey === 'string' ? ev.projectKey : ''
+      });
+    }
+    for (const r of db.prepare(
+      "SELECT source_evidence_json FROM project_memories WHERE source_type = 'native' AND source_evidence_json LIKE '%convertedFrom%'"
+    ).all()) {
+      const from = safeParseJsonObject(r.source_evidence_json).convertedFrom;
+      if (from && typeof from === 'object' && (!importer || from.importer === importer) && from.externalRef) {
+        converted.add(externalRefKey(from.externalRef));
+      }
+    }
+  } catch {
+    // Fail-Open：读不到按「还没有导入过」处理
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+  return { rows, converted };
+}
+
+export { externalRefKey as normalizeExternalRefKey };
+
+function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
+  const ref = String(rec.externalRef || '').trim();
+  if (!ref) return { ok: false };
+  const existing = db.prepare(
+    "SELECT id FROM project_memories WHERE source_type = 'external' AND external_ref = ?"
+  ).get(ref);
+  const triggers = normalizeTriggerInputs({
+    keywords: rec.keywords,
+    pathGlobs: rec.pathGlobs,
+    errorSignatures: rec.errorSignatures
+  }).map((t) => ({ ...t, evidence: { ...t.evidence, from: `import:${importer}` } }));
+  const evidence = {
+    importer,
+    projectKey: String(rec.projectKey || ''),
+    fileName: String(rec.fileName || ''),
+    sourceFile: String(rec.displayPath || '')
+  };
+  if (!existing) {
+    const id = insertMemoryRowInTx(db, {
+      scope: 'project_private',
+      workspaceHash: rec.workspaceHash || '',
+      sourceType: 'external',
+      externalRef: ref,
+      externalState: 'active',
+      contentHash: rec.contentHash || '',
+      category: rec.memoryType,
+      memoryType: rec.memoryType,
+      title: rec.title,
+      guidance: rec.body,
+      description: rec.description || '',
+      why: rec.why || '',
+      howToApply: rec.howToApply || '',
+      triggers,
+      governance: 'approved',
+      sourceEvidence: evidence
+    }, { now: nowMs });
+    const after = readSnapshotInTx(db, id);
+    const revisionId = insertMemoryRevisionInTx(db, {
+      memoryId: id, action: 'create', actor: 'import', reason: reason || '导入外部记忆', before: null, after,
+      evidence: { importer, sourceFile: evidence.sourceFile }, now: nowMs
+    });
+    insertMemoryEventInTx(db, {
+      memoryId: id, eventType: 'created', workspaceHash: rec.workspaceHash || '', channel: `import:${importer}`,
+      detail: { revisionId, sourceFile: evidence.sourceFile }
+    }, { now: nowMs });
+    return { ok: true, id, created: true, workspaceHash: rec.workspaceHash || '' };
+  }
+  const id = Number(existing.id);
+  const before = readSnapshotInTx(db, id);
+  const prevRow = db.prepare('SELECT external_state, content_hash, workspace_hash FROM project_memories WHERE id = ?').get(id);
+  const contentChanged = String(prevRow?.content_hash || '') !== String(rec.contentHash || '');
+  db.prepare(`
+    UPDATE project_memories
+    SET title = ?, guidance = ?, description = ?, why = ?, how_to_apply = ?, memory_type = ?, category = ?,
+        workspace_hash = ?, external_state = 'active', content_hash = ?, source_evidence_json = ?, updated_ms = ?
+    WHERE id = ?
+  `).run(
+    safeTruncateChars(String(rec.title || '').trim(), 200) || before.title,
+    redactCredentials(String(rec.body || '')).text,
+    redactCredentials(String(rec.description || '')).text.trim(),
+    redactCredentials(String(rec.why || '')).text.trim(),
+    redactCredentials(String(rec.howToApply || '')).text.trim(),
+    VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.memoryType,
+    VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.category,
+    String(rec.workspaceHash || ''),
+    String(rec.contentHash || ''),
+    JSON.stringify(redactCredentialsDeep(sanitizePlainObject(evidence)).value),
+    nowMs,
+    id
+  );
+  if (contentChanged) replaceTriggersInTx(db, id, triggers, nowMs);
+  refreshMemoryFtsInTx(db, id);
+  const after = readSnapshotInTx(db, id);
+  if (contentChanged) {
+    const revisionId = insertMemoryRevisionInTx(db, {
+      memoryId: id, action: 'update', actor: 'import', reason: reason || '来源文件已修改', before, after,
+      evidence: { importer, sourceFile: evidence.sourceFile }, now: nowMs
+    });
+    insertMemoryEventInTx(db, {
+      memoryId: id, eventType: 'updated', workspaceHash: rec.workspaceHash || '', channel: `import:${importer}`,
+      detail: { revisionId, sourceFile: evidence.sourceFile }
+    }, { now: nowMs });
+  }
+  if (String(prevRow?.external_state || '') !== 'active') {
+    insertMemoryEventInTx(db, {
+      memoryId: id, eventType: 'source_state', workspaceHash: rec.workspaceHash || '', channel: `import:${importer}`,
+      detail: { state: 'active', previous: String(prevRow?.external_state || '') }
+    }, { now: nowMs });
+  }
+  return {
+    ok: true,
+    id,
+    created: false,
+    updated: contentChanged,
+    workspaceHash: String(rec.workspaceHash || ''),
+    previousWorkspaceHash: String(prevRow?.workspace_hash || '')
+  };
+}
+
+/**
+ * 在一个写事务内执行一批外部导入操作，返回 { skipped, results, affectedWorkspaces }：
+ * - { op: 'upsert', record }：按来源文件写入或更新（内容哈希变化时写修订与账本，触发器按新内容整体替换）
+ * - { op: 'state', ids, state, reason }：切换来源状态（deleted / paused / unreachable / active），记 source_state 或 source_deleted 事件
+ * - { op: 'relink', ids, workspaceHash }：改挂工作区（手动关联或工作区识别变化）
+ */
+export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(), skipIfLocked = true } = {}) {
+  const list = (Array.isArray(ops) ? ops : []).filter((o) => o && typeof o === 'object');
+  if (list.length === 0) return { skipped: false, results: [], affectedWorkspaces: [] };
+  if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+    return { skipped: true, reason: 'exclusive_lock', results: [], affectedWorkspaces: [] };
+  }
+  const nowMs = normalizeNowMs(now);
+  const affected = new Set();
+  const results = runWriteTransaction(dataDir, (db) => {
+    const out = [];
+    for (const op of list) {
+      if (op.op === 'upsert') {
+        const res = upsertExternalMemoryInTx(db, op.record || {}, { nowMs, importer, reason: op.reason });
+        if (res.ok) {
+          if (res.workspaceHash) affected.add(res.workspaceHash);
+          if (res.previousWorkspaceHash) affected.add(res.previousWorkspaceHash);
+        }
+        out.push({ op: 'upsert', key: op.key || '', ...res });
+      } else if (op.op === 'state' && VALID_EXTERNAL_STATES.has(String(op.state))) {
+        let changed = 0;
+        for (const rawId of Array.isArray(op.ids) ? op.ids : []) {
+          const id = Math.trunc(Number(rawId));
+          if (!Number.isInteger(id) || id <= 0) continue;
+          const row = db.prepare("SELECT external_state, workspace_hash FROM project_memories WHERE id = ? AND source_type = 'external'").get(id);
+          if (!row || String(row.external_state || '') === op.state) continue;
+          db.prepare('UPDATE project_memories SET external_state = ?, updated_ms = ? WHERE id = ?').run(op.state, nowMs, id);
+          insertMemoryEventInTx(db, {
+            memoryId: id,
+            eventType: op.state === 'deleted' ? 'source_deleted' : 'source_state',
+            workspaceHash: String(row.workspace_hash || ''),
+            channel: `import:${importer}`,
+            detail: { state: op.state, previous: String(row.external_state || ''), reason: String(op.reason || '') }
+          }, { now: nowMs });
+          if (row.workspace_hash) affected.add(String(row.workspace_hash));
+          changed += 1;
+        }
+        out.push({ op: 'state', state: op.state, changed });
+      } else if (op.op === 'relink') {
+        const target = String(op.workspaceHash || '');
+        let changed = 0;
+        for (const rawId of Array.isArray(op.ids) ? op.ids : []) {
+          const id = Math.trunc(Number(rawId));
+          if (!Number.isInteger(id) || id <= 0) continue;
+          const row = db.prepare("SELECT workspace_hash FROM project_memories WHERE id = ? AND source_type = 'external'").get(id);
+          if (!row || String(row.workspace_hash || '') === target) continue;
+          db.prepare('UPDATE project_memories SET workspace_hash = ?, updated_ms = ? WHERE id = ?').run(target, nowMs, id);
+          insertMemoryEventInTx(db, {
+            memoryId: id,
+            eventType: 'source_state',
+            workspaceHash: target,
+            channel: `import:${importer}`,
+            detail: { relinked: true, previousWorkspaceHash: String(row.workspace_hash || ''), workspaceHash: target }
+          }, { now: nowMs });
+          if (row.workspace_hash) affected.add(String(row.workspace_hash));
+          if (target) affected.add(target);
+          changed += 1;
+        }
+        out.push({ op: 'relink', changed });
+      }
+    }
+    return out;
+  });
+  return { skipped: false, results, affectedWorkspaces: [...affected] };
+}
+
 function escapeLikePattern(text) {
   return String(text).replace(/[\\%_]/g, (m) => `\\${m}`);
 }
@@ -3806,6 +4110,8 @@ export function searchMemories({
     const clauses = [];
     const params = [];
     if (!includeArchived) clauses.push("m.status <> 'archived'");
+    // 外部记忆只有来源状态为 active 时可检索（来源已删除、导入关闭、连续读不到的不再送达）
+    clauses.push("(m.source_type <> 'external' OR m.external_state = 'active')");
     clauses.push(`(
       m.scope IN ('global', 'stack')
       OR (m.scope IN ('project_private', 'project_shared') AND ? <> '' AND m.workspace_hash = ?)

@@ -131,6 +131,14 @@ function resolveScanRoots({ appDataDir, configRoot } = {}) {
 }
 
 /**
+ * 宿主（AG）用户级配置目录：显式 configRoot > 独立 appDataDir 的同级 config 目录 > ~/.gemini/config
+ * 其下 AGENTS.md 为用户级规则、skills/ 为用户级技能目录
+ */
+export function resolveHostConfigRoot({ appDataDir, configRoot } = {}) {
+  return resolveScanRoots({ appDataDir, configRoot }).configRoot;
+}
+
+/**
  * 安全读取单个常规文件（跳过符号链接/非常规文件/无权限，单文件上限 512KB）
  */
 function safeReadBoundedFile(filePath) {

@@ -1,0 +1,316 @@
+/**
+ * 天工（TianGong）仓库共享经验同步：<仓库>/.tiangong/memory.json（随 Git 共享的天工记忆）-> 统一索引
+ * - 内容层是仓库文件，evolution.db 只做送达与检索索引；增量判断按文件修改时间、大小与条目聚合哈希
+ * - 增量状态落在宿主插件数据目录 projects/<工作区哈希>/repo-memory-sync.json（宿主侧缓存，原子写、无 BOM）
+ * - 严格拒绝 BOM、非法 JSON、结构不符与超限文件；只读源文件，不改写仓库
+ * - 外部工具的记忆（如 Claude）不在这里处理，见 external-sources.mjs
+ * - 零第三方运行时依赖，全链路 Fail-Open
+ */
+
+import { createHash } from 'node:crypto';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
+import {
+  MAX_MEMORY_BODY_CHARS,
+  MAX_MEMORY_ERROR_SIGNATURES,
+  MAX_MEMORY_GLOBS,
+  MAX_MEMORY_KEYWORDS,
+  MAX_MEMORY_TITLE_CHARS,
+  MEMORY_TYPES
+} from './evolution-contract.mjs';
+import { resolvePluginDataDir } from './friction-log.mjs';
+import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
+import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
+
+export const MAX_REPO_MEMORY_FILE_BYTES = 256 * 1024;
+export const REPO_MEMORY_SYNC_STATE_FILENAME = 'repo-memory-sync.json';
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasBomPrefix(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 2) return false;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return true;
+  return (buf[0] === 0xfe && buf[1] === 0xff) || (buf[0] === 0xff && buf[1] === 0xfe);
+}
+
+function safeTruncateChars(text, maxChars) {
+  const raw = String(text || '');
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return '';
+  if (raw.length <= maxChars) return raw;
+  let end = maxChars;
+  const prev = raw.charCodeAt(end - 1);
+  const curr = raw.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) end -= 1;
+  return raw.slice(0, end).trimEnd();
+}
+
+function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash = false } = {}) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    let val = item.trim();
+    if (!val) continue;
+    if (normalizeSlash) val = val.replace(/\\/g, '/').replace(/^\.\/+/, '');
+    val = safeTruncateChars(val, maxItemChars);
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * 条目内容哈希：sha256(scope | 标题 | 归一化正文)
+ */
+export function computeRepoMemoryContentHash(scope, title, guidance) {
+  const normScope = String(scope || '').trim();
+  const normTitle = String(title || '').trim().replace(/\s+/g, ' ');
+  const normGuidance = String(guidance || '').trim().replace(/\s+/g, ' ');
+  return createHash('sha256').update(`${normScope}|${normTitle}|${normGuidance}`, 'utf8').digest('hex');
+}
+
+function computeAggregateEntriesHash(items) {
+  const parts = items.map((item) => `${computeRepoMemoryContentHash(item.scope, item.title, item.guidance)}:${item.category || ''}`);
+  return createHash('sha256').update(parts.join('\n'), 'utf8').digest('hex');
+}
+
+/**
+ * 解析并校验仓库共享经验 .tiangong/memory.json（拒绝 BOM、非法 JSON、结构不符与超限文件）
+ */
+export function parseRepoMemoryFile(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_REPO_MEMORY_FILE_BYTES) {
+    return { ok: false, entries: [], reason: 'empty_or_oversize' };
+  }
+  if (hasBomPrefix(buf)) return { ok: false, entries: [], reason: 'bom_rejected' };
+  let parsed;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch {
+    return { ok: false, entries: [], reason: 'invalid_json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, entries: [], reason: 'invalid_root' };
+  if (parsed.version !== 1 || !Array.isArray(parsed.entries)) return { ok: false, entries: [], reason: 'invalid_schema' };
+
+  const entries = [];
+  for (const raw of parsed.entries) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const title = safeTruncateChars(String(raw.title || '').replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
+    const guidance = safeTruncateChars(String(raw.guidance || '').trim(), MAX_MEMORY_BODY_CHARS);
+    if (!title || !guidance) continue;
+    const category = safeTruncateChars(String(raw.category || 'general').trim(), 64) || 'general';
+    const codeAnchors = Array.isArray(raw.codeAnchors)
+      ? raw.codeAnchors
+          .filter((a) => a && typeof a === 'object' && !Array.isArray(a) && typeof a.file === 'string')
+          .slice(0, 10)
+          .map((a) => ({
+            file: safeTruncateChars(a.file.trim().replace(/\\/g, '/'), 200),
+            line: Number.isInteger(Number(a.line)) && Number(a.line) > 0 ? Math.trunc(Number(a.line)) : 1,
+            snippet: safeTruncateChars(String(a.snippet || '').trim(), 80)
+          }))
+      : [];
+    const memoryType = MEMORY_TYPES.includes(String(raw.memoryType || raw.type || ''))
+      ? String(raw.memoryType || raw.type)
+      : (MEMORY_TYPES.includes(category) ? category : 'lesson');
+    const triggers = Array.isArray(raw.triggers)
+      ? raw.triggers
+          .filter((tr) => tr && typeof tr === 'object' && typeof tr.kind === 'string' && typeof tr.value === 'string')
+          .slice(0, 50)
+          .map((tr) => ({ kind: tr.kind.trim(), value: safeTruncateChars(tr.value.trim(), 160) }))
+      : [];
+    entries.push({
+      scope: 'project_shared',
+      sourceType: 'native',
+      category,
+      memoryType,
+      title,
+      guidance,
+      ...(typeof raw.description === 'string' && raw.description.trim() ? { description: safeTruncateChars(raw.description.trim(), 200) } : {}),
+      ...(typeof raw.why === 'string' && raw.why.trim() ? { why: safeTruncateChars(raw.why.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(typeof raw.howToApply === 'string' && raw.howToApply.trim() ? { howToApply: safeTruncateChars(raw.howToApply.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(Array.isArray(raw.hosts) ? { hosts: sanitizeStringList(raw.hosts, 4, 32) } : {}),
+      ...(triggers.length > 0 ? { triggers } : {}),
+      pathGlobs: sanitizeStringList(raw.pathGlobs, MAX_MEMORY_GLOBS, 120, { normalizeSlash: true }),
+      errorSignatures: sanitizeStringList(raw.errorSignatures, MAX_MEMORY_ERROR_SIGNATURES, 64),
+      keywords: sanitizeStringList(raw.keywords, MAX_MEMORY_KEYWORDS, 64),
+      codeAnchors
+    });
+  }
+  return { ok: true, entries, reason: '' };
+}
+
+/**
+ * 增量状态文件路径：<插件数据目录>/projects/<工作区哈希>/repo-memory-sync.json
+ */
+export function getRepoMemorySyncStatePath(wsHash, dataDir) {
+  const safeHash = String(wsHash || '').trim();
+  if (!safeHash) throw new Error('workspaceHash 不能为空。');
+  const baseDir = resolvePluginDataDir(typeof dataDir === 'string' ? { dataDir } : dataDir);
+  return join(baseDir, 'projects', safeHash, REPO_MEMORY_SYNC_STATE_FILENAME);
+}
+
+function readSyncState(statePath) {
+  try {
+    const buf = readFileSyncWithRetry(statePath, { encoding: null });
+    if (!buf || buf.length === 0 || hasBomPrefix(buf)) return null;
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    for (const k of Object.keys(parsed)) if (FORBIDDEN_KEYS.has(k)) return null;
+    const mtimeMs = Number(parsed.mtimeMs);
+    const size = Number(parsed.size);
+    const hash = typeof parsed.hash === 'string' ? parsed.hash : '';
+    return Number.isFinite(mtimeMs) && Number.isFinite(size) && hash ? { mtimeMs, size, hash } : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRealFileInsideRoot(root, filePath) {
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() && !lst.isSymbolicLink()) return false;
+    const realRoot = realpathSync(root).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const realFile = realpathSync(filePath).replace(/\\/g, '/').toLowerCase();
+    return statSync(realFile).isFile() && realFile.startsWith(`${realRoot}/`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 增量同步一个工作区的仓库共享经验：文件未变时零读取；条目聚合哈希未变时只刷新元数据；遇 CLI 独占锁或写失败不推进状态
+ */
+export async function syncRepoSharedMemories(
+  workspaceRoot,
+  { dataDir, upsertMemory, rebuildIndex, stackTags = [], now = Date.now(), skipIfLocked = true } = {}
+) {
+  const result = {
+    ok: true,
+    workspaceHash: '',
+    scannedFiles: 0,
+    changedFiles: 0,
+    upsertedCount: 0,
+    skippedLocked: false,
+    errors: []
+  };
+  let normRoot = '';
+  let wsHash = '';
+  try {
+    normRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: true, requireExists: true });
+    wsHash = workspaceHash(normRoot);
+    result.workspaceHash = wsHash;
+  } catch (err) {
+    result.ok = false;
+    result.errors.push(err?.message || '工作区路径规范化失败');
+    return result;
+  }
+
+  ensureRepoTiangongMigrated(normRoot);
+  const filePath = getRepoTiangongPath(normRoot, 'memory');
+  let statePath = '';
+  let prevState = null;
+  try {
+    statePath = getRepoMemorySyncStatePath(wsHash, dataDir);
+    prevState = readSyncState(statePath);
+  } catch (err) {
+    result.errors.push(err?.message || '读取同步状态失败');
+  }
+
+  if (!isRealFileInsideRoot(normRoot, filePath)) return result;
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return result;
+  }
+  if (!st.isFile()) return result;
+  result.scannedFiles = 1;
+  if (st.size <= 0 || st.size > MAX_REPO_MEMORY_FILE_BYTES) {
+    if (st.size > MAX_REPO_MEMORY_FILE_BYTES) result.errors.push(`${REPO_REL.memory} 超过 256KB 上限，已忽略`);
+    return result;
+  }
+  if (prevState && prevState.mtimeMs === st.mtimeMs && prevState.size === st.size) return result;
+
+  let rawBuf;
+  try {
+    rawBuf = readFileSyncWithRetry(filePath, { encoding: null });
+  } catch (err) {
+    result.errors.push(`读取 ${REPO_REL.memory} 失败：${err?.message || String(err)}`);
+    return result;
+  }
+  const parsed = parseRepoMemoryFile(rawBuf);
+  if (!parsed.ok) {
+    result.errors.push(`${REPO_REL.memory} 解析被拒绝 (${parsed.reason})`);
+    return result;
+  }
+  const memories = parsed.entries.map((entry) => ({
+    workspaceHash: wsHash,
+    ...entry,
+    governance: 'approved',
+    sourceEvidence: { sourceFile: REPO_REL.memory, bridge: 'repo_memory_json' }
+  }));
+  const fileHash = computeAggregateEntriesHash(memories);
+  const writeState = () => {
+    try {
+      atomicWriteFileSync(statePath, `${JSON.stringify({ mtimeMs: st.mtimeMs, size: st.size, hash: fileHash }, null, 2)}\n`);
+    } catch (err) {
+      result.errors.push(`写入同步状态失败：${err?.message || String(err)}`);
+    }
+  };
+  if (memories.length === 0) return result;
+  if (prevState && prevState.hash === fileHash) {
+    if (statePath) writeState();
+    return result;
+  }
+
+  let resolvedUpsert = typeof upsertMemory === 'function' ? upsertMemory : null;
+  let resolvedRebuild = typeof rebuildIndex === 'function' ? rebuildIndex : null;
+  if (!resolvedUpsert || (!resolvedRebuild && typeof upsertMemory !== 'function')) {
+    try {
+      const store = await import('./evolution-store.mjs');
+      if (!resolvedUpsert) resolvedUpsert = store.upsertProjectMemory;
+      if (!resolvedRebuild && typeof upsertMemory !== 'function') resolvedRebuild = store.rebuildMemoryIndex;
+    } catch (err) {
+      result.errors.push(`加载 evolution-store 失败：${err?.message || String(err)}`);
+      return result;
+    }
+  }
+
+  let allSucceeded = true;
+  for (const mem of memories) {
+    try {
+      const res = await resolvedUpsert(mem, { dataDir, skipIfLocked, now });
+      if (res && res.skipped === true) {
+        result.skippedLocked = true;
+        allSucceeded = false;
+        break;
+      }
+      if (res && (res.ok === false || (res.id === null && res.created === false && res.updated === false))) {
+        allSucceeded = false;
+        result.errors.push(res.error || `写入记忆失败：${mem.title}`);
+        continue;
+      }
+      result.upsertedCount += 1;
+    } catch (err) {
+      allSucceeded = false;
+      result.errors.push(`写入记忆异常 (${mem.title})：${err?.message || String(err)}`);
+    }
+  }
+  if (result.upsertedCount > 0) result.changedFiles = 1;
+
+  let rebuildFailed = false;
+  if (result.upsertedCount > 0 && !result.skippedLocked && typeof resolvedRebuild === 'function') {
+    try {
+      await resolvedRebuild(wsHash, { dataDir, stackTags, now });
+    } catch (err) {
+      rebuildFailed = true;
+      result.errors.push(`重建记忆索引失败：${err?.message || String(err)}`);
+    }
+  }
+  // 遇独占锁、写失败或索引重建失败时不推进状态，待下次重试
+  if (allSucceeded && !rebuildFailed && statePath) writeState();
+  return result;
+}

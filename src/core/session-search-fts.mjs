@@ -20,11 +20,11 @@ import {
   rmSync,
   statSync
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
+import { listClaudeSessionFiles, resolveClaudeConfigDir, resolveClaudeSessionWorkspace } from './claude-source.mjs';
 import { appendEvent, readEvents } from './events.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import {
@@ -63,13 +63,6 @@ const LIKE_CANDIDATE_WINDOW = 200;
 const SNIPPET_FALLBACK_MAX_CHARS = 140;
 const SNIPPET_CONTEXT_BEFORE_CHARS = 40;
 
-const JSONL_HEAD_PROBE_BYTES = 16 * 1024;
-const JSONL_HEAD_MAX_BYTES = 64 * 1024;
-const JSONL_MAX_HEAD_LINES = 32;
-const MAX_DECODE_VISITS = 256;
-const MAX_DECODE_DEPTH = 24;
-const MAX_DECODE_DIR_ENTRIES = 1000;
-const MAX_FALLBACK_SPLIT_PROBES = 64;
 
 const AG_WANT_TYPE_RE = /"type"\s*:\s*"(?:USER_INPUT|PLANNER_RESPONSE|GENERIC|ERROR_MESSAGE)"/;
 const CLAUDE_WANT_TYPE_RE = /"type"\s*:\s*"(?:user|assistant|custom-title|summary)"/;
@@ -503,217 +496,19 @@ function normalizeWorkspaceInfo(rawPath) {
 }
 
 /**
- * 复用 legacy-memory-bridge 口径：从 Claude *.jsonl 文件头部提取首个有效 cwd
+ * Claude 会话所属工作区：经外部来源适配器读取会话头部 cwd，取不到时按编码目录名受控反推（只读）
  */
-function readCwdListFromJsonlFile(filePath) {
-  const cwds = [];
-  let fd = -1;
-  try {
-    fd = openSync(filePath, 'r');
-    let chunkSize = JSONL_HEAD_PROBE_BYTES;
-    let buf = Buffer.allocUnsafe(chunkSize);
-    let bytesRead = readSync(fd, buf, 0, chunkSize, 0);
-    if (bytesRead <= 0) return cwds;
-
-    const extractFromSlice = (sliceText, hitBoundary) => {
-      const cleaned = sliceText.charCodeAt(0) === 0xfeff ? sliceText.slice(1) : sliceText;
-      const lines = cleaned.split(/\r?\n/);
-      const maxIdx = hitBoundary && !cleaned.endsWith('\n')
-        ? Math.max(0, lines.length - 1)
-        : lines.length;
-      const limit = Math.min(maxIdx, JSONL_MAX_HEAD_LINES);
-      for (let i = 0; i < limit; i += 1) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (obj && typeof obj === 'object' && typeof obj.cwd === 'string' && obj.cwd.trim()) {
-            cwds.push(obj.cwd.trim());
-            return true;
-          }
-        } catch {
-          // 单行损坏或非 JSON 跳过
-        }
-      }
-      return false;
-    };
-
-    if (extractFromSlice(buf.toString('utf8', 0, bytesRead), bytesRead === chunkSize)) {
-      return cwds;
-    }
-
-    if (bytesRead === chunkSize) {
-      chunkSize = JSONL_HEAD_MAX_BYTES;
-      buf = Buffer.allocUnsafe(chunkSize);
-      bytesRead = readSync(fd, buf, 0, chunkSize, 0);
-      if (bytesRead > 0) {
-        extractFromSlice(buf.toString('utf8', 0, bytesRead), bytesRead === chunkSize);
-      }
-    }
-    return cwds;
-  } catch {
-    return cwds;
-  } finally {
-    if (fd >= 0) {
-      try { closeSync(fd); } catch { /* noop */ }
-    }
-  }
-}
-
-function buildSegmentEncodeVariants(segmentName) {
-  const variants = [];
-  const seen = new Set();
-  const pushVariant = (val) => {
-    if (!val || seen.has(val)) return;
-    seen.add(val);
-    variants.push(val);
-  };
-  const standard = segmentName.replace(/[^A-Za-z0-9]/g, '-');
-  const keepUnicode = segmentName.replace(/[^A-Za-z0-9\u0080-\uFFFF]/g, '-');
-  pushVariant(standard);
-  pushVariant(keepUnicode);
-  pushVariant(standard.replace(/-+/g, '-'));
-  pushVariant(keepUnicode.replace(/-+/g, '-'));
-  return variants;
-}
-
-/**
- * 复用 legacy-memory-bridge 口径：受控反推解码 Claude 编码目录名并校验真实目录存在
- */
-function decodeExistingDirsFromEncodedName(encodedDirName, caseInsensitive = process.platform === 'win32') {
-  const name = String(encodedDirName || '');
-  if (!name) return [];
-
-  let startDir = '';
-  let initialRemaining = '';
-  const winMatch = /^([A-Za-z])--(.*)$/.exec(name);
-  if (winMatch) {
-    startDir = `${winMatch[1].toLowerCase()}:/`;
-    initialRemaining = winMatch[2];
-  } else if (name.startsWith('-')) {
-    startDir = '/';
-    initialRemaining = name.slice(1);
-  } else {
-    return [];
-  }
-
-  try {
-    if (!statSync(startDir).isDirectory()) return [];
-  } catch {
-    return [];
-  }
-
-  const results = [];
-  const seenPaths = new Set();
-  const budget = { visits: 0, fallbackProbes: 0 };
-
-  const recordCandidate = (candPath) => {
-    try {
-      if (!statSync(candPath).isDirectory()) return;
-      const key = toComparisonKey(candPath);
-      if (seenPaths.has(key)) return;
-      seenPaths.add(key);
-      results.push(candPath);
-    } catch {
-      // 不存在目录跳过
-    }
-  };
-
-  const fallbackProbeSegments = (currentDir, remaining, depth) => {
-    if (depth >= MAX_DECODE_DEPTH || budget.fallbackProbes >= MAX_FALLBACK_SPLIT_PROBES) return;
-    const positions = [];
-    for (let i = 0; i < remaining.length; i += 1) {
-      if (remaining[i] === '-') positions.push(i);
-    }
-    budget.fallbackProbes += 1;
-    recordCandidate(join(currentDir, remaining));
-
-    for (const pos of positions) {
-      if (budget.fallbackProbes >= MAX_FALLBACK_SPLIT_PROBES) break;
-      const seg = remaining.slice(0, pos);
-      const rest = remaining.slice(pos + 1);
-      if (!seg || !rest) continue;
-      const nextDir = join(currentDir, seg);
-      budget.fallbackProbes += 1;
-      try {
-        if (statSync(nextDir).isDirectory()) {
-          dfs(nextDir, rest, depth + 1);
-        }
-      } catch {
-        // 不存在则剪枝
-      }
-    }
-  };
-
-  const dfs = (currentDir, remaining, depth) => {
-    if (remaining === '') {
-      recordCandidate(currentDir);
-      return;
-    }
-    if (depth >= MAX_DECODE_DEPTH || budget.visits >= MAX_DECODE_VISITS) {
-      return;
-    }
-    budget.visits += 1;
-
-    let entries;
-    try {
-      entries = readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      fallbackProbeSegments(currentDir, remaining, depth);
-      return;
-    }
-    if (entries.length > MAX_DECODE_DIR_ENTRIES) {
-      fallbackProbeSegments(currentDir, remaining, depth);
-      return;
-    }
-
-    const remCmp = caseInsensitive ? remaining.toLowerCase() : remaining;
-    for (const entry of entries) {
-      if (budget.visits >= MAX_DECODE_VISITS) break;
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      const variants = buildSegmentEncodeVariants(entry.name);
-      for (const enc of variants) {
-        const encCmp = caseInsensitive ? enc.toLowerCase() : enc;
-        if (remCmp === encCmp) {
-          recordCandidate(join(currentDir, entry.name));
-          break;
-        }
-        if (remCmp.startsWith(`${encCmp}-`)) {
-          dfs(join(currentDir, entry.name), remaining.slice(enc.length + 1), depth + 1);
-          break;
-        }
-      }
-    }
-  };
-
-  dfs(startDir, initialRemaining, 0);
-  return results;
-}
-
 function resolveClaudeWorkspaceFromFile(filePath, encodedProjectName) {
-  const cwds = readCwdListFromJsonlFile(filePath);
-  for (const rawCwd of cwds) {
-    const info = normalizeWorkspaceInfo(rawCwd);
-    if (info.path) return info;
+  const raw = resolveClaudeSessionWorkspace(filePath, encodedProjectName);
+  if (!raw) return { path: '', hash: '' };
+  const info = normalizeWorkspaceInfo(raw);
+  if (info.path) return info;
+  try {
+    const norm = normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: true });
+    return norm ? { path: norm, hash: workspaceHash(norm, { collapseWorktree: false, requireExists: false }) } : { path: '', hash: '' };
+  } catch {
+    return { path: '', hash: '' };
   }
-  if (encodedProjectName) {
-    const isWinEncoded = /^[A-Za-z]--/.test(encodedProjectName) || process.platform === 'win32';
-    const candidates = decodeExistingDirsFromEncodedName(encodedProjectName, isWinEncoded);
-    for (const cand of candidates) {
-      try {
-        const norm = normalizeWorkspaceRoot(cand, { collapseWorktree: true, requireExists: true });
-        if (norm) {
-          return {
-            path: norm,
-            hash: workspaceHash(norm, { collapseWorktree: false, requireExists: false })
-          };
-        }
-      } catch {
-        // 忽略无效候选目录
-      }
-    }
-  }
-  return { path: '', hash: '' };
 }
 
 function unwrapJsonMaybe(val) {
@@ -1387,7 +1182,7 @@ function readJsonlIncrementalEntries(filePath, { startOffset = 0, byteBudget = D
   }
 }
 
-function discoverIndexCandidateFiles({ appDataDir, claudeProjectsDir, indexClaudeHistory }) {
+function discoverIndexCandidateFiles({ appDataDir, claudeConfigDir, indexClaudeHistory }) {
   const files = [];
 
   // 1. Antigravity: <antigravityRoot>/brain/<convId>/.system_generated/logs/transcript.jsonl
@@ -1423,47 +1218,19 @@ function discoverIndexCandidateFiles({ appDataDir, claudeProjectsDir, indexClaud
     }
   }
 
-  // 2. Claude（仅显式开启 indexClaudeHistory === true 时扫描，且跳过 subagents/ 目录）
-  if (indexClaudeHistory === true && claudeProjectsDir !== '') {
-    const projectsRoot = (typeof claudeProjectsDir === 'string' && claudeProjectsDir.trim())
-      ? resolve(claudeProjectsDir.trim())
-      : join(homedir(), '.claude', 'projects');
-
-    if (existsSync(projectsRoot)) {
-      const walkClaude = (dir) => {
-        let ents = [];
-        try {
-          ents = readdirSync(dir, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        for (const ent of ents) {
-          const fullPath = resolve(join(dir, ent.name));
-          if (ent.isDirectory()) {
-            if (ent.name.toLowerCase() === 'subagents') continue;
-            walkClaude(fullPath);
-          } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.jsonl')) {
-            const rel = relative(projectsRoot, fullPath).replace(/\\/g, '/').replace(/\.jsonl$/i, '');
-            if (!rel || /(?:^|\/)subagents(?:\/|$)/i.test(rel)) continue;
-            try {
-              const st = statSync(fullPath);
-              if (!st.isFile()) continue;
-              const encodedProjectName = rel.split('/')[0] || '';
-              files.push({
-                source: 'claude',
-                path: fullPath,
-                conversationId: rel || basename(fullPath, '.jsonl'),
-                encodedProjectName,
-                size: Math.max(0, Math.floor(st.size || 0)),
-                mtimeMs: Math.floor(st.mtimeMs || 0)
-              });
-            } catch {
-              // 不可访问文件跳过
-            }
-          }
-        }
-      };
-      walkClaude(projectsRoot);
+  // 2. Claude（仅显式开启 indexClaudeHistory === true 时扫描）：经外部来源适配器按 CLAUDE_CONFIG_DIR 规则解析目录，
+  //    只列主会话 *.jsonl（跳过 subagents/ 目录）；目录不存在时只有一次存在性检查
+  if (indexClaudeHistory === true && claudeConfigDir !== '') {
+    const root = resolveClaudeConfigDir({ claudeConfigDir });
+    for (const f of listClaudeSessionFiles(root)) {
+      files.push({
+        source: 'claude',
+        path: f.path,
+        conversationId: f.conversationId || basename(f.path, '.jsonl'),
+        encodedProjectName: f.projectKey,
+        size: f.size,
+        mtimeMs: f.mtimeMs
+      });
     }
   }
 
@@ -1520,7 +1287,7 @@ function recordSearchIndexErrorAudit(file, errMsg, { dataDir, appDataDir, nowMs 
 export async function indexSessionsBatch({
   dataDir,
   appDataDir,
-  claudeProjectsDir,
+  claudeConfigDir,
   indexClaudeHistory = false,
   maxFiles = DEFAULT_MAX_FILES_PER_BATCH,
   maxReadBytes = DEFAULT_MAX_READ_BYTES_PER_BATCH,
@@ -1590,7 +1357,7 @@ export async function indexSessionsBatch({
 
     const candidates = discoverIndexCandidateFiles({
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       indexClaudeHistory
     });
 
@@ -1907,7 +1674,7 @@ export async function indexSessionsBatch({
           scannedFiles,
           readBytes,
           indexedDocs: 0,
-          hasMoreWork: dirtyFilesRemainingFallback(appDataDir, claudeProjectsDir, indexClaudeHistory),
+          hasMoreWork: dirtyFilesRemainingFallback(appDataDir, claudeConfigDir, indexClaudeHistory),
           errors,
           rebuiltFromCorruption: true,
           elapsedMs: Number((performance.now() - perfStart).toFixed(2)),
@@ -1936,9 +1703,9 @@ export async function indexSessionsBatch({
   }
 }
 
-function dirtyFilesRemainingFallback(appDataDir, claudeProjectsDir, indexClaudeHistory) {
+function dirtyFilesRemainingFallback(appDataDir, claudeConfigDir, indexClaudeHistory) {
   try {
-    return discoverIndexCandidateFiles({ appDataDir, claudeProjectsDir, indexClaudeHistory }).length > 0;
+    return discoverIndexCandidateFiles({ appDataDir, claudeConfigDir, indexClaudeHistory }).length > 0;
   } catch {
     return false;
   }
@@ -2630,7 +2397,7 @@ export function searchSessions(
 export function startSessionSearchIndexer({
   dataDir,
   appDataDir,
-  claudeProjectsDir,
+  claudeConfigDir,
   getSettings,
   initialDelayMs = 60000,
   intervalMs = 5 * 60 * 1000,
@@ -2729,7 +2496,7 @@ export function startSessionSearchIndexer({
         indexSessionsBatch({
           dataDir,
           appDataDir,
-          claudeProjectsDir,
+          claudeConfigDir,
           indexClaudeHistory: policy.indexClaudeHistory,
           maxFiles,
           maxReadBytes,

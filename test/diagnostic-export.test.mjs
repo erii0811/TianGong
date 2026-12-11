@@ -54,7 +54,7 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
   const root = mkdtempSync(join(tmpdir(), 'tg-diag-export-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude-projects');
+  const claudeConfigDir = join(root, 'claude-config');
   const wsDir = join(root, 'workspace-repo');
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
   const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
@@ -63,7 +63,7 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
-  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(claudeConfigDir, { recursive: true });
   mkdirSync(join(wsDir, '.git'), { recursive: true });
   mkdirSync(join(wsDir, '.tiangong'), { recursive: true });
   mkdirSync(join(wsDir, 'src'), { recursive: true });
@@ -165,7 +165,7 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     handle = await startSidecar({
       dataDir,
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       workspaceRoots: [wsDir],
       registerSignals: false,
       exitProcess: false,
@@ -381,10 +381,10 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     assert.equal(existsSync(join(wsDir, '.tiangong', 'review-checklist.md')), true);
     assert.equal(listInboxProposals({ dataDir, status: 'approved' }).some((p) => p.id === propRes.id), true);
 
-    // 9. evolution.runMiningNow / evolution.runBridgeNow 与 lastMiningAt / lastAnchorAuditAt 验证
+    // 9. evolution.runMiningNow / evolution.syncMemoriesNow 与 lastMiningAt / lastAnchorAuditAt 验证
     // 审查清单不再同步为记忆；同步的是仓库共享经验 .tiangong/memory.json
     writeFileSync(join(wsDir, '.tiangong', 'memory.json'), JSON.stringify({ version: 1, entries: [{ title: '诊断包仓库共享经验', guidance: '写库前检查独占锁', category: 'lesson' }] }), 'utf8');
-    const bridgeNowRes = await postRpc(port, token, 'evolution.runBridgeNow', { workspaceRoot: wsDir });
+    const bridgeNowRes = await postRpc(port, token, 'evolution.syncMemoriesNow', { workspaceRoot: wsDir });
     assert.equal(bridgeNowRes.status, 200);
     assert.equal(bridgeNowRes.data.result.ok, true);
     assert.ok(listProjectMemories({ dataDir, workspaceHash: wsHash }).length >= 1);
@@ -418,7 +418,7 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
       disabledHandle = await startSidecar({
         dataDir: disabledDataDir,
         appDataDir,
-        claudeProjectsDir,
+        claudeConfigDir,
         registerSignals: false,
         exitProcess: false,
         disablePricingSync: true,
@@ -571,11 +571,11 @@ function createMockCdpHarness(capturedEvents) {
   return { MockWebSocket, fetchFn };
 }
 
-test('evolution.decideProposal 确认门禁与多工作区索引、evolution-updated 顶层广播、runBridgeNow 回退与 D5 7天过滤', async () => {
+test('evolution.decideProposal 确认门禁与多工作区索引、evolution-updated 顶层广播、记忆同步回退与 D5 7天过滤', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tg-evo-fixes-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude-projects');
+  const claudeConfigDir = join(root, 'claude-config');
   const wsA = join(root, 'ws-a');
   const wsB = join(root, 'ws-b');
   const wsStale = join(root, 'ws-stale');
@@ -586,7 +586,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
-  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(claudeConfigDir, { recursive: true });
   mkdirSync(join(wsA, '.git'), { recursive: true });
   mkdirSync(join(wsA, '.tiangong'), { recursive: true });
   mkdirSync(join(wsB, '.tiangong'), { recursive: true });
@@ -644,21 +644,21 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     { dataDir }
   );
 
-  // 1) 直测无 evolutionMaintainer 时 runBridgeNow 回退分支的 forceRebuild 与桥接
+  // 1) 直测无 evolutionMaintainer 时记忆同步回退分支的 forceRebuild 与仓库共享经验同步
   const supervisor = createServerSupervisor({ dataDir });
   const fallbackBridge = createCdpBridge({
     dataDir,
     appDataDir,
-    claudeProjectsDir,
+    claudeConfigDir,
     supervisor,
     portFile: missingPortFile
   });
   try {
-    const firstBridge = await fallbackBridge.dispatchRpc('evolution.runBridgeNow', { workspaceRoot: wsA });
+    const firstBridge = await fallbackBridge.dispatchRpc('evolution.syncMemoriesNow', { workspaceRoot: wsA });
     assert.equal(firstBridge.ok, true);
-    // 删掉索引后再次 runBridgeNow（此时 upsertedCount === 0，依赖 forceRebuild 补建索引）
+    // 删掉索引后再次同步（此时 upsertedCount === 0，依赖 forceRebuild 补建索引）
     rmSync(join(dataDir, 'projects', hashA, 'memory-index.json'), { force: true });
-    const rebuildBridge = await fallbackBridge.dispatchRpc('evolution.runBridgeNow', {
+    const rebuildBridge = await fallbackBridge.dispatchRpc('evolution.syncMemoriesNow', {
       workspaceRoot: wsA,
       forceRebuild: true
     });
@@ -669,7 +669,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     const lockHandle = acquireExclusiveLock({ dataDir });
     try {
       await assert.rejects(
-        () => fallbackBridge.dispatchRpc('evolution.runBridgeNow', { workspaceRoot: wsA }),
+        () => fallbackBridge.dispatchRpc('evolution.syncMemoriesNow', { workspaceRoot: wsA }),
         (err) => err?.code === 'EXCLUSIVE_LOCK'
       );
     } finally {
@@ -690,7 +690,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     handle = await startSidecar({
       dataDir,
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       workspaceRoots: [wsA],
       registerSignals: false,
       exitProcess: false,

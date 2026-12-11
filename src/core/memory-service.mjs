@@ -722,6 +722,7 @@ export function getMemories(input = {}, ctx = {}) {
         triggers: m.triggers.filter((t) => t.kind !== 'fingerprint').map((t) => ({ kind: t.kind, value: t.value })),
         filePath: m.filePath,
         sourceType: m.sourceType,
+        ...(m.sourceType === 'external' ? { sourceRef: m.externalRef, sourceState: m.externalState || 'active' } : {}),
         updatedMs: m.updatedMs
       });
     }
@@ -830,6 +831,13 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
     if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
     if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
+    const current = listProjectMemories({ dataDir: ctx.dataDir, ids: [rev.memoryId] })[0] || null;
+    if (current?.sourceType === 'external' || rev.actor === 'import') {
+      return fail('READ_ONLY', '外部记忆跟随来源文件，不能撤销导入修订；需要修改时先「转为天工记忆」');
+    }
+    if (rev.action === 'convert') {
+      return fail('NOT_REVERSIBLE', '「转为天工记忆」不能撤销；不再需要时可直接删除这条天工记忆');
+    }
     const actor = String(ctx.actor || 'panel');
     const reason = `撤销修订 #${rev.id}（${rev.action}）`;
     const nowMs = nowOf(ctx.now);
@@ -890,7 +898,8 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         pinned: b.pinned,
         hosts: b.hosts,
         triggers: b.triggers,
-        reviewDueMs: b.reviewDueMs
+        reviewDueMs: b.reviewDueMs,
+        duplicateOf: b.duplicateOf || null
       }, { reason, actor, source: 'rollback' }, ctx);
     }
     if (!res.ok) return res;
@@ -898,6 +907,165 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     return { ok: true, memoryId: rev.memoryId, revisionId: res.revisionId || null };
   } catch (err) {
     return fail('INTERNAL_ERROR', `撤销修订失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// 「与外部来源重复」标注（§8.3 合并；本机迁移把天工条目与外部笔记的某一节标为重复）
+// =============================================================================
+
+/**
+ * 标注或清除一条天工记忆与外部来源重复：target 为 { memoryId }（外部记忆）或 { filePath, section? }（某个文件的某一节），
+ * 传 null 清除。只改标注、不改正文与送达；写修订历史，可撤销
+ */
+export function markMemoryDuplicate(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType === 'external') return fail('READ_ONLY', '外部记忆本身不做重复标注；请标注对应的天工记忆');
+    let duplicateOf = null;
+    if (input.target) {
+      const t = input.target;
+      const memoryId = Math.trunc(Number(t.memoryId));
+      if (Number.isInteger(memoryId) && memoryId > 0) {
+        const ext = listProjectMemories({ dataDir: ctx.dataDir, ids: [memoryId] })[0];
+        if (!ext) return fail('NOT_FOUND', `未找到外部记忆 #${memoryId}`);
+        if (ext.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${memoryId} 不是外部记忆`);
+        duplicateOf = { memoryId, ...(t.note ? { note: String(t.note) } : {}) };
+      } else {
+        const filePath = String(t.filePath || '').trim();
+        if (!filePath || !/^(?:[A-Za-z]:[\\/]|\/|~[\\/])/.test(filePath)) {
+          return fail('INVALID_PARAMS', 'target 需要 memoryId，或绝对路径 filePath（可带 section）');
+        }
+        duplicateOf = {
+          filePath,
+          ...(t.section ? { section: String(t.section) } : {}),
+          ...(t.note ? { note: String(t.note) } : {})
+        };
+      }
+      duplicateOf.markedAt = nowOf(ctx.now);
+      duplicateOf.actor = String(ctx.actor || 'panel');
+    }
+    const res = applyMemoryPatch(id, { duplicateOf }, {
+      reason: duplicateOf ? '标注与外部来源重复' : '清除外部重复标注',
+      actor: String(ctx.actor || 'panel'),
+      source: 'annotate'
+    }, ctx);
+    if (!res.ok) return res;
+    return { ok: true, id, duplicateOf, revisionId: res.revisionId };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `标注失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// 外部记忆「转为天工记忆」（§2.7）
+// =============================================================================
+
+const IMPORTER_LABELS = Object.freeze({ claude: 'Claude' });
+
+/**
+ * 把一条外部记忆复制成天工自己的记忆文件：编号不变，来源改为天工，之后不再跟随源文件（导入器按 convertedFrom 跳过该源文件）。
+ * input：{ id, scope?: 'project' | 'global', workspaceRoot? }；未关联工作区的外部记忆转为项目记忆时需给 workspaceRoot。
+ * 同一作用域已有同名天工记忆时，标题加来源后缀避免覆盖
+ */
+export function convertExternalMemory(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${id} 已是天工记忆`);
+    const toGlobal = String(input.scope || '') === 'global';
+    let ws = null;
+    if (!toGlobal) {
+      if (input.workspaceRoot) {
+        ws = resolveWorkspace(input.workspaceRoot);
+        if (!ws) return fail('INVALID_WORKSPACE', `工作区路径不存在或无法访问：${input.workspaceRoot}`);
+      } else if (mem.workspaceHash) {
+        const meta = readWorkspaceMeta(mem.workspaceHash, { dataDir: ctx.dataDir });
+        ws = { normRoot: meta?.workspaceRoot || '', wsHash: mem.workspaceHash };
+      } else {
+        return fail('MISSING_WORKSPACE', '这条外部记忆还没有关联工作区：请先在导入设置里指定工作区，或选择转为全局记忆');
+      }
+    }
+    const nowMs = nowOf(ctx.now);
+    const tiangongHome = homeOf(ctx);
+    const scope = toGlobal ? 'global' : 'project_private';
+    const wsHash = toGlobal ? '' : ws.wsHash;
+    if (ws?.normRoot) recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
+    const importer = String(mem.sourceEvidence?.importer || '');
+    const label = IMPORTER_LABELS[importer] || '外部';
+    const outcome = withEvolutionWriteTransaction((db) => {
+      const taken = (title) => Boolean(db.prepare(
+        "SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = '' AND id <> ?"
+      ).get(wsHash, scope, title, id));
+      let title = mem.title;
+      if (taken(title)) {
+        const base = `${mem.title}（${label}）`;
+        title = base;
+        for (let n = 2; taken(title) && n < 100; n += 1) title = `${base} ${n}`;
+      }
+      const applied = applyMemoryPatchInTx(db, id, {
+        sourceType: 'native',
+        externalRef: '',
+        externalState: '',
+        contentHash: '',
+        title,
+        scope,
+        workspaceHash: wsHash,
+        governance: 'approved',
+        sourceEvidence: {
+          ...(mem.sourceEvidence || {}),
+          convertedFrom: {
+            importer,
+            externalRef: mem.externalRef,
+            sourceFile: String(mem.sourceEvidence?.sourceFile || ''),
+            convertedAt: nowMs
+          }
+        }
+      }, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      const after = persistMemoryFileInTx(db, id, { tiangongHome, workspaceRoot: ws?.normRoot || '' });
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'convert',
+        actor: String(ctx.actor || 'panel'),
+        reason: `${label} 记忆转为天工记忆`,
+        before: applied.before,
+        after,
+        evidence: { importer, sourceFile: String(mem.sourceEvidence?.sourceFile || '') },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'converted',
+        workspaceHash: wsHash,
+        channel: String(ctx.actor || 'panel'),
+        detail: { revisionId, importer }
+      }, { now: nowMs });
+      return { ok: true, revisionId, filePath: after.filePath, title };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'CONVERT_FAILED', '转为天工记忆失败');
+    refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
+    if (mem.workspaceHash && mem.workspaceHash !== wsHash) {
+      refreshAfterWrite({ scope: 'project_private', workspaceHash: mem.workspaceHash }, ctx);
+    }
+    return {
+      ok: true,
+      id,
+      scope,
+      workspaceHash: wsHash,
+      title: outcome.value.title,
+      filePath: outcome.value.filePath,
+      revisionId: outcome.value.revisionId,
+      message: `已把 ${label} 记忆 #${id} 转为天工记忆，之后不再跟随源文件`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `转为天工记忆失败：${String(err?.message || err)}`);
   }
 }
 
@@ -1006,7 +1174,7 @@ export function reconcileMemoryFiles(ctx = {}) {
       }
       const memoryType = MEMORY_TYPES.includes(parsed.memoryType) ? parsed.memoryType : 'lesson';
       const outcome = withEvolutionWriteTransaction((db) => {
-        const dup = db.prepare('SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ?')
+        const dup = db.prepare("SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ''")
           .get(owner.workspaceHash, owner.scope, parsed.title);
         if (dup) return { ok: false };
         const id = insertMemoryRowInTx(db, {

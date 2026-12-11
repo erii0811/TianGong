@@ -57,7 +57,8 @@ function makeIsolatedEnv() {
     root,
     dataDir: join(root, 'plugin-data'),
     appDataDir: join(root, 'ag-appdata'),
-    claudeProjectsDir: join(root, 'claude-projects')
+    claudeConfigDir: join(root, 'claude-config'),
+    claudeProjectsDir: join(root, 'claude-config', 'projects')
   };
 }
 
@@ -461,7 +462,7 @@ test('6. 反向用例⑤：<3 字与模拟无 FTS5 降级走参数化 LIKE ESCAP
   await indexSessionsBatch({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     indexClaudeHistory: true
   });
 
@@ -594,7 +595,7 @@ test('8. 反向用例⑦与⑨：未开 Claude 门控、跳过 subagents/、仅 
   const agOnly = await indexSessionsBatch({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     indexClaudeHistory: false
   });
   assert.equal(agOnly.ok, true);
@@ -608,7 +609,7 @@ test('8. 反向用例⑦与⑨：未开 Claude 门控、跳过 subagents/、仅 
   const withClaude = await indexSessionsBatch({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     indexClaudeHistory: true
   });
   assert.equal(withClaude.ok, true);
@@ -680,7 +681,7 @@ test('8. 反向用例⑦与⑨：未开 Claude 门控、跳过 subagents/、仅 
   await indexSessionsBatch({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     indexClaudeHistory: true
   });
   const encodedHit = searchSessions(
@@ -1054,7 +1055,7 @@ test('14. 反向用例⑭：在途批运行期间热开启 indexClaudeHistory �
   const hotIndexer = startSessionSearchIndexer({
     dataDir: hotEnv.dataDir,
     appDataDir: hotEnv.appDataDir,
-    claudeProjectsDir: hotEnv.claudeProjectsDir,
+    claudeConfigDir: hotEnv.claudeConfigDir,
     getSettings: () => ({
       modules: { insights: { enabled: true, search: { enabled: true, indexClaudeHistory: claudeOn } } }
     }),
@@ -1112,7 +1113,7 @@ test('15. 反向用例⑮：剥离索引内字面 \\u0001/\\u0002 控制符，�
   const batchRes = await indexSessionsBatch({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     indexClaudeHistory: true
   });
   assert.equal(batchRes.ok, true);

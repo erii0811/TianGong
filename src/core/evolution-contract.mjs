@@ -9,9 +9,10 @@
 export const EVOLUTION_SCHEMA_VERSION = 1;
 
 /**
- * evolution.db 的库结构版本（v2：统一记忆索引、触发器、证据账本、修订历史、提炼报告）
+ * evolution.db 的库结构版本（v2：统一记忆索引、触发器、证据账本、修订历史、提炼报告；
+ * v3：外部记忆的来源状态 external_state，记忆唯一键加入 external_ref，外部记忆与同名天工记忆互不覆盖）
  */
-export const EVOLUTION_DB_SCHEMA_VERSION = 2;
+export const EVOLUTION_DB_SCHEMA_VERSION = 3;
 
 export const SIGNAL_TYPES = Object.freeze([
   'cmd_fail',
@@ -64,6 +65,17 @@ export const MEMORY_SCOPES = Object.freeze([
 export const MEMORY_SOURCE_TYPES = Object.freeze([
   'native',
   'external'
+]);
+
+/**
+ * 外部记忆的来源状态（§2.7）：active 正常送达；deleted 来源文件已删除；paused 导入已关闭或来源目录已不存在；
+ * unreachable 来源目录连续 7 天读不到。只有 active 的外部记忆进送达索引与检索
+ */
+export const EXTERNAL_MEMORY_STATES = Object.freeze([
+  'active',
+  'deleted',
+  'paused',
+  'unreachable'
 ]);
 
 export const MEMORY_STATUSES = Object.freeze([
@@ -140,7 +152,10 @@ export const MEMORY_EVENT_TYPES = Object.freeze([
   'guard_pass',
   'guard_false_block',
   'anchor_verified',
-  'anchor_broken'
+  'anchor_broken',
+  'source_deleted',
+  'source_state',
+  'converted'
 ]);
 
 export const MEMORY_DELIVERY_CHANNELS = Object.freeze([

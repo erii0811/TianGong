@@ -163,6 +163,18 @@ export function resolveDesignSystemPath(workspaceRoot) {
   return existsSync(design) ? design : '';
 }
 
+/**
+ * 判断仓库内相对路径是否已被 Git 跟踪（不是 Git 仓库或出错时返回 false）
+ */
+export function isGitTracked(root, relPath) {
+  try {
+    git(root, ['ls-files', '--error-unmatch', '--', relPath]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function git(root, args, { input } = {}) {
   return execFileSync('git', ['-c', 'core.quotePath=false', '-C', root, ...args], {
     encoding: 'utf8',
@@ -190,7 +202,10 @@ function detectGitIgnored(root, relPaths) {
   return { isRepo: true, ignored };
 }
 
-function appendGitInfoExclude(root, relPaths) {
+/**
+ * 把仓库相对路径追加到 .git/info/exclude（已存在的条目不重复写；不是 Git 仓库或失败时返回空数组）
+ */
+export function appendGitInfoExclude(root, relPaths, comment = '天工：.claude/ 迁移到 .tiangong/ 后保持原有忽略状态') {
   if (relPaths.length === 0) return [];
   try {
     let excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
@@ -212,7 +227,7 @@ function appendGitInfoExclude(root, relPaths) {
     }
     if (added.length > 0) {
       const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-      appendFileSync(excludePath, `${prefix}# 天工：.claude/ 迁移到 .tiangong/ 后保持原有忽略状态\n${added.join('\n')}\n`, 'utf8');
+      appendFileSync(excludePath, `${prefix}# ${comment}\n${added.join('\n')}\n`, 'utf8');
     }
     return added;
   } catch {

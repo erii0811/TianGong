@@ -882,7 +882,7 @@ test('Hook 严禁打开 evolution.db 红线：直属文件禁引 node:sqlite，�
   }
 
   // 2. 从全部 src/hooks/*.mjs 出发的相对路径静态导入闭包遍历（含间接 src/core/*.mjs 与 src/sidecar/*.mjs）
-  const forbiddenModuleRe = /(?:^|\/)(?:evolution-store|evolution-engine|friction-collector|legacy-memory-bridge)(?:\.mjs|\/|$)/i;
+  const forbiddenModuleRe = /(?:^|\/)(?:evolution-store|evolution-engine|friction-collector|repo-memory-sync|external-sources)(?:\.mjs|\/|$)/i;
   const visited = new Set();
   const queue = hookFiles.map((rel) => join(REPO_ROOT, ...rel.split('/')));
 

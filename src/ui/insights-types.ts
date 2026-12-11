@@ -1147,7 +1147,7 @@ export type EvolutionRpcMethod =
   | 'evolution.updateMemoryStatus'
   | 'evolution.runMiningNow'
   | 'evolution.runSemanticEvolveNow'
-  | 'evolution.runBridgeNow';
+  | 'evolution.syncMemoriesNow';
 
 export type PolicyRpcMethod =
   | 'policy.getEffective'

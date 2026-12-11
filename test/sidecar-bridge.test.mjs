@@ -33,7 +33,8 @@ import {
   upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
 import { appendPendingSignal, getPendingSignalsPath } from '../src/core/friction-log.mjs';
-import { getBridgeStatePath } from '../src/core/legacy-memory-bridge.mjs';
+import { getRepoMemorySyncStatePath } from '../src/core/repo-memory-sync.mjs';
+import { encodeClaudeProjectPath } from '../src/core/claude-source.mjs';
 import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
@@ -2939,15 +2940,17 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
   const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-evo-loop-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude-projects');
+  const claudeConfigDir = join(root, 'claude-config');
+  const claudeProjectsDir = join(claudeConfigDir, 'projects');
   const wsDir = join(root, 'workspace-main');
+  const claudeProjectKey = encodeClaudeProjectPath(wsDir);
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
   const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
   process.env.ANTIGRAVITY_CDP_PORT_FILE = missingPortFile;
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(join(appDataDir, 'brain', 'conv-evo-1', '.system_generated', 'logs'), { recursive: true });
-  mkdirSync(join(claudeProjectsDir, 'proj-demo', 'memory'), { recursive: true });
+  mkdirSync(join(claudeProjectsDir, claudeProjectKey, 'memory'), { recursive: true });
   mkdirSync(join(wsDir, '.tiangong'), { recursive: true });
   mkdirSync(join(wsDir, 'docs'), { recursive: true });
 
@@ -2980,13 +2983,13 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
   // 开启 Claude 项目记忆导入（默认关闭）
   updateTiangongConfig({ imports: { claude: { enabled: true } } }, resolveTiangongHomeForData(dataDir));
   writeFileSync(
-    join(claudeProjectsDir, 'proj-demo', 'session.jsonl'),
+    join(claudeProjectsDir, claudeProjectKey, 'session.jsonl'),
     JSON.stringify({ type: 'user', cwd: wsDir, timestamp: new Date().toISOString() }) + '\n',
     'utf8'
   );
   writeFileSync(
-    join(claudeProjectsDir, 'proj-demo', 'memory', 'tip.md'),
-    '---\nname: 跨端桥接经验\ndescription: Sidecar 自动桥接外部记忆\ntype: project\n---\n\n确保 `memory-index.json` 在启动后即可读取。\n',
+    join(claudeProjectsDir, claudeProjectKey, 'memory', 'tip.md'),
+    '---\nname: 外部导入经验\ndescription: Sidecar 自动导入外部记忆\ntype: project\n---\n\n确保 `memory-index.json` 在启动后即可读取。\n',
     'utf8'
   );
 
@@ -3028,7 +3031,7 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
     handle = await startSidecar({
       dataDir,
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       workspaceRoots: [wsDir],
       registerSignals: false,
       exitProcess: false,
@@ -3179,7 +3182,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
   const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-evo-lock-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude-projects');
+  const claudeConfigDir = join(root, 'claude-config');
   const wsDir1 = join(root, 'ws-one');
   const wsDir2 = join(root, 'ws-two');
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
@@ -3188,7 +3191,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
-  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(claudeConfigDir, { recursive: true });
   mkdirSync(join(wsDir1, 'docs'), { recursive: true });
   mkdirSync(join(wsDir2, 'docs'), { recursive: true });
 
@@ -3225,7 +3228,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
     handle = await startSidecar({
       dataDir,
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       workspaceRoots: [wsDir1],
       registerSignals: false,
       exitProcess: false,
@@ -3252,7 +3255,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
     // 等待若干轮短周期，确认持锁期间不崩溃且绝不写库、绝不推进状态
     await new Promise((r) => setTimeout(r, 140));
     assert.equal(existsSync(getPendingOffsetPath(dataDir)), false, '持独占锁期间不得生成 pending-signals.offset.json');
-    assert.equal(existsSync(getBridgeStatePath(wsHash1, dataDir)), false, '持独占锁期间不得推进 bridge-state.json');
+    assert.equal(existsSync(getRepoMemorySyncStatePath(wsHash1, dataDir)), false, '持独占锁期间不得推进仓库共享经验同步状态');
     assert.equal(existsSync(getMemoryIndexPath(wsHash1, dataDir)), false, '持独占锁期间不得落盘 memory-index.json');
     assert.equal(existsSync(getEvolutionDbPath(dataDir)), false, '持独占锁期间不得新建或写入 evolution.db');
 
@@ -3264,7 +3267,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
 
     await waitFor(() => {
       const offsetReady = existsSync(getPendingOffsetPath(dataDir));
-      const bridgeReady = existsSync(getBridgeStatePath(wsHash1, dataDir));
+      const bridgeReady = existsSync(getRepoMemorySyncStatePath(wsHash1, dataDir));
       const idx = readMemoryIndex(wsHash1, { dataDir });
       const sum = getEvolutionSummary({ dataDir });
       return offsetReady && bridgeReady && Boolean(idx && idx.entries.length >= 2) && sum.signalsTotal >= 1;
@@ -3353,7 +3356,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
       'const h = await startSidecar({',
       `  dataDir: ${JSON.stringify(childDataDir)},`,
       `  appDataDir: ${JSON.stringify(childAppDir)},`,
-      `  claudeProjectsDir: ${JSON.stringify(childClaudeDir)},`,
+      `  claudeConfigDir: ${JSON.stringify(childClaudeDir)},`,
       `  workspaceRoots: [${JSON.stringify(wsDir1)}],`,
       '  registerSignals: false,',
       '  exitProcess: false,',
@@ -3414,7 +3417,7 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
   const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-m3-m2-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude-projects');
+  const claudeConfigDir = join(root, 'claude-config');
   const wsDirA = join(root, 'ws-a');
   const wsDirB = join(root, 'ws-b');
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
@@ -3423,7 +3426,7 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
-  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(claudeConfigDir, { recursive: true });
   mkdirSync(join(wsDirA, '.tiangong'), { recursive: true });
   mkdirSync(wsDirB, { recursive: true });
 
@@ -3468,7 +3471,7 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
     handle = await startSidecar({
       dataDir,
       appDataDir,
-      claudeProjectsDir,
+      claudeConfigDir,
       workspaceRoots: [wsDirA, wsDirB],
       registerSignals: false,
       exitProcess: false,

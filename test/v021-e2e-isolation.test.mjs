@@ -87,13 +87,13 @@ function createIsolatedEnv(prefix = 'tg-v021-e2e-') {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const dataDir = join(root, 'plugin_data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude_projects');
+  const claudeConfigDir = join(root, 'claude_config');
   const wsDir = join(root, 'workspace');
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
 
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
-  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(claudeConfigDir, { recursive: true });
   mkdirSync(join(wsDir, '.git'), { recursive: true });
 
   const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
@@ -105,7 +105,7 @@ function createIsolatedEnv(prefix = 'tg-v021-e2e-') {
     root,
     dataDir,
     appDataDir,
-    claudeProjectsDir,
+    claudeConfigDir,
     wsDir,
     wsHash: workspaceHash(wsDir),
     missingPortFile,
@@ -136,7 +136,7 @@ async function startIsolatedSidecar(env) {
   return startSidecar({
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    claudeProjectsDir: env.claudeProjectsDir,
+    claudeConfigDir: env.claudeConfigDir,
     workspaceRoots: [env.wsDir],
     port: 0,
     registerSignals: false,

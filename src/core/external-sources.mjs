@@ -1,0 +1,757 @@
+/**
+ * 天工（TianGong）外部来源接口（§2.4、§2.7）：可选、只读、单向的外部记忆导入
+ * - 通用接口：状态、增量读取、已跳过清单、未关联清单、来源删除、连续读不到、转为天工记忆（见 memory-service.convertExternalMemory）
+ * - 适配器：每个外部工具一个（现有 Claude），负责目录解析、存在性检查、列文件、解析与编码目录名匹配；接口本身与工具无关
+ * - 静默原则：没装就当不存在（只做存在性检查，不创建、不读取、不写日志）；装了也不打扰；出错只记在导入状态里
+ * - 导入是快照：真相仍是源文件；天工不往外部目录写任何内容
+ * - 状态文件：<天工目录>/state/imports/<来源>.json（UTF-8 无 BOM、原子写）；开关、手动关联与一次性提示的关闭记在 config.json 的 imports.<来源>
+ * - 零第三方运行时依赖，全链路 Fail-Open
+ */
+
+import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { claudeSourceAdapter } from './claude-source.mjs';
+import { appendEvent } from './events.mjs';
+import {
+  applyExternalImportOps,
+  listExternalMemoryRows,
+  listRecordedWorkspaceMetas,
+  normalizeExternalRefKey,
+  readMemoryIndex,
+  rebuildMemoryIndex
+} from './evolution-store.mjs';
+import { readTiangongConfig, resolveTiangongHomeForData, updateTiangongConfig } from './tiangong-home.mjs';
+import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
+
+const DAY_MS = 24 * 3600 * 1000;
+
+export const EXTERNAL_SOURCE_ADAPTERS = Object.freeze({
+  [claudeSourceAdapter.id]: claudeSourceAdapter
+});
+export const EXTERNAL_SOURCE_IDS = Object.freeze(Object.keys(EXTERNAL_SOURCE_ADAPTERS));
+
+/** 来源目录连续读不到超过该时长后停止送达（§2.7） */
+export const EXTERNAL_UNREACHABLE_STOP_MS = 7 * DAY_MS;
+/** 未开启导入时的低频检测间隔（Sidecar 启动时一次，之后每天一次） */
+export const EXTERNAL_DETECT_INTERVAL_MS = DAY_MS;
+/** 每轮最多读取正文的文件数（其余留到下一轮） */
+export const DEFAULT_EXTERNAL_MAX_FILES_PER_ROUND = 200;
+
+const STATE_VERSION = 1;
+const MAX_STATE_BYTES = 4 * 1024 * 1024;
+const MAX_LIST_ITEMS = 500;
+
+const SKIP_REASON_TEXT = Object.freeze({
+  too_large: '超出大小上限',
+  encoding: '编码不对（不是 UTF-8 文本）',
+  format: '格式错误（没有可用的正文）',
+  read_error: '读取失败',
+  not_file: '不是普通文件或指向目录之外'
+});
+
+function nowOf(now) {
+  const n = Number(now);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : Date.now();
+}
+
+function getAdapter(sourceId) {
+  const adapter = EXTERNAL_SOURCE_ADAPTERS[String(sourceId || '')];
+  if (!adapter) throw new Error(`未知的外部来源：${sourceId}`);
+  return adapter;
+}
+
+function homeOf({ tiangongHome, dataDir } = {}) {
+  return tiangongHome || resolveTiangongHomeForData(dataDir);
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+// =============================================================================
+// 1. 配置（config.json 的 imports.<来源>）
+// =============================================================================
+
+/**
+ * 读取外部来源配置：{ enabled, links: { 编码目录名: 工作区路径 }, hintDismissedAt }
+ */
+export function readExternalSourceConfig(sourceId, opts = {}) {
+  getAdapter(sourceId);
+  const cfg = readTiangongConfig(homeOf(opts));
+  const raw = isPlainObject(cfg?.imports?.[sourceId]) ? cfg.imports[sourceId] : {};
+  const links = {};
+  if (isPlainObject(raw.links)) {
+    for (const [k, v] of Object.entries(raw.links)) {
+      if (typeof v === 'string' && v.trim() && !['__proto__', 'constructor', 'prototype'].includes(k)) links[k] = v.trim();
+    }
+  }
+  return {
+    enabled: raw.enabled === true,
+    links,
+    hintDismissedAt: Number(raw.hintDismissedAt) > 0 ? Number(raw.hintDismissedAt) : 0
+  };
+}
+
+function patchExternalSourceConfig(sourceId, patch, opts = {}) {
+  return updateTiangongConfig({ imports: { [sourceId]: patch } }, homeOf(opts));
+}
+
+/**
+ * 关闭记忆台里的一次性行内提示（关闭后不再出现）
+ */
+export function dismissExternalSourceHint(sourceId, opts = {}) {
+  getAdapter(sourceId);
+  patchExternalSourceConfig(sourceId, { hintDismissedAt: nowOf(opts.now) }, opts);
+  return { ok: true };
+}
+
+/**
+ * 手动指定编码目录对应的工作区（workspaceRoot 为空表示取消手动关联）；下一轮同步按新关联改挂
+ */
+export function linkExternalProject(sourceId, projectKey, workspaceRoot, opts = {}) {
+  getAdapter(sourceId);
+  const key = String(projectKey || '').trim();
+  if (!key || key.includes('/') || key.includes('\\') || key === '.' || key === '..') {
+    return { ok: false, code: 'INVALID_PARAMS', message: '无效的来源项目目录名' };
+  }
+  const raw = String(workspaceRoot || '').trim();
+  if (!raw) {
+    patchExternalSourceConfig(sourceId, { links: { [key]: '' } }, opts);
+    return { ok: true, projectKey: key, workspaceRoot: '' };
+  }
+  if (!isAbsolute(raw)) return { ok: false, code: 'INVALID_PARAMS', message: '工作区路径必须是绝对路径' };
+  let norm = '';
+  try {
+    norm = normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: true });
+  } catch {
+    return { ok: false, code: 'INVALID_WORKSPACE', message: `工作区路径不存在或无法访问：${raw}` };
+  }
+  patchExternalSourceConfig(sourceId, { links: { [key]: norm } }, opts);
+  return { ok: true, projectKey: key, workspaceRoot: norm, workspaceHash: computeWorkspaceHash(norm, { requireExists: false }) };
+}
+
+// =============================================================================
+// 2. 导入状态文件
+// =============================================================================
+
+export function getExternalImportStatePath(sourceId, opts = {}) {
+  return join(homeOf(opts), 'state', 'imports', `${sourceId}.json`);
+}
+
+function emptyState(sourceId) {
+  return {
+    version: STATE_VERSION,
+    source: sourceId,
+    detection: null,
+    lastSyncAt: 0,
+    lastSyncOkAt: 0,
+    lastResult: null,
+    hasImported: false,
+    rootMissingSince: 0,
+    files: {},
+    projects: {},
+    failures: {}
+  };
+}
+
+/**
+ * 读取导入状态（缺失、BOM、超限或损坏时返回空状态，不写盘）
+ */
+export function readExternalImportState(sourceId, opts = {}) {
+  const empty = emptyState(sourceId);
+  try {
+    const p = getExternalImportStatePath(sourceId, opts);
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_STATE_BYTES) return empty;
+    const buf = readFileSyncWithRetry(p, { encoding: null });
+    if (!Buffer.isBuffer(buf) || (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) return empty;
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (!isPlainObject(parsed)) return empty;
+    return {
+      ...empty,
+      ...parsed,
+      files: isPlainObject(parsed.files) ? parsed.files : {},
+      projects: isPlainObject(parsed.projects) ? parsed.projects : {},
+      failures: isPlainObject(parsed.failures) ? parsed.failures : {}
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeExternalImportState(sourceId, state, opts = {}) {
+  try {
+    const p = getExternalImportStatePath(sourceId, opts);
+    withFileLockSync(`${p}.lock`, () => {
+      atomicWriteFileSync(p, `${JSON.stringify({ ...state, version: STATE_VERSION, source: sourceId }, null, 2)}\n`);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stateFileExists(sourceId, opts) {
+  try {
+    return Boolean(statSync(getExternalImportStatePath(sourceId, opts), { throwIfNoEntry: false }));
+  } catch {
+    return false;
+  }
+}
+
+// =============================================================================
+// 3. 检测（存在性检查与低频检测）
+// =============================================================================
+
+/**
+ * 存在性检查：只做一次文件状态检查（不读取、不创建、不写日志）
+ */
+export function probeExternalSource(sourceId, adapterOpts = {}) {
+  return getAdapter(sourceId).probe(adapterOpts);
+}
+
+/**
+ * 低频检测（Sidecar 启动时与每天一次）：目录不存在时只有一次存在性检查；存在时只列目录与文件名统计有记忆的项目数，
+ * 不读文件内容。目录不存在且从未记录过状态时不写任何文件
+ */
+export function detectExternalSource(sourceId, opts = {}) {
+  const adapter = getAdapter(sourceId);
+  const nowMs = nowOf(opts.now);
+  const probe = adapter.probe(opts.adapterOpts || {});
+  if (!probe.exists) {
+    const detection = { checkedAt: nowMs, exists: false, projects: 0, memoryFiles: 0, code: probe.code || '' };
+    if (stateFileExists(sourceId, opts)) {
+      const state = readExternalImportState(sourceId, opts);
+      state.detection = detection;
+      writeExternalImportState(sourceId, state, opts);
+    }
+    return { ...detection, probeMs: probe.elapsedMs };
+  }
+  const counted = adapter.countMemories(probe.path);
+  const detection = {
+    checkedAt: nowMs,
+    exists: true,
+    projects: counted.ok ? counted.projects : 0,
+    memoryFiles: counted.ok ? counted.memoryFiles : 0,
+    code: counted.ok ? '' : counted.code
+  };
+  const state = readExternalImportState(sourceId, opts);
+  state.detection = detection;
+  writeExternalImportState(sourceId, state, opts);
+  return { ...detection, probeMs: probe.elapsedMs };
+}
+
+// =============================================================================
+// 4. 工作区关联
+// =============================================================================
+
+/**
+ * 天工已知的工作区（记忆目录里的 workspace.json 与调用方观察到的工作区），规范化去重
+ */
+export function collectKnownWorkspaceRoots({ dataDir, extraRoots = [] } = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    if (typeof raw !== 'string' || !raw.trim() || !isAbsolute(raw.trim())) return;
+    let norm = '';
+    try {
+      norm = normalizeWorkspaceRoot(raw.trim(), { collapseWorktree: true, requireExists: false });
+    } catch {
+      return;
+    }
+    const key = norm.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(norm);
+  };
+  for (const r of Array.isArray(extraRoots) ? extraRoots : []) push(r);
+  try {
+    for (const meta of listRecordedWorkspaceMetas({ dataDir })) push(meta?.workspaceRoot);
+  } catch {
+    // Fail-Open
+  }
+  return out;
+}
+
+function resolveProjectLink(adapter, projectKey, links, knownRoots) {
+  const manual = links[projectKey];
+  if (manual) {
+    try {
+      const norm = normalizeWorkspaceRoot(manual, { collapseWorktree: true, requireExists: false });
+      return { status: 'manual', workspaceRoot: norm, workspaceHash: computeWorkspaceHash(norm, { requireExists: false }), candidates: [] };
+    } catch {
+      return { status: 'unlinked', workspaceRoot: '', workspaceHash: '', candidates: [] };
+    }
+  }
+  const match = adapter.matchProject(projectKey, knownRoots);
+  if (match.status !== 'linked') {
+    return { status: match.status, workspaceRoot: '', workspaceHash: '', candidates: match.candidates || [] };
+  }
+  try {
+    return {
+      status: 'linked',
+      workspaceRoot: match.workspaceRoot,
+      workspaceHash: computeWorkspaceHash(match.workspaceRoot, { requireExists: false }),
+      candidates: []
+    };
+  } catch {
+    return { status: 'unlinked', workspaceRoot: '', workspaceHash: '', candidates: [] };
+  }
+}
+
+// =============================================================================
+// 5. 同步
+// =============================================================================
+
+function noteFailure(state, scopeKey, code, nowMs, { dataDir, sourceId, label }) {
+  const prev = isPlainObject(state.failures[scopeKey]) ? state.failures[scopeKey] : null;
+  const f = prev ? { ...prev } : { since: nowMs, code, logged: false };
+  f.lastAt = nowMs;
+  if (f.code !== code) {
+    f.code = code;
+    f.logged = false;
+  }
+  if (!f.logged) {
+    appendEvent({
+      ts: nowMs,
+      event: 'ExternalImport',
+      rule: `${sourceId}_read_failed`,
+      action: 'warn',
+      target: scopeKey,
+      reason: `${label} 记忆目录读取失败（${code}），继续使用上次读到的内容，连续 7 天读不到后停止送达`
+    }, { dataDir });
+    f.logged = true;
+  }
+  state.failures[scopeKey] = f;
+  return nowMs - Number(f.since || nowMs) >= EXTERNAL_UNREACHABLE_STOP_MS;
+}
+
+function rowsForProject(rowsMap, projectKey) {
+  const out = [];
+  for (const row of rowsMap.values()) {
+    if (row.projectKey === projectKey) out.push(row);
+  }
+  return out;
+}
+
+function rebuildAffectedIndexes(affected, { dataDir, now }) {
+  const rebuilt = [];
+  for (const wsHash of affected) {
+    if (!wsHash) continue;
+    try {
+      const prev = readMemoryIndex(wsHash, { dataDir });
+      const stackTags = Array.isArray(prev?.entries)
+        ? [...new Set(prev.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))]
+        : [];
+      rebuildMemoryIndex(wsHash, { dataDir, stackTags, now });
+      rebuilt.push(wsHash);
+    } catch {
+      // 单个工作区索引重建失败不影响其余
+    }
+  }
+  return rebuilt;
+}
+
+function stateOpsForRows(rows, state, reason) {
+  const ids = rows.filter((r) => r.externalState !== state).map((r) => r.id);
+  return ids.length > 0 ? [{ op: 'state', ids, state, reason }] : [];
+}
+
+/**
+ * 执行一轮外部来源同步：
+ * - 未开启：不读取任何内容；此前导入过的外部记忆停止送达（paused）
+ * - 来源目录不存在（未安装或已卸载）：停止送达（paused），不写日志
+ * - 目录暂时读不到：继续用上次内容，同一个错误只记一次，连续 7 天读不到后停止送达（unreachable）
+ * - 增量：按修改时间、大小判断是否需要读正文，读后按内容哈希判断是否真的变化；每轮最多读 maxFilesPerRound 个文件，
+ *   超出大小上限的文件不读、记入已跳过
+ * - 编码目录名对不上或有歧义的项目：导入但不关联工作区（不送达），记入未关联清单，可手动指定
+ * - 已「转为天工记忆」的源文件不再跟随
+ * 返回 { ok, skipped?, reason?, counts, affectedWorkspaces }
+ */
+export function syncExternalSource(sourceId, opts = {}) {
+  const adapter = getAdapter(sourceId);
+  const nowMs = nowOf(opts.now);
+  const dataDir = opts.dataDir;
+  const home = homeOf(opts);
+  const ctxOpts = { tiangongHome: home, dataDir };
+  const maxFiles = Math.max(1, Math.trunc(Number(opts.maxFilesPerRound) || DEFAULT_EXTERNAL_MAX_FILES_PER_ROUND));
+  const cfg = readExternalSourceConfig(sourceId, ctxOpts);
+  const counts = {
+    projects: 0, files: 0, read: 0, imported: 0, updated: 0, unchanged: 0, skipped: 0, deleted: 0, deferred: 0,
+    unlinkedProjects: 0, converted: 0, stateChanges: 0
+  };
+
+  if (!cfg.enabled) {
+    // 未开启导入：不读外部目录；只有此前导入过时才把仍在送达的外部记忆停下
+    if (!stateFileExists(sourceId, ctxOpts)) return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: [] };
+    const state = readExternalImportState(sourceId, ctxOpts);
+    if (!state.hasImported) return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: [] };
+    const { rows } = listExternalMemoryRows({ dataDir, importer: sourceId });
+    const ops = stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'paused', 'disabled');
+    const applied = applyExternalImportOps(ops, { dataDir, importer: sourceId, now: nowMs });
+    if (applied.skipped) return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
+    const rebuilt = rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
+    return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: rebuilt };
+  }
+
+  const probe = adapter.probe(opts.adapterOpts || {});
+  const state = readExternalImportState(sourceId, ctxOpts);
+  state.lastSyncAt = nowMs;
+
+  if (!probe.exists && !probe.code) {
+    // 来源目录不存在：未安装或已卸载 -> 停止送达，不写日志
+    if (!state.rootMissingSince) state.rootMissingSince = nowMs;
+    let affected = [];
+    if (state.hasImported) {
+      const { rows } = listExternalMemoryRows({ dataDir, importer: sourceId });
+      const applied = applyExternalImportOps(
+        stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'paused', 'missing'),
+        { dataDir, importer: sourceId, now: nowMs }
+      );
+      if (applied.skipped) return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
+      affected = rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
+    }
+    if (stateFileExists(sourceId, ctxOpts)) {
+      state.lastResult = { at: nowMs, reason: 'missing', counts };
+      writeExternalImportState(sourceId, state, ctxOpts);
+    }
+    return { ok: true, skipped: true, reason: 'missing', counts, affectedWorkspaces: affected };
+  }
+  state.rootMissingSince = 0;
+
+  const { rows, converted } = listExternalMemoryRows({ dataDir, importer: sourceId });
+  const ops = [];
+  const label = adapter.label;
+
+  // 根目录读不到：继续用上次内容，7 天后停止
+  const listed = probe.code ? { ok: false, projects: [], code: probe.code } : adapter.listProjects(probe.path);
+  if (!listed.ok) {
+    const stop = noteFailure(state, 'root', listed.code || 'UNKNOWN', nowMs, { dataDir, sourceId, label });
+    if (stop) ops.push(...stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'unreachable', 'unreachable_7d'));
+    const applied = applyExternalImportOps(ops, { dataDir, importer: sourceId, now: nowMs });
+    const rebuilt = applied.skipped ? [] : rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
+    state.lastResult = { at: nowMs, reason: 'read_failed', code: listed.code || 'UNKNOWN', counts };
+    writeExternalImportState(sourceId, state, ctxOpts);
+    return { ok: false, skipped: true, reason: 'read_failed', code: listed.code, counts, affectedWorkspaces: rebuilt };
+  }
+  delete state.failures.root;
+
+  const knownRoots = collectKnownWorkspaceRoots({ dataDir, extraRoots: opts.workspaceRoots });
+  const seenRefKeys = new Set();
+  const nextFiles = {};
+  const nextProjects = {};
+  const listedProjectKeys = new Set();
+  let readBudget = maxFiles;
+
+  for (const project of listed.projects) {
+    const projectKey = project.projectKey;
+    listedProjectKeys.add(projectKey);
+    const link = resolveProjectLink(adapter, projectKey, cfg.links, knownRoots);
+    const failureKey = `project:${projectKey}`;
+    const filesRes = project.unreadable ? { ok: false, files: [], code: 'EACCES' } : adapter.listFiles(project.memoryDir);
+    if (!filesRes.ok) {
+      // 该项目的记忆目录读不到：保留上次内容与状态，7 天后停止送达
+      const stop = noteFailure(state, failureKey, filesRes.code || 'UNKNOWN', nowMs, { dataDir, sourceId, label });
+      const projectRows = rowsForProject(rows, projectKey);
+      for (const r of projectRows) seenRefKeys.add(normalizeExternalRefKey(r.externalRef));
+      if (stop) ops.push(...stateOpsForRows(projectRows.filter((r) => r.externalState === 'active'), 'unreachable', 'unreachable_7d'));
+      for (const [k, v] of Object.entries(state.files)) {
+        if (v && v.projectKey === projectKey) nextFiles[k] = v;
+      }
+      nextProjects[projectKey] = { ...(state.projects[projectKey] || {}), ...link, files: Number(state.projects[projectKey]?.files || 0), readFailed: true };
+      continue;
+    }
+    delete state.failures[failureKey];
+    if (filesRes.files.length === 0) continue;
+    counts.projects += 1;
+    if (link.status !== 'linked' && link.status !== 'manual') counts.unlinkedProjects += 1;
+    nextProjects[projectKey] = { ...link, files: filesRes.files.length };
+
+    for (const fileName of filesRes.files) {
+      counts.files += 1;
+      const filePath = join(project.memoryDir, fileName);
+      const refKey = normalizeExternalRefKey(filePath);
+      seenRefKeys.add(refKey);
+      const stateKey = `${projectKey}/${fileName}`;
+      const prev = isPlainObject(state.files[stateKey]) ? state.files[stateKey] : null;
+      const displayPath = adapter.displayPath(projectKey, fileName);
+      const base = { projectKey, fileName, displayPath, path: filePath };
+
+      if (converted.has(refKey)) {
+        counts.converted += 1;
+        nextFiles[stateKey] = { ...base, status: 'converted', at: prev?.at || nowMs };
+        continue;
+      }
+      if (!adapter.isFileInside(project.memoryDir, filePath)) {
+        counts.skipped += 1;
+        nextFiles[stateKey] = { ...base, status: 'skipped', reason: 'not_file', at: nowMs };
+        continue;
+      }
+      let st;
+      try {
+        st = lstatSync(filePath).isSymbolicLink() ? statSync(filePath) : lstatSync(filePath);
+      } catch (err) {
+        counts.skipped += 1;
+        nextFiles[stateKey] = { ...base, status: 'skipped', reason: 'read_error', code: String(err?.code || ''), at: nowMs };
+        continue;
+      }
+      const row = rows.get(refKey) || null;
+      const mtimeMs = Math.trunc(Number(st.mtimeMs || 0));
+      const size = Number(st.size || 0);
+      if (size > adapter.maxFileBytes) {
+        counts.skipped += 1;
+        nextFiles[stateKey] = { ...base, status: 'skipped', reason: 'too_large', size, mtimeMs, at: nowMs, memoryId: row?.id || 0 };
+        continue;
+      }
+      const sameStat = prev && Number(prev.mtimeMs) === mtimeMs && Number(prev.size) === size;
+      if (sameStat && (row || prev.status === 'skipped')) {
+        // 修改时间与大小都没变：不读正文
+        if (row) {
+          if (row.externalState !== 'active') ops.push({ op: 'state', ids: [row.id], state: 'active', reason: 'source_available' });
+          if (row.workspaceHash !== link.workspaceHash) ops.push({ op: 'relink', ids: [row.id], workspaceHash: link.workspaceHash });
+        }
+        if (prev.status === 'skipped') counts.skipped += 1;
+        else counts.unchanged += 1;
+        nextFiles[stateKey] = { ...prev, ...base, workspaceHash: link.workspaceHash };
+        continue;
+      }
+      if (readBudget <= 0) {
+        counts.deferred += 1;
+        if (prev) nextFiles[stateKey] = prev;
+        continue;
+      }
+      readBudget -= 1;
+      counts.read += 1;
+      let buf;
+      try {
+        buf = readFileSync(filePath);
+      } catch (err) {
+        counts.skipped += 1;
+        nextFiles[stateKey] = { ...base, status: 'skipped', reason: 'read_error', code: String(err?.code || ''), at: nowMs, memoryId: row?.id || 0 };
+        continue;
+      }
+      const parsed = adapter.parseFile(buf, { filePath });
+      if (!parsed.ok) {
+        // 解析不了：跳过并写明原因；此前导入过的快照保持不变
+        counts.skipped += 1;
+        nextFiles[stateKey] = { ...base, status: 'skipped', reason: parsed.reason, size, mtimeMs, at: nowMs, memoryId: row?.id || 0 };
+        continue;
+      }
+      if (row && row.contentHash === parsed.hash) {
+        if (row.externalState !== 'active') ops.push({ op: 'state', ids: [row.id], state: 'active', reason: 'source_available' });
+        if (row.workspaceHash !== link.workspaceHash) ops.push({ op: 'relink', ids: [row.id], workspaceHash: link.workspaceHash });
+        counts.unchanged += 1;
+        nextFiles[stateKey] = { ...base, status: 'imported', size, mtimeMs, hash: parsed.hash, memoryId: row.id, workspaceHash: link.workspaceHash, at: prev?.at || nowMs };
+        continue;
+      }
+      ops.push({
+        op: 'upsert',
+        key: stateKey,
+        reason: row ? '来源文件已修改' : `导入 ${label} 记忆`,
+        record: {
+          ...parsed.memory,
+          externalRef: filePath,
+          contentHash: parsed.hash,
+          workspaceHash: link.workspaceHash,
+          projectKey,
+          fileName,
+          displayPath
+        }
+      });
+      nextFiles[stateKey] = { ...base, status: 'imported', size, mtimeMs, hash: parsed.hash, memoryId: row?.id || 0, workspaceHash: link.workspaceHash, at: nowMs, pending: true };
+    }
+  }
+
+  // 来源文件被删除（所在项目目录能列出、文件已不在）：停止送达并标记「来源已删除」
+  const deletedRows = [];
+  for (const [refKey, row] of rows) {
+    if (seenRefKeys.has(refKey)) continue;
+    if (row.externalState === 'deleted') continue;
+    deletedRows.push(row);
+  }
+  if (deletedRows.length > 0) {
+    ops.push({ op: 'state', ids: deletedRows.map((r) => r.id), state: 'deleted', reason: 'source_deleted' });
+    for (const row of deletedRows) {
+      appendEvent({
+        ts: nowMs,
+        event: 'ExternalImport',
+        rule: `${sourceId}_source_deleted`,
+        action: 'info',
+        target: row.projectKey ? `${row.projectKey}` : '',
+        reason: `${label} 记忆来源文件已删除，记忆 #${row.id}「${row.title}」停止送达`
+      }, { dataDir });
+    }
+  }
+  // 保留已删除来源的状态条目（记忆详情显示来源状态）
+  for (const [k, v] of Object.entries(state.files)) {
+    if (nextFiles[k] || !isPlainObject(v)) continue;
+    const refKey = v.path ? normalizeExternalRefKey(v.path) : '';
+    if (refKey && rows.has(refKey) && !seenRefKeys.has(refKey)) {
+      nextFiles[k] = { ...v, status: 'deleted', deletedAt: v.deletedAt || nowMs };
+    }
+  }
+
+  const applied = applyExternalImportOps(ops, { dataDir, importer: sourceId, now: nowMs });
+  if (applied.skipped) {
+    // CLI 独占锁：本轮不推进状态，下轮重试
+    return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
+  }
+  for (const res of applied.results) {
+    if (res.op === 'upsert') {
+      const entry = nextFiles[res.key];
+      if (!res.ok) {
+        if (entry) nextFiles[res.key] = { ...entry, status: 'skipped', reason: 'format', pending: false };
+        counts.skipped += 1;
+        continue;
+      }
+      if (entry) nextFiles[res.key] = { ...entry, memoryId: res.id, pending: false };
+      if (res.created) counts.imported += 1;
+      else if (res.updated) counts.updated += 1;
+      else counts.unchanged += 1;
+    } else if (res.op === 'state') {
+      counts.stateChanges += res.changed;
+      if (res.state === 'deleted') counts.deleted += res.changed;
+    }
+  }
+  for (const k of Object.keys(nextFiles)) {
+    if (nextFiles[k]?.pending !== undefined) delete nextFiles[k].pending;
+  }
+  const rebuilt = rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
+
+  state.files = nextFiles;
+  state.projects = nextProjects;
+  state.lastSyncOkAt = nowMs;
+  state.hasImported = state.hasImported || counts.imported > 0 || rows.size > 0;
+  state.lastResult = { at: nowMs, reason: '', counts };
+  if (!state.detection || !state.detection.exists) {
+    state.detection = { checkedAt: nowMs, exists: true, projects: counts.projects, memoryFiles: counts.files, code: '' };
+  }
+  writeExternalImportState(sourceId, state, ctxOpts);
+  return { ok: true, skipped: false, reason: '', counts, affectedWorkspaces: rebuilt };
+}
+
+/**
+ * 开启或关闭导入：关闭时立即停止送达（不读外部目录）；开启时由下一轮同步读取（调用方可紧接着调用 syncExternalSource）
+ */
+export function setExternalSourceEnabled(sourceId, enabled, opts = {}) {
+  getAdapter(sourceId);
+  const nowMs = nowOf(opts.now);
+  patchExternalSourceConfig(sourceId, { enabled: enabled === true }, opts);
+  if (enabled === true) return { ok: true, enabled: true, affectedWorkspaces: [] };
+  const res = syncExternalSource(sourceId, { ...opts, now: nowMs });
+  return { ok: true, enabled: false, affectedWorkspaces: res.affectedWorkspaces || [] };
+}
+
+// =============================================================================
+// 6. 状态汇总（迁移与导入视图、记忆台一次性提示）
+// =============================================================================
+
+function describeFailure(f) {
+  if (!isPlainObject(f)) return null;
+  const since = Number(f.since || 0);
+  return {
+    since,
+    lastAt: Number(f.lastAt || since),
+    code: String(f.code || ''),
+    stopped: since > 0 && Number(f.lastAt || since) - since >= EXTERNAL_UNREACHABLE_STOP_MS
+  };
+}
+
+/**
+ * 外部来源状态：开关、是否检测到、项目记忆数、已导入 / 已跳过 / 未关联 / 来源已删除清单、读取失败、上次同步时间、一次性提示
+ * 只做一次存在性检查；目录存在且从未检测过时补一次只列文件名的检测
+ */
+export function getExternalSourceStatus(sourceId, opts = {}) {
+  const adapter = getAdapter(sourceId);
+  const nowMs = nowOf(opts.now);
+  const ctxOpts = { tiangongHome: homeOf(opts), dataDir: opts.dataDir };
+  const cfg = readExternalSourceConfig(sourceId, ctxOpts);
+  const probe = adapter.probe(opts.adapterOpts || {});
+  let state = readExternalImportState(sourceId, ctxOpts);
+  if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false) {
+    detectExternalSource(sourceId, { ...ctxOpts, adapterOpts: opts.adapterOpts, now: nowMs });
+    state = readExternalImportState(sourceId, ctxOpts);
+  }
+  const files = Object.values(state.files).filter(isPlainObject);
+  const skipped = files
+    .filter((f) => f.status === 'skipped')
+    .slice(0, MAX_LIST_ITEMS)
+    .map((f) => ({
+      file: f.displayPath || `${f.projectKey}/${f.fileName}`,
+      reason: String(f.reason || ''),
+      reasonText: SKIP_REASON_TEXT[f.reason] || String(f.reason || ''),
+      at: Number(f.at || 0),
+      memoryId: Number(f.memoryId || 0)
+    }));
+  const deleted = files.filter((f) => f.status === 'deleted').slice(0, MAX_LIST_ITEMS)
+    .map((f) => ({ file: f.displayPath || `${f.projectKey}/${f.fileName}`, memoryId: Number(f.memoryId || 0), at: Number(f.deletedAt || 0) }));
+  const unlinked = Object.entries(state.projects)
+    .filter(([, p]) => isPlainObject(p) && p.status !== 'linked' && p.status !== 'manual')
+    .slice(0, MAX_LIST_ITEMS)
+    .map(([projectKey, p]) => ({
+      projectKey,
+      status: String(p.status || 'unlinked'),
+      candidates: Array.isArray(p.candidates) ? p.candidates.slice(0, 8) : [],
+      files: Number(p.files || 0)
+    }));
+  const projects = Object.entries(state.projects)
+    .filter(([, p]) => isPlainObject(p))
+    .slice(0, MAX_LIST_ITEMS)
+    .map(([projectKey, p]) => ({
+      projectKey,
+      status: String(p.status || 'unlinked'),
+      workspaceRoot: String(p.workspaceRoot || ''),
+      workspaceHash: String(p.workspaceHash || ''),
+      files: Number(p.files || 0),
+      readFailed: Boolean(p.readFailed)
+    }));
+  const failures = Object.entries(state.failures)
+    .map(([scope, f]) => ({ scope, ...describeFailure(f) }))
+    .filter((f) => f.since > 0);
+  const detection = state.detection && isPlainObject(state.detection) ? state.detection : null;
+  const projectsWithMemory = probe.exists ? Number(detection?.projects || 0) : 0;
+  return {
+    id: sourceId,
+    label: adapter.label,
+    enabled: cfg.enabled,
+    available: probe.exists,
+    configDir: probe.path,
+    probeCode: probe.code || '',
+    probeMs: probe.elapsedMs,
+    hasProjectMemories: projectsWithMemory > 0,
+    detection,
+    lastSyncAt: Number(state.lastSyncAt || 0),
+    lastSyncOkAt: Number(state.lastSyncOkAt || 0),
+    counts: {
+      imported: files.filter((f) => f.status === 'imported').length,
+      skipped: skipped.length,
+      unlinked: unlinked.length,
+      deleted: deleted.length,
+      converted: files.filter((f) => f.status === 'converted').length
+    },
+    skipped,
+    deleted,
+    unlinked,
+    projects,
+    links: cfg.links,
+    readFailure: failures.length > 0 ? failures : null,
+    hint: {
+      show: !cfg.enabled && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
+      projects: projectsWithMemory
+    }
+  };
+}
+
+/**
+ * 全部外部来源的状态（面板一次取齐）
+ */
+export function listExternalSourceStatuses(opts = {}) {
+  return EXTERNAL_SOURCE_IDS.map((id) => {
+    try {
+      return getExternalSourceStatus(id, opts);
+    } catch (err) {
+      return { id, label: id, enabled: false, available: false, error: String(err?.message || err) };
+    }
+  });
+}

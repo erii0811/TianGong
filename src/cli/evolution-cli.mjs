@@ -2,7 +2,8 @@
  * 天工（TianGong）主动演进与记忆 CLI（打包至 dist/evolution-cli.mjs）
  * - 零第三方运行时依赖，UTF-8 无 BOM
  * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）/
- *   migrate（产品迁移）/ migration-status（只读）/ scan-secrets（只读脱敏扫描）/ redact-secrets（独占锁清洗）/ reconcile（记忆文件对账）
+ *   migrate（产品迁移）/ migration-status（只读）/ scan-secrets（只读脱敏扫描）/ redact-secrets（独占锁清洗）/ reconcile（记忆文件对账）/
+ *   import-status / import-enable / import-disable / import-sync / import-link（外部来源导入）/ convert-external / mark-duplicate
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
@@ -28,7 +29,19 @@ import {
   scanEvolutionSecrets,
   withExclusiveLock
 } from '../core/evolution-store.mjs';
-import { reconcileMemoryFiles, scanMemoryFileSecrets } from '../core/memory-service.mjs';
+import {
+  convertExternalMemory,
+  markMemoryDuplicate,
+  reconcileMemoryFiles,
+  scanMemoryFileSecrets
+} from '../core/memory-service.mjs';
+import {
+  EXTERNAL_SOURCE_IDS,
+  getExternalSourceStatus,
+  linkExternalProject,
+  setExternalSourceEnabled,
+  syncExternalSource
+} from '../core/external-sources.mjs';
 import { getProductMigrationStatus, runProductMigration } from '../core/product-migration.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
 import { loadSettings } from '../core/settings.mjs';
@@ -51,9 +64,17 @@ const VALUE_FLAGS = new Set([
   'cluster',
   'limit',
   'until-id',
-  'cutoff-ts'
+  'cutoff-ts',
+  'source',
+  'project',
+  'id',
+  'memory',
+  'section',
+  'note',
+  'scope',
+  'claude-config-dir'
 ]);
-const BOOL_FLAGS = new Set(['json', 'help', 'force']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
 
 function hasBomPrefix(buf) {
@@ -197,6 +218,13 @@ function emitUsage(writeOut) {
     '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库与记忆文件中的凭据（有命中时退出码 2）',
     '  redact-secrets    [--data-dir <dir>] [--json]                  清洗存量库中的凭据（独占锁）',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
+    '  import-status     [--source claude] [--data-dir <dir>] [--json]  外部来源导入状态（已导入、已跳过、未关联、读取失败）',
+    '  import-enable     [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  开启导入并立即同步一轮',
+    '  import-disable    [--source claude] [--data-dir <dir>] [--json]  关闭导入（已导入的外部记忆停止送达）',
+    '  import-sync       [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  立即同步一轮',
+    '  import-link       --project <编码目录名> (--workspace <abs> | --clear) [--source claude] [--data-dir <dir>] [--json]  手动指定工作区',
+    '  convert-external  --id <n> [--scope project|global] [--workspace <abs>] [--data-dir <dir>] [--json]  外部记忆转为天工记忆',
+    '  mark-duplicate    --id <n> (--memory <外部记忆编号> | --file <abs> [--section <小节标题>] | --clear) [--note <说明>] [--data-dir <dir>] [--json]',
     '',
     '退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受'
   ];
@@ -286,7 +314,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
   if (!command) {
-    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（scan | evidence | import-proposals | mark-reviewed | list | status | migrate | migration-status | scan-secrets | redact-secrets | reconcile）' });
+    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（运行 --help 查看全部子命令）' });
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
 
@@ -535,6 +563,80 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const res = reconcileMemoryFiles({ dataDir, now: nowMs });
       emitJson(writeOut, { ...res, ok: res.ok !== false });
       return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command.startsWith('import-')) {
+      const sourceId = typeof flags.source === 'string' && flags.source.trim() ? flags.source.trim() : 'claude';
+      if (!EXTERNAL_SOURCE_IDS.includes(sourceId)) throw new Error(`未知的外部来源：${sourceId}`);
+      const adapterOpts = typeof flags['claude-config-dir'] === 'string' && flags['claude-config-dir'].trim()
+        ? { claudeConfigDir: resolve(flags['claude-config-dir'].trim()) }
+        : (typeof opts?.claudeConfigDir === 'string' && opts.claudeConfigDir.trim() ? { claudeConfigDir: opts.claudeConfigDir.trim() } : {});
+      const workspaceRoots = typeof flags.workspace === 'string' && flags.workspace.trim() ? [resolveRequiredWorkspace(flags).normRoot] : [];
+      const base = { dataDir, now: nowMs, adapterOpts, workspaceRoots };
+      if (command === 'import-status') {
+        emitJson(writeOut, { ok: true, source: getExternalSourceStatus(sourceId, base) });
+        return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+      if (command === 'import-enable' || command === 'import-disable') {
+        const enable = command === 'import-enable';
+        if (enable && !getExternalSourceStatus(sourceId, { ...base, detect: false }).available) {
+          throw new Error(`未检测到 ${sourceId} 配置目录，不能开启导入`);
+        }
+        setExternalSourceEnabled(sourceId, enable, base);
+        const sync = enable ? syncExternalSource(sourceId, base) : null;
+        emitJson(writeOut, { ok: true, enabled: enable, sync, source: getExternalSourceStatus(sourceId, base) });
+        return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+      if (command === 'import-sync') {
+        const sync = syncExternalSource(sourceId, base);
+        emitJson(writeOut, { ok: sync.ok !== false, sync, source: getExternalSourceStatus(sourceId, base) });
+        return sync.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+      if (command === 'import-link') {
+        const projectKey = typeof flags.project === 'string' ? flags.project.trim() : '';
+        if (!projectKey) throw new Error('缺少必需参数：--project <编码目录名>');
+        if (!flags.clear && !(typeof flags.workspace === 'string' && flags.workspace.trim())) {
+          throw new Error('缺少参数：--workspace <abs>（取消手动关联用 --clear）');
+        }
+        const linked = linkExternalProject(sourceId, projectKey, flags.clear ? '' : flags.workspace.trim(), { dataDir });
+        if (!linked.ok) throw new Error(linked.message || '手动关联失败');
+        const sync = syncExternalSource(sourceId, base);
+        emitJson(writeOut, { ok: true, linked, sync });
+        return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+    }
+
+    if (command === 'convert-external') {
+      const id = Number(flags.id);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少必需参数：--id <n>');
+      const res = convertExternalMemory({
+        id,
+        scope: flags.scope === 'global' ? 'global' : 'project',
+        workspaceRoot: typeof flags.workspace === 'string' ? flags.workspace.trim() : ''
+      }, { dataDir, now: nowMs, actor: 'cli' });
+      emitJson(writeOut, res);
+      return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
+    if (command === 'mark-duplicate') {
+      const id = Number(flags.id);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少必需参数：--id <n>');
+      let target = null;
+      if (!flags.clear) {
+        const memoryId = Number(flags.memory);
+        const filePath = typeof flags.file === 'string' ? flags.file.trim() : '';
+        if (!(Number.isInteger(memoryId) && memoryId > 0) && !filePath) {
+          throw new Error('需要 --memory <外部记忆编号> 或 --file <abs>（清除标注用 --clear）');
+        }
+        target = {
+          ...(Number.isInteger(memoryId) && memoryId > 0 ? { memoryId } : { filePath: resolve(filePath) }),
+          ...(typeof flags.section === 'string' ? { section: flags.section } : {}),
+          ...(typeof flags.note === 'string' ? { note: flags.note } : {})
+        };
+      }
+      const res = markMemoryDuplicate({ id, target }, { dataDir, now: nowMs, actor: 'cli' });
+      emitJson(writeOut, res);
+      return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
 
     emitJson(writeOut, { ok: false, command, error: `未知子命令：${command}` });

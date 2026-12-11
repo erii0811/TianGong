@@ -2,7 +2,7 @@
  * 天工（TianGong）v0.22.0 跨端全文检索 Sidecar 调度与 RPC 集成单测
  *
  * 严格隔离约束：
- * - 所有用例均使用独立临时 dataDir / appDataDir / claudeProjectsDir
+ * - 所有用例均使用独立临时 dataDir / appDataDir / Claude 配置目录（claudeConfigDir，其下 projects/ 为会话目录）
  * - ANTIGRAVITY_CDP_PORT_FILE 指向临时不存在路径，绝不连接真实宿主或读取真实语料
  */
 
@@ -29,7 +29,8 @@ function createIsolatedEnv(prefix = 'tg-search-e2e-') {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const dataDir = join(root, 'plugin_data');
   const appDataDir = join(root, 'antigravity');
-  const claudeProjectsDir = join(root, 'claude_projects');
+  const claudeConfigDir = join(root, 'claude_config');
+  const claudeProjectsDir = join(claudeConfigDir, 'projects');
   const wsA = join(root, 'ws-alpha');
   const wsB = join(root, 'ws-beta');
   const missingPortFile = join(root, 'missing-DevToolsActivePort');
@@ -49,6 +50,7 @@ function createIsolatedEnv(prefix = 'tg-search-e2e-') {
     root,
     dataDir,
     appDataDir,
+    claudeConfigDir,
     claudeProjectsDir,
     wsA,
     wsB,
@@ -73,7 +75,7 @@ async function startIsolatedSidecar(env, extraOptions = {}) {
   const { omitDirs = false, ...restOptions } = extraOptions;
   return startSidecar({
     dataDir: env.dataDir,
-    ...(omitDirs ? {} : { appDataDir: env.appDataDir, claudeProjectsDir: env.claudeProjectsDir }),
+    ...(omitDirs ? {} : { appDataDir: env.appDataDir, claudeConfigDir: env.claudeConfigDir }),
     workspaceRoots: [env.wsA, env.wsB],
     port: 0,
     registerSignals: false,
@@ -727,7 +729,7 @@ test('6. insights.searchStatus 在未建库与禁用时不新建 search-fts.db�
     assert.equal(stDisabled.json.result.status.enabled, false);
     assert.equal(existsSync(dbPathA), false);
 
-    // 仅传 dataDir 时自动落到 .isolated-app / .isolated-claude-projects，绝不扫描真实宿主历史语料
+    // 仅传 dataDir 时 AG 语料落到 .isolated-app，Claude 目录按 CLAUDE_CONFIG_DIR（测试预载指向不存在的临时路径），绝不扫描真实宿主历史语料
     handleB = await startIsolatedSidecar(envB, { omitDirs: true });
     const isoBatch = await handleB.sessionSearchIndexer.triggerNow();
     assert.equal(isoBatch.ok, true);

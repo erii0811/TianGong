@@ -102,17 +102,20 @@ export function getTiangongBackupsDir(opts) {
 }
 
 /**
- * 默认配置（目录版本、各宿主适配与可选导入开关；外部导入默认关闭）
+ * 默认配置：
+ * - hosts.<宿主>.enabled：天工技能库生成到该宿主的用户级技能目录（AG 默认开；Claude 默认关，没有 Claude 配置目录时不可开）
+ * - imports.<来源>：外部记忆导入（默认关闭）；links 为编码目录名到工作区的手动关联，hintDismissedAt 为一次性提示关闭时间
  */
 export function buildDefaultTiangongConfig(now = Date.now()) {
   return {
     dirVersion: TIANGONG_DIR_VERSION,
     createdAt: new Date(Number(now) || Date.now()).toISOString(),
     hosts: {
-      antigravity: { enabled: true }
+      antigravity: { enabled: true },
+      claude: { enabled: false }
     },
     imports: {
-      claude: { enabled: false }
+      claude: { enabled: false, links: {}, hintDismissedAt: 0 }
     }
   };
 }

@@ -610,7 +610,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="cfg-insights-search-claude">跨会话检索包含本机 Claude 历史记录</label>
-                              <span id="cfg-insights-search-claude-hint" class="hint">仅只读扫描 ~/.claude/projects 主会话，自动跳过子代理目录；默认关闭</span>
+                              <span id="cfg-insights-search-claude-hint" class="hint">仅只读扫描 Claude 配置目录（有 CLAUDE_CONFIG_DIR 时按它，否则 ~/.claude）下 projects 的主会话，自动跳过子代理目录；默认关闭</span>
                             </div>
                             <input id="cfg-insights-search-claude" name="insights.search.indexClaudeHistory" type="checkbox" switch aria-describedby="cfg-insights-search-claude-hint">
                           </div>
