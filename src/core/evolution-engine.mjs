@@ -18,6 +18,7 @@ import {
 } from './atomic-fs.mjs';
 import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
+import { installSkillFromDraft } from './skill-library.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
   EVOLVE_CONVERSATION_TITLE_PREFIX,
@@ -3063,6 +3064,7 @@ export function applyInboxProposalDecision({
   }
 
   if (effectiveKind === 'skill_draft') {
+    // 技能草案批准后进天工技能库（§7.6）；生成到各宿主由调用方按缓存时机触发（见 skill-library.syncSkillLibrary）
     const rawContent = typeof draft.content === 'string' ? draft.content : '';
     if (!rawContent.trim() || Buffer.byteLength(rawContent, 'utf8') > MAX_SKILL_DRAFT_BYTES) {
       return { ok: false, skipped: false, reason: 'invalid_proposal', error: 'skill_draft 内容为空或超出 64KB 上限' };
@@ -3072,18 +3074,16 @@ export function applyInboxProposalDecision({
     if (!sanitizedName) {
       return { ok: false, skipped: false, reason: 'invalid_skill_name', error: 'skill_draft 名称非法' };
     }
-
-    const draftsDir = join(resolvedDataDir, 'evolution-drafts');
-    const wsSeg = (derivedWsHash || 'global').replace(/[^a-zA-Z0-9_-]/g, '_') || 'global';
-    const draftPath = resolve(draftsDir, `${wsSeg}-${sanitizedName}.md`);
-    if (!isInsideDir(draftsDir, draftPath)) {
-      return { ok: false, skipped: false, reason: 'path_escape', error: 'skill_draft 输出路径越界' };
-    }
-
-    try {
-      atomicWriteFileSync(draftPath, rawContent);
-    } catch (err) {
-      return { ok: false, skipped: false, reason: 'write_failed', error: String(err?.message || '写入技能草案失败') };
+    const installed = installSkillFromDraft({
+      name: sanitizedName,
+      content: rawContent,
+      description: String(proposal.title || ''),
+      origin: 'draft',
+      proposalId: proposal.id,
+      workspaceHash: derivedWsHash
+    }, { dataDir: resolvedDataDir, now: nowMs });
+    if (!installed.ok) {
+      return { ok: false, skipped: false, reason: 'write_failed', error: installed.message || '写入技能库失败' };
     }
 
     if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
@@ -3095,7 +3095,9 @@ export function applyInboxProposalDecision({
       proposalId: proposal.id,
       decision: 'approved',
       targetKind: 'skill_draft',
-      filePath: draftPath
+      skillName: sanitizedName,
+      filePath: installed.filePath,
+      replaced: Boolean(installed.replaced)
     };
   }
 

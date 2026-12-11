@@ -1,0 +1,1226 @@
+/**
+ * 天工（TianGong）技能库（方案 §2.2、§2.4、§13 第 5 项）
+ * - 唯一真相：<天工目录>/skills/<名称>/：SKILL.md 写通用流程，hosts/<宿主>.md 写该宿主的差异（覆盖层），
+ *   其余文件（脚本、参考资料）随技能一起生成；宿主编号与记忆的 hosts 一致（antigravity、claude）
+ * - 生成：按 config.json 的 hosts.<宿主>.enabled 生成到各宿主的用户级技能目录（AG：<AG 配置目录>/skills；
+ *   Claude：<Claude 配置目录>/skills，默认关闭，没有 Claude 配置目录时不可开启、不创建目录）
+ * - 生成清单 <天工目录>/state/skills.json：记录各宿主目录里哪些技能由天工生成及每个文件的哈希；同名但不在清单里的
+ *   宿主技能是用户自管的，不覆盖；清单里的技能被手动改过（文件哈希对不上）同样不覆盖，两者都在技能库视图里提示冲突
+ * - 收归：把宿主里已有的技能导入技能库，多个宿主版本可合并为「主版本作通用流程 + 其余宿主只记差异」，合并后逐个宿主
+ *   重新渲染核对与原文等价才落盘；收归后这些宿主副本改为由天工生成
+ * - 缓存（§11）：技能名称或描述变化（含新增、删除）会改变宿主的技能列表，自动生成只在没有热缓存时写入，写入前一刻
+ *   重新判定；只改正文与附带文件的随时写入；面板与命令行的「立即生成」不判定
+ * - 写入的文本一律 UTF-8 无 BOM；零第三方运行时依赖，全链路 Fail-Open
+ *
+ * 覆盖层格式（hosts/<宿主>.md）：
+ * - 可选 YAML 头：除 name 外的键覆盖通用流程的同名键（如该宿主专用的 description），没有的键追加
+ * - 第一个「## 」小节之前的正文非空时，整段替换通用流程的开头部分
+ * - 「## 标题」与通用流程同名的小节整节替换；正文只有一行 <!-- 天工：本宿主省略这一节 --> 时删除该小节
+ * - 通用流程里没有的小节按顺序追加在末尾；首行写 <!-- 天工：插在「某小节标题」之后 --> 或 <!-- 天工：插在开头 --> 时插到指定位置
+ * - 首个非空行为 <!-- 天工：整篇替换 --> 时，其后的全文（可含 YAML 头）就是该宿主的完整 SKILL.md
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  unlinkSync
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { probeClaudeConfigDir, resolveClaudeConfigDir } from './claude-source.mjs';
+import { evaluateHostCacheState } from './host-cache-state.mjs';
+import { resolveHostConfigRoot } from './prefix-fingerprint.mjs';
+import {
+  getTiangongBackupsDir,
+  readTiangongConfig,
+  resolveTiangongHomeForData,
+  updateTiangongConfig
+} from './tiangong-home.mjs';
+
+export const SKILL_FILENAME = 'SKILL.md';
+export const SKILL_HOSTS_DIRNAME = 'hosts';
+export const SKILL_HOST_IDS = Object.freeze(['antigravity', 'claude']);
+export const SKILL_HOST_LABELS = Object.freeze({ antigravity: 'Antigravity', claude: 'Claude' });
+export const MAX_SKILL_FILE_BYTES = 512 * 1024;
+export const MAX_SKILL_EXTRA_FILES = 200;
+export const MAX_SKILL_TOTAL_BYTES = 8 * 1024 * 1024;
+
+export const OVERLAY_FULL_REPLACE = '<!-- 天工：整篇替换 -->';
+export const OVERLAY_OMIT_SECTION = '<!-- 天工：本宿主省略这一节 -->';
+export const OVERLAY_INSERT_AT_START = '<!-- 天工：插在开头 -->';
+const OVERLAY_ANCHOR_RE = /^<!--\s*天工：插在「(.+)」之后\s*-->$/;
+const START_ANCHOR = '\u0000start';
+const MANIFEST_VERSION = 1;
+const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+
+function nowOf(now) {
+  const n = Number(now);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : Date.now();
+}
+
+function homeOf(opts = {}) {
+  return opts.tiangongHome ? resolve(opts.tiangongHome) : resolveTiangongHomeForData(opts.dataDir);
+}
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function fail(code, message, extra = {}) {
+  return { ok: false, code, message, ...extra };
+}
+
+function pathKey(p) {
+  const r = resolve(String(p || '')).replace(/\\/g, '/');
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
+/**
+ * 技能名即目录名：1–64 字，不含路径分隔符与 Windows 非法字符，不以点开头，不以点或空格结尾
+ */
+export function isValidSkillName(name) {
+  const n = String(name ?? '');
+  if (!n || Array.from(n).length > 64 || n !== n.trim()) return false;
+  if (n.startsWith('.') || /[. ]$/.test(n)) return false;
+  return !/[\\/:*?"<>|\u0000-\u001f]/.test(n);
+}
+
+export function getSkillLibraryDir(opts) {
+  return join(homeOf(opts), 'skills');
+}
+
+export function getSkillManifestPath(opts) {
+  return join(homeOf(opts), 'state', 'skills.json');
+}
+
+// =============================================================================
+// 1. SKILL.md 解析、覆盖层渲染与合并
+// =============================================================================
+
+function normalizeText(text) {
+  return String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+}
+
+function splitLines(text) {
+  const raw = normalizeText(text);
+  const lines = raw.split('\n');
+  if (raw.endsWith('\n')) lines.pop();
+  return lines;
+}
+
+function parseFrontmatterBlocks(lines) {
+  const blocks = [];
+  let cur = null;
+  for (const line of lines) {
+    const m = /^([A-Za-z_][\w-]*)\s*:/.exec(line);
+    if (m) {
+      cur = { key: m[1], lines: [line] };
+      blocks.push(cur);
+      continue;
+    }
+    if (cur) cur.lines.push(line);
+    else blocks.push({ key: '', lines: [line] });
+  }
+  return blocks;
+}
+
+function unquoteScalar(raw) {
+  const t = String(raw || '').trim();
+  if (t.length >= 2 && ((t[0] === '"' && t.endsWith('"')) || (t[0] === "'" && t.endsWith("'")))) return t.slice(1, -1).trim();
+  return t;
+}
+
+/**
+ * 读取 YAML 头某个键的标量值（支持 | 与 > 块标量）
+ */
+export function frontmatterValue(blocks, key) {
+  const b = (Array.isArray(blocks) ? blocks : []).find((x) => x.key === key);
+  if (!b) return '';
+  const first = b.lines[0].slice(b.lines[0].indexOf(':') + 1).trim();
+  if (/^[|>][-+]?$/.test(first)) {
+    const body = b.lines.slice(1).map((l) => l.trim());
+    return first[0] === '>' ? body.filter(Boolean).join(' ') : body.join('\n').trim();
+  }
+  return unquoteScalar(first);
+}
+
+/**
+ * 解析 SKILL.md：{ frontmatter: 块数组 | null, preamble: 行数组, sections: [{ heading, headingLine, lines }] }
+ * 小节按二级标题（## ）切分，围栏代码块里的 ## 不算
+ */
+export function parseSkillDocument(text) {
+  const lines = splitLines(text);
+  let frontmatter = null;
+  let bodyStart = 0;
+  if (lines[0] === '---') {
+    for (let i = 1; i < lines.length; i += 1) {
+      if (lines[i] === '---' || lines[i] === '...') {
+        frontmatter = parseFrontmatterBlocks(lines.slice(1, i));
+        bodyStart = i + 1;
+        break;
+      }
+    }
+  }
+  const preamble = [];
+  const sections = [];
+  let cur = null;
+  let fence = '';
+  for (const line of lines.slice(bodyStart)) {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fm) {
+      if (!fence) fence = fm[1][0];
+      else if (fm[1][0] === fence) fence = '';
+    }
+    const hm = !fence && !fm ? /^##(?!#)\s*(.*)$/.exec(line) : null;
+    if (hm) {
+      cur = { heading: hm[1].replace(/\s+#+\s*$/, '').trim(), headingLine: line, lines: [] };
+      sections.push(cur);
+      continue;
+    }
+    (cur ? cur.lines : preamble).push(line);
+  }
+  return { frontmatter, preamble, sections };
+}
+
+function serializeSkillDocument({ frontmatter, preamble, sections }) {
+  const out = [];
+  if (frontmatter) out.push('---', ...frontmatter.flatMap((b) => b.lines), '---');
+  out.push(...preamble);
+  for (const s of sections) out.push(s.headingLine, ...s.lines);
+  return `${out.join('\n')}\n`;
+}
+
+function headingKey(heading) {
+  return String(heading || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function hasContent(lines) {
+  return (Array.isArray(lines) ? lines : []).some((l) => String(l).trim());
+}
+
+function canonicalLines(lines) {
+  return (Array.isArray(lines) ? lines : []).map((l) => String(l).replace(/\s+$/, '')).join('\n');
+}
+
+/**
+ * 规范化比较用文本：去 BOM、统一换行、去行尾空白、文末只留一个换行
+ */
+export function canonicalSkillText(text) {
+  return `${normalizeText(text).split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n+$/, '')}\n`;
+}
+
+function firstContentIndex(lines) {
+  return lines.findIndex((l) => String(l).trim());
+}
+
+function parseOverlay(text) {
+  const raw = normalizeText(text);
+  const lines = splitLines(raw);
+  const idx = firstContentIndex(lines);
+  if (idx >= 0 && lines[idx].trim() === OVERLAY_FULL_REPLACE) {
+    return { mode: 'replace', content: `${lines.slice(idx + 1).join('\n').replace(/^\n+/, '')}\n` };
+  }
+  const doc = parseSkillDocument(raw);
+  const sections = doc.sections.map((s) => {
+    const lines2 = [...s.lines];
+    const ci = firstContentIndex(lines2);
+    let anchor = '';
+    let omit = false;
+    if (ci >= 0) {
+      const first = lines2[ci].trim();
+      const am = OVERLAY_ANCHOR_RE.exec(first);
+      if (first === OVERLAY_INSERT_AT_START) {
+        anchor = START_ANCHOR;
+        lines2.splice(ci, 1);
+      } else if (am) {
+        anchor = headingKey(am[1]);
+        lines2.splice(ci, 1);
+      }
+    }
+    const content = lines2.filter((l) => l.trim());
+    if (content.length === 1 && content[0].trim() === OVERLAY_OMIT_SECTION) omit = true;
+    return { heading: s.heading, headingLine: s.headingLine, lines: lines2, anchor, omit };
+  });
+  return { mode: 'sections', frontmatter: doc.frontmatter, preamble: doc.preamble, sections };
+}
+
+/**
+ * 按覆盖层渲染某个宿主的 SKILL.md（没有覆盖层时返回通用流程原文，只去掉 BOM）
+ */
+export function renderSkillForHost(baseText, overlayText = null) {
+  const baseNorm = String(baseText ?? '').replace(/^\uFEFF/, '');
+  if (overlayText === null || overlayText === undefined || !String(overlayText).trim()) return baseNorm;
+  const ov = parseOverlay(overlayText);
+  if (ov.mode === 'replace') return ov.content;
+  const base = parseSkillDocument(baseNorm);
+  let frontmatter = base.frontmatter ? base.frontmatter.map((b) => ({ key: b.key, lines: [...b.lines] })) : null;
+  if (Array.isArray(ov.frontmatter) && ov.frontmatter.length > 0) {
+    frontmatter = frontmatter || [];
+    for (const ob of ov.frontmatter) {
+      if (!ob.key || ob.key === 'name') continue;
+      const i = frontmatter.findIndex((b) => b.key === ob.key);
+      if (i >= 0) frontmatter[i] = { key: ob.key, lines: [...ob.lines] };
+      else frontmatter.push({ key: ob.key, lines: [...ob.lines] });
+    }
+  }
+  const preamble = hasContent(ov.preamble) ? ov.preamble : base.preamble;
+  const byHeading = new Map();
+  for (const s of ov.sections) {
+    const k = headingKey(s.heading);
+    if (!byHeading.has(k)) byHeading.set(k, s);
+  }
+  const used = new Set();
+  const out = [];
+  for (const s of base.sections) {
+    const o = byHeading.get(headingKey(s.heading));
+    if (o && !used.has(o)) {
+      used.add(o);
+      if (!o.omit) out.push({ heading: o.heading, headingLine: o.headingLine, lines: o.lines, anchorOf: '' });
+    } else {
+      out.push({ ...s, anchorOf: '' });
+    }
+  }
+  for (const o of ov.sections) {
+    if (used.has(o) || o.omit) continue;
+    const sec = { heading: o.heading, headingLine: o.headingLine, lines: o.lines, anchorOf: o.anchor };
+    if (o.anchor === START_ANCHOR) {
+      let i = 0;
+      while (i < out.length && out[i].anchorOf === START_ANCHOR) i += 1;
+      out.splice(i, 0, sec);
+    } else if (o.anchor) {
+      let at = -1;
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        if (headingKey(out[i].heading) === o.anchor) {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) {
+        out.push(sec);
+      } else {
+        let i = at + 1;
+        while (i < out.length && out[i].anchorOf === o.anchor) i += 1;
+        out.splice(i, 0, sec);
+      }
+    } else {
+      out.push(sec);
+    }
+  }
+  return serializeSkillDocument({ frontmatter, preamble, sections: out });
+}
+
+/**
+ * 由「通用流程」与某个宿主的完整版本计算覆盖层：能用小节差异表达且渲染后与原文等价时用差异（sections），
+ * 否则退回整篇替换（replace）。返回 { mode, overlayText }
+ */
+export function buildOverlayFromVersion(baseText, hostText) {
+  const replace = () => ({ mode: 'replace', overlayText: `${OVERLAY_FULL_REPLACE}\n${normalizeText(hostText).replace(/\n*$/, '\n')}` });
+  if (canonicalSkillText(baseText) === canonicalSkillText(hostText)) return { mode: 'same', overlayText: '' };
+  const base = parseSkillDocument(baseText);
+  const host = parseSkillDocument(hostText);
+  if (!base.frontmatter !== !host.frontmatter) return replace();
+  const fmOut = [];
+  if (host.frontmatter) {
+    const baseKeys = new Map(base.frontmatter.filter((b) => b.key).map((b) => [b.key, b]));
+    const hostKeys = new Set(host.frontmatter.filter((b) => b.key).map((b) => b.key));
+    for (const k of baseKeys.keys()) {
+      if (!hostKeys.has(k)) return replace();
+    }
+    if (host.frontmatter.some((b) => !b.key) || base.frontmatter.some((b) => !b.key)) return replace();
+    for (const hb of host.frontmatter) {
+      const bb = baseKeys.get(hb.key);
+      if (hb.key === 'name') {
+        if (!bb || canonicalLines(bb.lines) !== canonicalLines(hb.lines)) return replace();
+        continue;
+      }
+      if (!bb || canonicalLines(bb.lines) !== canonicalLines(hb.lines)) fmOut.push(...hb.lines);
+    }
+  }
+  const preambleDiffers = canonicalLines(base.preamble) !== canonicalLines(host.preamble);
+  if (preambleDiffers && !hasContent(host.preamble)) return replace();
+  const dupCheck = (secs) => new Set(secs.map((s) => headingKey(s.heading))).size !== secs.length;
+  if (dupCheck(base.sections) || dupCheck(host.sections)) return replace();
+  const hostByKey = new Map(host.sections.map((s) => [headingKey(s.heading), s]));
+  const baseKeys = new Set(base.sections.map((s) => headingKey(s.heading)));
+  const secOut = [];
+  for (const s of base.sections) {
+    const h = hostByKey.get(headingKey(s.heading));
+    if (!h) {
+      secOut.push(s.headingLine, OVERLAY_OMIT_SECTION, '');
+    } else if (canonicalLines(h.lines) !== canonicalLines(s.lines) || h.headingLine !== s.headingLine) {
+      secOut.push(h.headingLine, ...h.lines);
+    }
+  }
+  let prev = '';
+  for (const h of host.sections) {
+    if (!baseKeys.has(headingKey(h.heading))) {
+      secOut.push(h.headingLine, prev ? `<!-- 天工：插在「${prev}」之后 -->` : OVERLAY_INSERT_AT_START, ...h.lines);
+    }
+    prev = h.heading;
+  }
+  const parts = [];
+  if (fmOut.length > 0) parts.push('---', ...fmOut, '---');
+  if (preambleDiffers) parts.push(...host.preamble);
+  parts.push(...secOut);
+  const overlayText = `${parts.join('\n')}\n`;
+  if (canonicalSkillText(renderSkillForHost(baseText, overlayText)) === canonicalSkillText(hostText)) {
+    return { mode: 'sections', overlayText };
+  }
+  return replace();
+}
+
+/**
+ * 技能列表缓存键：名称与描述（宿主技能列表进系统提示的部分）
+ */
+export function skillListingKey(skillText) {
+  const doc = parseSkillDocument(skillText);
+  return sha256(`${frontmatterValue(doc.frontmatter, 'name')}\u0000${frontmatterValue(doc.frontmatter, 'description')}`);
+}
+
+// =============================================================================
+// 2. 文件读写辅助
+// =============================================================================
+
+function readTextFileBounded(filePath, maxBytes = MAX_SKILL_FILE_BYTES) {
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) return null;
+    const buf = readFileSync(filePath);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '');
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 递归列出技能目录里的附带文件（相对路径，正斜杠）：跳过根目录的 SKILL.md 与 hosts/、符号链接；超出数量或体积返回 error
+ */
+function listExtraFiles(dir, { excludeHosts = true } = {}) {
+  const files = [];
+  let total = 0;
+  const walk = (cur, relBase) => {
+    let ents;
+    try {
+      ents = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      if (!relBase && (ent.name === SKILL_FILENAME || (excludeHosts && ent.name === SKILL_HOSTS_DIRNAME))) continue;
+      if (ent.isSymbolicLink()) continue;
+      const full = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        let size = 0;
+        try {
+          size = statSync(full).size;
+        } catch {
+          continue;
+        }
+        total += size;
+        files.push(rel);
+      }
+      if (files.length > MAX_SKILL_EXTRA_FILES || total > MAX_SKILL_TOTAL_BYTES) throw new Error('技能附带文件超过数量或体积上限');
+    }
+  };
+  walk(dir, '');
+  return files.sort();
+}
+
+function readDirHashes(dir) {
+  try {
+    if (!statSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const out = {};
+  const skill = join(dir, SKILL_FILENAME);
+  try {
+    if (statSync(skill).isFile()) out[SKILL_FILENAME] = sha256(readFileSync(skill));
+  } catch {
+    // 没有 SKILL.md
+  }
+  try {
+    for (const rel of listExtraFiles(dir, { excludeHosts: false })) {
+      out[rel] = sha256(readFileSync(join(dir, ...rel.split('/'))));
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+function sameHashes(a, b) {
+  const ka = Object.keys(a || {}).sort();
+  const kb = Object.keys(b || {}).sort();
+  if (ka.length !== kb.length) return false;
+  return ka.every((k, i) => k === kb[i] && a[k] === b[k]);
+}
+
+function removeEmptyDirs(dir, stopAt) {
+  let cur = dir;
+  while (cur && pathKey(cur) !== pathKey(stopAt) && pathKey(cur).startsWith(`${pathKey(stopAt)}/`)) {
+    try {
+      if (readdirSync(cur).length > 0) break;
+      rmdirSync(cur);
+    } catch {
+      break;
+    }
+    cur = dirname(cur);
+  }
+}
+
+function backupDir(srcDir, home, label, nowMs) {
+  const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
+  const dest = join(getTiangongBackupsDir(home), stamp, ...label.split('/'));
+  mkdirSync(dirname(dest), { recursive: true });
+  cpSync(srcDir, dest, { recursive: true, errorOnExist: false, force: true });
+  return dest;
+}
+
+// =============================================================================
+// 3. 生成清单与宿主配置
+// =============================================================================
+
+function emptyManifest() {
+  return { version: MANIFEST_VERSION, hosts: {}, library: {}, pending: {}, lastSync: null };
+}
+
+export function readSkillManifest(opts = {}) {
+  try {
+    const p = getSkillManifestPath(opts);
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MANIFEST_BYTES) return emptyManifest();
+    const buf = readFileSyncWithRetry(p, { encoding: null });
+    if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return emptyManifest();
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (!isPlainObject(parsed)) return emptyManifest();
+    return {
+      ...emptyManifest(),
+      ...parsed,
+      hosts: isPlainObject(parsed.hosts) ? parsed.hosts : {},
+      library: isPlainObject(parsed.library) ? parsed.library : {},
+      pending: isPlainObject(parsed.pending) ? parsed.pending : {}
+    };
+  } catch {
+    return emptyManifest();
+  }
+}
+
+function writeSkillManifest(manifest, opts = {}) {
+  atomicWriteFileSync(getSkillManifestPath(opts), `${JSON.stringify({ ...manifest, version: MANIFEST_VERSION }, null, 2)}\n`);
+}
+
+function withManifestLock(opts, fn) {
+  return withFileLockSync(`${getSkillManifestPath(opts)}.lock`, fn, { timeoutMs: 5000, staleMs: 60 * 1000 });
+}
+
+/**
+ * 各宿主的技能生成开关：config.json 的 hosts.<宿主>.enabled（AG 默认开，Claude 默认关）
+ */
+export function readSkillHostConfig(opts = {}) {
+  const cfg = readTiangongConfig(homeOf(opts));
+  const out = {};
+  for (const id of SKILL_HOST_IDS) {
+    out[id] = { enabled: cfg?.hosts?.[id]?.enabled === true };
+  }
+  return out;
+}
+
+export function resolveSkillHostRoot(hostId, { appDataDir, configRoot, claudeConfigDir } = {}) {
+  if (hostId === 'antigravity') return join(resolveHostConfigRoot({ appDataDir, configRoot }), 'skills');
+  if (hostId === 'claude') return join(resolveClaudeConfigDir({ claudeConfigDir }), 'skills');
+  return '';
+}
+
+/**
+ * 宿主是否可用：Claude 需要已有 Claude 配置目录（不存在时置灰、不创建）；AG 总是可用
+ */
+export function probeSkillHost(hostId, { claudeConfigDir } = {}) {
+  if (hostId === 'claude') {
+    const p = probeClaudeConfigDir({ claudeConfigDir });
+    return { available: p.exists, reason: p.exists ? '' : 'no_config_dir' };
+  }
+  return { available: SKILL_HOST_IDS.includes(hostId), reason: '' };
+}
+
+/**
+ * 开关某宿主的技能生成；开启 Claude 前要求 Claude 配置目录已存在
+ */
+export function setSkillHostEnabled(hostId, enabled, opts = {}) {
+  if (!SKILL_HOST_IDS.includes(hostId)) return fail('INVALID_HOST', `未知的宿主：${hostId}`);
+  if (enabled === true) {
+    const probe = probeSkillHost(hostId, opts);
+    if (!probe.available) return fail('HOST_UNAVAILABLE', `未检测到 ${SKILL_HOST_LABELS[hostId]} 配置目录，不能开启技能生成`);
+  }
+  updateTiangongConfig({ hosts: { [hostId]: { enabled: enabled === true } } }, homeOf(opts));
+  return { ok: true, host: hostId, enabled: enabled === true };
+}
+
+// =============================================================================
+// 4. 技能库读取
+// =============================================================================
+
+/**
+ * 列出技能库里的技能：[{ name, dir, baseText, overlays: { 宿主: 文本 }, files: [相对路径], description, error }]
+ */
+export function listLibrarySkills(opts = {}) {
+  const root = getSkillLibraryDir(opts);
+  let ents = [];
+  try {
+    ents = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const ent of ents) {
+    if (!ent.isDirectory() || !isValidSkillName(ent.name)) continue;
+    const dir = join(root, ent.name);
+    const item = { name: ent.name, dir, baseText: '', overlays: {}, files: [], description: '', error: '' };
+    const baseText = readTextFileBounded(join(dir, SKILL_FILENAME));
+    if (baseText === null) {
+      item.error = 'SKILL.md 缺失、超出大小或不是 UTF-8 文本';
+      out.push(item);
+      continue;
+    }
+    item.baseText = baseText;
+    item.description = frontmatterValue(parseSkillDocument(baseText).frontmatter, 'description');
+    for (const hostId of SKILL_HOST_IDS) {
+      const ovPath = join(dir, SKILL_HOSTS_DIRNAME, `${hostId}.md`);
+      if (!existsSync(ovPath)) continue;
+      const ov = readTextFileBounded(ovPath);
+      if (ov === null) {
+        item.error = `覆盖层 hosts/${hostId}.md 超出大小或不是 UTF-8 文本`;
+        continue;
+      }
+      item.overlays[hostId] = ov;
+    }
+    try {
+      item.files = listExtraFiles(dir);
+    } catch (err) {
+      item.error = String(err?.message || err);
+    }
+    out.push(item);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * 渲染某个技能在某宿主的全部文件：Map<相对路径, Buffer>
+ */
+export function renderSkillFiles(skill, hostId) {
+  const files = new Map();
+  const text = renderSkillForHost(skill.baseText, skill.overlays?.[hostId] ?? null);
+  files.set(SKILL_FILENAME, Buffer.from(text.replace(/^\uFEFF/, ''), 'utf8'));
+  for (const rel of skill.files || []) {
+    files.set(rel, readFileSync(join(skill.dir, ...rel.split('/'))));
+  }
+  return files;
+}
+
+function hashFiles(files) {
+  const out = {};
+  for (const [rel, buf] of files) out[rel] = sha256(buf);
+  return out;
+}
+
+// =============================================================================
+// 5. 规划与生成
+// =============================================================================
+
+function hostContext(hostId, opts, hostCfg) {
+  const probe = probeSkillHost(hostId, opts);
+  return {
+    hostId,
+    label: SKILL_HOST_LABELS[hostId],
+    enabled: hostCfg[hostId]?.enabled === true,
+    available: probe.available,
+    reason: probe.reason,
+    root: resolveSkillHostRoot(hostId, opts)
+  };
+}
+
+/**
+ * 规划某个宿主的生成操作（不写盘）：返回 { ops, conflicts, upToDate, released }
+ * ops：create / update / remove，sensitive 表示改变宿主技能列表（缓存敏感）
+ */
+function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}) {
+  const ops = [];
+  const conflicts = [];
+  const upToDate = [];
+  const released = [];
+  const forceSet = new Set(force);
+  const desired = hctx.enabled && hctx.available ? library.filter((s) => !s.error && (!names || names.includes(s.name))) : [];
+  const desiredNames = new Set(desired.map((s) => s.name));
+  for (const skill of desired) {
+    const dir = join(hctx.root, skill.name);
+    let files;
+    try {
+      files = renderSkillFiles(skill, hctx.hostId);
+    } catch (err) {
+      conflicts.push({ name: skill.name, kind: 'render_failed', message: String(err?.message || err) });
+      continue;
+    }
+    const hashes = hashFiles(files);
+    const listingKey = skillListingKey(files.get(SKILL_FILENAME).toString('utf8'));
+    const rec = hostManifest.skills[skill.name] || null;
+    const onDisk = readDirHashes(dir);
+    if (!rec) {
+      if (onDisk) {
+        if (forceSet.has(skill.name)) {
+          ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: true, prevFiles: null });
+        } else {
+          conflicts.push({ name: skill.name, kind: 'user_managed', message: `${hctx.label} 已有用户自管的同名技能，天工不覆盖` });
+        }
+        continue;
+      }
+      ops.push({ kind: 'create', name: skill.name, dir, files, hashes, listingKey, sensitive: true, prevFiles: null });
+      continue;
+    }
+    if (onDisk && !sameHashes(onDisk, rec.files)) {
+      if (forceSet.has(skill.name)) {
+        ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: rec.listingKey !== listingKey, prevFiles: rec.files });
+      } else {
+        conflicts.push({ name: skill.name, kind: 'modified', message: `${hctx.label} 里的生成副本被手动改过，天工不覆盖` });
+      }
+      continue;
+    }
+    if (!onDisk) {
+      ops.push({ kind: 'create', name: skill.name, dir, files, hashes, listingKey, sensitive: true, prevFiles: null });
+      continue;
+    }
+    if (sameHashes(hashes, rec.files)) {
+      upToDate.push(skill.name);
+      continue;
+    }
+    ops.push({ kind: 'update', name: skill.name, dir, files, hashes, listingKey, sensitive: rec.listingKey !== listingKey, prevFiles: rec.files });
+  }
+  if (!names) {
+    for (const [name, rec] of Object.entries(hostManifest.skills)) {
+      if (desiredNames.has(name)) continue;
+      const dir = join(hctx.root, name);
+      const onDisk = readDirHashes(dir);
+      if (!onDisk) {
+        released.push({ name, reason: 'missing' });
+        continue;
+      }
+      if (!sameHashes(onDisk, rec.files)) {
+        // 生成副本被手动改过：不删除，交还给用户自管
+        released.push({ name, reason: 'modified' });
+        continue;
+      }
+      if (!hctx.available) continue;
+      ops.push({ kind: 'remove', name, dir, files: null, hashes: null, listingKey: '', sensitive: true, prevFiles: rec.files });
+    }
+  }
+  return { ops, conflicts, upToDate, released };
+}
+
+function applyOp(op, hctx, home, nowMs) {
+  if (op.kind === 'remove') {
+    for (const rel of Object.keys(op.prevFiles || {})) {
+      try {
+        unlinkSync(join(op.dir, ...rel.split('/')));
+      } catch {
+        // 已不存在
+      }
+      removeEmptyDirs(dirname(join(op.dir, ...rel.split('/'))), op.dir);
+    }
+    try {
+      if (readdirSync(op.dir).length === 0) rmdirSync(op.dir);
+    } catch {
+      // 目录里还有用户文件时保留
+    }
+    return { backup: '' };
+  }
+  let backup = '';
+  if (op.kind === 'overwrite' && existsSync(op.dir)) {
+    backup = backupDir(op.dir, home, `skills/${hctx.hostId}/${op.name}`, nowMs);
+    rmSync(op.dir, { recursive: true, force: true });
+  }
+  mkdirSync(op.dir, { recursive: true });
+  for (const [rel, buf] of op.files) {
+    atomicWriteFileSync(join(op.dir, ...rel.split('/')), buf);
+  }
+  for (const rel of Object.keys(op.prevFiles || {})) {
+    if (op.files.has(rel)) continue;
+    try {
+      unlinkSync(join(op.dir, ...rel.split('/')));
+      removeEmptyDirs(dirname(join(op.dir, ...rel.split('/'))), op.dir);
+    } catch {
+      // 已不存在
+    }
+  }
+  return { backup };
+}
+
+function hostManifestFor(manifest, hctx) {
+  const rec = manifest.hosts[hctx.hostId];
+  if (rec && isPlainObject(rec.skills) && pathKey(rec.root) === pathKey(hctx.root)) return rec;
+  return { root: hctx.root, skills: {} };
+}
+
+/**
+ * 生成技能库到已启用的宿主：
+ * - mode 'auto'：只改正文与附带文件的随时写；改变技能列表的（新增、删除、名称或描述变化）只在没有热缓存时写，否则记为待生成
+ * - mode 'now'：全部立即写（面板与命令行手动触发；运行中的会话下一轮会重建一次缓存）
+ * - force：技能名列表，覆盖冲突（先把宿主里的原目录备份到 <天工目录>/backups/<时间>/skills/<宿主>/<名称>/）
+ * 返回 { ok, mode, hosts: { 宿主: { enabled, available, written, removed, deferred, conflicts, upToDate } }, cache }
+ */
+export function syncSkillLibrary(opts = {}) {
+  const mode = opts.mode === 'now' ? 'now' : 'auto';
+  const nowMs = nowOf(opts.now);
+  const home = homeOf(opts);
+  const ctx = { ...opts, tiangongHome: home };
+  const library = listLibrarySkills(ctx);
+  const hostCfg = readSkillHostConfig(ctx);
+  const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0 };
+  let cache = null;
+  const cacheState = () => {
+    if (!cache) {
+      cache = typeof opts.cacheStateFn === 'function'
+        ? opts.cacheStateFn()
+        : evaluateHostCacheState({ appDataDir: opts.appDataDir, settings: opts.settings, now: nowMs });
+    }
+    return cache;
+  };
+  if (mode === 'auto' && library.length === 0 && !existsSync(getSkillManifestPath(ctx))) {
+    // 没有技能库也从未生成过：不写任何文件
+    return result;
+  }
+  try {
+    withManifestLock(ctx, () => {
+      const manifest = readSkillManifest(ctx);
+      const before = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending });
+      const hostsFilter = Array.isArray(opts.hosts) && opts.hosts.length > 0 ? opts.hosts : null;
+      for (const hostId of SKILL_HOST_IDS) {
+        if (hostsFilter && !hostsFilter.includes(hostId)) continue;
+        const prior = manifest.hosts[hostId];
+        const hasPrior = isPlainObject(prior?.skills) && Object.keys(prior.skills).length > 0;
+        if (hostCfg[hostId]?.enabled !== true && !hasPrior) {
+          // 未开启且从未生成过：不碰该宿主的目录（Claude 未开启时连存在性检查都不做）
+          result.hosts[hostId] = { enabled: false, available: null, root: '', written: [], removed: [], deferred: [], conflicts: [], upToDate: [], released: [], backups: [] };
+          continue;
+        }
+        const hctx = hostContext(hostId, ctx, hostCfg);
+        const hm = hostManifestFor(manifest, hctx);
+        const plan = planHost(hctx, library, hm, { names: Array.isArray(opts.names) ? opts.names : null, force: Array.isArray(opts.force) ? opts.force : [] });
+        const hr = {
+          enabled: hctx.enabled,
+          available: hctx.available,
+          root: hctx.root,
+          written: [],
+          removed: [],
+          deferred: [],
+          conflicts: plan.conflicts,
+          upToDate: plan.upToDate,
+          released: plan.released,
+          backups: []
+        };
+        for (const r of plan.released) delete hm.skills[r.name];
+        for (const op of plan.ops) {
+          if (op.sensitive && mode !== 'now') {
+            const c = cacheState();
+            if (!c.cold) {
+              hr.deferred.push({ name: op.name, kind: op.kind, reason: c.reason });
+              continue;
+            }
+          }
+          try {
+            const applied = applyOp(op, hctx, home, nowMs);
+            if (applied.backup) hr.backups.push({ name: op.name, path: applied.backup });
+            if (op.kind === 'remove') {
+              delete hm.skills[op.name];
+              hr.removed.push(op.name);
+            } else {
+              hm.skills[op.name] = { files: op.hashes, listingKey: op.listingKey, generatedAt: nowMs };
+              hr.written.push({ name: op.name, kind: op.kind, sensitive: op.sensitive });
+            }
+          } catch (err) {
+            hr.conflicts.push({ name: op.name, kind: 'write_failed', message: String(err?.message || err) });
+          }
+        }
+        manifest.hosts[hostId] = hm;
+        if (hr.deferred.length > 0) {
+          manifest.pending[hostId] = { since: Number(manifest.pending[hostId]?.since || nowMs), names: hr.deferred.map((d) => d.name), reason: hr.deferred[0].reason };
+        } else {
+          delete manifest.pending[hostId];
+        }
+        result.written += hr.written.length;
+        result.removed += hr.removed.length;
+        result.deferred += hr.deferred.length;
+        result.conflicts += hr.conflicts.length;
+        result.hosts[hostId] = hr;
+      }
+      const changed = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending }) !== before;
+      if (changed || mode === 'now') {
+        manifest.lastSync = { at: nowMs, mode, written: result.written, removed: result.removed, deferred: result.deferred, conflicts: result.conflicts };
+        writeSkillManifest(manifest, ctx);
+      }
+    });
+  } catch (err) {
+    return { ...result, ok: false, error: String(err?.message || err) };
+  }
+  result.cache = cache;
+  return result;
+}
+
+// =============================================================================
+// 6. 收归、草案入库与状态
+// =============================================================================
+
+function readHostSkillVersion(hostId, name, opts) {
+  const root = resolveSkillHostRoot(hostId, opts);
+  const dir = join(root, name);
+  const text = readTextFileBounded(join(dir, SKILL_FILENAME));
+  if (text === null) return null;
+  let files;
+  try {
+    files = listExtraFiles(dir, { excludeHosts: false });
+  } catch {
+    return { error: '附带文件超过数量或体积上限' };
+  }
+  const extra = new Map();
+  for (const rel of files) extra.set(rel, readFileSync(join(dir, ...rel.split('/'))));
+  return { hostId, dir, text, extra };
+}
+
+/**
+ * 收归：把宿主里已有的技能导入技能库。hosts 为来源宿主（可多个，合并为主版本 + 其余宿主差异）；primaryHost 为主版本
+ * 合并后逐个来源宿主重新渲染、核对与原文等价才落盘；附带文件要求各来源一致。收归后这些宿主副本改为由天工生成
+ */
+export function adoptHostSkill(input = {}, opts = {}) {
+  const name = String(input.name ?? '');
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  const sourceHosts = [...new Set((Array.isArray(input.hosts) ? input.hosts : []).filter((h) => SKILL_HOST_IDS.includes(h)))];
+  if (sourceHosts.length === 0) return fail('INVALID_HOST', '至少选择一个来源宿主');
+  const primaryHost = sourceHosts.includes(input.primaryHost) ? input.primaryHost : sourceHosts[0];
+  const nowMs = nowOf(opts.now);
+  const home = homeOf(opts);
+  const ctx = { ...opts, tiangongHome: home };
+  const libDir = join(getSkillLibraryDir(ctx), name);
+  if (existsSync(libDir)) return fail('SKILL_EXISTS', `技能库里已有「${name}」`);
+  const versions = {};
+  for (const h of sourceHosts) {
+    if (!probeSkillHost(h, ctx).available) return fail('HOST_UNAVAILABLE', `未检测到 ${SKILL_HOST_LABELS[h]} 配置目录`);
+    const v = readHostSkillVersion(h, name, ctx);
+    if (!v) return fail('NOT_FOUND', `${SKILL_HOST_LABELS[h]} 里没有技能「${name}」或 SKILL.md 不是 UTF-8 文本`);
+    if (v.error) return fail('TOO_LARGE', `${SKILL_HOST_LABELS[h]} 里的「${name}」${v.error}`);
+    versions[h] = v;
+  }
+  const primary = versions[primaryHost];
+  const differ = [];
+  for (const h of sourceHosts) {
+    if (h === primaryHost) continue;
+    const keys = new Set([...primary.extra.keys(), ...versions[h].extra.keys()]);
+    for (const k of keys) {
+      const a = primary.extra.get(k);
+      const b = versions[h].extra.get(k);
+      if (!a || !b || !a.equals(b)) differ.push(`${SKILL_HOST_LABELS[h]}:${k}`);
+    }
+  }
+  if (differ.length > 0) {
+    return fail('FILES_DIFFER', `各宿主版本的附带文件不一致，请先手工统一：${differ.slice(0, 10).join('、')}`, { files: differ });
+  }
+  const overlays = {};
+  const modes = { [primaryHost]: 'base' };
+  for (const h of sourceHosts) {
+    if (h === primaryHost) continue;
+    const built = buildOverlayFromVersion(primary.text, versions[h].text);
+    modes[h] = built.mode;
+    if (built.mode !== 'same') overlays[h] = built.overlayText;
+  }
+  for (const h of sourceHosts) {
+    const rendered = renderSkillForHost(primary.text, overlays[h] ?? null);
+    if (canonicalSkillText(rendered) !== canonicalSkillText(versions[h].text)) {
+      return fail('MERGE_MISMATCH', `合并后 ${SKILL_HOST_LABELS[h]} 版本与原文不等价，已放弃收归`);
+    }
+  }
+  const backups = [];
+  try {
+    for (const h of sourceHosts) {
+      backups.push({ host: h, path: backupDir(versions[h].dir, home, `skills/${h}/${name}`, nowMs) });
+    }
+  } catch (err) {
+    return fail('BACKUP_FAILED', `备份宿主原副本失败，已放弃收归：${String(err?.message || err)}`);
+  }
+  const tmpDir = join(getSkillLibraryDir(ctx), `.adopt-${randomBytes(4).toString('hex')}`);
+  try {
+    mkdirSync(tmpDir, { recursive: true });
+    atomicWriteFileSync(join(tmpDir, SKILL_FILENAME), primary.text);
+    for (const [rel, buf] of primary.extra) atomicWriteFileSync(join(tmpDir, ...rel.split('/')), buf);
+    for (const [h, text] of Object.entries(overlays)) atomicWriteFileSync(join(tmpDir, SKILL_HOSTS_DIRNAME, `${h}.md`), text);
+    renameSync(tmpDir, libDir);
+  } catch (err) {
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* noop */ }
+    return fail('WRITE_FAILED', `写入技能库失败：${String(err?.message || err)}`);
+  }
+  try {
+    withManifestLock(ctx, () => {
+      const manifest = readSkillManifest(ctx);
+      const hostCfg = readSkillHostConfig(ctx);
+      for (const h of sourceHosts) {
+        const hctx = hostContext(h, ctx, hostCfg);
+        const hm = hostManifestFor(manifest, hctx);
+        const onDisk = readDirHashes(versions[h].dir) || {};
+        hm.skills[name] = { files: onDisk, listingKey: skillListingKey(versions[h].text), generatedAt: nowMs, adoptedAt: nowMs };
+        manifest.hosts[h] = hm;
+      }
+      manifest.library[name] = { origin: 'adopt', adoptedFrom: sourceHosts, primaryHost, createdAt: nowMs };
+      writeSkillManifest(manifest, ctx);
+    });
+  } catch (err) {
+    return fail('MANIFEST_FAILED', `技能已进技能库，但写生成清单失败：${String(err?.message || err)}`);
+  }
+  // 收归后宿主副本由天工生成：来源宿主的技能生成随之开启（否则未开启的宿主会被当作「已关闭」而删除生成副本）
+  const enabledHosts = [];
+  const hostCfgNow = readSkillHostConfig(ctx);
+  for (const h of sourceHosts) {
+    if (hostCfgNow[h]?.enabled === true) continue;
+    updateTiangongConfig({ hosts: { [h]: { enabled: true } } }, home);
+    enabledHosts.push(h);
+  }
+  return { ok: true, name, dir: libDir, primaryHost, modes, overlays: Object.keys(overlays), backups, enabledHosts };
+}
+
+/**
+ * 预览某个技能在某宿主的生成结果，并与宿主里现有的副本比对（规范化后相同即 equal）
+ */
+export function previewSkillForHost(input = {}, opts = {}) {
+  const name = String(input.name ?? '');
+  const hostId = String(input.host ?? '');
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  if (!SKILL_HOST_IDS.includes(hostId)) return fail('INVALID_HOST', `未知的宿主：${hostId}`);
+  const ctx = { ...opts, tiangongHome: homeOf(opts) };
+  const skill = listLibrarySkills(ctx).find((s) => s.name === name);
+  if (!skill) return fail('NOT_FOUND', `技能库里没有「${name}」`);
+  if (skill.error) return fail('INVALID_SKILL', skill.error);
+  const rendered = renderSkillForHost(skill.baseText, skill.overlays[hostId] ?? null);
+  const available = probeSkillHost(hostId, ctx).available;
+  const hostText = available ? readTextFileBounded(join(resolveSkillHostRoot(hostId, ctx), name, SKILL_FILENAME)) : null;
+  return {
+    ok: true,
+    name,
+    host: hostId,
+    available,
+    overlay: skill.overlays[hostId] !== undefined,
+    files: skill.files,
+    rendered,
+    hostText,
+    equal: hostText !== null && canonicalSkillText(hostText) === canonicalSkillText(rendered)
+  };
+}
+
+function ensureSkillFrontmatter(content, name, description) {
+  const text = normalizeText(content);
+  const doc = parseSkillDocument(text);
+  if (!doc.frontmatter) {
+    const desc = String(description || name).replace(/\s+/g, ' ').trim();
+    return `---\nname: ${name}\ndescription: ${JSON.stringify(desc)}\n---\n\n${text.replace(/^\n+/, '')}`.replace(/\n*$/, '\n');
+  }
+  const blocks = doc.frontmatter.filter((b) => b.key !== 'name');
+  blocks.unshift({ key: 'name', lines: [`name: ${name}`] });
+  return serializeSkillDocument({ frontmatter: blocks, preamble: doc.preamble, sections: doc.sections });
+}
+
+/**
+ * 技能草案批准后进技能库（§7.6）：写 <技能库>/<名称>/SKILL.md（缺 YAML 头时补 name 与 description，name 与目录名一致）；
+ * 同名技能已存在时先把原 SKILL.md 备份到 <天工目录>/backups/<时间>/skills/library/<名称>/，再替换通用流程（覆盖层与附带文件保留）
+ */
+export function installSkillFromDraft(input = {}, opts = {}) {
+  const name = String(input.name ?? '').trim();
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  const content = String(input.content ?? '');
+  if (!content.trim()) return fail('EMPTY_CONTENT', '技能内容为空');
+  if (Buffer.byteLength(content, 'utf8') > MAX_SKILL_FILE_BYTES) return fail('TOO_LARGE', '技能内容超出大小上限');
+  const nowMs = nowOf(opts.now);
+  const home = homeOf(opts);
+  const ctx = { ...opts, tiangongHome: home };
+  const dir = join(getSkillLibraryDir(ctx), name);
+  const filePath = join(dir, SKILL_FILENAME);
+  const text = ensureSkillFrontmatter(content, name, input.description);
+  let replaced = false;
+  let backup = '';
+  try {
+    if (existsSync(filePath)) {
+      const prev = readTextFileBounded(filePath);
+      if (prev !== null && canonicalSkillText(prev) === canonicalSkillText(text)) {
+        return { ok: true, name, dir, filePath, replaced: false, unchanged: true };
+      }
+      backup = backupDir(dir, home, `skills/library/${name}`, nowMs);
+      replaced = true;
+    }
+    atomicWriteFileSync(filePath, text);
+  } catch (err) {
+    return fail('WRITE_FAILED', `写入技能库失败：${String(err?.message || err)}`);
+  }
+  try {
+    withManifestLock(ctx, () => {
+      const manifest = readSkillManifest(ctx);
+      const prev = isPlainObject(manifest.library[name]) ? manifest.library[name] : {};
+      manifest.library[name] = {
+        ...prev,
+        origin: input.origin || 'draft',
+        ...(input.proposalId ? { proposalId: Number(input.proposalId) } : {}),
+        ...(input.workspaceHash ? { workspaceHash: String(input.workspaceHash) } : {}),
+        createdAt: Number(prev.createdAt || nowMs),
+        updatedAt: nowMs
+      };
+      writeSkillManifest(manifest, ctx);
+    });
+  } catch {
+    // 元信息写失败不影响技能入库
+  }
+  return { ok: true, name, dir, filePath, replaced, ...(backup ? { backup } : {}) };
+}
+
+/**
+ * 把插件数据目录 evolution-drafts/ 下旧版批准的技能草案迁进技能库（文件名为「<工作区哈希或 global>-<名称>.md」）；
+ * 迁移成功的草案目录整体移到 <天工目录>/backups/<时间>/plugin-data/evolution-drafts/。返回 { migrated, skipped, failed, items, backup }
+ */
+export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = {}) {
+  const nowMs = nowOf(now);
+  const home = homeOf({ ...opts, dataDir });
+  const ctx = { ...opts, dataDir, tiangongHome: home };
+  const src = draftsDir;
+  const out = { migrated: 0, skipped: 0, failed: 0, items: [], backup: '' };
+  let names = [];
+  try {
+    names = readdirSync(src, { withFileTypes: true }).filter((e) => e.isFile() && /\.md$/i.test(e.name)).map((e) => e.name).sort();
+  } catch {
+    return out;
+  }
+  for (const file of names) {
+    // 旧版文件名：<工作区哈希 16 位或 global>-<名称>.md
+    const m = /^(global|[0-9a-f]{16})-(.+)\.md$/i.exec(file);
+    const name = (m ? m[2] : file.replace(/\.md$/i, '')).trim();
+    const wsSeg = m && m[1].toLowerCase() !== 'global' ? m[1].toLowerCase() : '';
+    const content = readTextFileBounded(join(src, file));
+    if (content === null || !isValidSkillName(name)) {
+      out.failed += 1;
+      out.items.push({ file, name, action: 'failed', error: content === null ? '不是 UTF-8 文本或超出大小' : '技能名不合法' });
+      continue;
+    }
+    const res = installSkillFromDraft({ name, content, origin: 'migrated_draft', workspaceHash: wsSeg }, { ...ctx, now: nowMs });
+    if (!res.ok) {
+      out.failed += 1;
+      out.items.push({ file, name, action: 'failed', error: res.message });
+    } else if (res.unchanged) {
+      out.skipped += 1;
+      out.items.push({ file, name, action: 'already_in_library' });
+    } else {
+      out.migrated += 1;
+      out.items.push({ file, name, action: res.replaced ? 'replaced_library_skill' : 'installed' });
+    }
+  }
+  if (out.failed === 0) {
+    try {
+      out.backup = backupDir(src, home, 'plugin-data/evolution-drafts', nowMs);
+      rmSync(src, { recursive: true, force: true });
+    } catch (err) {
+      out.failed += 1;
+      out.items.push({ file: '', action: 'failed', error: `移出旧草案目录失败：${String(err?.message || err)}` });
+    }
+  }
+  return out;
+}
+
+/**
+ * 技能库视图状态：技能（覆盖层、附带文件、来源）、各宿主生成状态与冲突、可收归的宿主技能、待生成与上次生成
+ */
+export function getSkillLibraryStatus(opts = {}) {
+  const home = homeOf(opts);
+  const ctx = { ...opts, tiangongHome: home };
+  const library = listLibrarySkills(ctx);
+  const hostCfg = readSkillHostConfig(ctx);
+  const manifest = readSkillManifest(ctx);
+  const hosts = [];
+  const states = {};
+  for (const hostId of SKILL_HOST_IDS) {
+    const hctx = hostContext(hostId, ctx, hostCfg);
+    hosts.push({ id: hostId, label: hctx.label, enabled: hctx.enabled, available: hctx.available, reason: hctx.reason, root: hctx.root });
+    const hm = hostManifestFor(manifest, hctx);
+    const plan = planHost(hctx, library, hm);
+    const st = {};
+    for (const n of plan.upToDate) st[n] = { state: 'generated' };
+    for (const op of plan.ops) {
+      if (op.kind !== 'remove') st[op.name] = { state: op.kind === 'update' ? 'outdated' : 'not_generated', cacheSensitive: op.sensitive };
+    }
+    for (const c of plan.conflicts) st[c.name] = { state: `conflict_${c.kind}`, message: c.message };
+    states[hostId] = { plan, st };
+  }
+  const skills = library.map((s) => {
+    const hostStates = {};
+    for (const hostId of SKILL_HOST_IDS) {
+      const h = hosts.find((x) => x.id === hostId);
+      if (!h.available) hostStates[hostId] = { state: 'unavailable' };
+      else if (!h.enabled) hostStates[hostId] = { state: 'disabled' };
+      else hostStates[hostId] = states[hostId].st[s.name] || { state: 'not_generated', cacheSensitive: true };
+    }
+    return {
+      name: s.name,
+      description: s.description,
+      overlays: Object.keys(s.overlays),
+      files: s.files.length,
+      origin: manifest.library[s.name] || null,
+      error: s.error,
+      hostStates
+    };
+  });
+  const libNames = new Set(library.map((s) => s.name));
+  const adoptable = new Map();
+  for (const h of hosts) {
+    if (!h.available) continue;
+    const managed = new Set(Object.keys(hostManifestFor(manifest, { hostId: h.id, root: h.root }).skills));
+    let ents = [];
+    try {
+      ents = readdirSync(h.root, { withFileTypes: true });
+    } catch {
+      ents = [];
+    }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || !isValidSkillName(ent.name) || libNames.has(ent.name) || managed.has(ent.name)) continue;
+      const text = readTextFileBounded(join(h.root, ent.name, SKILL_FILENAME));
+      if (text === null) continue;
+      const item = adoptable.get(ent.name) || { name: ent.name, hosts: [], description: '' };
+      item.hosts.push(h.id);
+      if (!item.description) item.description = frontmatterValue(parseSkillDocument(text).frontmatter, 'description');
+      adoptable.set(ent.name, item);
+    }
+  }
+  const removals = [];
+  for (const hostId of SKILL_HOST_IDS) {
+    for (const op of states[hostId].plan.ops) {
+      if (op.kind === 'remove') removals.push({ host: hostId, name: op.name });
+    }
+  }
+  return {
+    libraryDir: getSkillLibraryDir(ctx),
+    hosts,
+    skills,
+    adoptable: [...adoptable.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    pendingRemovals: removals,
+    pending: manifest.pending,
+    lastSync: manifest.lastSync
+  };
+}
+

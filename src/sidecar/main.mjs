@@ -35,6 +35,8 @@ import { GLOBAL_MEMORY_INDEX_KEY } from '../core/evolution-contract.mjs';
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
 import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
+import { processPendingResidentRuleChange } from '../core/resident-rule-link.mjs';
+import { syncSkillLibrary } from '../core/skill-library.mjs';
 import {
   EXTERNAL_DETECT_INTERVAL_MS,
   EXTERNAL_SOURCE_IDS,
@@ -208,6 +210,8 @@ function createEvolutionMaintainer({
   // 外部来源：每个来源最近一次同步结果与低频检测时间（进程内，Sidecar 启动时检测一次，之后每天一次）
   const lastExternalSyncById = new Map();
   const lastExternalDetectAtById = new Map();
+  // 宿主适配：技能库自动生成与常驻规则排队写入的最近一次结果
+  let lastHostAdaptation = null;
 
   const observedWorkspaces = new Map();
   const observedWorkspaceLastSeen = new Map();
@@ -728,10 +732,10 @@ function createEvolutionMaintainer({
     const targets = collectObservedWorkspaces(targetWorkspaces, { onlyExplicit, now });
     if (targets.length === 0) {
       lastBridgeAt = now;
-      const externalImports = !onlyExplicit && !stopped && !checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })
-        ? runExternalImports({ now, workspaceRoots: [] })
-        : null;
-      return { ok: true, skipped: false, reason: '', workspaces: [], externalImports };
+      const canAdapt = !onlyExplicit && !stopped && !checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now });
+      const externalImports = canAdapt ? runExternalImports({ now, workspaceRoots: [] }) : null;
+      const hostAdaptation = canAdapt ? runHostAdaptation({ now, settings }) : null;
+      return { ok: true, skipped: false, reason: '', workspaces: [], externalImports, hostAdaptation };
     }
 
     let skippedLocked = checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now });
@@ -837,11 +841,13 @@ function createEvolutionMaintainer({
     }
 
     let externalImports = null;
+    let hostAdaptation = null;
     if (!skippedLocked && !stopped && !onlyExplicit) {
       externalImports = runExternalImports({
         now,
         workspaceRoots: targets.map((t) => t.wsRoot)
       });
+      hostAdaptation = runHostAdaptation({ now, settings });
     }
 
     if (!skippedLocked) {
@@ -862,8 +868,44 @@ function createEvolutionMaintainer({
       skipped: skippedLocked,
       reason: skippedLocked ? 'exclusive_lock' : '',
       workspaces: results,
-      externalImports
+      externalImports,
+      hostAdaptation
     };
+  }
+
+  /**
+   * 宿主适配（§2.4、§11）：技能库按自动时机生成到已启用的宿主（改变技能列表的只在没有热缓存时写），
+   * 排队中的常驻规则接入或撤销在没有热缓存时执行；两者写入前一刻都重新判定
+   */
+  function runHostAdaptation({ now = Date.now(), settings = null } = {}) {
+    const opts = {
+      dataDir,
+      appDataDir,
+      ...(claudeConfigDir ? { claudeConfigDir } : {}),
+      settings: settings || safeGetSettings(),
+      now
+    };
+    let skills = null;
+    let rules = null;
+    try {
+      skills = syncSkillLibrary({ ...opts, mode: 'auto' });
+    } catch (err) {
+      skills = { ok: false, error: String(err?.message || err) };
+    }
+    try {
+      rules = processPendingResidentRuleChange(opts);
+    } catch (err) {
+      rules = { ok: false, error: String(err?.message || err) };
+    }
+    lastHostAdaptation = {
+      at: now,
+      skills: skills ? { ok: skills.ok !== false, written: skills.written || 0, removed: skills.removed || 0, deferred: skills.deferred || 0, conflicts: skills.conflicts || 0 } : null,
+      rules: rules ? { processed: Boolean(rules.processed), waiting: Boolean(rules.waiting) } : null
+    };
+    if (Number(skills?.written || 0) + Number(skills?.removed || 0) > 0 || rules?.processed) {
+      emitUpdated({ action: 'hostAdaptation', ...lastHostAdaptation });
+    }
+    return lastHostAdaptation;
   }
 
   /**
@@ -1346,7 +1388,8 @@ function createEvolutionMaintainer({
         ? { ok: lastProductMigration.ok !== false, state: lastProductMigration.state || '' }
         : null,
       memoryReconcile: lastReconcile,
-      externalImports: Object.fromEntries(lastExternalSyncById.entries())
+      externalImports: Object.fromEntries(lastExternalSyncById.entries()),
+      hostAdaptation: lastHostAdaptation
     };
   }
 

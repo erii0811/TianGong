@@ -862,7 +862,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(chkText.match(/写库前检查 CLI 独占锁/g).length, 1, 'checklist_item 重复审批必须全文去重');
   assert.equal(chkText.match(/## 并发与锁/g).length, 1, '同小节应追加在同一标题下');
 
-  // 5) skill_draft（仅写入 ${PLUGIN_DATA}/evolution-drafts，绝不写仓库 skills/）
+  // 5) skill_draft（批准后进天工技能库 <天工目录>/skills/<名称>/SKILL.md，绝不写仓库 skills/，不再写插件私有草案目录）
   const pDraft = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -875,8 +875,10 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   );
   const resDraft = applyInboxProposalDecision({ dataDir, proposalId: pDraft.id, decision: 'approved', workspaceRoot: wsRoot, now });
   assert.equal(resDraft.ok, true);
-  assert.equal(resDraft.filePath, join(dataDir, 'evolution-drafts', `${wsHash}-db_migrate_check.md`));
+  assert.equal(resDraft.filePath, join(resolveTiangongHomeForData(dataDir), 'skills', 'db_migrate_check', 'SKILL.md'));
+  assert.equal(resDraft.skillName, 'db_migrate_check');
   assert.equal(existsSync(resDraft.filePath), true);
+  assert.equal(existsSync(join(dataDir, 'evolution-drafts')), false, '不再写插件私有草案目录');
   assert.equal(existsSync(join(wsRoot, 'skills')), false, 'skill_draft 绝不自动写入目标仓库 skills/');
 
   // 6) tiangong_calibration（仅标记 approved，不改配置）

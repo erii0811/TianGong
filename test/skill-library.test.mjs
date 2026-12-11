@@ -1,0 +1,524 @@
+/**
+ * 天工（TianGong）技能库、常驻规则接入与「没有热缓存」判定单元测试
+ * 全部使用临时插件数据目录、临时天工目录、临时宿主配置目录与临时 Claude 配置目录，夹具为合成数据
+ */
+
+import './helpers/isolate-tiangong-home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  OVERLAY_FULL_REPLACE,
+  OVERLAY_OMIT_SECTION,
+  adoptHostSkill,
+  buildOverlayFromVersion,
+  canonicalSkillText,
+  getSkillLibraryDir,
+  getSkillLibraryStatus,
+  getSkillManifestPath,
+  installSkillFromDraft,
+  isValidSkillName,
+  migrateLegacySkillDrafts,
+  previewSkillForHost,
+  readSkillManifest,
+  renderSkillForHost,
+  setSkillHostEnabled,
+  syncSkillLibrary
+} from '../src/core/skill-library.mjs';
+import {
+  cancelPendingResidentRuleChange,
+  findResidentRuleReferences,
+  getResidentRuleStatus,
+  processPendingResidentRuleChange,
+  requestResidentRuleChange
+} from '../src/core/resident-rule-link.mjs';
+import { evaluateHostCacheState, resolveCacheExpiryMinutes } from '../src/core/host-cache-state.mjs';
+import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
+import { collectResidentCorpus, residentPathKey } from '../src/core/resident-rules.mjs';
+import { createInboxProposal } from '../src/core/evolution-store.mjs';
+import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
+import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
+
+const tempDirs = [];
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+test.after(() => {
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
+
+const COLD = () => ({ cold: true, reason: '' });
+const WARM = () => ({ cold: false, reason: 'running' });
+
+function setupEnv(prefix = 'tg-skill-') {
+  const base = makeTempDir(prefix);
+  const dataDir = join(base, 'plugin-data');
+  const appDataDir = join(base, 'antigravity');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+  const configRoot = join(base, 'config');
+  mkdirSync(configRoot, { recursive: true });
+  const claudeConfigDir = join(base, 'claude-config');
+  const home = resolveTiangongHomeForData(dataDir);
+  const opts = { dataDir, appDataDir, claudeConfigDir };
+  return { base, dataDir, appDataDir, configRoot, claudeConfigDir, home, opts, agSkills: join(configRoot, 'skills'), claudeSkills: join(claudeConfigDir, 'skills') };
+}
+
+function writeLibrarySkill(env, name, text, { overlays = {}, files = {} } = {}) {
+  const dir = join(getSkillLibraryDir({ tiangongHome: env.home }), name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'SKILL.md'), text);
+  for (const [h, t] of Object.entries(overlays)) {
+    mkdirSync(join(dir, 'hosts'), { recursive: true });
+    writeFileSync(join(dir, 'hosts', `${h}.md`), t);
+  }
+  for (const [rel, t] of Object.entries(files)) {
+    mkdirSync(join(dir, ...rel.split('/').slice(0, -1)), { recursive: true });
+    writeFileSync(join(dir, ...rel.split('/')), t);
+  }
+  return dir;
+}
+
+const BASE = [
+  '---',
+  'name: plan-run',
+  'description: 按计划执行（通用）',
+  '---',
+  '',
+  '# 按计划执行',
+  '',
+  '开头说明。',
+  '',
+  '## 准备',
+  '',
+  '读计划。',
+  '',
+  '## 派工',
+  '',
+  '用子会话派工。',
+  '',
+  '## 收尾',
+  '',
+  '汇总结论。',
+  '',
+  '```text',
+  '## 代码块里的井号不是小节',
+  '```',
+  ''
+].join('\n');
+
+// =============================================================================
+// 1. 覆盖层渲染与合并
+// =============================================================================
+
+test('覆盖层渲染：YAML 头覆盖、开头替换、同名小节替换、省略、追加与按锚点插入；代码块里的 ## 不算小节', () => {
+  const overlay = [
+    '---',
+    'description: 按计划执行（AG）',
+    '---',
+    '开头说明（AG 版）。',
+    '',
+    '## 派工',
+    '',
+    '用 invoke_subagent / swarm 派工。',
+    '',
+    '## 准备',
+    OVERLAY_OMIT_SECTION,
+    '',
+    '## AG 专属',
+    '<!-- 天工：插在「派工」之后 -->',
+    '',
+    'run_workflow 写法。',
+    '',
+    '## 前置检查',
+    '<!-- 天工：插在开头 -->',
+    '',
+    '先确认额度。',
+    '',
+    '## 附录',
+    '',
+    '末尾追加。',
+    ''
+  ].join('\n');
+  const out = renderSkillForHost(BASE, overlay);
+  assert.match(out, /^---\nname: plan-run\ndescription: 按计划执行（AG）\n---\n开头说明（AG 版）。/);
+  const order = ['## 前置检查', '## 派工', '## AG 专属', '## 收尾', '## 附录'].map((h) => out.indexOf(`\n${h}\n`));
+  assert.ok(order.every((i) => i > 0), JSON.stringify(order));
+  assert.deepEqual([...order].sort((a, b) => a - b), order, '小节顺序：开头插入、锚点插入、末尾追加');
+  assert.ok(out.indexOf('## 代码块里的井号不是小节') > out.indexOf('## 收尾') && out.indexOf('## 代码块里的井号不是小节') < out.indexOf('## 附录'), '代码块里的 ## 留在原小节');
+  assert.ok(!out.includes('读计划。'), '省略的小节不出现');
+  assert.ok(out.includes('用 invoke_subagent / swarm 派工。'));
+  assert.equal(renderSkillForHost(BASE, `${OVERLAY_FULL_REPLACE}\n---\nname: plan-run\n---\n整篇\n`), '---\nname: plan-run\n---\n整篇\n');
+  assert.equal(renderSkillForHost(BASE, null), BASE);
+});
+
+test('由主版本与宿主版本计算覆盖层：能用小节差异表达且渲染等价时用差异，否则整篇替换', () => {
+  const ag = BASE.replace('description: 按计划执行（通用）', 'description: 按计划执行（AG）')
+    .replace('用子会话派工。', '用 invoke_subagent 派工。')
+    .replace('## 收尾', '## AG 补充\n\nswarm 写法。\n\n## 收尾');
+  const built = buildOverlayFromVersion(BASE, ag);
+  assert.equal(built.mode, 'sections');
+  assert.ok(!built.overlayText.includes('读计划。'), '覆盖层只记差异');
+  assert.equal(canonicalSkillText(renderSkillForHost(BASE, built.overlayText)), canonicalSkillText(ag));
+
+  const dropped = BASE.replace('## 准备\n\n读计划。\n\n', '');
+  const builtDrop = buildOverlayFromVersion(BASE, dropped);
+  assert.equal(builtDrop.mode, 'sections');
+  assert.ok(builtDrop.overlayText.includes(OVERLAY_OMIT_SECTION));
+  assert.equal(canonicalSkillText(renderSkillForHost(BASE, builtDrop.overlayText)), canonicalSkillText(dropped));
+
+  assert.equal(buildOverlayFromVersion(BASE, BASE.replace(/\n/g, '\r\n')).mode, 'same', '只差换行风格视为相同');
+  const renamed = BASE.replace('name: plan-run', 'name: other');
+  const builtRename = buildOverlayFromVersion(BASE, renamed);
+  assert.equal(builtRename.mode, 'replace', '名称不同只能整篇替换');
+  assert.equal(canonicalSkillText(renderSkillForHost(BASE, builtRename.overlayText)), canonicalSkillText(renamed));
+  assert.equal(isValidSkillName('按计划执行'), true);
+  assert.equal(isValidSkillName('../x'), false);
+  assert.equal(isValidSkillName('.hidden'), false);
+});
+
+// =============================================================================
+// 2. 生成、清单、冲突与缓存时机
+// =============================================================================
+
+test('生成到 AG：新增技能改变技能列表，有热缓存时排队、没有热缓存时写；只改正文的随时写；生成清单记录哈希', () => {
+  const env = setupEnv('tg-skill-gen-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  // 没有技能库也从未生成过：不写任何文件
+  const none = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
+  assert.equal(none.written, 0);
+  assert.equal(existsSync(getSkillManifestPath(o)), false);
+
+  writeLibrarySkill(env, 'plan-run', BASE, { files: { 'scripts/check.txt': '附带文件\n' } });
+  const warm = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: WARM });
+  assert.equal(warm.written, 0);
+  assert.equal(warm.deferred, 1);
+  assert.equal(existsSync(join(env.agSkills, 'plan-run')), false);
+  assert.deepEqual(readSkillManifest(o).pending.antigravity.names, ['plan-run']);
+
+  const cold = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
+  assert.equal(cold.written, 1);
+  assert.equal(readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), 'utf8'), BASE);
+  assert.equal(readFileSync(join(env.agSkills, 'plan-run', 'scripts', 'check.txt'), 'utf8'), '附带文件\n');
+  const manifest = readSkillManifest(o);
+  assert.ok(manifest.hosts.antigravity.skills['plan-run'].files['SKILL.md']);
+  assert.equal(manifest.pending.antigravity, undefined);
+  assert.notEqual(readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'))[0], 0xef, '无 BOM');
+
+  // 只改正文（名称与描述不变）：有热缓存时也直接写
+  writeLibrarySkill(env, 'plan-run', BASE.replace('汇总结论。', '汇总结论并给出风险。'));
+  const bodyOnly = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: WARM });
+  assert.equal(bodyOnly.written, 1);
+  assert.equal(bodyOnly.hosts.antigravity.written[0].sensitive, false);
+  assert.ok(readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), 'utf8').includes('给出风险'));
+
+  // 描述变化：缓存敏感，有热缓存时排队；手动立即生成不判定
+  writeLibrarySkill(env, 'plan-run', BASE.replace('按计划执行（通用）', '按计划执行（新描述）'));
+  assert.equal(syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: WARM }).deferred, 1);
+  const now = syncSkillLibrary({ ...o, mode: 'now', cacheStateFn: WARM });
+  assert.equal(now.written, 1);
+  assert.ok(readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), 'utf8').includes('新描述'));
+});
+
+test('不覆盖用户自管的同名技能与被手动改过的生成副本；强制覆盖先备份；技能移出技能库后只删天工生成的文件', () => {
+  const env = setupEnv('tg-skill-conflict-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  mkdirSync(join(env.agSkills, 'user-own'), { recursive: true });
+  writeFileSync(join(env.agSkills, 'user-own', 'SKILL.md'), '---\nname: user-own\ndescription: 用户自管\n---\n正文\n');
+  writeLibrarySkill(env, 'user-own', '---\nname: user-own\ndescription: 天工版\n---\n天工正文\n');
+  writeLibrarySkill(env, 'managed', '---\nname: managed\ndescription: 天工生成\n---\n正文\n');
+  const r1 = syncSkillLibrary({ ...o, mode: 'now' });
+  assert.equal(r1.hosts.antigravity.conflicts[0].kind, 'user_managed');
+  assert.ok(readFileSync(join(env.agSkills, 'user-own', 'SKILL.md'), 'utf8').includes('用户自管'), '同名用户技能不被覆盖');
+  const status = getSkillLibraryStatus(o);
+  assert.equal(status.skills.find((s) => s.name === 'user-own').hostStates.antigravity.state, 'conflict_user_managed');
+
+  // 生成副本被手动改过：不覆盖
+  writeFileSync(join(env.agSkills, 'managed', 'SKILL.md'), '---\nname: managed\ndescription: 天工生成\n---\n用户改过\n');
+  writeLibrarySkill(env, 'managed', '---\nname: managed\ndescription: 天工生成\n---\n新正文\n');
+  const r2 = syncSkillLibrary({ ...o, mode: 'now' });
+  assert.ok(r2.hosts.antigravity.conflicts.some((c) => c.name === 'managed' && c.kind === 'modified'));
+  assert.ok(readFileSync(join(env.agSkills, 'managed', 'SKILL.md'), 'utf8').includes('用户改过'));
+
+  // 强制覆盖：先备份到天工目录 backups/
+  const r3 = syncSkillLibrary({ ...o, mode: 'now', force: ['managed', 'user-own'] });
+  assert.equal(r3.hosts.antigravity.backups.length, 2);
+  assert.ok(r3.hosts.antigravity.backups.every((b) => existsSync(join(b.path, 'SKILL.md'))));
+  assert.ok(readFileSync(join(env.agSkills, 'managed', 'SKILL.md'), 'utf8').includes('新正文'));
+
+  // 移出技能库：只删天工生成的文件，用户放进去的文件保留
+  writeFileSync(join(env.agSkills, 'managed', 'user-note.txt'), '用户自己的文件\n');
+  rmSync(join(getSkillLibraryDir(o), 'managed'), { recursive: true, force: true });
+  const r4 = syncSkillLibrary({ ...o, mode: 'now' });
+  assert.equal(r4.hosts.antigravity.released.some((x) => x.name === 'managed' && x.reason === 'modified'), true, '目录里多了用户文件：交还给用户，不删除');
+  assert.ok(existsSync(join(env.agSkills, 'managed', 'user-note.txt')));
+
+  // 未被改动的生成副本：技能移出技能库后删除
+  writeLibrarySkill(env, 'temp-skill', '---\nname: temp-skill\ndescription: 临时\n---\n正文\n');
+  syncSkillLibrary({ ...o, mode: 'now' });
+  assert.ok(existsSync(join(env.agSkills, 'temp-skill', 'SKILL.md')));
+  rmSync(join(getSkillLibraryDir(o), 'temp-skill'), { recursive: true, force: true });
+  const r5 = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: WARM });
+  assert.equal(r5.deferred, 1, '删除技能同样改变技能列表，有热缓存时排队');
+  syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
+  assert.equal(existsSync(join(env.agSkills, 'temp-skill')), false);
+});
+
+test('Claude 宿主：默认关闭、没有 Claude 配置目录时不可开启且不创建目录；开启后生成到 Claude 技能目录，宿主覆盖层生效', () => {
+  const env = setupEnv('tg-skill-claude-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  writeLibrarySkill(env, 'plan-run', BASE, { overlays: { claude: '## 派工\n\n用 start_session 派子会话。\n' } });
+  syncSkillLibrary({ ...o, mode: 'now' });
+  assert.equal(existsSync(env.claudeConfigDir), false, '没有 Claude 配置目录时不创建');
+  assert.equal(setSkillHostEnabled('claude', true, o).code, 'HOST_UNAVAILABLE');
+  const st0 = getSkillLibraryStatus(o);
+  assert.equal(st0.hosts.find((h) => h.id === 'claude').available, false);
+  assert.equal(st0.skills[0].hostStates.claude.state, 'unavailable');
+
+  mkdirSync(env.claudeConfigDir, { recursive: true });
+  assert.equal(setSkillHostEnabled('claude', true, o).ok, true);
+  const r = syncSkillLibrary({ ...o, mode: 'now' });
+  assert.equal(r.hosts.claude.written.length, 1);
+  const claudeText = readFileSync(join(env.claudeSkills, 'plan-run', 'SKILL.md'), 'utf8');
+  assert.ok(claudeText.includes('用 start_session 派子会话。'));
+  assert.ok(!readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), 'utf8').includes('start_session'));
+  const preview = previewSkillForHost({ name: 'plan-run', host: 'claude' }, o);
+  assert.equal(preview.equal, true);
+
+  // 关闭 Claude 生成：天工生成的副本按自动时机删除
+  setSkillHostEnabled('claude', false, o);
+  syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
+  assert.equal(existsSync(join(env.claudeSkills, 'plan-run')), false);
+});
+
+// =============================================================================
+// 3. 收归、草案入库与旧草案迁移
+// =============================================================================
+
+test('收归：合并两个宿主版本为通用流程加覆盖层，逐个宿主渲染与原文等价；原副本先备份，之后由天工生成', () => {
+  const env = setupEnv('tg-skill-adopt-');
+  mkdirSync(env.claudeConfigDir, { recursive: true });
+  const o = { ...env.opts, configRoot: env.configRoot };
+  const agText = BASE.replace('用子会话派工。', '用 invoke_subagent / swarm 派工。').replace('description: 按计划执行（通用）', 'description: 按计划执行（AG）');
+  const claudeText = BASE.replace('用子会话派工。', '用 start_session 派子会话。');
+  mkdirSync(join(env.agSkills, 'plan-run', 'refs'), { recursive: true });
+  writeFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), agText);
+  writeFileSync(join(env.agSkills, 'plan-run', 'refs', 'a.md'), '参考\n');
+  mkdirSync(join(env.claudeSkills, 'plan-run', 'refs'), { recursive: true });
+  writeFileSync(join(env.claudeSkills, 'plan-run', 'SKILL.md'), claudeText.replace(/\n/g, '\r\n'));
+  writeFileSync(join(env.claudeSkills, 'plan-run', 'refs', 'a.md'), '参考\n');
+
+  const st0 = getSkillLibraryStatus(o);
+  assert.deepEqual(st0.adoptable.map((a) => [a.name, a.hosts.sort()]), [['plan-run', ['antigravity', 'claude']]]);
+
+  const res = adoptHostSkill({ name: 'plan-run', hosts: ['claude', 'antigravity'], primaryHost: 'claude' }, o);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.overlays, ['antigravity']);
+  assert.deepEqual(res.enabledHosts, ['claude'], '收归后来源宿主的技能生成随之开启');
+  assert.equal(res.backups.length, 2);
+  const lib = join(getSkillLibraryDir(o), 'plan-run');
+  assert.equal(canonicalSkillText(readFileSync(join(lib, 'SKILL.md'), 'utf8')), canonicalSkillText(claudeText));
+  assert.ok(existsSync(join(lib, 'hosts', 'antigravity.md')));
+  assert.ok(existsSync(join(lib, 'refs', 'a.md')));
+
+  const sync = syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: WARM });
+  assert.equal(sync.deferred, 0, '收归后名称与描述不变，统一换行风格不改变技能列表');
+  assert.equal(canonicalSkillText(readFileSync(join(env.agSkills, 'plan-run', 'SKILL.md'), 'utf8')), canonicalSkillText(agText));
+  assert.equal(canonicalSkillText(readFileSync(join(env.claudeSkills, 'plan-run', 'SKILL.md'), 'utf8')), canonicalSkillText(claudeText));
+  const st1 = getSkillLibraryStatus(o);
+  assert.equal(st1.adoptable.length, 0);
+  assert.equal(st1.skills[0].hostStates.antigravity.state, 'generated');
+  assert.equal(st1.skills[0].hostStates.claude.state, 'generated');
+
+  // 附带文件不一致时不收归
+  mkdirSync(join(env.agSkills, 'other', 'x'), { recursive: true });
+  writeFileSync(join(env.agSkills, 'other', 'SKILL.md'), '---\nname: other\n---\n正文\n');
+  writeFileSync(join(env.agSkills, 'other', 'x', 'f.txt'), 'AG\n');
+  mkdirSync(join(env.claudeSkills, 'other', 'x'), { recursive: true });
+  writeFileSync(join(env.claudeSkills, 'other', 'SKILL.md'), '---\nname: other\n---\n正文\n');
+  writeFileSync(join(env.claudeSkills, 'other', 'x', 'f.txt'), 'Claude\n');
+  assert.equal(adoptHostSkill({ name: 'other', hosts: ['antigravity', 'claude'] }, o).code, 'FILES_DIFFER');
+  assert.equal(existsSync(join(getSkillLibraryDir(o), 'other')), false);
+});
+
+test('技能草案入库：缺 YAML 头时补上、名称与目录一致；同名已存在先备份；旧插件私有草案迁进技能库并移入备份', () => {
+  const env = setupEnv('tg-skill-draft-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  const r1 = installSkillFromDraft({ name: 'db-check', content: '# 数据库检查\n\n步骤正文\n', description: '数据库迁移前检查' }, o);
+  assert.equal(r1.ok, true);
+  const text = readFileSync(r1.filePath, 'utf8');
+  assert.match(text, /^---\nname: db-check\ndescription: "数据库迁移前检查"\n---\n/);
+  const r2 = installSkillFromDraft({ name: 'db-check', content: '---\nname: wrong\ndescription: 新版\n---\n新正文\n' }, o);
+  assert.equal(r2.replaced, true);
+  assert.ok(existsSync(join(r2.backup, 'SKILL.md')));
+  assert.match(readFileSync(r2.filePath, 'utf8'), /^---\nname: db-check\n/);
+  assert.equal(installSkillFromDraft({ name: 'db-check', content: '---\nname: db-check\ndescription: 新版\n---\n新正文\n' }, o).unchanged, true);
+
+  const drafts = join(env.dataDir, 'evolution-drafts');
+  mkdirSync(drafts, { recursive: true });
+  writeFileSync(join(drafts, '0123456789abcdef-lint-fix.md'), '---\nname: lint-fix\ndescription: 修 lint\n---\n正文\n');
+  writeFileSync(join(drafts, 'global-release-check.md'), '# 发版检查\n\n正文\n');
+  const mig = migrateLegacySkillDrafts({ ...o, draftsDir: drafts });
+  assert.equal(mig.migrated, 2);
+  assert.equal(existsSync(drafts), false, '旧草案目录移出插件数据目录');
+  assert.ok(existsSync(join(mig.backup, 'global-release-check.md')));
+  assert.ok(existsSync(join(getSkillLibraryDir(o), 'lint-fix', 'SKILL.md')));
+  assert.ok(existsSync(join(getSkillLibraryDir(o), 'release-check', 'SKILL.md')));
+  assert.equal(readSkillManifest(o).library['lint-fix'].workspaceHash, '0123456789abcdef');
+});
+
+// =============================================================================
+// 4. 常驻规则接入
+// =============================================================================
+
+test('常驻规则接入：确认后在 AG 用户级规则末尾追加一行引用（global.md 不存在时创建）；按文件内容识别已接入；撤销只删这一行', () => {
+  const env = setupEnv('tg-rules-');
+  const o = { ...env.opts };
+  const rulesPath = join(env.configRoot, 'AGENTS.md');
+  writeFileSync(rulesPath, '@[全局约定](./notes/x.md)\r\n\r\n# 我的规则\r\n\r\n- 全程中文');
+  const st0 = getResidentRuleStatus(o);
+  assert.equal(st0.connected, false);
+  assert.equal(st0.rulesFilePath, rulesPath);
+
+  // 有热缓存：排队，不写
+  const queued = requestResidentRuleChange('connect', { ...o, cacheStateFn: WARM });
+  assert.equal(queued.queued, true);
+  assert.equal(readFileSync(rulesPath, 'utf8').includes('天工常驻规则'), false);
+  assert.equal(getResidentRuleStatus(o).pending.action, 'connect');
+  assert.equal(processPendingResidentRuleChange({ ...o, cacheStateFn: WARM }).processed, false);
+  const applied = processPendingResidentRuleChange({ ...o, cacheStateFn: COLD });
+  assert.equal(applied.processed, true);
+  const text = readFileSync(rulesPath, 'utf8');
+  assert.ok(text.startsWith('@[全局约定](./notes/x.md)\r\n\r\n# 我的规则\r\n\r\n- 全程中文\r\n@[天工常驻规则]('), '只在末尾追加，沿用原换行风格');
+  assert.ok(existsSync(st0.globalPath), 'global.md 不存在时创建');
+  const st1 = getResidentRuleStatus(o);
+  assert.equal(st1.connected, true);
+  assert.equal(st1.pending, null);
+  // 已常驻判定能展开这条引用
+  const corpus = collectResidentCorpus({ appDataDir: env.appDataDir, workspaceRoots: [] });
+  assert.ok(corpus.paths.has(residentPathKey(st0.globalPath)));
+
+  // 撤销：只删这一行
+  const off = requestResidentRuleChange('disconnect', { ...o, mode: 'now' });
+  assert.equal(off.applied, true);
+  assert.equal(readFileSync(rulesPath, 'utf8'), '@[全局约定](./notes/x.md)\r\n\r\n# 我的规则\r\n\r\n- 全程中文\r\n');
+
+  // 手工加的引用（绝对路径、file:// 写法）也识别为已接入；夹在文字里的引用不删
+  const abs = st0.globalPath.replace(/\\/g, '/');
+  writeFileSync(rulesPath, `# 规则\n参见 @[天工](${abs}) 的经验\n`);
+  assert.equal(getResidentRuleStatus(o).connected, true);
+  assert.equal(getResidentRuleStatus(o).inlineOnly, true);
+  assert.equal(requestResidentRuleChange('disconnect', { ...o, mode: 'now' }).result.code, 'INLINE_REFERENCE');
+  assert.equal(findResidentRuleReferences(`@[x](file:///${abs.replace(/^\//, '')})\n`, { rulesFilePath: rulesPath, globalPath: st0.globalPath }).referenced, true);
+  assert.equal(requestResidentRuleChange('connect', { ...o, mode: 'now' }).result.alreadyConnected, true, '已接入时不重复追加');
+
+  // 规则文件不存在时：接入会创建它
+  rmSync(rulesPath);
+  requestResidentRuleChange('connect', { ...o, mode: 'now' });
+  assert.match(readFileSync(rulesPath, 'utf8'), /^@\[天工常驻规则\]\(.+global\.md\)\n$/);
+  requestResidentRuleChange('disconnect', { ...o, cacheStateFn: WARM });
+  assert.equal(cancelPendingResidentRuleChange(o).cancelled, true);
+  assert.equal(getResidentRuleStatus(o).connected, true);
+});
+
+// =============================================================================
+// 5. 没有热缓存判定
+// =============================================================================
+
+test('没有热缓存判定：没有会话库为冷；有运行中的会话或最近活动在过期线内为热；过期线取冷启动熔断设置', () => {
+  const base = makeTempDir('tg-cache-');
+  assert.equal(evaluateHostCacheState({ appDataDir: base }).cold, true);
+  writeFileSync(join(base, 'conversation_summaries.db'), '');
+  const now = 10_000_000_000;
+  assert.equal(evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => true, readSummariesFn: () => [] }).reason, 'running');
+  const warm = evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => false, readSummariesFn: () => [{ lastModifiedMs: now - 30 * 60_000 }] });
+  assert.equal(warm.cold, false);
+  assert.equal(warm.reason, 'warm');
+  assert.equal(warm.coolAt, now + 30 * 60_000);
+  assert.equal(evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => false, readSummariesFn: () => [{ lastModifiedMs: now - 61 * 60_000 }] }).cold, true);
+  assert.equal(evaluateHostCacheState({ appDataDir: base, now, expiryMinutes: 120, hasRunningFn: () => false, readSummariesFn: () => [{ lastModifiedMs: now - 61 * 60_000 }] }).cold, false);
+  assert.equal(evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => { throw new Error('x'); } }).reason, 'read_failed');
+  assert.equal(resolveCacheExpiryMinutes({ modules: { quotaGuard: { cacheProtection: { coldStartIdleMinutes: 30 } } } }), 30);
+  assert.equal(resolveCacheExpiryMinutes(null), 60);
+});
+
+// =============================================================================
+// 6. 面板 RPC 与草案批准后生成
+// =============================================================================
+
+test('面板 RPC：立即生成与规则接入需确认；技能草案批准后进技能库并按自动时机生成到 AG', async () => {
+  const env = setupEnv('tg-skill-rpc-');
+  const supervisor = createServerSupervisor({ dataDir: env.dataDir });
+  const bridge = createCdpBridge({
+    dataDir: env.dataDir,
+    appDataDir: env.appDataDir,
+    claudeConfigDir: env.claudeConfigDir,
+    supervisor,
+    portFile: join(env.base, 'missing-port')
+  });
+  try {
+    writeLibrarySkill(env, 'plan-run', BASE);
+    const need = await bridge.dispatchRpc('skills.generateNow', {});
+    assert.equal(need.requiresConfirmation, true);
+    assert.match(need.note, /重建一次提示缓存/);
+    const gen = await bridge.dispatchRpc('skills.generateNow', { confirm: true });
+    assert.equal(gen.sync.written, 1);
+    assert.ok(existsSync(join(env.agSkills, 'plan-run', 'SKILL.md')));
+    const st = await bridge.dispatchRpc('skills.getStatus', {});
+    assert.equal(st.skills[0].hostStates.antigravity.state, 'generated');
+    await assert.rejects(() => bridge.dispatchRpc('skills.setHostEnabled', { host: 'claude', enabled: true }), (e) => e.code === 'HOST_UNAVAILABLE');
+
+    const rulesNeed = await bridge.dispatchRpc('rules.connect', {});
+    assert.equal(rulesNeed.requiresConfirmation, true);
+    assert.ok(rulesNeed.line.includes('global.md'));
+    const conn = await bridge.dispatchRpc('rules.connect', { confirm: true, mode: 'now' });
+    assert.equal(conn.status.connected, true);
+
+    const proposal = createInboxProposal({
+      targetKind: 'skill_draft',
+      title: '发版前检查',
+      rationale: '多步流程',
+      draftPayload: { name: 'release-check', content: '---\nname: release-check\ndescription: 发版前检查\n---\n步骤\n' }
+    }, { dataDir: env.dataDir });
+    const decided = await bridge.dispatchRpc('evolution.decideProposal', { proposalId: proposal.id, action: 'approve_private' });
+    assert.equal(decided.ok, true);
+    assert.equal(decided.skillName, 'release-check');
+    assert.ok(existsSync(join(getSkillLibraryDir({ dataDir: env.dataDir }), 'release-check', 'SKILL.md')));
+    assert.equal(decided.skillSync.written + decided.skillSync.deferred, 1, '按自动时机生成或排队');
+  } finally {
+    await bridge.stop();
+    await supervisor.stopAll();
+  }
+  assert.equal(readdirSync(env.base).includes('claude-config'), false, '全程不创建 Claude 配置目录');
+});
+
+test('CLI：skills-status / skills-sync / skills-host / rules-connect / rules-disconnect', async () => {
+  const env = setupEnv('tg-skill-cli-');
+  const { runEvolutionCli } = await import('../src/cli/evolution-cli.mjs');
+  writeLibrarySkill(env, 'plan-run', BASE);
+  const run = async (args) => {
+    let out = '';
+    const code = await runEvolutionCli([...args, '--data-dir', env.dataDir, '--config-root', env.configRoot, '--claude-config-dir', env.claudeConfigDir, '--json'], {
+      stdout: (t) => { out += t; },
+      cacheStateFn: COLD
+    });
+    return { code, json: JSON.parse(out) };
+  };
+  const st = await run(['skills-status']);
+  assert.equal(st.code, 0);
+  assert.equal(st.json.skills[0].hostStates.antigravity.state, 'not_generated');
+  const sync = await run(['skills-sync']);
+  assert.equal(sync.json.written, 1);
+  assert.ok(existsSync(join(env.agSkills, 'plan-run', 'SKILL.md')));
+  assert.equal((await run(['skills-host', '--host', 'claude', '--enable'])).code, 1, '没有 Claude 配置目录时不能开启');
+  assert.equal((await run(['rules-connect'])).code, 1, '未加 --yes 不写');
+  const conn = await run(['rules-connect', '--yes', '--now']);
+  assert.equal(conn.json.status.connected, true);
+  const off = await run(['rules-disconnect', '--yes', '--now']);
+  assert.equal(off.json.status.connected, false);
+  assert.equal(existsSync(env.claudeConfigDir), false);
+});

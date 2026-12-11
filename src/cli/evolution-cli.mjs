@@ -3,7 +3,8 @@
  * - 零第三方运行时依赖，UTF-8 无 BOM
  * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）/
  *   migrate（产品迁移）/ migration-status（只读）/ scan-secrets（只读脱敏扫描）/ redact-secrets（独占锁清洗）/ reconcile（记忆文件对账）/
- *   import-status / import-enable / import-disable / import-sync / import-link（外部来源导入）/ convert-external / mark-duplicate
+ *   import-status / import-enable / import-disable / import-sync / import-link（外部来源导入）/ convert-external / mark-duplicate /
+ *   skills-status / skills-sync / skills-adopt / skills-host（技能库）/ rules-status / rules-connect / rules-disconnect（常驻规则接入）
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
@@ -42,6 +43,17 @@ import {
   setExternalSourceEnabled,
   syncExternalSource
 } from '../core/external-sources.mjs';
+import {
+  getResidentRuleStatus,
+  requestResidentRuleChange
+} from '../core/resident-rule-link.mjs';
+import {
+  SKILL_HOST_IDS,
+  adoptHostSkill,
+  getSkillLibraryStatus,
+  setSkillHostEnabled,
+  syncSkillLibrary
+} from '../core/skill-library.mjs';
 import { getProductMigrationStatus, runProductMigration } from '../core/product-migration.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
 import { loadSettings } from '../core/settings.mjs';
@@ -72,9 +84,15 @@ const VALUE_FLAGS = new Set([
   'section',
   'note',
   'scope',
-  'claude-config-dir'
+  'claude-config-dir',
+  'config-root',
+  'host',
+  'hosts',
+  'name',
+  'primary',
+  'overwrite'
 ]);
-const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear', 'now', 'enable', 'disable', 'yes']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
 
 function hasBomPrefix(buf) {
@@ -225,6 +243,15 @@ function emitUsage(writeOut) {
     '  import-link       --project <编码目录名> (--workspace <abs> | --clear) [--source claude] [--data-dir <dir>] [--json]  手动指定工作区',
     '  convert-external  --id <n> [--scope project|global] [--workspace <abs>] [--data-dir <dir>] [--json]  外部记忆转为天工记忆',
     '  mark-duplicate    --id <n> (--memory <外部记忆编号> | --file <abs> [--section <小节标题>] | --clear) [--note <说明>] [--data-dir <dir>] [--json]',
+    '  skills-status     [--data-dir <dir>] [--json]                  技能库、各宿主生成状态、冲突与可收归技能',
+    '  skills-host       --host antigravity|claude (--enable | --disable) [--data-dir <dir>] [--json]  开关某宿主的技能生成',
+    '  skills-sync       [--now] [--host <宿主>] [--name <技能>] [--overwrite <技能>] [--data-dir <dir>] [--json]',
+    '                    生成到已启用的宿主；不带 --now 时改变技能列表的只在没有热缓存时写；--now 立即写（运行中的会话下一轮重建一次缓存）',
+    '  skills-adopt      --name <技能> --hosts antigravity,claude [--primary <宿主>] --yes [--data-dir <dir>] [--json]  收归宿主已有技能',
+    '  rules-status      [--data-dir <dir>] [--json]                  常驻规则接入状态',
+    '  rules-connect     --yes [--now] [--data-dir <dir>] [--json]    在宿主用户级规则末尾加一行引用 ~/.tiangong/rules/global.md',
+    '  rules-disconnect  --yes [--now] [--data-dir <dir>] [--json]    只删除这一行引用',
+    '  （宿主目录可用 --app-data-dir / --config-root / --claude-config-dir 指定，缺省为本机默认位置）',
     '',
     '退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受'
   ];
@@ -603,6 +630,64 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         const sync = syncExternalSource(sourceId, base);
         emitJson(writeOut, { ok: true, linked, sync });
         return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+    }
+
+    if (command.startsWith('skills-') || command.startsWith('rules-')) {
+      const hostOpts = {
+        dataDir,
+        now: nowMs,
+        ...(typeof flags['app-data-dir'] === 'string' && flags['app-data-dir'].trim() ? { appDataDir: resolve(flags['app-data-dir'].trim()) } : {}),
+        ...(typeof flags['config-root'] === 'string' && flags['config-root'].trim() ? { configRoot: resolve(flags['config-root'].trim()) } : {}),
+        ...(typeof flags['claude-config-dir'] === 'string' && flags['claude-config-dir'].trim()
+          ? { claudeConfigDir: resolve(flags['claude-config-dir'].trim()) }
+          : (typeof opts?.claudeConfigDir === 'string' && opts.claudeConfigDir.trim() ? { claudeConfigDir: opts.claudeConfigDir.trim() } : {})),
+        ...(opts?.cacheStateFn ? { cacheStateFn: opts.cacheStateFn } : {}),
+        settings: loadSettings({ dataDir })
+      };
+      const listFlag = (key) => (typeof flags[key] === 'string' ? flags[key].split(',').map((x) => x.trim()).filter(Boolean) : null);
+      if (command === 'skills-status') {
+        emitJson(writeOut, { ok: true, ...getSkillLibraryStatus(hostOpts) });
+        return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+      if (command === 'skills-host') {
+        const host = typeof flags.host === 'string' ? flags.host.trim() : '';
+        if (!SKILL_HOST_IDS.includes(host)) throw new Error(`--host 仅允许 ${SKILL_HOST_IDS.join(' | ')}`);
+        if (Boolean(flags.enable) === Boolean(flags.disable)) throw new Error('需要 --enable 或 --disable 之一');
+        const res = setSkillHostEnabled(host, Boolean(flags.enable), hostOpts);
+        emitJson(writeOut, res);
+        return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
+      if (command === 'skills-sync') {
+        const hosts = listFlag('host');
+        if (hosts) hosts.forEach((h) => { if (!SKILL_HOST_IDS.includes(h)) throw new Error(`未知的宿主：${h}`); });
+        const res = syncSkillLibrary({
+          ...hostOpts,
+          mode: flags.now ? 'now' : 'auto',
+          ...(hosts ? { hosts } : {}),
+          ...(listFlag('name') ? { names: listFlag('name') } : {}),
+          force: listFlag('overwrite') || []
+        });
+        emitJson(writeOut, res);
+        return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : (res.conflicts > 0 ? EVOLUTION_CLI_EXIT_CODES.PARTIAL : EVOLUTION_CLI_EXIT_CODES.OK);
+      }
+      if (command === 'skills-adopt') {
+        if (!flags.yes) throw new Error('收归会把宿主副本改为由天工生成（原副本先备份），确认后加 --yes 执行');
+        const name = typeof flags.name === 'string' ? flags.name.trim() : '';
+        const hosts = listFlag('hosts') || [];
+        const res = adoptHostSkill({ name, hosts, primaryHost: typeof flags.primary === 'string' ? flags.primary.trim() : '' }, hostOpts);
+        emitJson(writeOut, res);
+        return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
+      if (command === 'rules-status') {
+        emitJson(writeOut, { ok: true, ...getResidentRuleStatus(hostOpts) });
+        return EVOLUTION_CLI_EXIT_CODES.OK;
+      }
+      if (command === 'rules-connect' || command === 'rules-disconnect') {
+        if (!flags.yes) throw new Error('会修改宿主用户级规则文件，确认后加 --yes 执行');
+        const res = requestResidentRuleChange(command === 'rules-connect' ? 'connect' : 'disconnect', { ...hostOpts, mode: flags.now ? 'now' : 'auto' });
+        emitJson(writeOut, { ...res, status: getResidentRuleStatus(hostOpts) });
+        return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
       }
     }
 

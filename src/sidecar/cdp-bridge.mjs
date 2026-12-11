@@ -1129,7 +1129,7 @@ export function createCdpBridge(options = {}) {
 
   const memoryConsoleRpc = createMemoryConsoleRpc({
     dataDir,
-    appDataDir,
+    appDataDir: effectiveSearchAppDataDir,
     claudeConfigDir,
     getServiceWorkers,
     getSettings,
@@ -2695,6 +2695,10 @@ export function createCdpBridge(options = {}) {
             res?.reason === 'proposal_not_found' ? 'NOT_FOUND' : 'INVALID_PARAMS',
             res?.reason === 'proposal_not_found' ? 404 : 400
           );
+        }
+
+        if (decision === 'approved' && res.targetKind === 'skill_draft' && res.skillName) {
+          res.skillSync = memoryConsoleRpc.afterSkillDraftApproved(res.skillName);
         }
 
         let rebuiltWorkspaces = Array.isArray(res.rebuiltWorkspaces) ? [...res.rebuiltWorkspaces] : [];
