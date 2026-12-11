@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,12 +27,12 @@ test.after(() => {
 
 test('customRules 支持 block/warn 分级、files glob 范围限定与 blockCount 阻断统计', () => {
   const ws = makeTempDir();
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(join(ws, 'src', 'ui'), { recursive: true });
   mkdirSync(join(ws, 'scripts'), { recursive: true });
 
   writeFileSync(
-    join(ws, '.claude', 'hygiene.json'),
+    join(ws, '.tiangong', 'hygiene.json'),
     JSON.stringify({
       customRules: [
         {
@@ -97,11 +98,11 @@ test('customRules 支持 block/warn 分级、files glob 范围限定与 blockCou
 
 test('customRules 反向用例：非法正则与超长 pattern 安全跳过，其余规则正常工作', () => {
   const ws = makeTempDir();
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(join(ws, 'src'), { recursive: true });
 
   writeFileSync(
-    join(ws, '.claude', 'hygiene.json'),
+    join(ws, '.tiangong', 'hygiene.json'),
     JSON.stringify({
       customRules: [
         {
@@ -139,11 +140,11 @@ test('customRules 反向用例：非法正则与超长 pattern 安全跳过，�
 
 test('customRules 反向用例：越界文件路径被拒绝且全部越界时不退化为全仓匹配', () => {
   const ws = makeTempDir();
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(join(ws, 'src'), { recursive: true });
 
   writeFileSync(
-    join(ws, '.claude', 'hygiene.json'),
+    join(ws, '.tiangong', 'hygiene.json'),
     JSON.stringify({
       customRules: [
         {

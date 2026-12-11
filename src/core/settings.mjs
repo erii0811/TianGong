@@ -125,6 +125,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
       evolution: {
         enabled: true,
         frictionCollectionEnabled: true,
+        instantMemoryEnabled: true,
         memoryRecallEnabled: true,
         memoryRecallMaxChars: 350,
         memoryRecallMaxPerTurn: 2,
@@ -506,6 +507,7 @@ export function sanitizeSettings(raw, opts = {}) {
         evolution: {
           enabled: toBool(ev.enabled, dqg.evolution.enabled),
           frictionCollectionEnabled: toBool(ev.frictionCollectionEnabled, dqg.evolution.frictionCollectionEnabled),
+          instantMemoryEnabled: toBool(ev.instantMemoryEnabled, dqg.evolution.instantMemoryEnabled),
           memoryRecallEnabled: toBool(ev.memoryRecallEnabled, dqg.evolution.memoryRecallEnabled),
           memoryRecallMaxChars: clampNumber(ev.memoryRecallMaxChars, dqg.evolution.memoryRecallMaxChars, 100, 500, true),
           memoryRecallMaxPerTurn: clampNumber(ev.memoryRecallMaxPerTurn, dqg.evolution.memoryRecallMaxPerTurn, 1, 3, true),

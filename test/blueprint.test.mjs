@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -316,9 +317,9 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.equal(initRes.status, 'needs_confirmation');
     assert.equal(initRes.relayLinked, true);
     assert.equal(existsSync(join(env.workspaceRoot, BLUEPRINT_REL_PATH)), true);
-    assert.equal(existsSync(join(env.workspaceRoot, '.claude', 'execution-board.md')), true);
-    const relayState = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
-    assert.ok(relayState, '多 Phase 蓝图必须自动初始化 .claude/relay-state.json');
+    assert.equal(existsSync(join(env.workspaceRoot, '.tiangong', 'execution-board.md')), true);
+    const relayState = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
+    assert.ok(relayState, '多 Phase 蓝图必须自动初始化 .tiangong/relay-state.json');
     assert.deepEqual(relayState.stages.map((s) => s.id), ['P1', 'P2']);
 
     // needs_confirmation 态仍拦截派工
@@ -428,7 +429,7 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
       conversationId: convId,
       phaseId: 'P1',
       dataDir: env.dataDir,
-      gitChangedFilesFn: () => ['src/shared/types.mjs', 'src/mod-a/core.mjs', 'src/unauthorized/hack.mjs', '.claude/swarm-blueprint.json']
+      gitChangedFilesFn: () => ['src/shared/types.mjs', 'src/mod-a/core.mjs', 'src/unauthorized/hack.mjs', '.tiangong/swarm-blueprint.json']
     });
     assert.equal(scopeRes.ok, true);
     assert.deepEqual(scopeRes.inScope, ['src/shared/types.mjs', 'src/mod-a/core.mjs']);
@@ -472,7 +473,7 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     const closed = closeBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 160 });
     assert.equal(closed.ok, true);
     assert.equal(readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH)).status, 'completed');
-    assert.equal(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')).enabled, false);
+    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
 
     // 审计事件已记录关键规则
     const rules = new Set(readEvents({ dataDir: env.dataDir, limit: 50 }).map((e) => e.rule));
@@ -573,7 +574,7 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       ]
     }), { workspaceRoot: env.workspaceRoot, conversationId: conv1, dataDir: env.dataDir, now: now + 10 });
     assert.equal(bpInit.ok, true);
-    assert.equal(bpInit.boardPath, join(env.workspaceRoot, '.claude', 'execution-board.md'));
+    assert.equal(bpInit.boardPath, join(env.workspaceRoot, '.tiangong', 'execution-board.md'));
     assert.equal(existsSync(join(env.workspaceRoot, '../../outside-evil.md')), false);
 
     const rejectUnapproved = advanceBlueprintStage({
@@ -622,7 +623,7 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
     const finalLand = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P2', stage: 'land', status: 'completed', dataDir: env.dataDir, now: now + 90 });
     assert.equal(finalLand.blueprintStatus, 'completed');
     assert.equal(finalLand.relaySync?.relayClosed, true);
-    assert.equal(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')).enabled, false);
+    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
 
     const fleetCompleted = readSessionFleet(conv1, { dataDir: env.dataDir, appDataDir: env.appDataDir, forceRefresh: true, now: now + 95 });
     assert.equal(fleetCompleted.blueprint?.status, 'completed');
@@ -639,7 +640,7 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       ]
     }), { workspaceRoot: env.workspaceRoot, conversationId: conv2, dataDir: env.dataDir, now: now + 100 });
     assert.equal(reinit.ok, true);
-    const newRelay = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
+    const newRelay = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
     assert.equal(newRelay.enabled, true);
     assert.equal(newRelay.activeConversationId, conv2);
     assert.deepEqual(newRelay.stages.map((s) => s.id), ['N1', 'N2']);
@@ -698,7 +699,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     }, { workspaceRoot: wsRes, conversationId: convResearch, dataDir: env.dataDir, now: now + 20 });
     assert.equal(resInit.ok, true);
     assert.equal(resInit.relayLinked, false, 'research 蓝图不得自动联动接力');
-    assert.equal(existsSync(join(wsRes, '.claude', 'relay-state.json')), false);
+    assert.equal(existsSync(join(wsRes, '.tiangong', 'relay-state.json')), false);
 
     // 模拟该 research 会话派出了非 monitor worker 后收尾 -> Stop Gate 1 不误拦要求代码审查
     env.addConv('w-research-1', 'research-worker', convResearch);
@@ -768,7 +769,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     assert.match(foreignDeny.reason, /归属其他会话/);
 
     // 模拟接力链已有 1 棒历史，再重新 init 调整阶段 -> 增量合并不得清零 hopCount/hops
-    const relayPath = join(wsEng, '.claude', 'relay-state.json');
+    const relayPath = join(wsEng, '.tiangong', 'relay-state.json');
     updateRelayState(relayPath, (cur) => {
       cur.hopCount = 1;
       cur.hops = [{ hopIndex: 1, fromConversationId: 'c-prev', toConversationId: convEng, stageId: 'P1', baselineCommit: 'abc', model: 'm', spawnedAt: now }];
@@ -912,8 +913,8 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.equal(legacyBoard.includes('## 原始验收锚点（不可漂移）'), false);
 
     // 读盘旧格式文件也向后兼容为空数组
-    const legacyPath = join(env.workspaceRoot, '.claude', 'legacy-bp.json');
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    const legacyPath = join(env.workspaceRoot, '.tiangong', 'legacy-bp.json');
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(legacyPath, JSON.stringify(legacyRaw, null, 2), 'utf8');
     assert.deepEqual(readBlueprint(legacyPath).acceptanceCriteria, []);
 
@@ -1017,7 +1018,7 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.match(initTextRes.stdout, /acceptanceCriteriaCount=2/);
 
     // 4) 多 Phase 蓝图联动 relay-state 自动透传 acceptanceCriteria，且接力开场白原样包含全部验收锚点
-    const relayStatePath = join(env.workspaceRoot, '.claude', 'relay-state.json');
+    const relayStatePath = join(env.workspaceRoot, '.tiangong', 'relay-state.json');
     const relayState = readRelayState(relayStatePath);
     assert.ok(relayState);
     assert.deepEqual(relayState.acceptanceCriteria, criteria);

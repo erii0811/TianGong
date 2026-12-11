@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -156,8 +157,8 @@ test('双源配置读写: launch.json 无损回写扩展字段、私密配置覆
   const ws = join(base, 'repo');
   const dataDir = join(base, 'plugin-data');
   try {
-    mkdirSync(join(ws, '.claude'), { recursive: true });
-    const launchPath = join(ws, '.claude', 'launch.json');
+    mkdirSync(join(ws, '.tiangong'), { recursive: true });
+    const launchPath = join(ws, '.tiangong', 'launch.json');
     const initialLaunch = {
       version: '0.0.1',
       customRootMeta: 'keep-root',
@@ -423,7 +424,7 @@ test('F1 配置 Schema: dependsOn / readyCheck / autoRestart 校验与单条容�
   const ws = join(base, 'repo');
   const dataDir = join(base, 'data');
   try {
-    mkdirSync(join(ws, '.claude'), { recursive: true });
+    mkdirSync(join(ws, '.tiangong'), { recursive: true });
 
     const validFull = validateServerConfig(
       {
@@ -527,7 +528,7 @@ test('F1 配置 Schema: dependsOn / readyCheck / autoRestart 校验与单条容�
 
     // extractValidConfigs 单条损坏跳过、其余可用
     writeFileSync(
-      join(ws, '.claude', 'launch.json'),
+      join(ws, '.tiangong', 'launch.json'),
       JSON.stringify({
         version: '0.0.1',
         configurations: [
@@ -550,8 +551,8 @@ test('F1 服务组 groups: 双源合并覆盖、无效组跳过、saveServerGrou
   const ws = join(base, 'repo');
   const dataDir = join(base, 'data');
   try {
-    mkdirSync(join(ws, '.claude'), { recursive: true });
-    const launchPath = join(ws, '.claude', 'launch.json');
+    mkdirSync(join(ws, '.tiangong'), { recursive: true });
+    const launchPath = join(ws, '.tiangong', 'launch.json');
     writeFileSync(
       launchPath,
       JSON.stringify({

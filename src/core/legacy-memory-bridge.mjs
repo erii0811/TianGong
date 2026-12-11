@@ -1,7 +1,8 @@
 /**
- * 天工（TianGong）跨端记忆桥接模块（C8）
- * - 只读扫描 ~/.claude/projects/<encoded>/memory/*.md、项目根 CLAUDE.md、
- *   docs/review-checklist.md、.claude/review-checklist.md 与 .claude/tiangong-memory.json
+ * 天工（TianGong）仓库共享经验与外部记忆同步模块
+ * - 同步仓库 .tiangong/memory.json（仓库共享经验，天工自己的记忆）到统一索引
+ * - 外部记忆：仅在天工配置 imports.claude.enabled 开启时只读导入 Claude 项目记忆（memory/*.md，来源标记 external）；
+ *   未开启时不读取 Claude 目录；审查清单与项目 CLAUDE.md 是规则不是记忆，不同步
  * - 路径解析与哈希严格复用 workspace-key.mjs（realpath + Windows 盘符小写 + worktree 折叠）
  * - 增量同步状态落盘 ${PLUGIN_DATA}/projects/<workspaceHash>/bridge-state.json（原子写、无 BOM）
  * - 零第三方运行时依赖，全链路 Fail-Open，严格不改写任何外部原文件
@@ -23,12 +24,16 @@ import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
 import { ERROR_SIGNAL_RE, computeErrorFingerprint } from './error-fingerprint.mjs';
 import {
   MAX_FULL_GUIDANCE_CHARS,
+  MAX_MEMORY_BODY_CHARS,
   MAX_MEMORY_ERROR_SIGNATURES,
   MAX_MEMORY_GLOBS,
   MAX_MEMORY_KEYWORDS,
-  MAX_MEMORY_TITLE_CHARS
+  MAX_MEMORY_TITLE_CHARS,
+  MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
+import { readTiangongConfig, resolveTiangongHomeForData } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
 
 export const MAX_BRIDGE_FILE_BYTES = 256 * 1024;
@@ -854,7 +859,7 @@ export function computeBridgeContentHash(scope, title, guidance) {
 }
 
 /**
- * 解析单篇 Markdown 记忆文件（Claude memory/*.md 或项目根 CLAUDE.md）
+ * 解析单篇 Markdown 记忆文件（外部导入的 Claude memory/*.md）
  */
 export function parseLegacyMemoryMarkdown(content, { filePath = '', fallbackTitle = '' } = {}) {
   try {
@@ -912,128 +917,6 @@ export function parseLegacyMemoryMarkdown(content, { filePath = '', fallbackTitl
 }
 
 /**
- * 解析审查清单（docs/review-checklist.md / .claude/review-checklist.md），按列表项拆分为 review_rule 记忆
- */
-export function parseChecklistMarkdown(content, { filePath = '' } = {}) {
-  try {
-    const normalized = stripUtf8BomText(String(content || '')).replace(/\r\n?/g, '\n');
-    const lines = normalized.split('\n');
-    const items = [];
-    const seenTitles = new Set();
-
-    let inFence = false;
-    let fenceChar = '';
-    let current = null;
-
-    const flushCurrent = () => {
-      if (!current) return;
-      const bodyLines = current.lines.map((l) => l.trim()).filter(Boolean);
-      const fullText = bodyLines.join('\n').trim();
-      current = null;
-      if (!fullText) return;
-
-      // 剥离任务复选框前缀 [ ] / [x]
-      const cleanedText = fullText.replace(/^\[[ xX]\]\s+/, '').trim();
-      if (!cleanedText) return;
-
-      let title = '';
-      const boldLead = /^\*\*([^*]+)\*\*\s*(?:[:：]\s*)?([\s\S]*)$/.exec(cleanedText);
-      if (boldLead && boldLead[1]) {
-        title = boldLead[1].replace(/\s+/g, ' ').trim();
-      } else {
-        const firstLine = cleanedText.split('\n')[0].trim();
-        const colonSplit = /^([^:：。；;]{4,80})[:：]/.exec(firstLine);
-        title = (colonSplit ? colonSplit[1] : firstLine).replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
-      }
-      title = safeTruncateChars(title, MAX_MEMORY_TITLE_CHARS);
-      if (!title) return;
-
-      // 同一清单文件内极少数重复标题时追加序号防覆盖
-      let uniqueTitle = title;
-      if (seenTitles.has(uniqueTitle)) {
-        let seq = 2;
-        while (seenTitles.has(`${safeTruncateChars(title, MAX_MEMORY_TITLE_CHARS - 6)} (${seq})`)) {
-          seq += 1;
-        }
-        uniqueTitle = `${safeTruncateChars(title, MAX_MEMORY_TITLE_CHARS - 6)} (${seq})`;
-      }
-      seenTitles.add(uniqueTitle);
-
-      const plainGuidance = cleanedText.replace(/\*\*/g, '').trim();
-      const guidance = safeTruncateChars(plainGuidance, MAX_FULL_GUIDANCE_CHARS);
-      if (!guidance) return;
-
-      const { pathGlobs, keywords } = extractBacktickArtifacts(
-        cleanedText,
-        MAX_BRIDGE_KEYWORDS,
-        MAX_MEMORY_GLOBS
-      );
-      const errorSignatures = extractErrorSignatures(cleanedText, MAX_MEMORY_ERROR_SIGNATURES);
-
-      items.push({
-        category: 'review_rule',
-        title: uniqueTitle,
-        guidance,
-        pathGlobs,
-        keywords,
-        errorSignatures,
-        sourceFile: filePath ? basename(filePath) : 'review-checklist.md'
-      });
-    };
-
-    for (const rawLine of lines) {
-      const fenceMatch = /^\s*(```+|~~~+)/.exec(rawLine);
-      if (fenceMatch) {
-        const ch = fenceMatch[1][0];
-        if (!inFence) {
-          inFence = true;
-          fenceChar = ch;
-        } else if (ch === fenceChar) {
-          inFence = false;
-          fenceChar = '';
-        }
-        if (current) current.lines.push(rawLine.trim());
-        continue;
-      }
-
-      if (inFence) {
-        if (current) current.lines.push(rawLine);
-        continue;
-      }
-
-      const trimmed = rawLine.trim();
-      if (!trimmed || /^#{1,6}\s+/.test(trimmed) || /^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-        flushCurrent();
-        continue;
-      }
-
-      const bulletMatch = /^(\s*)-\s+(.+)$/.exec(rawLine);
-      if (bulletMatch) {
-        const indent = bulletMatch[1].length;
-        const text = bulletMatch[2].trim();
-        if (!current || indent <= current.indent) {
-          flushCurrent();
-          current = { indent, lines: [text] };
-        } else {
-          // 缩进子项并入父级规则条目，保证复合清单规则语义完整
-          current.lines.push(`- ${text}`);
-        }
-        continue;
-      }
-
-      if (current) {
-        current.lines.push(trimmed);
-      }
-    }
-    flushCurrent();
-
-    return items;
-  } catch {
-    return [];
-  }
-}
-
-/**
  * 安全消毒字符串数组字段（去重、裁剪长度与数量上限）
  */
 function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash = false } = {}) {
@@ -1055,7 +938,7 @@ function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash
 }
 
 /**
- * 解析并校验仓库共享记忆镜像 .claude/tiangong-memory.json（严格拒绝 BOM、非法 JSON 与超限文件）
+ * 解析并校验仓库共享记忆镜像 .tiangong/memory.json（严格拒绝 BOM、非法 JSON 与超限文件）
  */
 function parseTiangongMemoryMirror(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_BRIDGE_FILE_BYTES) {
@@ -1083,7 +966,7 @@ function parseTiangongMemoryMirror(buf) {
   for (const raw of parsed.entries) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
     const title = safeTruncateChars(String(raw.title || '').replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
-    const guidance = safeTruncateChars(String(raw.guidance || '').trim(), MAX_FULL_GUIDANCE_CHARS);
+    const guidance = safeTruncateChars(String(raw.guidance || '').trim(), MAX_MEMORY_BODY_CHARS);
     if (!title || !guidance) continue;
 
     const category = safeTruncateChars(String(raw.category || 'general').trim(), 64) || 'general';
@@ -1101,12 +984,27 @@ function parseTiangongMemoryMirror(buf) {
           }))
       : [];
 
+    const memoryType = MEMORY_TYPES.includes(String(raw.memoryType || raw.type || ''))
+      ? String(raw.memoryType || raw.type)
+      : (MEMORY_TYPES.includes(category) ? category : 'lesson');
+    const triggers = Array.isArray(raw.triggers)
+      ? raw.triggers
+          .filter((tr) => tr && typeof tr === 'object' && typeof tr.kind === 'string' && typeof tr.value === 'string')
+          .slice(0, 50)
+          .map((tr) => ({ kind: tr.kind.trim(), value: safeTruncateChars(tr.value.trim(), 160) }))
+      : [];
     entries.push({
       scope: 'project_shared',
       sourceType: 'native',
       category,
+      memoryType,
       title,
       guidance,
+      ...(typeof raw.description === 'string' && raw.description.trim() ? { description: safeTruncateChars(raw.description.trim(), 200) } : {}),
+      ...(typeof raw.why === 'string' && raw.why.trim() ? { why: safeTruncateChars(raw.why.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(typeof raw.howToApply === 'string' && raw.howToApply.trim() ? { howToApply: safeTruncateChars(raw.howToApply.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(Array.isArray(raw.hosts) ? { hosts: sanitizeStringList(raw.hosts, 4, 32) } : {}),
+      ...(triggers.length > 0 ? { triggers } : {}),
       pathGlobs,
       errorSignatures,
       keywords,
@@ -1166,9 +1064,21 @@ function computeAggregateEntriesHash(items) {
 }
 
 /**
- * 收集目标工作区全部 5 类只读桥接源文件
+ * 判断是否开启 Claude 项目记忆导入（天工配置 imports.claude.enabled，默认关闭；显式传入 claudeImportEnabled 时以其为准）
  */
-function collectBridgeSourceFiles(normRoot, { claudeProjectsDir } = {}) {
+function isClaudeImportEnabled(explicit, tiangongHome) {
+  if (typeof explicit === 'boolean') return explicit;
+  try {
+    return readTiangongConfig(tiangongHome)?.imports?.claude?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 收集目标工作区的同步源：仓库共享经验 .tiangong/memory.json；开启导入时附带 Claude 项目记忆
+ */
+function collectBridgeSourceFiles(normRoot, { claudeProjectsDir, claudeImportEnabled = false } = {}) {
   const candidates = [];
   const seenFileKeys = new Set();
 
@@ -1186,8 +1096,8 @@ function collectBridgeSourceFiles(normRoot, { claudeProjectsDir } = {}) {
     candidates.push({ filePath, stateKey, ...meta });
   };
 
-  // 1. 匹配到的 Claude 项目目录下 memory/*.md（排除 MEMORY.md 索引文件）
-  const claudeDirs = resolveClaudeProjectDirsForWorkspace(normRoot, { claudeProjectsDir });
+  // 1. 开启导入时：匹配到的 Claude 项目目录下 memory/*.md（排除 MEMORY.md 索引文件），作为只读外部记忆
+  const claudeDirs = claudeImportEnabled ? resolveClaudeProjectDirsForWorkspace(normRoot, { claudeProjectsDir }) : [];
   for (const claudeDir of claudeDirs) {
     const memDir = join(claudeDir, 'memory');
     try {
@@ -1199,7 +1109,7 @@ function collectBridgeSourceFiles(normRoot, { claudeProjectsDir } = {}) {
         pushCandidate(memDir, join(memDir, name), {
           kind: 'claude_md',
           scope: 'project_private',
-          sourceType: 'claude_bridge',
+          sourceType: 'external',
           displayPath: `claude/memory/${name}`,
           fallbackTitle: basename(name, extname(name))
         });
@@ -1209,48 +1119,27 @@ function collectBridgeSourceFiles(normRoot, { claudeProjectsDir } = {}) {
     }
   }
 
-  // 2. 项目根 CLAUDE.md
-  pushCandidate(normRoot, join(normRoot, 'CLAUDE.md'), {
-    kind: 'claude_md',
-    scope: 'project_shared',
-    sourceType: 'claude_bridge',
-    displayPath: 'CLAUDE.md',
-    fallbackTitle: 'CLAUDE'
-  });
-
-  // 3. docs/review-checklist.md 与 .claude/review-checklist.md
-  pushCandidate(normRoot, join(normRoot, 'docs', 'review-checklist.md'), {
-    kind: 'checklist',
-    scope: 'project_shared',
-    sourceType: 'checklist_bridge',
-    displayPath: 'docs/review-checklist.md'
-  });
-  pushCandidate(normRoot, join(normRoot, '.claude', 'review-checklist.md'), {
-    kind: 'checklist',
-    scope: 'project_shared',
-    sourceType: 'checklist_bridge',
-    displayPath: '.claude/review-checklist.md'
-  });
-
-  // 4. .claude/tiangong-memory.json（共享记忆镜像）
-  pushCandidate(normRoot, join(normRoot, '.claude', 'tiangong-memory.json'), {
+  // 2. 仓库共享经验 .tiangong/memory.json
+  pushCandidate(normRoot, getRepoTiangongPath(normRoot, 'memory'), {
     kind: 'tiangong_json',
     scope: 'project_shared',
     sourceType: 'native',
-    displayPath: '.claude/tiangong-memory.json'
+    displayPath: REPO_REL.memory
   });
 
   return candidates;
 }
 
 /**
- * 执行工作区跨端记忆增量桥接同步（只读解析外部源，通过 evolution-store 或注入回调落库并重建索引）
+ * 执行工作区仓库共享经验与外部记忆的增量同步（只读解析源文件，通过 evolution-store 或注入回调落库并重建索引）
  */
 export async function syncLegacyMemoriesForWorkspace(
   workspaceRoot,
   {
     dataDir,
     claudeProjectsDir,
+    claudeImportEnabled,
+    tiangongHome,
     upsertMemory,
     rebuildIndex,
     stackTags = [],
@@ -1291,7 +1180,11 @@ export async function syncLegacyMemoriesForWorkspace(
 
   const nextState = Object.create(null);
   let stateDirty = false;
-  const sourceFiles = collectBridgeSourceFiles(normRoot, { claudeProjectsDir });
+  ensureRepoTiangongMigrated(normRoot);
+  const sourceFiles = collectBridgeSourceFiles(normRoot, {
+    claudeProjectsDir,
+    claudeImportEnabled: isClaudeImportEnabled(claudeImportEnabled, tiangongHome || resolveTiangongHomeForData(dataDir))
+  });
   const activeKeySet = new Set(sourceFiles.map((item) => item.stateKey));
 
   // 若旧状态中存在已被删的源文件，从状态表清理（不删数据库内既有记忆）
@@ -1377,33 +1270,10 @@ export async function syncLegacyMemoriesForWorkspace(
       memories = parsedMirror.entries.map((entry) => ({
         workspaceHash: wsHash,
         ...entry,
+        governance: 'approved',
         sourceEvidence: {
           sourceFile: src.displayPath,
-          bridge: 'tiangong_memory_json'
-        }
-      }));
-      fileHash = computeAggregateEntriesHash(memories);
-    } else if (src.kind === 'checklist') {
-      const text = rawBuf.toString('utf8');
-      const items = parseChecklistMarkdown(text, { filePath: src.filePath });
-      if (items.length === 0) {
-        if (prevEntry) nextState[src.stateKey] = prevEntry;
-        continue;
-      }
-      memories = items.map((item) => ({
-        workspaceHash: wsHash,
-        scope: src.scope,
-        sourceType: src.sourceType,
-        category: item.category,
-        title: item.title,
-        guidance: item.guidance,
-        pathGlobs: item.pathGlobs,
-        errorSignatures: item.errorSignatures,
-        keywords: item.keywords,
-        codeAnchors: [],
-        sourceEvidence: {
-          sourceFile: src.displayPath,
-          bridge: 'checklist_bridge'
+          bridge: 'repo_memory_json'
         }
       }));
       fileHash = computeAggregateEntriesHash(memories);
@@ -1423,15 +1293,21 @@ export async function syncLegacyMemoriesForWorkspace(
           scope: src.scope,
           sourceType: src.sourceType,
           category: parsedMd.category,
+          memoryType: MEMORY_TYPES.includes(String(parsedMd.category || '').toLowerCase())
+            ? String(parsedMd.category).toLowerCase()
+            : 'reference',
+          ...(parsedMd.description ? { description: safeTruncateChars(parsedMd.description, 200) } : {}),
           title: parsedMd.title,
           guidance: parsedMd.guidance,
           pathGlobs: parsedMd.pathGlobs,
           errorSignatures: parsedMd.errorSignatures,
           keywords: parsedMd.keywords,
           codeAnchors: [],
+          externalRef: src.filePath,
+          governance: 'approved',
           sourceEvidence: {
             sourceFile: src.displayPath,
-            bridge: 'claude_bridge'
+            importer: 'claude'
           }
         }
       ];

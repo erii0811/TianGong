@@ -6,6 +6,7 @@
  * - ANTIGRAVITY_CDP_PORT_FILE 指向临时不存在路径，绝不连接真实宿主或读取真实语料
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

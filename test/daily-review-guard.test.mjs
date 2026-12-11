@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -748,25 +749,25 @@ test('日常审查守卫与仓库卫生并轨: allWrittenFiles 覆盖非实质�
     assert.match(commitClean.reason, /skills\/review\/SKILL\.md/);
     assert.equal(/仓库卫生静态线索/.test(commitClean.reason), false);
 
-    // 6) R1/R2 回归(M3/R2-m2): 脑区 Artifact、系统 Temp 与 .claude/execution-board.md 写入不得进入 allWrittenFiles 或引发误报
+    // 6) R1/R2 回归(M3/R2-m2): 脑区 Artifact、系统 Temp 与 .tiangong/execution-board.md 写入不得进入 allWrittenFiles 或引发误报
     const brainArtifactPath = join(env.appDataDir, 'brain', 'conv-r1', 'implementation_plan.md');
     const pureBrainArtifactPath = 'C:/Users/alice/.gemini/antigravity/brain/conv-r1/walkthrough.md';
     scratchDir = mkdtempSync(join(tmpdir(), 'tg-r1-scratch-'));
     const scratchTmpPath = join(scratchDir, 'scratch-note.md');
     mkdirSync(join(env.appDataDir, 'brain', 'conv-r1'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     const fakeConvUri = 'conversation://' + 'deadbeef-1234-5678-90ab-cdef12345678';
     const fakePersonalPath = ['C:/Users/', 'realperson/proj/demo.txt'].join('');
     writeFileSync(brainArtifactPath, `[ref](${fakeConvUri})\npath=${fakePersonalPath}\n`, 'utf8');
     writeFileSync(scratchTmpPath, `temp=${fakeConvUri}\npath=${fakePersonalPath}\n`, 'utf8');
-    writeFileSync(join(env.workspaceRoot, '.claude', 'execution-board.md'), `board=${fakeConvUri}\n`, 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.tiangong', 'execution-board.md'), `board=${fakeConvUri}\n`, 'utf8');
 
     const m3Entries = [
       { type: 'USER_INPUT', step_index: 1 },
       makeEditEntry(2, brainArtifactPath, 10),
       makeEditEntry(3, pureBrainArtifactPath, 10),
       makeEditEntry(4, scratchTmpPath, 10),
-      makeEditEntry(5, join(env.workspaceRoot, '.claude', 'execution-board.md'), 10),
+      makeEditEntry(5, join(env.workspaceRoot, '.tiangong', 'execution-board.md'), 10),
       makeEditEntry(6, 'src/one.mjs', 10),
       makeEditEntry(7, 'src/two.mjs', 10),
       makeEditEntry(8, 'src/three.mjs', 10)

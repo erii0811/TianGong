@@ -1,7 +1,7 @@
 ---
 name: relay
 description: >-
-  执行天工（TianGong）多阶段长任务自动接力流程：通过 .claude/relay-state.json 与确定性 CLI（dist/relay-cli.mjs）
+  执行天工（TianGong）多阶段长任务自动接力流程：通过 .tiangong/relay-state.json 与确定性 CLI（dist/relay-cli.mjs）
   按质量优先阈值评估水位，并在干净提交边界调用原生 ConversationService/CreateConversation 自动拉起同项目同模型的全新干净会话，
   携带固定宪章文件、施工蓝图与交接板无缝换棒，避免超长会话连续被动压缩与记忆腐蚀。
 ---
@@ -10,8 +10,8 @@ description: >-
 
 **适用与隔离边界**：
 - 仅用于**跨多阶段、跨天、有明确外置规范与阶段表的大型长跑工程**（如 P1 -> P2 -> P3 -> P4 无人值守或长周期实施）。
-- **与 Swarm 蓝图自动联动**：使用 `/swarm` 初始化包含 `≥2` 个大阶段的 `.claude/swarm-blueprint.json` 时，天工蓝图 CLI 会**自动生成并绑定 `.claude/relay-state.json`**，并在阶段收口触达换棒红线时由 `PreToolUse(swarm.add)` 拦截老会话继续硬扛开下一阶段，无需再手工单独执行 `relay-cli init`。非蓝图/单会话多阶段长跑仍可按本手册手动 `init`。
-- **绝不对日常交互会话或高耦合探索式开发强制拆会话**；未绑定 `.claude/relay-state.json` 的普通会话，天工接力 Hook 保持完全静默。
+- **与 Swarm 蓝图自动联动**：使用 `/swarm` 初始化包含 `≥2` 个大阶段的 `.tiangong/swarm-blueprint.json` 时，天工蓝图 CLI 会**自动生成并绑定 `.tiangong/relay-state.json`**，并在阶段收口触达换棒红线时由 `PreToolUse(swarm.add)` 拦截老会话继续硬扛开下一阶段，无需再手工单独执行 `relay-cli init`。非蓝图/单会话多阶段长跑仍可按本手册手动 `init`。
+- **绝不对日常交互会话或高耦合探索式开发强制拆会话**；未绑定 `.tiangong/relay-state.json` 的普通会话，天工接力 Hook 保持完全静默。
 - 临时合盖通勤、回来仍留本会话请用 `/pause` + `/resume`；触达低配额强收尾线时严禁拉起新会话，一律改走 `/handoff` 安全停机。
 - 与 Antigravity v2.39+ 官方「会话分叉（Conversation Forking）」的定位区分：官方分叉保留分叉点前的完整上下文前缀，适合对话中途分叉探索不同分支方案；`/relay` 面向长跑工程跨阶段换棒，会新建零历史前缀的干净会话并仅携带固定宪章、施工蓝图与交接板，彻底消除上下文膨胀与连续被动压缩。
 
@@ -26,13 +26,13 @@ description: >-
 ## 步骤 1：开局初始化接力计划（多阶段蓝图会自动完成；手工场景第 1 棒执行一次）
 
 1. 确认项目内已落盘固定**宪章/总规程文档**（包含不可妥协的红线、验收标准、硬停止条件，避免新会话依赖口述摘要丢失规矩）。
-2. 若未通过 `blueprint-cli init` 自动联动创建，执行初始化命令写入 `.claude/relay-state.json` 并自动绑定当前会话：
+2. 若未通过 `blueprint-cli init` 自动联动创建，执行初始化命令写入 `.tiangong/relay-state.json` 并自动绑定当前会话：
 
 ```powershell
 node "<RELAY_CLI>" init --workspace "<项目绝对路径>" --title "<项目简称>" --stages "P1:底座准入,P2:核心链路,P3:扩展优化" --charter "docs/总方案.md" --charter "docs/硬约束.md" --mode swarm
 ```
 
-- 可选参数：`--board .claude/execution-board.md`、`--model <模型ID>`（省略则在换棒时自动继承当前主会话实际模型）、`--tag <标签>`、`--group <conversationGroupId>`、`--mode single`（非蜂群单会话接力）。
+- 可选参数：`--board .tiangong/execution-board.md`、`--model <模型ID>`（省略则在换棒时自动继承当前主会话实际模型）、`--tag <标签>`、`--group <conversationGroupId>`、`--mode single`（非蜂群单会话接力）。
 
 ## 步骤 2：阶段推进与质量优先换棒判定
 
@@ -42,7 +42,7 @@ node "<RELAY_CLI>" init --workspace "<项目绝对路径>" --title "<项目简�
 - **被动压缩兜底**：默认 `1` 次（撞过 510K 强压即在当前阶段提交边界坚决换棒，杜绝套娃摘要）；
 - **单会话业务 Worker 上限**：默认 `35` 个（覆盖正常 1–2 阶段完整审改闭环，防止超长会话蜂群失控膨胀）。
 
-每完成一个阶段（构建与测试全绿、打完基线 `git commit`、退役本阶段全部业务 worker、更新 `.claude/execution-board.md`）后运行（蓝图会话执行 `blueprint-cli advance --stage land --status completed` 时会自动联动此步）：
+每完成一个阶段（构建与测试全绿、打完基线 `git commit`、退役本阶段全部业务 worker、更新 `.tiangong/execution-board.md`）后运行（蓝图会话执行 `blueprint-cli advance --stage land --status completed` 时会自动联动此步）：
 
 ```powershell
 node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<已完成阶段ID>" --summary "<一句话成果>"
@@ -54,9 +54,9 @@ node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<�
 ## 步骤 3：确定性拉起下一棒新会话
 
 确认满足以下 4 项安全门：
-1. 工作区已提交基线 commit（`git status` 干净，除 `.claude/` 蓝图与交接文件外无未提交代码改动）；
+1. 工作区已提交基线 commit（`git status` 干净，除 `.tiangong/` 蓝图与交接文件外无未提交代码改动）；
 2. 当前全部业务 Swarm worker 与非必要后台任务均已结束并 `kill` 退役（无并发写冲突）；
-3. `.claude/execution-board.md`（与 `.claude/swarm-blueprint.json`，如有）已更新为最新基线、已完成清单、未决风险与精确下一步入口；
+3. `.tiangong/execution-board.md`（与 `.tiangong/swarm-blueprint.json`，如有）已更新为最新基线、已完成清单、未决风险与精确下一步入口；
 4. 未触达低配额软冻结 / 强收尾线，未命中项目硬停止条件。
 
 执行拉起命令：

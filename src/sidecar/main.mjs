@@ -33,6 +33,9 @@ import {
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
 import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
+import { reconcileMemoryFiles } from '../core/memory-service.mjs';
+import { runProductMigration } from '../core/product-migration.mjs';
+import { ensureRepoTiangongMigrated } from '../core/repo-tiangong.mjs';
 import { evaluateLightModeSuggestion, resolveEffectivePolicy } from '../core/project-policy.mjs';
 import { migrateLegacyQuotaStoreIfNeeded } from '../core/quota-store.mjs';
 import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '../core/pricing-store.mjs';
@@ -190,6 +193,9 @@ function createEvolutionMaintainer({
 
   let lastLedgerFingerprint = '0:0';
   let cachedLedgerRoots = [];
+  let productMigrationDone = false;
+  let lastProductMigration = null;
+  let lastReconcile = null;
 
   const observedWorkspaces = new Map();
   const observedWorkspaceLastSeen = new Map();
@@ -522,6 +528,16 @@ function createEvolutionMaintainer({
       return { ok: true, skipped: true, reason: 'exclusive_lock' };
     }
 
+    if (!productMigrationDone) {
+      // 产品迁移（§2.6）：幂等、跨进程加锁，完成后本进程不再检查
+      try {
+        lastProductMigration = runProductMigration({ dataDir, now });
+        if (lastProductMigration?.ok) productMigrationDone = true;
+      } catch (err) {
+        lastProductMigration = { ok: false, error: String(err?.message || err) };
+      }
+    }
+
     const merge = mergePendingSignalsFile({ dataDir, now, skipIfLocked: true });
     if (merge?.skipped && merge.reason === 'exclusive_lock') {
       return { ok: true, skipped: true, reason: 'exclusive_lock', merge };
@@ -690,8 +706,19 @@ function createEvolutionMaintainer({
     let skippedLocked = checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now });
     const results = [];
 
+    if (!skippedLocked) {
+      // 记忆文件被手工增删改时回写索引
+      try {
+        lastReconcile = reconcileMemoryFiles({ dataDir, now });
+      } catch (err) {
+        lastReconcile = { ok: false, error: String(err?.message || err) };
+      }
+    }
+
     for (const { wsHash, wsRoot } of targets) {
       if (stopped) break;
+      // 天工首次在仓库运行时把 .claude/ 下的天工文件移到 .tiangong/
+      ensureRepoTiangongMigrated(wsRoot);
 
       let stackTags = [];
       try {
@@ -1226,7 +1253,11 @@ function createEvolutionMaintainer({
       lastError,
       lastSummary,
       observedWorkspacesCount: observedWorkspaces.size,
-      lightModeSuggestionsCount: lightModeSuggestions.size
+      lightModeSuggestionsCount: lightModeSuggestions.size,
+      productMigration: lastProductMigration
+        ? { ok: lastProductMigration.ok !== false, state: lastProductMigration.state || '' }
+        : null,
+      memoryReconcile: lastReconcile
     };
   }
 

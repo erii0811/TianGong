@@ -1,0 +1,380 @@
+/**
+ * 天工（TianGong）记忆文件格式与目录维护（内容层）
+ * - 每条记忆一个 Markdown 文件：YAML 头（id、name、description、type、scope、hosts、created、updated、source）+ 正文
+ *   正文依次为记忆内容、「为什么」与「适用条件」两节
+ * - 全局记忆放 <天工目录>/memory/global/，项目记忆放 <天工目录>/memory/projects/<名称>-<哈希8位>/，各目录维护 MEMORY.md 索引
+ * - 零第三方依赖；所有写入 UTF-8 无 BOM、原子落盘；只在天工记忆目录内写删
+ */
+
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import {
+  getGlobalMemoryDir,
+  getTiangongMemoryDir,
+  resolveProjectMemoryDir
+} from './tiangong-home.mjs';
+
+export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
+export const WHY_HEADING = '**为什么：**';
+export const HOW_HEADING = '**适用条件：**';
+const MAX_MEMORY_FILE_BYTES = 256 * 1024;
+const MAX_SLUG_CHARS = 40;
+const INDEX_LINE_TITLE_CHARS = 40;
+const INDEX_LINE_HOW_CHARS = 60;
+const WHY_HEADING_RE = /^\s*\*\*(?:为什么|Why)\s*[:：]\s*\*\*\s*/i;
+const HOW_HEADING_RE = /^\s*\*\*(?:适用条件|How to apply)\s*[:：]\s*\*\*\s*/i;
+const FRONTMATTER_KEYS = ['id', 'name', 'description', 'type', 'scope', 'stack', 'hosts', 'created', 'updated', 'source'];
+
+function toIsoDate(ms) {
+  const n = Number(ms);
+  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date();
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function needsQuoting(value) {
+  return value === '' ||
+    /^[\s\-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
+    /[:#]\s|\s$|[\r\n\t]|^(?:true|false|null|yes|no|~)$/i.test(value) ||
+    /^[\d.+-]+$/.test(value);
+}
+
+function yamlScalar(value) {
+  const str = String(value ?? '');
+  return needsQuoting(str) ? JSON.stringify(str) : str;
+}
+
+function parseYamlScalar(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text.slice(1, -1);
+    }
+  }
+  if (text.startsWith("'") && text.endsWith("'") && text.length >= 2) {
+    return text.slice(1, -1).replace(/''/g, "'");
+  }
+  return text;
+}
+
+function parseYamlFlowList(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text.startsWith('[') || !text.endsWith(']')) return null;
+  const inner = text.slice(1, -1).trim();
+  if (!inner) return [];
+  const out = [];
+  let buf = '';
+  let quote = '';
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      buf += ch;
+      if (ch === '\\' && quote === '"' && i + 1 < inner.length) {
+        buf += inner[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === ',') {
+      out.push(parseYamlScalar(buf));
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) out.push(parseYamlScalar(buf));
+  return out.map((v) => String(v)).filter(Boolean);
+}
+
+/**
+ * 计算记忆文件内容哈希（sha256 前 16 位）
+ */
+export function computeMemoryContentHash(text) {
+  return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * 记忆 scope（库内取值）到文件头 scope 的映射
+ */
+function fileScopeOf(scope) {
+  if (scope === 'global') return 'global';
+  if (scope === 'stack') return 'stack';
+  if (scope === 'project_shared') return 'repo';
+  return 'project';
+}
+
+/**
+ * 序列化记忆文件（UTF-8 文本，LF 换行，结尾换行）
+ */
+export function serializeMemoryFile(mem = {}) {
+  const lines = ['---'];
+  if (Number.isInteger(Number(mem.id)) && Number(mem.id) > 0) lines.push(`id: ${Math.trunc(Number(mem.id))}`);
+  lines.push(`name: ${yamlScalar(String(mem.title ?? '').trim())}`);
+  if (String(mem.description ?? '').trim()) lines.push(`description: ${yamlScalar(String(mem.description).trim())}`);
+  lines.push(`type: ${yamlScalar(String(mem.memoryType ?? 'lesson'))}`);
+  lines.push(`scope: ${fileScopeOf(String(mem.scope ?? 'project_private'))}`);
+  if (mem.scope === 'stack' && String(mem.stackTag ?? '').trim()) lines.push(`stack: ${yamlScalar(String(mem.stackTag).trim())}`);
+  const hosts = Array.isArray(mem.hosts) ? mem.hosts.map((h) => String(h).trim()).filter(Boolean) : [];
+  if (hosts.length > 0) lines.push(`hosts: [${hosts.map((h) => JSON.stringify(h)).join(', ')}]`);
+  lines.push(`created: ${toIsoDate(mem.createdMs)}`);
+  lines.push(`updated: ${toIsoDate(mem.updatedMs ?? mem.createdMs)}`);
+  lines.push(`source: ${yamlScalar(String(mem.source ?? 'tiangong'))}`);
+  lines.push('---', '');
+  const body = String(mem.body ?? mem.guidance ?? '').replace(/\r\n?/g, '\n').trim();
+  if (body) lines.push(body, '');
+  const why = String(mem.why ?? '').replace(/\r\n?/g, '\n').trim();
+  if (why) lines.push(`${WHY_HEADING}${why}`, '');
+  const how = String(mem.howToApply ?? '').replace(/\r\n?/g, '\n').trim();
+  if (how) lines.push(`${HOW_HEADING}${how}`, '');
+  return `${lines.join('\n').replace(/\n+$/, '')}\n`;
+}
+
+/**
+ * 解析记忆文件（容忍手工编辑：缺失 YAML 头时整段视为正文；拒绝 BOM 由调用方处理）
+ */
+export function parseMemoryFile(text) {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const out = {
+    id: null,
+    title: '',
+    description: '',
+    memoryType: '',
+    fileScope: '',
+    stackTag: '',
+    hosts: [],
+    created: '',
+    updated: '',
+    source: '',
+    body: '',
+    why: '',
+    howToApply: ''
+  };
+  let rest = raw;
+  if (raw.startsWith('---\n')) {
+    const end = raw.indexOf('\n---', 4);
+    if (end > 0) {
+      const header = raw.slice(4, end);
+      rest = raw.slice(end + 4).replace(/^[^\n]*\n?/, '');
+      for (const line of header.split('\n')) {
+        const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
+        if (!m) continue;
+        const key = m[1].toLowerCase();
+        const value = m[2];
+        if (key === 'hosts') {
+          const list = parseYamlFlowList(value);
+          out.hosts = list || String(parseYamlScalar(value)).split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+        } else if (key === 'id') {
+          const n = Number(parseYamlScalar(value));
+          out.id = Number.isInteger(n) && n > 0 ? n : null;
+        } else if (key === 'name' || key === 'title') {
+          out.title = String(parseYamlScalar(value)).trim();
+        } else if (key === 'description') {
+          out.description = String(parseYamlScalar(value)).trim();
+        } else if (key === 'type') {
+          out.memoryType = String(parseYamlScalar(value)).trim().toLowerCase();
+        } else if (key === 'scope') {
+          out.fileScope = String(parseYamlScalar(value)).trim().toLowerCase();
+        } else if (key === 'stack') {
+          out.stackTag = String(parseYamlScalar(value)).trim();
+        } else if (key === 'created' || key === 'updated' || key === 'source') {
+          out[key] = String(parseYamlScalar(value)).trim();
+        }
+      }
+    }
+  }
+  const bodyLines = [];
+  const whyLines = [];
+  const howLines = [];
+  let section = 'body';
+  for (const line of rest.split('\n')) {
+    if (WHY_HEADING_RE.test(line)) {
+      section = 'why';
+      const tail = line.replace(WHY_HEADING_RE, '');
+      if (tail.trim()) whyLines.push(tail);
+      continue;
+    }
+    if (HOW_HEADING_RE.test(line)) {
+      section = 'how';
+      const tail = line.replace(HOW_HEADING_RE, '');
+      if (tail.trim()) howLines.push(tail);
+      continue;
+    }
+    if (section === 'why') whyLines.push(line);
+    else if (section === 'how') howLines.push(line);
+    else bodyLines.push(line);
+  }
+  out.body = bodyLines.join('\n').trim();
+  out.why = whyLines.join('\n').trim();
+  out.howToApply = howLines.join('\n').trim();
+  if (!out.title) {
+    const heading = /^#{1,6}\s+(.+)$/m.exec(out.body);
+    out.title = heading ? heading[1].trim() : '';
+  }
+  return out;
+}
+
+/**
+ * 由标题生成文件名片段（保留中英文与数字，其余替换为短横线，限长）
+ */
+export function slugifyMemoryTitle(title) {
+  const cleaned = String(title ?? '')
+    .normalize('NFKC')
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const chars = Array.from(cleaned).slice(0, MAX_SLUG_CHARS).join('').replace(/-+$/g, '');
+  return chars || 'memory';
+}
+
+/**
+ * 记忆文件所在目录：全局与技术栈记忆在 memory/global，项目私有记忆在项目目录（仓库共享经验不落天工目录）
+ */
+export function resolveMemoryFileDir({ scope, workspaceHash = '', workspaceRoot = '', name = '', tiangongHome, create = false } = {}) {
+  if (scope === 'global' || scope === 'stack') {
+    const dir = getGlobalMemoryDir({ tiangongHome });
+    if (create) mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  if (scope === 'project_private') {
+    return resolveProjectMemoryDir(workspaceHash, { workspaceRoot, name, create, tiangongHome });
+  }
+  return '';
+}
+
+/**
+ * 判断路径是否位于天工记忆目录内（写删前的越界保护）
+ */
+export function isInsideMemoryDir(filePath, tiangongHome) {
+  try {
+    const root = resolve(getTiangongMemoryDir({ tiangongHome }));
+    const target = resolve(String(filePath || ''));
+    const rel = relative(root, target);
+    return Boolean(rel) && !rel.startsWith('..') && !rel.includes(`..${sep}`) && !resolve(rel).startsWith('..');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 写入（或改写）一条记忆文件：已有 filePath 且在记忆目录内时原地改写，否则按「编号-标题片段.md」新建
+ * 返回 { ok, filePath, contentHash, dir }
+ */
+export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspaceName = '' } = {}) {
+  try {
+    const scope = String(mem?.scope || '');
+    let target = String(mem?.filePath || '').trim();
+    if (target && !isInsideMemoryDir(target, tiangongHome)) target = '';
+    let dir = target ? dirname(target) : '';
+    if (!target) {
+      dir = resolveMemoryFileDir({
+        scope,
+        workspaceHash: mem?.workspaceHash,
+        workspaceRoot,
+        name: workspaceName,
+        tiangongHome,
+        create: true
+      });
+      if (!dir) return { ok: false, reason: 'no_memory_dir' };
+      const idPart = Number.isInteger(Number(mem?.id)) && Number(mem.id) > 0 ? `${Math.trunc(Number(mem.id))}-` : '';
+      target = join(dir, `${idPart}${slugifyMemoryTitle(mem?.title)}.md`);
+    }
+    mkdirSync(dir, { recursive: true });
+    const text = serializeMemoryFile(mem);
+    atomicWriteFileSync(target, text);
+    return { ok: true, filePath: target, contentHash: computeMemoryContentHash(text), dir };
+  } catch (err) {
+    return { ok: false, reason: 'write_failed', error: String(err?.message || err) };
+  }
+}
+
+/**
+ * 读取并解析记忆文件（拒绝 BOM 与超限；失败返回 null）
+ */
+export function readMemoryFile(filePath) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) return null;
+    const buf = readFileSync(filePath);
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return null;
+    const text = buf.toString('utf8');
+    return { ...parseMemoryFile(text), contentHash: computeMemoryContentHash(text), filePath };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 删除记忆文件（仅限天工记忆目录内；不存在视为成功）
+ */
+export function deleteMemoryFile(filePath, { tiangongHome } = {}) {
+  const target = String(filePath || '').trim();
+  if (!target) return { ok: true, deleted: false };
+  if (!isInsideMemoryDir(target, tiangongHome)) return { ok: false, reason: 'outside_memory_dir' };
+  if (basename(target).toUpperCase() === MEMORY_INDEX_FILENAME.toUpperCase()) return { ok: false, reason: 'index_file' };
+  try {
+    if (!existsSync(target)) return { ok: true, deleted: false };
+    unlinkSync(target);
+    return { ok: true, deleted: true };
+  } catch (err) {
+    return { ok: false, reason: 'delete_failed', error: String(err?.message || err) };
+  }
+}
+
+function truncateChars(text, max) {
+  const chars = Array.from(String(text ?? '').replace(/\s+/g, ' ').trim());
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+}
+
+/**
+ * 生成目录索引 MEMORY.md：一行一条「- [#编号 [类型] 标题](文件) — 适用条件」
+ */
+export function renderMemoryIndex(entries, { heading = '记忆索引' } = {}) {
+  const lines = [
+    `# ${heading}`,
+    '',
+    '<!-- 由天工自动生成：编辑记忆请改对应文件或用 memory_update，不要手工改本索引 -->',
+    ''
+  ];
+  const list = (Array.isArray(entries) ? entries : []).filter((e) => e && e.filePath);
+  if (list.length === 0) {
+    lines.push('（暂无记忆）');
+  }
+  for (const e of list) {
+    const rel = basename(String(e.filePath));
+    const title = truncateChars(e.title, INDEX_LINE_TITLE_CHARS);
+    const how = truncateChars(e.howToApply || e.description || '', INDEX_LINE_HOW_CHARS);
+    const typeTag = String(e.memoryType || 'lesson');
+    lines.push(`- [#${e.id} [${typeTag}] ${title}](${rel.replace(/ /g, '%20')})${how ? ` — ${how}` : ''}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * 原子改写目录索引（目录级文件锁保护并发写）
+ */
+export function writeMemoryIndexFile(dir, entries, { heading } = {}) {
+  try {
+    if (!dir) return { ok: false, reason: 'no_dir' };
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, MEMORY_INDEX_FILENAME);
+    const text = renderMemoryIndex(entries, { heading });
+    withFileLockSync(`${target}.lock`, () => {
+      atomicWriteFileSync(target, text);
+    }, { timeoutMs: 3000, staleMs: 30000 });
+    return { ok: true, filePath: target };
+  } catch (err) {
+    return { ok: false, reason: 'write_failed', error: String(err?.message || err) };
+  }
+}

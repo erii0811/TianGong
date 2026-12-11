@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -737,7 +738,7 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.match(cssText, /\.confirm-dialog p\s*\{[\s\S]*?white-space:\s*pre-wrap;/);
   const policyHintNode = findAstNodeById(panelTemplateAst, 'policy-allow-repo-hint');
   assert.ok(policyHintNode, '模板缺少 #policy-allow-repo-hint');
-  assert.match(collectAstText(policyHintNode), /\.claude\/tiangong\.json/);
+  assert.match(collectAstText(policyHintNode), /\.tiangong\/policy\.json/);
   assert.match(cssText, /\.hint\.is-error\s*\{[\s\S]*?color:\s*var\(--danger\);/);
   assert.match(cssText, /input\.is-invalid[\s\S]*?border-color:\s*var\(--danger\);/);
 
@@ -3583,7 +3584,7 @@ test('v0.21.0 演进与记忆控制台: 收件箱共享写入原生弹窗确认�
         title: '禁止提交前残留临时调试日志',
         rationale: '近 3 次提交前均触发调试语句拦截',
         evidence: { signalCount: 3, files: ['src/app.ts'] },
-        draftPayload: { relativePath: '.claude/hygiene.json', id: 'no-debug-log' },
+        draftPayload: { relativePath: '.tiangong/hygiene.json', id: 'no-debug-log' },
         dedupeKey: 'k-101',
         estimatedTokenTax: 18,
         status: 'pending',
@@ -3685,7 +3686,7 @@ test('v0.21.0 演进与记忆控制台: 收件箱共享写入原生弹窗确认�
         }
         if (method === 'evolution.decideProposal') {
           if (params?.action === 'approve_shared' && params?.confirmSharedWrite !== true) {
-            return { ok: false, requiresConfirmation: true, targetPath: '.claude/hygiene.json' };
+            return { ok: false, requiresConfirmation: true, targetPath: '.tiangong/hygiene.json' };
           }
           inboxList = inboxList.map((i) => (i.id === params?.proposalId ? { ...i, status: 'approved', decidedMs: Date.now() } : i));
           return { ok: true };
@@ -3756,7 +3757,7 @@ test('v0.21.0 演进与记忆控制台: 收件箱共享写入原生弹窗确认�
       shareBtn.click();
       const evoDlg = sr.getElementById('evo-confirm-dialog');
       await waitFor(() => evoDlg.open === true);
-      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/hygiene.json');
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.tiangong/hygiene.json');
       sr.getElementById('evo-confirm-cancel').click();
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(session.rpcCalls.filter((c) => c.method === 'evolution.decideProposal').length, 0);
@@ -3966,7 +3967,7 @@ test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态
       assert.match(sr.getElementById('evo-mem-scope').title, /项目私有/);
       sr.getElementById('btn-evo-toggle-add-memory').click();
       await waitFor(() => sr.getElementById('evo-new-mem-scope-hint'));
-      assert.match(sr.getElementById('evo-new-mem-scope-hint').textContent, /仅存本机，只在当前仓库/);
+      assert.match(sr.getElementById('evo-new-mem-scope-hint').textContent, /项目记忆文件，只在当前仓库/);
       sr.getElementById('evo-new-mem-scope').value = 'stack';
       sr.getElementById('evo-new-mem-scope').dispatch('change');
       assert.match(sr.getElementById('evo-new-mem-scope-hint').textContent, /技术栈标签/);
@@ -4488,7 +4489,7 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
             return {
               ok: false,
               requiresConfirmation: true,
-              targetPath: params?.proposalId === 301 ? 'docs/review-checklist.md' : '.claude/tiangong-memory.json'
+              targetPath: params?.proposalId === 301 ? 'docs/review-checklist.md' : '.tiangong/memory.json'
             };
           }
           return { ok: true };
@@ -4515,7 +4516,7 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
             stackTags: ['ts'],
             hasRepoConfig: true,
             hasPrivateOverlay: false,
-            repoConfigPath: '.claude/tiangong.json',
+            repoConfigPath: '.tiangong/policy.json',
             privatePolicyPath: 'policy.json',
             deniedKeys: [],
             relaxedKeys: [],
@@ -4541,7 +4542,7 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
             stackTags: ['ts'],
             hasRepoConfig: true,
             hasPrivateOverlay: true,
-            repoConfigPath: '.claude/tiangong.json',
+            repoConfigPath: '.tiangong/policy.json',
             privatePolicyPath: 'policy.json',
             deniedKeys: [],
             relaxedKeys: [],
@@ -4607,14 +4608,14 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       const mineCall = await waitFor(() => session.rpcCalls.find((c) => c.method === 'evolution.runMiningNow'));
       assert.equal(mineCall.params.workspaceRoot, undefined, '全部观察工作区下 runMiningNow 不得误传首个工作区路径');
 
-      // 5. Critical-3: 多工作区「全部观察工作区」审批 hash-b 的 checklist_item -> workspaceRoot 必须为 D:/WS-B 且路径为 docs/review-checklist.md
+      // 5. Critical-3: 多工作区「全部观察工作区」审批 hash-b 的 checklist_item -> workspaceRoot 必须为 D:/WS-B 且路径为 .tiangong/review-checklist.md
       const cardB = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]');
       const shareBtnB = cardB.querySelector('[data-evo-action="approve_shared"]');
       shareBtnB.focus();
       shareBtnB.click();
       const evoDlg = sr.getElementById('evo-confirm-dialog');
       await waitFor(() => evoDlg.open === true);
-      assert.equal(sr.getElementById('evo-confirm-path').textContent, 'docs/review-checklist.md');
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.tiangong/review-checklist.md');
       sr.getElementById('evo-confirm-ok').click();
       const decideB = await waitFor(() =>
         session.rpcCalls.find((c) => c.method === 'evolution.decideProposal' && c.params.proposalId === 301 && c.params.confirmSharedWrite === true)
@@ -4630,7 +4631,7 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       const shareBtnA = cardA.querySelector('[data-evo-action="approve_shared"]');
       shareBtnA.click();
       await waitFor(() => evoDlg.open === true);
-      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/tiangong-memory.json');
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.tiangong/memory.json');
       sr.getElementById('evo-confirm-cancel').click();
       await waitFor(() => evoDlg.open === false);
 
@@ -4641,7 +4642,7 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       privBtnA.focus();
       privBtnA.click();
       await waitFor(() => evoDlg.open === true);
-      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/tiangong-memory.json');
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.tiangong/memory.json');
       sr.getElementById('evo-confirm-cancel').click();
       await waitFor(() => evoDlg.open === false);
       await waitFor(() => {
@@ -4677,17 +4678,17 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       assert.equal(sr.getElementById('evo-new-mem-title').value, '');
       assert.equal(sr.getElementById('evo-new-mem-guidance').value, '');
 
-      // 8. Minor-2: 仓库 .claude/tiangong.json 锁定画像时切换偏好，必须明确提示由仓库优先锁定并标红
+      // 8. Minor-2: 仓库 .tiangong/policy.json 锁定画像时切换偏好，必须明确提示由仓库优先锁定并标红
       sr.getElementById('evo-subtab-policy').click();
       await waitFor(() => sr.getElementById('btn-evo-profile-light'));
       sr.getElementById('btn-evo-profile-light').click();
       await waitFor(() => session.rpcCalls.some((c) => c.method === 'policy.setProfile' && c.params.profile === 'light_mode'));
-      await waitFor(() => sr.getElementById('save-status').textContent.includes('仓库 .claude/tiangong.json'));
+      await waitFor(() => sr.getElementById('save-status').textContent.includes('仓库 .tiangong/policy.json'));
       const statusEl = sr.getElementById('save-status');
       assert.equal(statusEl.classList.contains('is-error'), true, '仓库锁定画像时状态栏必须标记 is-error');
       assert.equal(
         statusEl.textContent,
-        '已保存本机私有偏好，但当前生效画像仍由仓库 .claude/tiangong.json（重工程模式（heavy_engineering））优先锁定'
+        '已保存本机私有偏好，但当前生效画像仍由仓库 .tiangong/policy.json（重工程模式（heavy_engineering））优先锁定'
       );
       assert.equal(sr.getElementById('btn-evo-profile-heavy').classList.contains('is-active'), true);
       assert.equal(sr.getElementById('btn-evo-profile-light').classList.contains('is-active'), false);

@@ -106,5 +106,5 @@ node "<PLUGIN_ROOT>/dist/hygiene-audit-cli.mjs" --git-diff --text
 
 ## 6. 项目自检清单与 Compound 沉淀闭环
 
-1. **审前自动装载**：审查前检查工作区根目录是否存在 `docs/review-checklist.md` 或 `.claude/review-checklist.md`；存在则将路径交由审查专家逐条核对。
+1. **审前自动装载**：审查前检查工作区根目录是否存在 `docs/review-checklist.md` 或 `.tiangong/review-checklist.md`；存在则将路径交由审查专家逐条核对。
 2. **审后沉淀新暗病**：若本轮审查或实机排错抓出「此前未覆盖的新一类架构隐患」（例如多脚本捕获期 `Escape` 冲突、Sidecar 同步 `git status` 阻塞事件循环、空会话 ID 通配污染），修复完成后主动提议向项目自检清单追加 1 条精炼防回归条目（已有清单直接更新；首次新建优先建议 `docs/review-checklist.md` 纳入版本控制），让历史踩坑转化为后续自动检查项。

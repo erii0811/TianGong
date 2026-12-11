@@ -19,22 +19,22 @@ disable-slash-command: true
 
 下文分别以 `<BLUEPRINT_CLI>` 与 `<RELAY_CLI>` 代指。
 
-## 二、5 段式全链路施工蓝图（`.claude/swarm-blueprint.json`）
+## 二、5 段式全链路施工蓝图（`.tiangong/swarm-blueprint.json`）
 
 进入 `/swarm` 后，在调用 `swarm(action: "add")` 派发业务 worker 之前，先完成只读摸底（可用 `invoke_subagent(TypeName: "research", Model: "flash")`）与本机实机环境预核查，落盘全链路蓝图并通过确定性代码体检：
 
 ### 1. 蓝图双模式
 - **工程改动类（默认 `kind: "engineering"`）**：每个大阶段（Phase）完整规划 5 个阶段门：
-  1. `freeze`（Wave 0 共享冻结）：先落盘/提交基线的共享接口、类型、配置键与同波被多模块直接 `import` 的共享文件（`sharedFiles` / `contracts`）；凡涉及前端页面、组件或样式改版，在 Wave 0 同步锁定项目设计真相源（优先复用既有 `.claude/design-system.md` 或根目录 `DESIGN.md`）与 `skills/ui-craft/SKILL.md` 场景 Preset 契约；
+  1. `freeze`（Wave 0 共享冻结）：先落盘/提交基线的共享接口、类型、配置键与同波被多模块直接 `import` 的共享文件（`sharedFiles` / `contracts`）；凡涉及前端页面、组件或样式改版，在 Wave 0 同步锁定项目设计真相源（优先复用既有 `.tiangong/design-system.md` 或根目录 `DESIGN.md`）与 `skills/ui-craft/SKILL.md` 场景 Preset 契约；
   2. `build`（并行实施波次）：按文件所有权互斥拆分 `waves -> slices`，每切片写明 `id`、`title`、`owner`、`tier`（`L1`/`L2`）、`workspaceMode`（`inherit`/`share`/`branch`）、`writeScopes`、`dependsOn` 与可机检的 `verifyCmd`；
-  3. `review`（物理隔离审改 LOOP）：复用 `skills/review/SKILL.md` 的正交对抗专家分工、既有代码耦合检查、前端客观必查锚点与 `dist/ui-audit-cli.mjs` 静态扫描交叉核验、高信噪比证据门槛与项目自检清单（`docs/review-checklist.md` / `.claude/review-checklist.md`），写明审查策略（`single` 或跨异构端 `dual`）、核心不变量 `invariants` 与是否预计触发干净 L1 终审 `requireCleanFinalAudit`；
+  3. `review`（物理隔离审改 LOOP）：复用 `skills/review/SKILL.md` 的正交对抗专家分工、既有代码耦合检查、前端客观必查锚点与 `dist/ui-audit-cli.mjs` 静态扫描交叉核验、高信噪比证据门槛与项目自检清单（`docs/review-checklist.md` / `.tiangong/review-checklist.md`），写明审查策略（`single` 或跨异构端 `dual`）、核心不变量 `invariants` 与是否预计触发干净 L1 终审 `requireCleanFinalAudit`；
   4. `verify`（实机流程与视觉验证）：写明验证模式（`live` / `degraded` / `not_applicable`）、真实入口 `entryPoints`、贴近真实数据的核心链路 `scenarios`（覆盖**完整并存宿主环境**与至少 2 个反向对抗边界用例，避免只靠隔离小样代替）、是否需要独立视觉审查 `visualCheck`；若本机确定缺某外部依赖，在 `envCheck.gaps` 与 `degradedReason` 中提前写实；
   5. `land`（阶段收口与接力）：写明全量回归命令 `regressionCmd` 与基线提交策略 `commitStrategy`。
 - **纯只读/调研类（`kind: "research"`）**：仅需声明调研目标、各只读切片分工与汇总口径，自动豁免 Wave 0 / 审改 LOOP / 实机验证门禁。
-- **可选顶层字段 `acceptanceCriteria`（原始需求锚点）**：建议将用户明确提出的核心硬性验收要求原样冻结为字符串数组 `acceptanceCriteria`（向后兼容旧蓝图）；`blueprint-cli` 会将其纳入蓝图指纹校验、在 `.claude/execution-board.md` 自动渲染「原始验收锚点（不可漂移）」清单，并在多阶段自动联动 `/relay` 时透传至 `.claude/relay-state.json` 与下一棒开场白，防止多波次实施或接力换棒后目标漂移、漏做或改偏。
+- **可选顶层字段 `acceptanceCriteria`（原始需求锚点）**：建议将用户明确提出的核心硬性验收要求原样冻结为字符串数组 `acceptanceCriteria`（向后兼容旧蓝图）；`blueprint-cli` 会将其纳入蓝图指纹校验、在 `.tiangong/execution-board.md` 自动渲染「原始验收锚点（不可漂移）」清单，并在多阶段自动联动 `/relay` 时透传至 `.tiangong/relay-state.json` 与下一棒开场白，防止多波次实施或接力换棒后目标漂移、漏做或改偏。
 
 ### 2. 蓝图命令流
-- **初始化并体检**（写 JSON 到临时文件后导入，自动同步渲染 `.claude/execution-board.md`；当 `phases.length >= 2` 时自动生成并绑定 `.claude/relay-state.json`）：
+- **初始化并体检**（写 JSON 到临时文件后导入，自动同步渲染 `.tiangong/execution-board.md`；当 `phases.length >= 2` 时自动生成并绑定 `.tiangong/relay-state.json`）：
   ```powershell
   node "<BLUEPRINT_CLI>" init --workspace "<项目根>" --file "<蓝图JSON路径>"
   ```
@@ -74,7 +74,7 @@ disable-slash-command: true
 
 每波实施合流并跑通构建/单测后，先将实施 worker `kill` 退役，再进入审改闭环。审查方法论、高信噪比证据门槛、项目自检清单装载与审后 Compound 沉淀规则以 `skills/review/SKILL.md` 为统一规范源：
 
-- **物理隔离、正交对抗与拆路阈值**：不让编写代码的同一 worker 自审；默认派出 **1 名只读综合代码审查员（Reviewer）** + **1 名修复员（Fixer）**，大波次或触及并发/跨脚本 UI/Hook/热更新等高危改动时，按 `skills/review/SKILL.md` 的正交维度补充独立只读审查视角并核对 `docs/review-checklist.md` / `.claude/review-checklist.md`；当单波改动超过 **35 – 40 个文件** **或 净增改动超过 3,500 – 4,000 行且跨异构端**时，拆分为前后端/异构 2 名独立代码审查员，前端审查员只读后端对外 DTO/Controller 契约文件，两者零互问。
+- **物理隔离、正交对抗与拆路阈值**：不让编写代码的同一 worker 自审；默认派出 **1 名只读综合代码审查员（Reviewer）** + **1 名修复员（Fixer）**，大波次或触及并发/跨脚本 UI/Hook/热更新等高危改动时，按 `skills/review/SKILL.md` 的正交维度补充独立只读审查视角并核对 `docs/review-checklist.md` / `.tiangong/review-checklist.md`；当单波改动超过 **35 – 40 个文件** **或 净增改动超过 3,500 – 4,000 行且跨异构端**时，拆分为前后端/异构 2 名独立代码审查员，前端审查员只读后端对外 DTO/Controller 契约文件，两者零互问。
 - **审查出方案、修复只落地（决策完备规格）**：
   - 代码审查员（L1）对每条 `Critical / Major` 写清 5 项：① 精确位置（文件路径、符号名与行号）；② 根因与触发路径；③ **唯一拍板的修复规格**（定死涉及文件、签名/字段/返回值/错误码/边界处理；并发锁粒度、状态机、资源释放等易歧义逻辑给 3 – 15 行关键代码骨架或精确伪代码，不贴整文件原文）；④ 不可破坏的既有契约/不变量；⑤ 可机检的回归验证点（输入 → 期望输出或验证命令）。`Minor` 可简写但同样写明具体改法；
   - **严禁开放式方向表述**：不写「建议考虑… / 可选 A 或 B / 做好空值或并发处理 / 优化一下」等未定稿表述；存在多方案时由 L1 审查员直接拍板唯一方案；
@@ -91,4 +91,4 @@ disable-slash-command: true
 
 - **热缓存跑完当前任务**：单个任务执行期间充分利用热缓存一口气跑完，不因为上下文变长而中途拦腰 `kill + add` 换新。
 - **大阶段闭环即退役，不跨阶段保活**：单个大阶段审改（含大波次干净 L1 终审）与实机验证清零并打基线 commit 后，将该阶段的全部 `Reviewer`、`Fixer` 与 `monitor` 一并 `kill` 退役；不向旧审查员定时发心跳跨阶段保活。下一大阶段新开干净审查员，只审 `git diff <上阶段基线>..HEAD`。
-- **多阶段自动接力护航**：当蓝图存在 ≥2 个大 Phase 时，蓝图初始化自动联动 `.claude/relay-state.json`；每完成一个大阶段的 `land` 后运行 `advance --stage land --status completed`，系统自动评估换棒水位（默认 `300K` / 末项 `380K` / `1` 次被动压缩 / `35` 业务 worker）。触达红线时不在老会话继续 `swarm.add` 开启下一 Phase（`PreToolUse` 会拦截），改执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"` 拉起全新干净会话无缝续跑。
+- **多阶段自动接力护航**：当蓝图存在 ≥2 个大 Phase 时，蓝图初始化自动联动 `.tiangong/relay-state.json`；每完成一个大阶段的 `land` 后运行 `advance --stage land --status completed`，系统自动评估换棒水位（默认 `300K` / 末项 `380K` / `1` 次被动压缩 / `35` 业务 worker）。触达红线时不在老会话继续 `swarm.add` 开启下一 Phase（`PreToolUse` 会拦截），改执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"` 拉起全新干净会话无缝续跑。

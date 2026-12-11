@@ -1,5 +1,6 @@
 /**
- * 开发服务器双源配置管理（.claude/launch.json 与本机私密配置）
+ * 开发服务器配置管理：仓库 .tiangong/launch.json（随仓库共享）、外部来源 .claude/launch.json（其他工具的配置，只读）
+ * 与本机私密配置；同名服务按「本机私密 > .tiangong/launch.json > .claude/launch.json」覆盖
  * 仅依赖 Node.js 内置模块与天工核心原子文件/设置模块
  */
 
@@ -11,6 +12,7 @@ import {
   readFileSyncWithRetry,
   withFileLockSync
 } from '../../core/atomic-fs.mjs';
+import { getExternalLaunchJsonPath, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
 import { getPluginDataDir } from '../../core/settings.mjs';
 import {
   normalizeWorkspaceRoot,
@@ -514,13 +516,14 @@ function getWorkspaceConfigPaths(workspaceRoot, dataDir) {
   const normalizedRoot = normalizeWorkspaceRoot(workspaceRoot);
   const workspaceKey = workspaceHash(normalizedRoot);
   const serversDir = join(getPluginDataDir(dataDir), 'servers');
-  const launchJsonPath = join(normalizedRoot, '.claude', 'launch.json');
+  const launchJsonPath = getRepoTiangongPath(normalizedRoot, 'launch');
+  const externalLaunchJsonPath = getExternalLaunchJsonPath(normalizedRoot);
   const privatePath = join(serversDir, `${workspaceKey}.json`);
   const legacyKey = computeLegacyWorkspaceHash(normalizedRoot);
   const legacyPrivatePath = (legacyKey && legacyKey !== workspaceKey)
     ? join(serversDir, `${legacyKey}.json`)
     : '';
-  return { normalizedRoot, workspaceKey, launchJsonPath, privatePath, legacyPrivatePath };
+  return { normalizedRoot, workspaceKey, launchJsonPath, externalLaunchJsonPath, privatePath, legacyPrivatePath };
 }
 
 function readConfigDoc(filePath, { throwOnError = false } = {}) {
@@ -564,14 +567,19 @@ function extractValidConfigs(doc, workspaceRoot, source) {
 }
 
 /**
- * 读取并合并工作区双源服务器配置（.claude/launch.json 与本机私密配置）
+ * 读取并合并工作区服务器配置（外部来源 .claude/launch.json、仓库 .tiangong/launch.json 与本机私密配置）
  */
 export function loadWorkspaceServerConfigs(workspaceRoot, options = {}) {
-  const { normalizedRoot, workspaceKey, launchJsonPath, privatePath, legacyPrivatePath } = getWorkspaceConfigPaths(
-    workspaceRoot,
-    options?.dataDir
-  );
+  const {
+    normalizedRoot,
+    workspaceKey,
+    launchJsonPath,
+    externalLaunchJsonPath,
+    privatePath,
+    legacyPrivatePath
+  } = getWorkspaceConfigPaths(workspaceRoot, options?.dataDir);
 
+  const externalDoc = readConfigDoc(externalLaunchJsonPath);
   const sharedDoc = readConfigDoc(launchJsonPath);
   const effectivePrivatePath = (
     !existsSync(privatePath) &&
@@ -582,13 +590,14 @@ export function loadWorkspaceServerConfigs(workspaceRoot, options = {}) {
     ? legacyPrivatePath
     : privatePath;
   const privateDoc = readConfigDoc(effectivePrivatePath);
+  const externalConfigs = extractValidConfigs(externalDoc, normalizedRoot, 'external');
   const sharedConfigs = extractValidConfigs(sharedDoc, normalizedRoot, 'launch.json');
   const privateConfigs = extractValidConfigs(privateDoc, normalizedRoot, 'private');
 
   const merged = [];
   const indexByName = new Map();
 
-  for (const item of sharedConfigs) {
+  for (const item of [...externalConfigs, ...sharedConfigs]) {
     if (indexByName.has(item.name)) {
       merged[indexByName.get(item.name)] = item;
     } else {
@@ -601,7 +610,7 @@ export function loadWorkspaceServerConfigs(workspaceRoot, options = {}) {
     if (indexByName.has(item.name)) {
       const idx = indexByName.get(item.name);
       const existing = merged[idx];
-      merged[idx] = existing.source === 'launch.json'
+      merged[idx] = existing.source === 'launch.json' || existing.source === 'external'
         ? { ...item, overridesShared: true }
         : item;
     } else {
@@ -610,11 +619,16 @@ export function loadWorkspaceServerConfigs(workspaceRoot, options = {}) {
     }
   }
 
+  const externalGroups = extractValidGroups(externalDoc);
   const sharedGroups = extractValidGroups(sharedDoc);
   const privateGroups = extractValidGroups(privateDoc);
   const groups = {};
   const groupSources = {};
 
+  for (const [groupName, members] of Object.entries(externalGroups)) {
+    groups[groupName] = members;
+    groupSources[groupName] = { source: 'external' };
+  }
   for (const [groupName, members] of Object.entries(sharedGroups)) {
     groups[groupName] = members;
     groupSources[groupName] = { source: 'launch.json' };
@@ -631,6 +645,7 @@ export function loadWorkspaceServerConfigs(workspaceRoot, options = {}) {
     workspaceRoot: normalizedRoot,
     workspaceKey,
     launchJsonPath,
+    externalLaunchJsonPath,
     privatePath,
     configs: merged,
     groups,
@@ -833,9 +848,11 @@ export function deleteServerConfig(workspaceRoot, name, options = {}) {
   }
 
   const reloaded = loadWorkspaceServerConfigs(normalizedRoot, { dataDir: options?.dataDir });
+  const externalOnly = !deleted && reloaded.configs.some((c) => c.name === trimmedName && c.source === 'external');
   return {
     deleted,
-    source,
+    source: externalOnly ? 'external' : source,
+    ...(externalOnly ? { readOnly: true } : {}),
     configs: reloaded.configs,
     groups: reloaded.groups,
     groupSources: reloaded.groupSources

@@ -2,7 +2,7 @@
  * 天工（TianGong）多阶段自动接力确定性 CLI（打包至 dist/relay-cli.mjs）
  *
  * 子命令：
- * - init           初始化 .claude/relay-state.json 并绑定当前会话
+ * - init           初始化 .tiangong/relay-state.json 并绑定当前会话
  * - status         查看当前接力状态、客观水位与换棒判定结果
  * - complete-stage 标记当前阶段完成并评估是否应当换棒
  * - handoff        安全门全检 -> CreateConversation 拉起下一棒 -> 核验 RUN_STATE_RUNNING 并落锁
@@ -222,7 +222,7 @@ function printUsage() {
     '  --title <标题>              项目或下一棒标题',
     '  --stages <P0:底座,P1:核心>  有序阶段列表（可重复传 --stage "P0:底座"）',
     '  --charter <路径>            固定宪章/规程文档（可重复传）',
-    '  --board <路径>              交接板路径（默认 .claude/execution-board.md）',
+    '  --board <路径>              交接板路径（默认 .tiangong/execution-board.md）',
     '  --mode <swarm|single>       接力会话模式（默认 swarm）',
     '  --model <模型ID>            显式指定接力模型（省略则自动继承当前主会话模型）',
     '  --tag <标签>                新会话标签（可重复传）',
@@ -276,7 +276,7 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         statePath,
         projectTitle: typeof flags.title === 'string' ? flags.title : '',
         charterFiles,
-        boardFile: typeof flags.board === 'string' ? flags.board : '.claude/execution-board.md',
+        boardFile: typeof flags.board === 'string' ? flags.board : '.tiangong/execution-board.md',
         stages,
         mode: typeof flags.mode === 'string' ? flags.mode : 'swarm',
         tags,

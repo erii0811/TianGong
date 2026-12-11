@@ -1,6 +1,8 @@
 /**
  * 天工（TianGong）MCP 服务端
  * - 暴露 5 个模型可见开发服务器协同工具：`dev_server_list`、`dev_server_configure`、`dev_server_start`、`dev_server_stop`、`dev_server_logs`
+ * - 暴露 5 个即时记忆工具：`memory_save`、`memory_update`、`memory_forget`、`memory_get`、`memory_search`（按方案 §2.5 路由；
+ *   memory_save 与 memory_get 在 mcp_config.json 声明为急加载）
  * - 设置与拦截日志主面板已迁移至 Sidecar 左侧栏原生注入，彻底脱离公网沙箱
  * - 进程启动后挂载 .unref() 后台静默自动更新轮询器（仅在配置启用且全部会话空闲时自动热更）
  */
@@ -23,6 +25,15 @@ import {
 } from '../core/quota-sampler.mjs';
 import { hydrateRuntimePricing } from '../core/pricing-store.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
+import { MEMORY_TYPES } from '../core/evolution-contract.mjs';
+import {
+  forgetMemory,
+  getMemories,
+  saveMemory,
+  searchMemoryEntries,
+  updateMemory
+} from '../core/memory-service.mjs';
+import { runProductMigration } from '../core/product-migration.mjs';
 import {
   classifyDevServerLogAlert,
   estimateTokens,
@@ -41,6 +52,8 @@ const DEFAULT_LOG_LINE_MAX_CHARS = 320;
 const DEFAULT_LOG_MAX_PINNED_ALERTS = 12;
 const DEFAULT_LIST_MAX_DETECTED = 10;
 const DEFAULT_LIST_MAX_OTHER_RUNNING = 8;
+const MEMORY_TOOLS_DISABLED_MESSAGE = '记忆未保存：天工即时记忆当前未开启（天工面板「主动演进」中的自动记忆开关）。';
+const PRODUCT_MIGRATION_DELAY_MS = 5000;
 
 function parseCliArg(flag, argv = process.argv) {
   const idx = argv.indexOf(flag);
@@ -308,6 +321,228 @@ export function formatDevServerLogsSummary(payload, opts = {}) {
   return formatDevServerLogsResult(payload, opts).text;
 }
 
+function checkMemoryToolsEnabled(dataDir) {
+  const settings = loadSettings({ dataDir });
+  const evolution = settings?.modules?.quotaGuard?.evolution;
+  const allowed = Boolean(
+    settings?.enabled !== false &&
+    settings?.modules?.quotaGuard?.enabled !== false &&
+    evolution?.enabled !== false &&
+    evolution?.instantMemoryEnabled !== false
+  );
+  return allowed
+    ? { allowed: true, response: null }
+    : {
+        allowed: false,
+        response: {
+          isError: true,
+          content: [{ type: 'text', text: MEMORY_TOOLS_DISABLED_MESSAGE }],
+          structuredContent: { ok: false, code: 'MEMORY_DISABLED' }
+        }
+      };
+}
+
+function memoryErrorResult(res, prefix = '记忆未保存') {
+  const message = res?.message || '操作失败';
+  return {
+    isError: true,
+    content: [{ type: 'text', text: `${prefix}：${message}` }],
+    structuredContent: { ok: false, code: res?.code || 'ERROR', message, ...(res?.field ? { field: res.field } : {}) }
+  };
+}
+
+function formatSimilarLines(similar) {
+  if (!Array.isArray(similar) || similar.length === 0) return [];
+  return similar.map((s) => `- ${s.relation === 'duplicate' ? '疑似重复' : '相关（可能冲突）'}：#${s.id} [${s.memoryType}] ${s.title}（相似度 ${s.score}）`);
+}
+
+const SCOPE_LABELS = Object.freeze({
+  project_private: '项目记忆',
+  project_shared: '仓库共享经验',
+  global: '全局记忆',
+  stack: '技术栈记忆'
+});
+
+/**
+ * 格式化 memory_save 结果（成功文本以「记忆已保存」开头，供兜底补记识别本轮已记下）
+ */
+export function formatMemorySaveResult(res) {
+  const lines = [];
+  if (res.governance === 'inbox') {
+    lines.push(`记忆已保存为待批提案 #${res.proposalId}（${SCOPE_LABELS[res.scope] || res.scope}，用户在天工面板收件箱批准后生效）`);
+  } else {
+    lines.push(`记忆已保存：项目记忆 #${res.id}（${res.action === 'update' ? '同名记忆已按新内容修订' : '当场生效'}，可在天工面板撤销）`);
+    if (res.filePath) lines.push(`文件：${res.filePath}`);
+    if (Array.isArray(res.superseded) && res.superseded.length > 0) {
+      lines.push(`已取代：${res.superseded.map((id) => `#${id}`).join('、')}`);
+    }
+  }
+  const similar = formatSimilarLines(res.similar);
+  if (similar.length > 0) {
+    lines.push('相似记忆（确认是否应改用 memory_update 修订或在 supersedes 里取代）：', ...similar);
+  }
+  for (const w of res.warnings || []) lines.push(`注意：${w}`);
+  return lines.join('\n');
+}
+
+/**
+ * 格式化 memory_get 结果
+ */
+export function formatMemoryGetResult(res) {
+  const blocks = [];
+  for (const m of res.items || []) {
+    const head = `#${m.id} [${m.memoryType}] ${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.hosts?.length ? `，宿主：${m.hosts.join('、')}` : ''}${m.sourceType === 'external' ? '，外部导入只读' : ''}${m.status !== 'active' ? `，状态：${m.status}` : ''}）`;
+    const lines = [head];
+    if (m.description) lines.push(`摘要：${m.description}`);
+    lines.push(m.body);
+    if (m.why) lines.push(`为什么：${m.why}`);
+    if (m.howToApply) lines.push(`适用条件：${m.howToApply}`);
+    if (m.filePath) lines.push(`文件：${m.filePath}`);
+    blocks.push(lines.join('\n'));
+  }
+  if (Array.isArray(res.missing) && res.missing.length > 0) {
+    blocks.push(`未找到：${res.missing.map((id) => `#${id}`).join('、')}`);
+  }
+  return blocks.join('\n\n') || '未找到任何记忆';
+}
+
+/**
+ * 格式化 memory_search 结果
+ */
+export function formatMemorySearchResult(res, query) {
+  const items = res.items || [];
+  if (items.length === 0) return `未检索到与「${query}」相关的记忆`;
+  const lines = [`检索到 ${items.length} 条记忆${res.degradedLike ? '（短关键词按子串匹配）' : ''}，用 memory_get 取全文：`];
+  for (const m of items) {
+    lines.push(`- #${m.id} [${m.memoryType}] ${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.sourceType === 'external' ? '，外部' : ''}）— ${m.snippet || m.howToApply || ''}`);
+  }
+  return lines.join('\n');
+}
+
+function registerMemoryTools(server, dataDir) {
+  const triggerSchema = z.object({
+    errorCategories: z.array(z.string()).optional(),
+    commands: z.array(z.string()).optional(),
+    paths: z.array(z.string()).optional(),
+    keywords: z.array(z.string()).optional(),
+    behaviors: z.array(z.string()).optional()
+  }).optional();
+  const memoryTypeSchema = z.enum(MEMORY_TYPES);
+
+  server.registerTool(
+    'memory_save',
+    {
+      title: '记下一条记忆',
+      description: '当场记下值得长期记住的内容：用户纠正或确认的做法、用户情况与偏好、项目决策与约束、外部资源指针、避坑经验。先 memory_search 查重，同名会被修订，矛盾时用 supersedes 取代旧条。scope：project（默认，当前工作区，当场生效）、global（跨项目，待用户批准）、repo（协作者都会踩的仓库坑，待批准）。feedback 与 project 必须写 why 与 howToApply；相对日期写成绝对日期；不记密钥、仓库或规则里已有的内容、只与本次会话有关的内容。',
+      inputSchema: {
+        type: memoryTypeSchema,
+        title: z.string(),
+        body: z.string(),
+        why: z.string().optional(),
+        howToApply: z.string().optional(),
+        scope: z.enum(['project', 'global', 'repo']).optional(),
+        workspaceRoot: z.string().optional().describe('当前工作区绝对路径（project 与 repo 必填）'),
+        description: z.string().optional(),
+        hosts: z.array(z.string()).optional().describe('宿主专属写法时标注，如 antigravity'),
+        triggers: triggerSchema,
+        supersedes: z.array(z.number().int()).optional()
+      }
+    },
+    async (args) => {
+      const gate = checkMemoryToolsEnabled(dataDir);
+      if (!gate.allowed) return gate.response;
+      const res = saveMemory(args, { dataDir, actor: 'model', source: 'memory_save' });
+      if (!res.ok) return memoryErrorResult(res);
+      return { content: [{ type: 'text', text: formatMemorySaveResult(res) }], structuredContent: res };
+    }
+  );
+
+  server.registerTool(
+    'memory_update',
+    {
+      title: '修订一条记忆',
+      description: '使用即修订：用到记忆时发现不对、过时或不适用，当场修订并写明原因。项目记忆当场生效（可撤销），全局记忆与仓库共享经验生成待批提案。',
+      inputSchema: {
+        id: z.number().int(),
+        reason: z.string(),
+        title: z.string().optional(),
+        body: z.string().optional(),
+        why: z.string().optional(),
+        howToApply: z.string().optional(),
+        description: z.string().optional(),
+        type: memoryTypeSchema.optional(),
+        hosts: z.array(z.string()).optional(),
+        triggers: triggerSchema
+      }
+    },
+    async (args) => {
+      const gate = checkMemoryToolsEnabled(dataDir);
+      if (!gate.allowed) return gate.response;
+      const res = updateMemory(args, { dataDir, actor: 'model', source: 'memory_update' });
+      if (!res.ok) return memoryErrorResult(res, '记忆未修订');
+      return { content: [{ type: 'text', text: `记忆已修订：${res.message}` }], structuredContent: res };
+    }
+  );
+
+  server.registerTool(
+    'memory_forget',
+    {
+      title: '删除一条记忆',
+      description: '删除已不成立的记忆并写明原因。项目记忆当场删除（修订历史保留原文，可撤销），全局记忆与仓库共享经验生成待批提案。',
+      inputSchema: {
+        id: z.number().int(),
+        reason: z.string()
+      }
+    },
+    async (args) => {
+      const gate = checkMemoryToolsEnabled(dataDir);
+      if (!gate.allowed) return gate.response;
+      const res = forgetMemory(args, { dataDir, actor: 'model', source: 'memory_forget' });
+      if (!res.ok) return memoryErrorResult(res, '记忆未删除');
+      return { content: [{ type: 'text', text: `记忆已删除：${res.message}` }], structuredContent: res };
+    }
+  );
+
+  server.registerTool(
+    'memory_get',
+    {
+      title: '读取记忆全文',
+      description: '按编号读取记忆全文（开局索引与检索结果里的 #编号，一次最多 10 条）。用到时发现不对、过时或不适用，当场用 memory_update 或 memory_forget 修订。',
+      inputSchema: {
+        ids: z.array(z.number().int()).min(1).max(10)
+      }
+    },
+    async (args) => {
+      const gate = checkMemoryToolsEnabled(dataDir);
+      if (!gate.allowed) return gate.response;
+      const res = getMemories(args, { dataDir });
+      if (!res.ok) return memoryErrorResult(res, '记忆读取失败');
+      return { content: [{ type: 'text', text: formatMemoryGetResult(res) }], structuredContent: res };
+    }
+  );
+
+  server.registerTool(
+    'memory_search',
+    {
+      title: '检索记忆',
+      description: '按关键词检索天工记忆（中英文子串，含已导入的外部记忆），返回编号、类型、标题与片段；写入前先查重。',
+      inputSchema: {
+        query: z.string(),
+        workspaceRoot: z.string().optional(),
+        type: memoryTypeSchema.optional(),
+        limit: z.number().int().min(1).max(20).optional()
+      }
+    },
+    async (args) => {
+      const gate = checkMemoryToolsEnabled(dataDir);
+      if (!gate.allowed) return gate.response;
+      const res = searchMemoryEntries(args, { dataDir });
+      if (!res.ok) return memoryErrorResult(res, '记忆检索失败');
+      return { content: [{ type: 'text', text: formatMemorySearchResult(res, args.query) }], structuredContent: res };
+    }
+  );
+}
+
 /**
  * 构建天工 MCP Server 实例（导出供单元测试与 CLI 复用）
  */
@@ -392,7 +627,7 @@ export function createTianGongMcpServer(options = {}) {
     'dev_server_configure',
     {
       title: '配置开发服务器',
-      description: '新增、更新或删除指定工作区的本地开发服务器配置（.claude/launch.json 或本机私密配置），仅校验落盘不自动启动。',
+      description: '新增、更新或删除指定工作区的本地开发服务器配置（.tiangong/launch.json 或本机私密配置；.claude/launch.json 只读），仅校验落盘不自动启动。',
       inputSchema: {
         workspaceRoot: z.string().min(1),
         action: z.enum(['upsert', 'delete']).optional(),
@@ -474,7 +709,9 @@ export function createTianGongMcpServer(options = {}) {
       const serviceName = config?.name || args.name || '';
       const summary = action === 'delete'
         ? (data.deleted === false
-          ? `未在 ${source} 中找到开发服务器配置「${serviceName}」。`
+          ? (data.readOnly
+            ? `开发服务器配置「${serviceName}」来自外部来源 .claude/launch.json（只读），天工不改写该文件。`
+            : `未在 ${source} 中找到开发服务器配置「${serviceName}」。`)
           : `已从 ${source} 删除开发服务器配置「${serviceName}」。`)
         : `已将开发服务器「${serviceName}」配置保存至 ${source}${targetPath ? `（${targetPath}）` : ''}。`;
 
@@ -818,6 +1055,8 @@ export function createTianGongMcpServer(options = {}) {
     }
   );
 
+  registerMemoryTools(server, dataDir);
+
   return server;
 }
 
@@ -835,6 +1074,17 @@ if (isDirectEntry) {
 
   if (process.env.TIANGONG_DISABLE_BG_UPDATER !== '1') {
     startBackgroundUpdater({ dataDir, pluginRoot });
+  }
+  if (process.env.TIANGONG_DISABLE_PRODUCT_MIGRATION !== '1') {
+    // 产品迁移幂等且有跨进程锁：Sidecar 未运行时由 MCP 进程兜底执行一次
+    const migrationTimer = setTimeout(() => {
+      try {
+        runProductMigration({ dataDir });
+      } catch {
+        // Fail-Open
+      }
+    }, PRODUCT_MIGRATION_DELAY_MS);
+    if (typeof migrationTimer.unref === 'function') migrationTimer.unref();
   }
   if (process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
     hydrateRuntimePricing({ dataDir });

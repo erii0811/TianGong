@@ -1177,6 +1177,7 @@ export type EvolutionTargetKind =
   | 'memory_shared'
   | 'memory_stack'
   | 'memory_global'
+  | 'memory_update'
   | 'hygiene_rule'
   | 'checklist_item'
   | 'skill_draft'
@@ -1228,7 +1229,7 @@ export interface EvolutionMemoryItem {
   workspaceName?: string;
   workspaceRoot?: string;
   stackTag: string;
-  sourceType: 'native' | 'claude_bridge' | 'checklist_bridge' | string;
+  sourceType: 'native' | 'external' | string;
   category: string;
   title: string;
   guidance: string;

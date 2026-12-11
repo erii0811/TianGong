@@ -25,6 +25,7 @@ import {
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
+import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
 import { updateStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
@@ -95,7 +96,7 @@ export function resolveReviewSkillPath() {
 }
 
 /**
- * 探测工作区中已存在的项目级审查自检清单（支持 docs/review-checklist.md 与 .claude/review-checklist.md）
+ * 探测工作区中已存在的项目级审查自检清单（.tiangong/policy.json 指定的路径、.tiangong/review-checklist.md 与 docs/review-checklist.md）
  */
 export function resolveProjectChecklistPaths(payload) {
   const dirs = [];
@@ -112,8 +113,13 @@ export function resolveProjectChecklistPaths(payload) {
   const seen = new Set();
   for (const dir of dirs) {
     const absDir = resolve(dir);
-    for (const rel of ['docs/review-checklist.md', '.claude/review-checklist.md']) {
-      const candidate = join(absDir, rel);
+    const configured = resolveReviewChecklistPath(absDir);
+    const candidates = [
+      ...(configured.exists ? [configured.path] : []),
+      join(absDir, REPO_REL.reviewChecklist),
+      join(absDir, 'docs', 'review-checklist.md')
+    ];
+    for (const candidate of candidates) {
       const norm = candidate.replace(/\\/g, '/');
       if (!seen.has(norm) && existsSync(candidate)) {
         seen.add(norm);
@@ -506,7 +512,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     if (!fileKey || !raw) return;
     if (
       isScratchOrTempPath(raw) ||
-      /(?:^|\/)\.claude\/(?:execution-board\.md|relay-state\.json|plans\/)/i.test(raw.replace(/\\/g, '/'))
+      /(?:^|\/)(?:\.tiangong\/(?:execution-board\.md|relay-state\.json|swarm-blueprint\.json|pause-checkpoint\.md)|\.claude\/plans\/)/i.test(raw.replace(/\\/g, '/'))
     ) {
       return;
     }
@@ -887,7 +893,7 @@ function buildDailyReviewGateReason({
   if (checklistPaths.length > 0) {
     lines.push(`- 项目自检清单（传给审查专家逐条核对）：${checklistPaths.join('、')}`);
   } else {
-    lines.push('- 项目自检清单：当前未发现 docs/review-checklist.md 或 .claude/review-checklist.md（如审出新类型架构暗病，修完建议沉淀）。');
+    lines.push('- 项目自检清单：当前未发现 .tiangong/review-checklist.md 或 docs/review-checklist.md（如审出新类型架构暗病，修完建议沉淀）。');
   }
 
   if (uiCraftSkillPath && frontendFiles.length > 0) {

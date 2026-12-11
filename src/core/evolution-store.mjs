@@ -1,7 +1,10 @@
 /**
- * 天工（TianGong）主动演进 SQLite 存储与索引引擎（Sidecar 主写者 / CLI 独占写者共用）
- * - 库路径：${PLUGIN_DATA}/db/evolution.db（Node 内置 node:sqlite DatabaseSync，零第三方依赖）
- * - 三方并发协议（C3）：Hook 仅追加 pending-signals.jsonl；Sidecar 为日常单写者；CLI 持 evolution.db.exclusive 时 Sidecar 让步跳过
+ * 天工（TianGong）主动演进 SQLite 存储与统一记忆索引（Sidecar / CLI / MCP 共用）
+ * - 库路径：<天工目录>/db/evolution.db（Node 内置 node:sqlite DatabaseSync，零第三方依赖；旧插件数据目录的库首次打开时迁入）
+ * - 并发协议：Hook 仅追加插件数据目录的 pending-signals.jsonl；Sidecar 为日常写者；MCP 记忆工具按事务写入；
+ *   CLI 持 evolution.db.exclusive 时 Sidecar 与 MCP 让步跳过
+ * - 库结构 v2：统一记忆索引（project_memories）、触发器（memory_triggers）、证据账本（memory_events）、
+ *   修订历史（memory_revisions）、提炼报告（evolve_runs / evolve_decisions）与 FTS5 trigram 检索（memories_fts）
  * - 全链路 Fail-Open、UTF-8 无 BOM、所有函数内连接均在 finally 释放，不泄漏句柄
  */
 
@@ -9,7 +12,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
-  fstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -28,8 +30,12 @@ import {
   sleepSyncMs,
   withFileLockSync
 } from './atomic-fs.mjs';
+import { classifyErrorCategory, isNoiseErrorCategory } from './error-fingerprint.mjs';
 import { appendEvent } from './events.mjs';
+import { resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
+  DEFAULT_MEMORY_TIER,
+  EVOLUTION_DB_SCHEMA_VERSION,
   EVOLUTION_SCHEMA_VERSION,
   EVOLVE_SIGNAL_TYPES,
   INBOX_STATUSES,
@@ -37,13 +43,19 @@ import {
   MAX_INDEX_GUIDANCE_CHARS,
   MAX_MEMORY_INDEX_BYTES,
   MAX_MEMORY_INDEX_ENTRIES,
+  MAX_MEMORY_TRIGGER_VALUE_CHARS,
   MAX_PENDING_SIGNALS_FILE_BYTES,
   MAX_PENDING_SIGNALS_READ_BYTES,
   MAX_SIGNAL_LINE_BYTES,
   MAX_SIGNALS_PER_WORKSPACE,
+  MEMORY_GOVERNANCE,
+  MEMORY_HEALTH_STATES,
   MEMORY_SCOPES,
   MEMORY_SOURCE_TYPES,
   MEMORY_STATUSES,
+  MEMORY_TIERS,
+  MEMORY_TRIGGER_KINDS,
+  MEMORY_TYPES,
   SIGNAL_RETENTION_DAYS
 } from './evolution-contract.mjs';
 import {
@@ -51,6 +63,13 @@ import {
   getPendingSignalsPath,
   resolvePluginDataDir
 } from './friction-log.mjs';
+import { redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
+import {
+  findProjectMemoryDir,
+  listProjectMemoryDirs,
+  resolveProjectMemoryDir,
+  resolveTiangongHomeForData
+} from './tiangong-home.mjs';
 
 export const EXCLUSIVE_LOCK_STALE_MS = 10 * 60 * 1000;
 const LOCK_EVENT_THROTTLE_MS = 60 * 60 * 1000;
@@ -62,16 +81,25 @@ const PENDING_HEAD_SAMPLE_BYTES = 64;
 const VALID_MEMORY_SCOPES = new Set(MEMORY_SCOPES);
 const VALID_MEMORY_SOURCES = new Set(MEMORY_SOURCE_TYPES);
 const VALID_MEMORY_STATUSES = new Set(MEMORY_STATUSES);
+const VALID_MEMORY_TYPES = new Set(MEMORY_TYPES);
+const VALID_MEMORY_TIERS = new Set(MEMORY_TIERS);
+const VALID_MEMORY_HEALTH = new Set(MEMORY_HEALTH_STATES);
+const VALID_MEMORY_GOVERNANCE = new Set(MEMORY_GOVERNANCE);
+const VALID_TRIGGER_KINDS = new Set(MEMORY_TRIGGER_KINDS);
 const VALID_INBOX_TARGETS = new Set(INBOX_TARGET_KINDS);
 const VALID_INBOX_STATUSES = new Set(INBOX_STATUSES);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FINGERPRINT_RE = /^[0-9a-f]{16}$/;
+const MAX_TRIGGERS_PER_KIND = 24;
 
 // 独占锁让步审计事件节流表（按数据目录每小时最多记 1 条）
 const lastExclusiveSkipEventByDir = new Map();
 // memory-index.json 进程内读缓存（按文件规范路径 + mtime/size/ino 缓存）
 const memoryIndexCache = new Map();
-// workspace-meta.json 进程内写去重缓存（键为 metaPath，值为 `${workspaceRoot}\0${name}`）
+// workspace.json 进程内写去重缓存（键为文件路径，值为 `${workspaceRoot}\0${name}`）
 const workspaceMetaWriteCache = new Map();
+// 已确认 FTS5 可用性的库路径缓存
+const ftsAvailabilityByDb = new Map();
 const MAX_WORKSPACE_META_BYTES = 16 * 1024;
 const MAX_WORKSPACE_META_CACHE_ENTRIES = 256;
 
@@ -214,7 +242,8 @@ function mergeEvidenceObjects(prevRaw, nextRaw) {
   for (const [k, v] of Object.entries(next)) {
     if (k === 'count') continue;
     if (Array.isArray(v)) {
-      merged[k] = mergeStringArraysUnique(Array.isArray(prev[k]) ? prev[k] : [], v);
+      // 待审提案反复合并时证据数组只保留最近 50 项，防止无限增长
+      merged[k] = mergeStringArraysUnique(Array.isArray(prev[k]) ? prev[k] : [], v).slice(-50);
     } else if (v && typeof v === 'object') {
       const prevSub = prev[k] && typeof prev[k] === 'object' && !Array.isArray(prev[k]) ? prev[k] : {};
       merged[k] = { ...prevSub, ...sanitizePlainObject(v) };
@@ -264,25 +293,39 @@ function setMemoryIndexCacheEntry(filePath, entry) {
   memoryIndexCache.set(filePath, entry);
 }
 
+function cloneIndexEntry(e) {
+  return {
+    id: Number(e.id),
+    scope: String(e.scope || ''),
+    stackTag: String(e.stackTag || ''),
+    memoryType: String(e.memoryType || 'lesson'),
+    tier: String(e.tier || DEFAULT_MEMORY_TIER),
+    pinned: Boolean(e.pinned),
+    title: String(e.title || ''),
+    description: String(e.description || ''),
+    guidance: String(e.guidance || ''),
+    howToApply: String(e.howToApply || ''),
+    hosts: Array.isArray(e.hosts) ? e.hosts.map((h) => String(h)) : [],
+    filePath: String(e.filePath || ''),
+    sourceType: String(e.sourceType || 'native'),
+    pathGlobs: Array.isArray(e.pathGlobs) ? e.pathGlobs.map((g) => String(g)) : [],
+    errorHashes: Array.isArray(e.errorHashes) ? e.errorHashes.map((h) => String(h)) : [],
+    errorCategories: Array.isArray(e.errorCategories) ? e.errorCategories.map((c) => String(c)) : [],
+    commands: Array.isArray(e.commands) ? e.commands.map((c) => String(c)) : [],
+    behaviors: Array.isArray(e.behaviors) ? e.behaviors.map((b) => String(b)) : [],
+    keywords: Array.isArray(e.keywords) ? e.keywords.map((k) => String(k)) : [],
+    lastHitMs: Number(e.lastHitMs || 0),
+    updatedMs: Number(e.updatedMs || 0)
+  };
+}
+
 function cloneMemoryIndex(index) {
   if (!index || typeof index !== 'object') return null;
   return {
     schemaVersion: Number(index.schemaVersion || EVOLUTION_SCHEMA_VERSION),
     generatedMs: Number(index.generatedMs || 0),
     workspaceHash: String(index.workspaceHash || ''),
-    entries: Array.isArray(index.entries)
-      ? index.entries.map((e) => ({
-          id: Number(e.id),
-          scope: String(e.scope || ''),
-          stackTag: String(e.stackTag || ''),
-          title: String(e.title || ''),
-          guidance: String(e.guidance || ''),
-          pathGlobs: Array.isArray(e.pathGlobs) ? [...e.pathGlobs] : [],
-          errorHashes: Array.isArray(e.errorHashes) ? [...e.errorHashes] : [],
-          keywords: Array.isArray(e.keywords) ? [...e.keywords] : [],
-          lastHitMs: Number(e.lastHitMs || 0)
-        }))
-      : []
+    entries: Array.isArray(index.entries) ? index.entries.map(cloneIndexEntry) : []
   };
 }
 
@@ -291,28 +334,28 @@ function cloneMemoryIndex(index) {
 // =============================================================================
 
 /**
- * 获取主动演进数据库文件路径：${PLUGIN_DATA}/db/evolution.db
+ * 获取主动演进数据库文件路径：<天工目录>/db/evolution.db（旧插件数据目录的库在首次解析时迁入；迁移失败回退旧库）
  */
 export function getEvolutionDbPath(dataDir) {
-  return join(resolveDataDirArg(dataDir), 'db', 'evolution.db');
+  return resolveEvolutionDbLocation(dataDir).path;
 }
 
 /**
- * 获取 CLI 独占写锁文件路径：${PLUGIN_DATA}/db/evolution.db.exclusive
+ * 获取 CLI 独占写锁文件路径：与 evolution.db 同目录的 evolution.db.exclusive
  */
 export function getExclusiveLockPath(dataDir) {
-  return join(resolveDataDirArg(dataDir), 'db', 'evolution.db.exclusive');
+  return `${getEvolutionDbPath(dataDir)}.exclusive`;
 }
 
 /**
- * 获取 pending-signals.jsonl 归并游标文件路径：${PLUGIN_DATA}/pending-signals.offset.json
+ * 获取 pending-signals.jsonl 归并游标文件路径：${PLUGIN_DATA}/pending-signals.offset.json（宿主运行状态）
  */
 export function getPendingOffsetPath(dataDir) {
   return join(resolveDataDirArg(dataDir), 'pending-signals.offset.json');
 }
 
 /**
- * 获取工作区记忆索引文件路径：${PLUGIN_DATA}/projects/<workspaceHash>/memory-index.json
+ * 获取工作区记忆送达索引缓存路径：${PLUGIN_DATA}/projects/<workspaceHash>/memory-index.json（宿主侧送达缓存，Hook 只读）
  */
 export function getMemoryIndexPath(workspaceHash, dataDir) {
   const safeWs = sanitizeWorkspaceSegment(workspaceHash);
@@ -320,15 +363,20 @@ export function getMemoryIndexPath(workspaceHash, dataDir) {
 }
 
 /**
- * 获取工作区元信息文件路径：${PLUGIN_DATA}/projects/<workspaceHash>/workspace-meta.json（仅存本机私有目录）
+ * 获取工作区元信息文件路径：<天工目录>/memory/projects/<名称>-<哈希8位>/workspace.json（不存在时返回预期路径）
  */
-export function getWorkspaceMetaPath(workspaceHash, dataDir) {
-  const safeWs = sanitizeWorkspaceSegment(workspaceHash);
-  return join(resolveDataDirArg(dataDir), 'projects', safeWs, 'workspace-meta.json');
+export function getWorkspaceMetaPath(workspaceHash, dataDir, { workspaceRoot = '', name = '' } = {}) {
+  const dir = resolveProjectMemoryDir(workspaceHash, {
+    workspaceRoot,
+    name,
+    create: false,
+    tiangongHome: resolveTiangongHomeForData(dataDir)
+  });
+  return dir ? join(dir, 'workspace.json') : '';
 }
 
 /**
- * 记录工作区哈希与项目名/根路径的本机私有映射（幂等原子写、零 BOM、仅接受绝对路径、磁盘被破坏时自动自愈，Fail-Open）
+ * 记录工作区哈希与项目名/根路径的映射（写入项目记忆目录的 workspace.json；幂等原子写、零 BOM、仅接受绝对路径，Fail-Open）
  */
 export function recordWorkspaceMeta(
   workspaceHash,
@@ -339,7 +387,10 @@ export function recordWorkspaceMeta(
     const cleanRoot = String(workspaceRoot ?? '').trim();
     if (!wsHash || !cleanRoot || !isAbsolute(cleanRoot)) return false;
     const cleanName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
-    const metaPath = getWorkspaceMetaPath(wsHash, dataDir);
+    const tiangongHome = resolveTiangongHomeForData(dataDir);
+    const dir = resolveProjectMemoryDir(wsHash, { workspaceRoot: cleanRoot, name: cleanName, create: true, tiangongHome });
+    if (!dir) return false;
+    const metaPath = join(dir, 'workspace.json');
     const sigBase = `${cleanRoot}\0${cleanName}`;
     const hasReviewUpdate = lastEvolveReviewMs !== undefined && lastEvolveReviewMs !== null;
     const cached = workspaceMetaWriteCache.get(metaPath);
@@ -385,63 +436,70 @@ export function recordWorkspaceMeta(
   }
 }
 
+function readWorkspaceMetaFile(metaPath, fallbackHash) {
+  let st;
+  try {
+    st = statSync(metaPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.size <= 0 || st.size > MAX_WORKSPACE_META_BYTES) {
+    return null;
+  }
+  const buf = readFileSyncWithRetry(metaPath, { encoding: null });
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_WORKSPACE_META_BYTES) {
+    return null;
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return null;
+  }
+  const parsed = JSON.parse(buf.toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const root = typeof parsed.workspaceRoot === 'string' ? parsed.workspaceRoot.trim() : '';
+  const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+  const storedHash = typeof parsed.workspaceHash === 'string' ? parsed.workspaceHash.trim() : '';
+  const effectiveHash = storedHash || fallbackHash;
+  if (!effectiveHash || (!root && !name)) return null;
+  return {
+    workspaceHash: effectiveHash,
+    workspaceRoot: root,
+    name: name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
+    updatedMs: Number(parsed.updatedMs || 0),
+    lastEvolveReviewMs: Number.isFinite(Number(parsed.lastEvolveReviewMs)) && Number(parsed.lastEvolveReviewMs) > 0
+      ? Math.trunc(Number(parsed.lastEvolveReviewMs))
+      : 0,
+    memoryDir: dirname(metaPath)
+  };
+}
+
 /**
- * 只读读取单个工作区的本机元信息（拒绝 BOM 与超限文件，Fail-Open 返回 null）
+ * 只读读取单个工作区的元信息（拒绝 BOM 与超限文件，Fail-Open 返回 null）
  */
 export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
   try {
     const wsHash = String(workspaceHash ?? '').trim();
     if (!wsHash) return null;
-    const metaPath = getWorkspaceMetaPath(wsHash, dataDir);
-    let st;
-    try {
-      st = statSync(metaPath);
-    } catch {
-      return null;
-    }
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_WORKSPACE_META_BYTES) {
-      return null;
-    }
-    const buf = readFileSyncWithRetry(metaPath, { encoding: null });
-    if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_WORKSPACE_META_BYTES) {
-      return null;
-    }
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-      return null;
-    }
-    const parsed = JSON.parse(buf.toString('utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const root = typeof parsed.workspaceRoot === 'string' ? parsed.workspaceRoot.trim() : '';
-    const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
-    const storedHash = typeof parsed.workspaceHash === 'string' ? parsed.workspaceHash.trim() : '';
-    const effectiveHash = storedHash || wsHash;
-    if (!effectiveHash || (!root && !name)) return null;
-    return {
-      workspaceHash: effectiveHash,
-      workspaceRoot: root,
-      name: name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
-      updatedMs: Number(parsed.updatedMs || 0),
-      lastEvolveReviewMs: Number.isFinite(Number(parsed.lastEvolveReviewMs)) && Number(parsed.lastEvolveReviewMs) > 0
-        ? Math.trunc(Number(parsed.lastEvolveReviewMs))
-        : 0
-    };
+    const dir = findProjectMemoryDir(wsHash, { tiangongHome: resolveTiangongHomeForData(dataDir) });
+    if (!dir) return null;
+    return readWorkspaceMetaFile(join(dir, 'workspace.json'), wsHash);
   } catch {
     return null;
   }
 }
 
 /**
- * 只读列出本机 projects 目录下已登记的全部工作区元信息（按最近更新时间降序，Fail-Open）
+ * 只读列出天工目录下已登记的全部工作区元信息（按最近更新时间降序，Fail-Open）
  */
 export function listRecordedWorkspaceMetas({ dataDir } = {}) {
   try {
-    const projectsDir = join(resolveDataDirArg(dataDir), 'projects');
-    if (!existsSync(projectsDir)) return [];
-    const entries = readdirSync(projectsDir, { withFileTypes: true });
     const out = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const meta = readWorkspaceMeta(entry.name, { dataDir });
+    for (const dir of listProjectMemoryDirs({ tiangongHome: resolveTiangongHomeForData(dataDir) })) {
+      let meta = null;
+      try {
+        meta = readWorkspaceMetaFile(join(dir, 'workspace.json'), '');
+      } catch {
+        meta = null;
+      }
       if (meta) out.push(meta);
     }
     out.sort((a, b) => (b.updatedMs - a.updatedMs) || a.workspaceHash.localeCompare(b.workspaceHash));
@@ -691,8 +749,28 @@ export function checkExclusiveLockSkip({ dataDir, skipIfLocked = true, now = Dat
 }
 
 // =============================================================================
-// 3. 建库与 DDL 初始化（C1 - C2）
+// 3. 建库与 DDL 初始化（库结构 v2）
 // =============================================================================
+
+const MEMORY_V2_COLUMNS = [
+  ['memory_type', "TEXT NOT NULL DEFAULT 'lesson'"],
+  ['description', "TEXT NOT NULL DEFAULT ''"],
+  ['why', "TEXT NOT NULL DEFAULT ''"],
+  ['how_to_apply', "TEXT NOT NULL DEFAULT ''"],
+  ['hosts_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['file_path', "TEXT NOT NULL DEFAULT ''"],
+  ['content_hash', "TEXT NOT NULL DEFAULT ''"],
+  ['external_ref', "TEXT NOT NULL DEFAULT ''"],
+  ['tier', "TEXT NOT NULL DEFAULT 'T1'"],
+  ['rank_score', 'REAL NOT NULL DEFAULT 0'],
+  ['pinned', 'INTEGER NOT NULL DEFAULT 0'],
+  ['health', "TEXT NOT NULL DEFAULT 'observing'"],
+  ['confidence', 'REAL NOT NULL DEFAULT 0.5'],
+  ['review_due_ms', 'INTEGER'],
+  ['governance', "TEXT NOT NULL DEFAULT 'approved'"]
+];
+
+const LEGACY_TRIGGER_COLUMNS = ['path_globs_json', 'error_signatures_json', 'keywords_json'];
 
 const EVOLUTION_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -725,16 +803,14 @@ const EVOLUTION_SCHEMA_DDL = `
     category TEXT NOT NULL,
     title TEXT NOT NULL,
     guidance TEXT NOT NULL,
-    path_globs_json TEXT NOT NULL DEFAULT '[]',
-    error_signatures_json TEXT NOT NULL DEFAULT '[]',
-    keywords_json TEXT NOT NULL DEFAULT '[]',
     code_anchors_json TEXT NOT NULL DEFAULT '[]',
     source_evidence_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'active',
     hit_count INTEGER NOT NULL DEFAULT 0,
     last_hit_ms INTEGER,
     created_ms INTEGER NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    ${MEMORY_V2_COLUMNS.map(([name, def]) => `${name} ${def}`).join(',\n    ')}
   );
   CREATE UNIQUE INDEX IF NOT EXISTS uq_mem
     ON project_memories(workspace_hash, scope, title);
@@ -760,10 +836,181 @@ const EVOLUTION_SCHEMA_DDL = `
   CREATE INDEX IF NOT EXISTS idx_inbox_ws ON evolution_inbox(workspace_hash, status, created_ms DESC);
 `;
 
+const EVOLUTION_V2_TABLES_DDL = `
+  CREATE INDEX IF NOT EXISTS idx_mem_file ON project_memories(file_path);
+
+  CREATE TABLE IF NOT EXISTS memory_triggers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    created_ms INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_trigger ON memory_triggers(memory_id, kind, value);
+  CREATE INDEX IF NOT EXISTS idx_trigger_kind ON memory_triggers(kind, value);
+
+  CREATE TABLE IF NOT EXISTS memory_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    parent_conversation_id TEXT NOT NULL DEFAULT '',
+    is_subsession INTEGER NOT NULL DEFAULT 0,
+    channel TEXT NOT NULL DEFAULT '',
+    workspace_hash TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX IF NOT EXISTS idx_mev_mem ON memory_events(memory_id, ts DESC);
+  CREATE INDEX IF NOT EXISTS idx_mev_conv ON memory_events(conversation_id, ts);
+
+  CREATE TABLE IF NOT EXISTS memory_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    before_json TEXT NOT NULL DEFAULT '',
+    after_json TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    rolled_back_ms INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_mrev_mem ON memory_revisions(memory_id, ts DESC);
+
+  CREATE TABLE IF NOT EXISTS evolve_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_ms INTEGER NOT NULL,
+    finished_ms INTEGER,
+    workspace_hash TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'semantic',
+    model TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running',
+    summary_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX IF NOT EXISTS idx_erun_ws ON evolve_runs(workspace_hash, started_ms DESC);
+
+  CREATE TABLE IF NOT EXISTS evolve_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    topic_key TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    proposal_id INTEGER,
+    memory_id INTEGER,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    created_ms INTEGER NOT NULL,
+    overturned_ms INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_edec_run ON evolve_decisions(run_id);
+`;
+
+const MEMORIES_FTS_DDL = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, body, extra, tokenize='trigram')";
+
+function listTableColumns(db, table) {
+  try {
+    return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => String(r.name)));
+  } catch {
+    return new Set();
+  }
+}
+
+function tableExists(db, name) {
+  try {
+    return Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE name = ?").get(name));
+  } catch {
+    return false;
+  }
+}
+
+function clampTriggerValue(value) {
+  return safeTruncateChars(String(value ?? '').replace(/\s+/g, ' ').trim(), MAX_MEMORY_TRIGGER_VALUE_CHARS);
+}
+
+/**
+ * 把一条报错签名拆成触发器：16 位十六进制为精确指纹；其余视为报错原文，移入关键词并按 classifyErrorCategory 补报错类别
+ */
+export function splitErrorSignatureTriggers(rawSignature, evidence = {}) {
+  const sig = String(rawSignature ?? '').trim();
+  if (!sig) return [];
+  const lower = sig.toLowerCase();
+  if (FINGERPRINT_RE.test(lower)) {
+    return [{ kind: 'fingerprint', value: lower, evidence: { ...evidence, from: 'error_signature' } }];
+  }
+  const out = [{ kind: 'keyword', value: clampTriggerValue(sig), evidence: { ...evidence, from: 'error_signature_text' } }];
+  const category = classifyErrorCategory(sig);
+  if (category && category !== 'other' && !isNoiseErrorCategory(category)) {
+    out.push({ kind: 'error_category', value: category, evidence: { ...evidence, from: 'error_signature_text' } });
+  }
+  return out;
+}
+
+function upgradeMemoriesToV2(db, nowMs) {
+  const report = { memories: 0, signaturesToKeywords: 0, fingerprints: 0, categoriesFromText: 0 };
+  const columns = listTableColumns(db, 'project_memories');
+  for (const [name, def] of MEMORY_V2_COLUMNS) {
+    if (!columns.has(name)) {
+      db.exec(`ALTER TABLE project_memories ADD COLUMN ${name} ${def};`);
+    }
+  }
+  db.exec(EVOLUTION_V2_TABLES_DDL);
+
+  const hasLegacy = LEGACY_TRIGGER_COLUMNS.every((c) => columns.has(c));
+  if (hasLegacy) {
+    const rows = db.prepare(
+      'SELECT id, source_type, category, path_globs_json, error_signatures_json, keywords_json FROM project_memories'
+    ).all();
+    const insTrig = db.prepare(
+      'INSERT OR IGNORE INTO memory_triggers (memory_id, kind, value, evidence_json, created_ms) VALUES (?, ?, ?, ?, ?)'
+    );
+    const setType = db.prepare('UPDATE project_memories SET memory_type = ? WHERE id = ?');
+    for (const row of rows) {
+      report.memories += 1;
+      const memId = Number(row.id);
+      for (const glob of safeParseJsonArray(row.path_globs_json)) {
+        const v = clampTriggerValue(glob);
+        if (v) insTrig.run(memId, 'path', v, JSON.stringify({ from: 'legacy_path_globs' }), nowMs);
+      }
+      for (const kw of safeParseJsonArray(row.keywords_json)) {
+        const v = clampTriggerValue(kw);
+        if (v) insTrig.run(memId, 'keyword', v, JSON.stringify({ from: 'legacy_keywords' }), nowMs);
+      }
+      for (const sig of safeParseJsonArray(row.error_signatures_json)) {
+        for (const trig of splitErrorSignatureTriggers(sig, {})) {
+          if (!trig.value) continue;
+          insTrig.run(memId, trig.kind, trig.value, JSON.stringify(trig.evidence), nowMs);
+          if (trig.kind === 'fingerprint') report.fingerprints += 1;
+          else if (trig.kind === 'keyword') report.signaturesToKeywords += 1;
+          else if (trig.kind === 'error_category') report.categoriesFromText += 1;
+        }
+      }
+      const category = String(row.category || '').toLowerCase();
+      const memoryType = VALID_MEMORY_TYPES.has(category) ? category : 'lesson';
+      setType.run(memoryType, memId);
+    }
+    for (const col of LEGACY_TRIGGER_COLUMNS) {
+      db.exec(`ALTER TABLE project_memories DROP COLUMN ${col};`);
+    }
+  }
+  return report;
+}
+
+function ensureMemoriesFts(db) {
+  try {
+    db.exec(MEMORIES_FTS_DDL);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function initEvolutionSchema(db) {
   try {
     const existing = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
-    if (existing && String(existing.value) === String(EVOLUTION_SCHEMA_VERSION)) {
+    if (existing && String(existing.value) === String(EVOLUTION_DB_SCHEMA_VERSION)) {
       return;
     }
   } catch {
@@ -773,11 +1020,33 @@ function initEvolutionSchema(db) {
   runWithBusyRetry(() => {
     db.exec('BEGIN IMMEDIATE;');
     try {
+      const current = (() => {
+        try {
+          return String(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value || '');
+        } catch {
+          return '';
+        }
+      })();
+      if (current === String(EVOLUTION_DB_SCHEMA_VERSION)) {
+        db.exec('COMMIT;');
+        return;
+      }
+      const hadMemoriesTable = tableExists(db, 'project_memories');
       db.exec(EVOLUTION_SCHEMA_DDL);
-      db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(
-        'schema_version',
-        String(EVOLUTION_SCHEMA_VERSION)
-      );
+      const nowMs = Date.now();
+      const report = hadMemoriesTable
+        ? upgradeMemoriesToV2(db, nowMs)
+        : (db.exec(EVOLUTION_V2_TABLES_DDL), null);
+      const ftsReady = ensureMemoriesFts(db);
+      if (ftsReady && report && report.memories > 0) {
+        rebuildMemoriesFtsInTx(db);
+      }
+      const upsertMeta = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
+      upsertMeta.run('schema_version', String(EVOLUTION_DB_SCHEMA_VERSION));
+      upsertMeta.run('memories_fts', ftsReady ? 'ready' : 'unavailable');
+      if (report) {
+        upsertMeta.run('v2_upgrade_report', JSON.stringify({ ...report, at: nowMs, fromVersion: current || '1' }));
+      }
       db.exec('COMMIT;');
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
@@ -786,31 +1055,78 @@ function initEvolutionSchema(db) {
   });
 }
 
+function isMemoriesFtsReady(db, dbPath = '') {
+  if (dbPath && ftsAvailabilityByDb.has(dbPath)) return ftsAvailabilityByDb.get(dbPath);
+  const ready = tableExists(db, 'memories_fts');
+  if (dbPath) ftsAvailabilityByDb.set(dbPath, ready);
+  return ready;
+}
+
+const schemaReadyByDb = new Set();
+
+function schemaCacheKey(dbPath) {
+  try {
+    const st = statSync(dbPath, { bigint: true });
+    return `${dbPath}|${st.ino}|${st.birthtimeNs}`;
+  } catch {
+    return dbPath;
+  }
+}
+
+function readSchemaVersion(db) {
+  try {
+    return String(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value || '');
+  } catch {
+    return '';
+  }
+}
+
+function openReadOnlyConnection(dbPath) {
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
+    return db;
+  } catch {
+    try { db?.close(); } catch { /* noop */ }
+    // Windows WAL 未 checkpoint 时回退常规打开后立即开启只读模式
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
+      return db;
+    } catch {
+      try { db?.close(); } catch { /* noop */ }
+      return null;
+    }
+  }
+}
+
 /**
- * 打开 evolution.db（PRAGMA 打开顺序严格对齐 quota-store.mjs；只读模式未建库返回 null）
+ * 打开 evolution.db（PRAGMA 打开顺序严格对齐 quota-store.mjs；只读模式未建库返回 null，库结构落后时先以写模式升级）
  * 注意：调用方必须在 finally 中执行 db.close()
  */
 export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
   const dbPath = getEvolutionDbPath(dataDir);
   if (readOnly) {
     if (!existsSync(dbPath)) return null;
-    let db = null;
-    try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
-      return db;
-    } catch {
-      try { db?.close(); } catch { /* noop */ }
-      // Windows WAL 未 checkpoint 时回退常规打开后立即开启只读模式
-      try {
-        db = new DatabaseSync(dbPath);
-        db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
-        return db;
-      } catch {
-        try { db?.close(); } catch { /* noop */ }
-        return null;
+    let db = openReadOnlyConnection(dbPath);
+    if (!db) return null;
+    const cacheKey = schemaCacheKey(dbPath);
+    if (!schemaReadyByDb.has(cacheKey)) {
+      if (readSchemaVersion(db) !== String(EVOLUTION_DB_SCHEMA_VERSION)) {
+        try { db.close(); } catch { /* noop */ }
+        try {
+          const upgradeDb = openEvolutionDb({ dataDir });
+          upgradeDb.close();
+        } catch {
+          return null;
+        }
+        db = openReadOnlyConnection(dbPath);
+        if (!db) return null;
       }
+      schemaReadyByDb.add(cacheKey);
     }
+    return db;
   }
 
   mkdirSync(dirname(dbPath), { recursive: true });
@@ -830,6 +1146,7 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
     db.exec('PRAGMA cache_size = -4000;');
     db.exec('PRAGMA wal_autocheckpoint = 200;');
     initEvolutionSchema(db);
+    schemaReadyByDb.add(schemaCacheKey(dbPath));
     return db;
   } catch (err) {
     try { db.close(); } catch { /* noop */ }
@@ -869,24 +1186,27 @@ function normalizeSignalRecord(raw, fallbackTs) {
   const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : fallbackTs;
   const workspaceHash = String(raw.workspaceHash ?? raw.workspace_hash ?? '').trim();
   const conversationId = String(raw.conversationId ?? raw.conversation_id ?? '').trim();
-  const target = String(raw.target ?? '');
+  const rawTarget = String(raw.target ?? '');
   const fingerprint = String(raw.fingerprint ?? '').trim();
   const processed = Number(raw.processed) === 1 ? 1 : 0;
 
-  let payloadJson = '{}';
+  // 线索入库前统一脱敏（密钥、令牌、口令、连接串）
+  let payloadObj = null;
   if (typeof raw.payload_json === 'string' && raw.payload_json.trim()) {
     try {
-      JSON.parse(raw.payload_json);
-      payloadJson = raw.payload_json;
+      payloadObj = JSON.parse(raw.payload_json);
     } catch {
-      payloadJson = '{}';
+      payloadObj = null;
     }
   } else if (raw.payload !== undefined && raw.payload !== null) {
+    payloadObj = typeof raw.payload === 'object' && !Array.isArray(raw.payload)
+      ? sanitizePlainObject(raw.payload)
+      : { value: raw.payload };
+  }
+  let payloadJson = '{}';
+  if (payloadObj !== null && payloadObj !== undefined) {
     try {
-      const val = typeof raw.payload === 'object' && !Array.isArray(raw.payload)
-        ? sanitizePlainObject(raw.payload)
-        : { value: raw.payload };
-      payloadJson = JSON.stringify(val);
+      payloadJson = JSON.stringify(redactCredentialsDeep(payloadObj).value);
     } catch {
       payloadJson = '{}';
     }
@@ -894,8 +1214,9 @@ function normalizeSignalRecord(raw, fallbackTs) {
 
   let uid = typeof raw.uid === 'string' ? raw.uid.trim() : '';
   if (!uid) {
-    uid = computeSignalUid({ ts, conversationId, signalType, target, fingerprint });
+    uid = computeSignalUid({ ts, conversationId, signalType, target: rawTarget, fingerprint });
   }
+  const target = redactCredentials(rawTarget).text;
 
   return {
     uid,
@@ -1173,20 +1494,41 @@ export function mergePendingSignalsFile({
 // 5. 项目记忆与演进收件箱（C2 / C4 / D4）
 // =============================================================================
 
-function mapMemoryRow(row) {
+function mapMemoryRow(row, triggers = []) {
   if (!row) return null;
+  const trigList = Array.isArray(triggers) ? triggers : [];
+  const byKind = (kind) => trigList.filter((t) => t.kind === kind).map((t) => t.value);
   return {
     id: Number(row.id),
     scope: String(row.scope || ''),
     workspaceHash: String(row.workspace_hash || ''),
     stackTag: String(row.stack_tag || ''),
     sourceType: String(row.source_type || ''),
+    memoryType: String(row.memory_type || 'lesson'),
     category: String(row.category || ''),
     title: String(row.title || ''),
+    description: String(row.description || ''),
     guidance: String(row.guidance || ''),
-    pathGlobs: safeParseJsonArray(row.path_globs_json),
-    errorSignatures: safeParseJsonArray(row.error_signatures_json),
-    keywords: safeParseJsonArray(row.keywords_json),
+    why: String(row.why || ''),
+    howToApply: String(row.how_to_apply || ''),
+    hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
+    filePath: String(row.file_path || ''),
+    contentHash: String(row.content_hash || ''),
+    externalRef: String(row.external_ref || ''),
+    tier: String(row.tier || DEFAULT_MEMORY_TIER),
+    rankScore: Number(row.rank_score || 0),
+    pinned: Number(row.pinned || 0) === 1,
+    health: String(row.health || 'observing'),
+    confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : 0.5,
+    reviewDueMs: row.review_due_ms !== null && row.review_due_ms !== undefined ? Number(row.review_due_ms) : null,
+    governance: String(row.governance || 'approved'),
+    triggers: trigList.map((t) => ({ kind: t.kind, value: t.value, evidence: t.evidence })),
+    pathGlobs: byKind('path'),
+    errorSignatures: byKind('fingerprint'),
+    errorCategories: byKind('error_category'),
+    commands: byKind('command'),
+    behaviors: byKind('behavior'),
+    keywords: byKind('keyword'),
     codeAnchors: safeParseJsonArray(row.code_anchors_json),
     sourceEvidence: safeParseJsonObject(row.source_evidence_json),
     status: String(row.status || 'active'),
@@ -1218,134 +1560,243 @@ function mapInboxRow(row) {
 }
 
 /**
- * 按 (workspace_hash, scope, title) 幂等写入或合并更新项目记忆（数组字段取并集，guidance 以新值为准）
+ * 归一化触发器输入：支持显式 triggers 数组与 pathGlobs / keywords / errorSignatures / errorCategories / commands / behaviors 便捷数组；
+ * 报错签名按 splitErrorSignatureTriggers 拆分（原文移入关键词并补报错类别），同类去重并限量
+ */
+export function normalizeTriggerInputs(input = {}) {
+  const out = [];
+  const seen = new Set();
+  const counts = new Map();
+  const push = (kind, rawValue, evidence = {}) => {
+    if (!VALID_TRIGGER_KINDS.has(kind)) return;
+    let value = clampTriggerValue(rawValue);
+    if (!value) return;
+    if (kind === 'fingerprint' || kind === 'error_category') value = value.toLowerCase();
+    if (kind === 'path') value = value.replace(/\\/g, '/');
+    const key = `${kind}\u0000${kind === 'keyword' || kind === 'command' ? value.toLowerCase() : value}`;
+    if (seen.has(key)) return;
+    const n = counts.get(kind) || 0;
+    if (n >= MAX_TRIGGERS_PER_KIND) return;
+    seen.add(key);
+    counts.set(kind, n + 1);
+    out.push({ kind, value, evidence: sanitizePlainObject(evidence) });
+  };
+  if (Array.isArray(input.triggers)) {
+    for (const t of input.triggers) {
+      if (!t || typeof t !== 'object') continue;
+      const kind = String(t.kind || '').trim();
+      if (kind === 'fingerprint' && !FINGERPRINT_RE.test(String(t.value || '').trim().toLowerCase())) {
+        for (const split of splitErrorSignatureTriggers(t.value, t.evidence || {})) push(split.kind, split.value, split.evidence);
+        continue;
+      }
+      push(kind, t.value, t.evidence || {});
+    }
+  }
+  for (const g of normalizeStringArrayUnique(input.pathGlobs ?? input.path_globs)) push('path', g);
+  for (const k of normalizeStringArrayUnique(input.keywords)) push('keyword', k);
+  for (const c of normalizeStringArrayUnique(input.errorCategories)) push('error_category', c);
+  for (const c of normalizeStringArrayUnique(input.commands)) push('command', c);
+  for (const b of normalizeStringArrayUnique(input.behaviors)) push('behavior', b);
+  for (const sig of normalizeStringArrayUnique(input.errorSignatures ?? input.error_signatures)) {
+    for (const split of splitErrorSignatureTriggers(sig, {})) push(split.kind, split.value, split.evidence);
+  }
+  return out;
+}
+
+function loadTriggersForIds(db, ids) {
+  const map = new Map();
+  const cleanIds = [...new Set((ids || []).map((id) => Math.trunc(Number(id))).filter((id) => Number.isInteger(id) && id > 0))];
+  if (cleanIds.length === 0) return map;
+  const CHUNK = 400;
+  for (let i = 0; i < cleanIds.length; i += CHUNK) {
+    const chunk = cleanIds.slice(i, i + CHUNK);
+    const rows = db.prepare(
+      `SELECT memory_id, kind, value, evidence_json FROM memory_triggers WHERE memory_id IN (${chunk.map(() => '?').join(', ')}) ORDER BY id ASC`
+    ).all(...chunk);
+    for (const r of rows) {
+      const memId = Number(r.memory_id);
+      if (!map.has(memId)) map.set(memId, []);
+      map.get(memId).push({ kind: String(r.kind), value: String(r.value), evidence: safeParseJsonObject(r.evidence_json) });
+    }
+  }
+  return map;
+}
+
+function insertTriggersInTx(db, memoryId, triggers, nowMs) {
+  if (!Array.isArray(triggers) || triggers.length === 0) return 0;
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO memory_triggers (memory_id, kind, value, evidence_json, created_ms) VALUES (?, ?, ?, ?, ?)'
+  );
+  let inserted = 0;
+  for (const t of triggers) {
+    const res = stmt.run(memoryId, t.kind, t.value, JSON.stringify(t.evidence || {}), nowMs);
+    inserted += Number(res?.changes || 0);
+  }
+  return inserted;
+}
+
+/**
+ * 以给定触发器整体替换某条记忆的触发器（修订记忆内容时使用）
+ */
+function replaceTriggersInTx(db, memoryId, triggers, nowMs) {
+  db.prepare('DELETE FROM memory_triggers WHERE memory_id = ?').run(memoryId);
+  return insertTriggersInTx(db, memoryId, triggers, nowMs);
+}
+
+function buildFtsExtra(row, triggers) {
+  const parts = [
+    row.description,
+    row.why,
+    row.how_to_apply,
+    row.category,
+    row.memory_type,
+    row.stack_tag,
+    ...(Array.isArray(triggers) ? triggers.filter((t) => t.kind !== 'fingerprint').map((t) => t.value) : [])
+  ];
+  return parts.map((p) => String(p ?? '').trim()).filter(Boolean).join('\n');
+}
+
+/**
+ * 同步单条记忆的全文检索行（FTS5 不可用时静默跳过）
+ */
+function refreshMemoryFtsInTx(db, memoryId) {
+  if (!tableExists(db, 'memories_fts')) return;
+  const id = Math.trunc(Number(memoryId));
+  if (!Number.isInteger(id) || id <= 0) return;
+  db.prepare('DELETE FROM memories_fts WHERE rowid = ?').run(id);
+  const row = db.prepare('SELECT * FROM project_memories WHERE id = ?').get(id);
+  if (!row) return;
+  const triggers = loadTriggersForIds(db, [id]).get(id) || [];
+  db.prepare('INSERT INTO memories_fts (rowid, title, body, extra) VALUES (?, ?, ?, ?)').run(
+    id,
+    String(row.title || ''),
+    String(row.guidance || ''),
+    buildFtsExtra(row, triggers)
+  );
+}
+
+function rebuildMemoriesFtsInTx(db) {
+  if (!tableExists(db, 'memories_fts')) return 0;
+  db.exec('DELETE FROM memories_fts;');
+  const rows = db.prepare('SELECT id FROM project_memories').all();
+  for (const r of rows) refreshMemoryFtsInTx(db, r.id);
+  return rows.length;
+}
+
+/**
+ * 在事务内硬删除一条记忆行（连同触发器与检索行；证据账本与修订历史保留）
+ */
+export function deleteMemoryRowInTx(db, memoryId) {
+  const id = Math.trunc(Number(memoryId));
+  if (!Number.isInteger(id) || id <= 0) return 0;
+  db.prepare('DELETE FROM memory_triggers WHERE memory_id = ?').run(id);
+  if (tableExists(db, 'memories_fts')) {
+    db.prepare('DELETE FROM memories_fts WHERE rowid = ?').run(id);
+  }
+  return Number(db.prepare('DELETE FROM project_memories WHERE id = ?').run(id)?.changes || 0);
+}
+
+function pickEnum(raw, validSet, fallback) {
+  const clean = String(raw ?? '').trim();
+  return validSet.has(clean) ? clean : fallback;
+}
+
+function readOptionalNumber(memory, camel, snake) {
+  const raw = memory[camel] ?? memory[snake];
+  if (raw === undefined || raw === null || raw === '') return { has: false, value: null };
+  const n = Number(raw);
+  return Number.isFinite(n) ? { has: true, value: n } : { has: false, value: null };
+}
+
+/**
+ * 按 (workspace_hash, scope, title) 幂等写入或合并更新记忆索引行（触发器取并集，正文以新值为准）
+ * 新增字段：memoryType、description、why、howToApply、hosts、filePath、contentHash、externalRef、tier、pinned、
+ * health、confidence、reviewDueMs、governance；triggers 与便捷数组见 normalizeTriggerInputs
  */
 export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
   try {
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, reason: 'exclusive_lock' };
     }
-    if (!memory || typeof memory !== 'object' || Array.isArray(memory)) {
-      return { skipped: false, id: null, created: false, updated: false };
-    }
-
-    const title = String(memory.title ?? '').trim();
-    if (!title) {
-      return { skipped: false, id: null, created: false, updated: false };
-    }
-
-    const rawScope = String(memory.scope ?? 'project_private').trim();
-    const scope = VALID_MEMORY_SCOPES.has(rawScope) ? rawScope : 'project_private';
-    const workspaceHash = String(memory.workspaceHash ?? memory.workspace_hash ?? '').trim();
-    const stackTag = String(memory.stackTag ?? memory.stack_tag ?? '').trim();
-    const rawSourceType = String(memory.sourceType ?? memory.source_type ?? 'native').trim();
-    const sourceType = VALID_MEMORY_SOURCES.has(rawSourceType) ? rawSourceType : 'native';
-    const category = String(memory.category ?? 'general').trim() || 'general';
-    const hasExplicitStatus = typeof memory.status === 'string' && VALID_MEMORY_STATUSES.has(memory.status.trim());
-    const status = hasExplicitStatus ? memory.status.trim() : 'active';
-    const guidance = String(memory.guidance ?? '');
     const nowMs = normalizeNowMs(now);
-
-    const inPathGlobs = normalizeStringArrayUnique(memory.pathGlobs ?? memory.path_globs);
-    const inErrorSigs = normalizeStringArrayUnique(memory.errorSignatures ?? memory.error_signatures);
-    const inKeywords = normalizeStringArrayUnique(memory.keywords);
-    const inCodeAnchors = mergeCodeAnchorsUnique([], memory.codeAnchors ?? memory.code_anchors);
-    const inEvidence = sanitizePlainObject(memory.sourceEvidence ?? memory.source_evidence);
-
-    const hasHitCount = Number.isFinite(Number(memory.hitCount ?? memory.hit_count));
-    const inHitCount = hasHitCount ? Math.max(0, Math.trunc(Number(memory.hitCount ?? memory.hit_count))) : 0;
-    const rawLastHit = memory.lastHitMs ?? memory.last_hit_ms;
-    const hasLastHit = rawLastHit !== undefined && rawLastHit !== null && Number.isFinite(Number(rawLastHit));
-    const inLastHitMs = hasLastHit ? Math.trunc(Number(rawLastHit)) : null;
+    const n = normalizeMemoryWrite(memory);
+    if (!n) {
+      return { skipped: false, id: null, created: false, updated: false };
+    }
 
     const outcome = runWriteTransaction(dataDir, (db) => {
       const existing = db.prepare(
         'SELECT * FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ?'
-      ).get(workspaceHash, scope, title);
+      ).get(n.workspaceHash, n.scope, n.title);
 
       if (!existing) {
-        const res = db.prepare(`
-          INSERT INTO project_memories (
-            scope, workspace_hash, stack_tag, source_type, category, title, guidance,
-            path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
-            source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          scope,
-          workspaceHash,
-          stackTag,
-          sourceType,
-          category,
-          title,
-          guidance,
-          JSON.stringify(inPathGlobs),
-          JSON.stringify(inErrorSigs),
-          JSON.stringify(inKeywords),
-          JSON.stringify(inCodeAnchors),
-          JSON.stringify(inEvidence),
-          status,
-          inHitCount,
-          inLastHitMs,
-          nowMs,
-          nowMs
-        );
-        return {
-          id: Number(res.lastInsertRowid),
-          created: true,
-          updated: false
-        };
+        const id = insertNormalizedMemoryInTx(db, n, nowMs);
+        return { id, created: true, updated: false };
       }
 
-      const mergedGlobs = mergeStringArraysUnique(safeParseJsonArray(existing.path_globs_json), inPathGlobs);
-      const mergedErrors = mergeStringArraysUnique(safeParseJsonArray(existing.error_signatures_json), inErrorSigs);
-      const mergedKeywords = mergeStringArraysUnique(safeParseJsonArray(existing.keywords_json), inKeywords);
-      const mergedAnchors = mergeCodeAnchorsUnique(safeParseJsonArray(existing.code_anchors_json), inCodeAnchors);
+      const mergedAnchors = mergeCodeAnchorsUnique(safeParseJsonArray(existing.code_anchors_json), n.codeAnchors);
       const prevEvidence = safeParseJsonObject(existing.source_evidence_json);
-      const mergedEvidence = { ...prevEvidence, ...inEvidence };
+      const mergedEvidence = { ...prevEvidence, ...n.evidence };
 
-      const nextGuidance = guidance ? guidance : String(existing.guidance || '');
-      const nextStackTag = stackTag || String(existing.stack_tag || '');
-      const nextSourceType = memory.sourceType || memory.source_type ? sourceType : String(existing.source_type || 'native');
-      const nextCategory = memory.category ? category : String(existing.category || 'general');
-      const nextStatus = hasExplicitStatus ? status : String(existing.status || 'active');
-      const nextHitCount = hasHitCount
-        ? Math.max(Number(existing.hit_count || 0), inHitCount)
+      const nextGuidance = n.guidance ? n.guidance : String(existing.guidance || '');
+      const nextStackTag = n.stackTag || String(existing.stack_tag || '');
+      const nextSourceType = n.has.sourceType ? n.sourceType : String(existing.source_type || 'native');
+      const nextCategory = n.has.category ? n.category : String(existing.category || 'general');
+      const nextStatus = n.has.status ? n.status : String(existing.status || 'active');
+      const nextHitCount = n.hitCount.has
+        ? Math.max(Number(existing.hit_count || 0), n.hitCount.value)
         : Number(existing.hit_count || 0);
       const prevLastHit = existing.last_hit_ms !== null && existing.last_hit_ms !== undefined
         ? Number(existing.last_hit_ms)
         : null;
-      const nextLastHit = hasLastHit
-        ? (prevLastHit !== null ? Math.max(prevLastHit, inLastHitMs) : inLastHitMs)
+      const nextLastHit = n.lastHitMs.has
+        ? (prevLastHit !== null ? Math.max(prevLastHit, n.lastHitMs.value) : n.lastHitMs.value)
         : prevLastHit;
+      const pick = (has, next, prev) => (has ? next : prev);
 
       db.prepare(`
         UPDATE project_memories
         SET stack_tag = ?, source_type = ?, category = ?, guidance = ?,
-            path_globs_json = ?, error_signatures_json = ?, keywords_json = ?,
             code_anchors_json = ?, source_evidence_json = ?, status = ?,
-            hit_count = ?, last_hit_ms = ?, updated_ms = ?
+            hit_count = ?, last_hit_ms = ?, updated_ms = ?,
+            memory_type = ?, description = ?, why = ?, how_to_apply = ?, hosts_json = ?,
+            file_path = ?, content_hash = ?, external_ref = ?, tier = ?, pinned = ?, health = ?,
+            confidence = ?, review_due_ms = ?, governance = ?
         WHERE id = ?
       `).run(
         nextStackTag,
         nextSourceType,
         nextCategory,
         nextGuidance,
-        JSON.stringify(mergedGlobs),
-        JSON.stringify(mergedErrors),
-        JSON.stringify(mergedKeywords),
         JSON.stringify(mergedAnchors),
         JSON.stringify(mergedEvidence),
         nextStatus,
         nextHitCount,
         nextLastHit,
         nowMs,
+        pick(n.has.memoryType, n.memoryType, String(existing.memory_type || 'lesson')),
+        pick(n.has.description, n.description, String(existing.description || '')),
+        pick(n.has.why, n.why, String(existing.why || '')),
+        pick(n.has.howToApply, n.howToApply, String(existing.how_to_apply || '')),
+        pick(n.has.hosts, JSON.stringify(n.hosts), String(existing.hosts_json || '[]')),
+        pick(n.has.filePath, n.filePath, String(existing.file_path || '')),
+        pick(n.has.contentHash, n.contentHash, String(existing.content_hash || '')),
+        pick(n.has.externalRef, n.externalRef, String(existing.external_ref || '')),
+        pick(n.has.tier, n.tier, String(existing.tier || DEFAULT_MEMORY_TIER)),
+        pick(n.has.pinned, n.pinned, Number(existing.pinned || 0)),
+        pick(n.has.health, n.health, String(existing.health || 'observing')),
+        n.confidence.has ? n.confidence.value : Number(existing.confidence ?? 0.5),
+        n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : (existing.review_due_ms ?? null),
+        pick(n.has.governance, n.governance, String(existing.governance || 'approved')),
         existing.id
       );
-      return {
-        id: Number(existing.id),
-        created: false,
-        updated: true
-      };
+      if (memory.replaceTriggers === true) {
+        replaceTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
+      } else {
+        insertTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
+      }
+      refreshMemoryFtsInTx(db, Number(existing.id));
+      return { id: Number(existing.id), created: false, updated: true };
     });
 
     return { skipped: false, ...outcome };
@@ -1355,7 +1806,134 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
 }
 
 /**
- * 查询项目记忆列表（只读 Fail-Open）
+ * 归一化一条记忆写入输入（正文、为什么、适用条件、来源证据入库前统一脱敏）；标题为空返回 null
+ */
+export function normalizeMemoryWrite(memory) {
+  if (!memory || typeof memory !== 'object' || Array.isArray(memory)) return null;
+  const title = String(memory.title ?? '').trim();
+  if (!title) return null;
+  const has = (camel, snake) => memory[camel] !== undefined || Boolean(snake && memory[snake] !== undefined);
+  const rawScope = String(memory.scope ?? 'project_private').trim();
+  const rawSourceType = String(memory.sourceType ?? memory.source_type ?? 'native').trim();
+  const hasExplicitStatus = typeof memory.status === 'string' && VALID_MEMORY_STATUSES.has(memory.status.trim());
+  const hitRaw = memory.hitCount ?? memory.hit_count;
+  const lastHitRaw = memory.lastHitMs ?? memory.last_hit_ms;
+  return {
+    title,
+    scope: VALID_MEMORY_SCOPES.has(rawScope) ? rawScope : 'project_private',
+    workspaceHash: String(memory.workspaceHash ?? memory.workspace_hash ?? '').trim(),
+    stackTag: String(memory.stackTag ?? memory.stack_tag ?? '').trim(),
+    sourceType: VALID_MEMORY_SOURCES.has(rawSourceType) ? rawSourceType : 'native',
+    category: String(memory.category ?? 'general').trim() || 'general',
+    status: hasExplicitStatus ? memory.status.trim() : 'active',
+    guidance: redactCredentials(String(memory.guidance ?? memory.body ?? '')).text,
+    memoryType: pickEnum(memory.memoryType ?? memory.memory_type, VALID_MEMORY_TYPES, 'lesson'),
+    description: redactCredentials(String(memory.description ?? '')).text.trim(),
+    why: redactCredentials(String(memory.why ?? '')).text.trim(),
+    howToApply: redactCredentials(String(memory.howToApply ?? memory.how_to_apply ?? '')).text.trim(),
+    hosts: normalizeStringArrayUnique(memory.hosts).slice(0, 8),
+    filePath: String(memory.filePath ?? memory.file_path ?? '').trim(),
+    contentHash: String(memory.contentHash ?? memory.content_hash ?? '').trim(),
+    externalRef: String(memory.externalRef ?? memory.external_ref ?? '').trim(),
+    tier: pickEnum(memory.tier, VALID_MEMORY_TIERS, DEFAULT_MEMORY_TIER),
+    health: pickEnum(memory.health, VALID_MEMORY_HEALTH, 'observing'),
+    governance: pickEnum(memory.governance, VALID_MEMORY_GOVERNANCE, 'approved'),
+    pinned: memory.pinned === true || Number(memory.pinned) === 1 ? 1 : 0,
+    confidence: readOptionalNumber(memory, 'confidence', 'confidence'),
+    reviewDueMs: readOptionalNumber(memory, 'reviewDueMs', 'review_due_ms'),
+    triggers: normalizeTriggerInputs(memory),
+    codeAnchors: mergeCodeAnchorsUnique([], memory.codeAnchors ?? memory.code_anchors),
+    evidence: redactCredentialsDeep(sanitizePlainObject(memory.sourceEvidence ?? memory.source_evidence)).value,
+    hitCount: Number.isFinite(Number(hitRaw))
+      ? { has: true, value: Math.max(0, Math.trunc(Number(hitRaw))) }
+      : { has: false, value: 0 },
+    lastHitMs: lastHitRaw !== undefined && lastHitRaw !== null && Number.isFinite(Number(lastHitRaw))
+      ? { has: true, value: Math.trunc(Number(lastHitRaw)) }
+      : { has: false, value: null },
+    createdMs: Number.isFinite(Number(memory.createdMs)) && Number(memory.createdMs) > 0 ? Math.trunc(Number(memory.createdMs)) : 0,
+    explicitId: Number.isInteger(Number(memory.id)) && Number(memory.id) > 0 ? Math.trunc(Number(memory.id)) : 0,
+    has: {
+      sourceType: has('sourceType', 'source_type'),
+      category: Boolean(memory.category),
+      status: hasExplicitStatus,
+      memoryType: has('memoryType', 'memory_type'),
+      description: has('description'),
+      why: has('why'),
+      howToApply: has('howToApply', 'how_to_apply'),
+      hosts: has('hosts'),
+      filePath: has('filePath', 'file_path'),
+      contentHash: has('contentHash', 'content_hash'),
+      externalRef: has('externalRef', 'external_ref'),
+      tier: has('tier'),
+      pinned: has('pinned'),
+      health: has('health'),
+      governance: has('governance')
+    }
+  };
+}
+
+function insertNormalizedMemoryInTx(db, n, nowMs, { useExplicitId = false } = {}) {
+  const columns = [
+    'scope', 'workspace_hash', 'stack_tag', 'source_type', 'category', 'title', 'guidance',
+    'code_anchors_json', 'source_evidence_json', 'status', 'hit_count', 'last_hit_ms', 'created_ms', 'updated_ms',
+    'memory_type', 'description', 'why', 'how_to_apply', 'hosts_json', 'file_path', 'content_hash', 'external_ref',
+    'tier', 'pinned', 'health', 'confidence', 'review_due_ms', 'governance'
+  ];
+  const values = [
+    n.scope,
+    n.workspaceHash,
+    n.stackTag,
+    n.sourceType,
+    n.category,
+    n.title,
+    n.guidance,
+    JSON.stringify(n.codeAnchors),
+    JSON.stringify(n.evidence),
+    n.status,
+    n.hitCount.value,
+    n.lastHitMs.value,
+    n.createdMs || nowMs,
+    nowMs,
+    n.memoryType,
+    n.description,
+    n.why,
+    n.howToApply,
+    JSON.stringify(n.hosts),
+    n.filePath,
+    n.contentHash,
+    n.externalRef,
+    n.tier,
+    n.pinned,
+    n.health,
+    n.confidence.has ? n.confidence.value : 0.5,
+    n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : null,
+    n.governance
+  ];
+  if (useExplicitId && n.explicitId > 0) {
+    columns.unshift('id');
+    values.unshift(n.explicitId);
+  }
+  const res = db.prepare(
+    `INSERT INTO project_memories (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+  ).run(...values);
+  const id = useExplicitId && n.explicitId > 0 ? n.explicitId : Number(res.lastInsertRowid);
+  insertTriggersInTx(db, id, n.triggers, nowMs);
+  refreshMemoryFtsInTx(db, id);
+  return id;
+}
+
+/**
+ * 在事务内新建一条记忆行（restoreId 为正整数时按原编号恢复，供回滚「删除」使用）；返回新编号
+ */
+export function insertMemoryRowInTx(db, memory, { now = Date.now(), restoreId = 0 } = {}) {
+  const n = normalizeMemoryWrite(memory);
+  if (!n) throw new Error('记忆标题不能为空');
+  if (restoreId > 0) n.explicitId = Math.trunc(Number(restoreId));
+  return insertNormalizedMemoryInTx(db, n, normalizeNowMs(now), { useExplicitId: restoreId > 0 });
+}
+
+/**
+ * 查询记忆索引列表（只读 Fail-Open；附带每条记忆的触发器）
  */
 export function listProjectMemories({
   dataDir,
@@ -1364,6 +1942,9 @@ export function listProjectMemories({
   status,
   excludeArchived = false,
   stackTag,
+  memoryType,
+  sourceType,
+  ids,
   limit
 } = {}) {
   let db = null;
@@ -1391,12 +1972,26 @@ export function listProjectMemories({
       clauses.push('stack_tag = ?');
       params.push(stackTag.trim());
     }
+    if (typeof memoryType === 'string' && memoryType.trim()) {
+      clauses.push('memory_type = ?');
+      params.push(memoryType.trim());
+    }
+    if (typeof sourceType === 'string' && sourceType.trim()) {
+      clauses.push('source_type = ?');
+      params.push(sourceType.trim());
+    }
+    if (Array.isArray(ids)) {
+      const cleanIds = ids.map((id) => Math.trunc(Number(id))).filter((id) => Number.isInteger(id) && id > 0);
+      if (cleanIds.length === 0) return [];
+      clauses.push(`id IN (${cleanIds.map(() => '?').join(', ')})`);
+      params.push(...cleanIds);
+    }
 
     let sql = 'SELECT * FROM project_memories';
     if (clauses.length > 0) {
       sql += ` WHERE ${clauses.join(' AND ')}`;
     }
-    sql += ' ORDER BY COALESCE(last_hit_ms, 0) DESC, updated_ms DESC, id DESC';
+    sql += ' ORDER BY pinned DESC, COALESCE(last_hit_ms, 0) DESC, updated_ms DESC, id DESC';
 
     const numLimit = Number(limit);
     if (Number.isFinite(numLimit) && numLimit > 0) {
@@ -1405,12 +2000,23 @@ export function listProjectMemories({
     }
 
     const rows = db.prepare(sql).all(...params);
-    return rows.map(mapMemoryRow);
+    const triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
+    return rows.map((r) => mapMemoryRow(r, triggerMap.get(Number(r.id)) || []));
   } catch {
     return [];
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
+}
+
+/**
+ * 按编号读取单条记忆（只读 Fail-Open，未找到返回 null）
+ */
+export function getProjectMemoryById(id, { dataDir } = {}) {
+  const numId = Math.trunc(Number(id));
+  if (!Number.isInteger(numId) || numId <= 0) return null;
+  const list = listProjectMemories({ dataDir, ids: [numId] });
+  return list[0] || null;
 }
 
 function computeDefaultProposalDedupeKey(workspaceHash, targetKind, title) {
@@ -1444,14 +2050,24 @@ export function createInboxProposal(
     }
 
     const workspaceHash = String(proposal.workspaceHash ?? proposal.workspace_hash ?? '').trim();
-    const rationale = String(proposal.rationale ?? '').trim();
+    const rationale = redactCredentials(String(proposal.rationale ?? '').trim()).text;
     const dedupeKey = String(proposal.dedupeKey ?? proposal.dedupe_key ?? '').trim() ||
       computeDefaultProposalDedupeKey(workspaceHash, targetKind, title);
-    const inEvidence = sanitizePlainObject(proposal.evidence);
+    // 提案证据与草案入库前统一脱敏（密钥、令牌、口令、连接串）
+    const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
     const rawDraft = proposal.draftPayload ?? proposal.draft_payload ?? {};
-    const draftPayloadJson = typeof rawDraft === 'string'
-      ? rawDraft
-      : JSON.stringify(Array.isArray(rawDraft) ? rawDraft : sanitizePlainObject(rawDraft));
+    let draftPayloadJson;
+    if (typeof rawDraft === 'string') {
+      try {
+        draftPayloadJson = JSON.stringify(redactCredentialsDeep(JSON.parse(rawDraft)).value);
+      } catch {
+        draftPayloadJson = redactCredentials(rawDraft).text;
+      }
+    } else {
+      draftPayloadJson = JSON.stringify(
+        redactCredentialsDeep(Array.isArray(rawDraft) ? rawDraft : sanitizePlainObject(rawDraft)).value
+      );
+    }
     const rawTax = proposal.estimatedTokenTax ?? proposal.estimated_token_tax;
     const estimatedTokenTax = rawTax !== undefined && rawTax !== null && Number.isFinite(Number(rawTax))
       ? Math.max(0, Math.trunc(Number(rawTax)))
@@ -2306,8 +2922,9 @@ export function pruneEvolutionStore({
 }
 
 /**
- * 重建指定工作区的轻量记忆索引（${PLUGIN_DATA}/projects/<workspaceHash>/memory-index.json）
- * - 合并：本工作区 active（private/shared）+ global + 命中 stackTags 的 stack 记忆
+ * 重建指定工作区的送达索引缓存（${PLUGIN_DATA}/projects/<workspaceHash>/memory-index.json，Hook 只读）
+ * - 合并：本工作区 active（private/shared）+ global + 命中 stackTags 的 stack 记忆 + 已导入且关联本工作区的外部记忆
+ * - 按需检索档（T0）不进送达索引；置顶优先，其余按最近用到与更新时间倒序
  * - 预算：<= 200 条、guidance <= 120 字、整体序列化 UTF-8 <= 96KB（原子落盘无 BOM）
  */
 export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now() } = {}) {
@@ -2320,23 +2937,25 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
   );
 
   let rows = [];
+  let triggerMap = new Map();
   let db = null;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (db) {
       rows = db.prepare(`
-        SELECT id, scope, workspace_hash, stack_tag, title, guidance,
-               path_globs_json, error_signatures_json, keywords_json,
-               last_hit_ms, updated_ms
+        SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, tier, pinned, title,
+               description, guidance, how_to_apply, hosts_json, file_path, last_hit_ms, updated_ms
         FROM project_memories
         WHERE status = 'active'
+          AND tier <> 'T0'
           AND (
             (? <> '' AND workspace_hash = ? AND scope IN ('project_private', 'project_shared'))
             OR scope = 'global'
             OR scope = 'stack'
           )
-        ORDER BY COALESCE(last_hit_ms, 0) DESC, updated_ms DESC, id DESC
+        ORDER BY pinned DESC, COALESCE(last_hit_ms, 0) DESC, updated_ms DESC, id DESC
       `).all(wsHash, wsHash);
+      triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
     }
   } catch {
     rows = [];
@@ -2351,23 +2970,37 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       const tag = String(row.stack_tag || '').trim().toLowerCase();
       if (!tag || !tagSet.has(tag)) continue;
     }
+    const triggers = triggerMap.get(Number(row.id)) || [];
+    const byKind = (kind) => triggers.filter((t) => t.kind === kind).map((t) => t.value);
     filtered.push({
       id: Number(row.id),
       scope,
       stackTag: String(row.stack_tag || ''),
+      memoryType: String(row.memory_type || 'lesson'),
+      tier: String(row.tier || DEFAULT_MEMORY_TIER),
+      pinned: Number(row.pinned || 0) === 1,
       title: String(row.title || ''),
+      description: safeTruncateChars(String(row.description || ''), MAX_INDEX_GUIDANCE_CHARS),
       guidance: safeTruncateChars(String(row.guidance || ''), MAX_INDEX_GUIDANCE_CHARS),
-      pathGlobs: safeParseJsonArray(row.path_globs_json),
-      errorHashes: safeParseJsonArray(row.error_signatures_json),
-      keywords: safeParseJsonArray(row.keywords_json),
+      howToApply: safeTruncateChars(String(row.how_to_apply || ''), MAX_INDEX_GUIDANCE_CHARS),
+      hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
+      filePath: String(row.file_path || ''),
+      sourceType: String(row.source_type || 'native'),
+      pathGlobs: byKind('path'),
+      errorHashes: byKind('fingerprint'),
+      errorCategories: byKind('error_category'),
+      commands: byKind('command'),
+      behaviors: byKind('behavior'),
+      keywords: byKind('keyword'),
       lastHitMs: row.last_hit_ms !== null && row.last_hit_ms !== undefined ? Number(row.last_hit_ms) : 0,
-      _updatedMs: Number(row.updated_ms || 0)
+      updatedMs: Number(row.updated_ms || 0)
     });
   }
 
-  filtered.sort((a, b) => (b.lastHitMs - a.lastHitMs) || (b._updatedMs - a._updatedMs) || (b.id - a.id));
+  filtered.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) ||
+    (b.lastHitMs - a.lastHitMs) || (b.updatedMs - a.updatedMs) || (b.id - a.id));
 
-  const allEntries = filtered.slice(0, MAX_MEMORY_INDEX_ENTRIES).map(({ _updatedMs, ...entry }) => entry);
+  const allEntries = filtered.slice(0, MAX_MEMORY_INDEX_ENTRIES);
 
   const payload = {
     schemaVersion: EVOLUTION_SCHEMA_VERSION,
@@ -2480,19 +3113,700 @@ export function readMemoryIndex(workspaceHash, { dataDir } = {}) {
     entries: parsed.entries
       .filter((e) => e && typeof e === 'object' && !Array.isArray(e))
       .slice(0, MAX_MEMORY_INDEX_ENTRIES)
-      .map((e) => ({
-        id: Number(e.id || 0),
-        scope: String(e.scope || ''),
-        stackTag: String(e.stackTag || ''),
-        title: String(e.title || ''),
-        guidance: String(e.guidance || ''),
-        pathGlobs: Array.isArray(e.pathGlobs) ? e.pathGlobs.map((g) => String(g)) : [],
-        errorHashes: Array.isArray(e.errorHashes) ? e.errorHashes.map((h) => String(h)) : [],
-        keywords: Array.isArray(e.keywords) ? e.keywords.map((k) => String(k)) : [],
-        lastHitMs: Number(e.lastHitMs || 0)
-      }))
+      .map((e) => cloneIndexEntry({ ...e, id: Number(e.id || 0) }))
   };
 
   setMemoryIndexCacheEntry(indexPath, { stamp, value: normalized });
   return cloneMemoryIndex(normalized);
+}
+
+// =============================================================================
+// 8. 证据账本、修订历史、内容修订与全文检索（库结构 v2）
+// =============================================================================
+
+const MAX_EVENT_DETAIL_BYTES = 8 * 1024;
+const MAX_SEARCH_LIMIT = 50;
+const SEARCH_SNIPPET_CHARS = 160;
+
+function snapshotMemoryRow(row, triggers) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    scope: String(row.scope || ''),
+    workspaceHash: String(row.workspace_hash || ''),
+    stackTag: String(row.stack_tag || ''),
+    memoryType: String(row.memory_type || 'lesson'),
+    category: String(row.category || ''),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    body: String(row.guidance || ''),
+    why: String(row.why || ''),
+    howToApply: String(row.how_to_apply || ''),
+    hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
+    triggers: (Array.isArray(triggers) ? triggers : []).map((t) => ({ kind: t.kind, value: t.value })),
+    status: String(row.status || 'active'),
+    tier: String(row.tier || DEFAULT_MEMORY_TIER),
+    pinned: Number(row.pinned || 0) === 1,
+    filePath: String(row.file_path || ''),
+    contentHash: String(row.content_hash || ''),
+    reviewDueMs: row.review_due_ms !== null && row.review_due_ms !== undefined ? Number(row.review_due_ms) : null
+  };
+}
+
+function readSnapshotInTx(db, memoryId) {
+  const row = db.prepare('SELECT * FROM project_memories WHERE id = ?').get(memoryId);
+  if (!row) return null;
+  const triggers = loadTriggersForIds(db, [memoryId]).get(Number(memoryId)) || [];
+  return snapshotMemoryRow(row, triggers);
+}
+
+/**
+ * 在事务内写入一条修订记录（before / after 为记忆快照，evidence 入库前脱敏）
+ */
+export function insertMemoryRevisionInTx(db, {
+  memoryId,
+  action,
+  actor = '',
+  reason = '',
+  before = null,
+  after = null,
+  evidence = {},
+  now = Date.now()
+} = {}) {
+  const res = db.prepare(`
+    INSERT INTO memory_revisions (memory_id, ts, action, actor, reason, before_json, after_json, evidence_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    Math.trunc(Number(memoryId)),
+    normalizeNowMs(now),
+    String(action || 'update'),
+    String(actor || ''),
+    safeTruncateChars(redactCredentials(String(reason || '')).text, 600),
+    before ? JSON.stringify(before) : '',
+    after ? JSON.stringify(after) : '',
+    JSON.stringify(redactCredentialsDeep(sanitizePlainObject(evidence)).value)
+  );
+  return Number(res.lastInsertRowid);
+}
+
+function mapRevisionRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    memoryId: Number(row.memory_id),
+    ts: Number(row.ts || 0),
+    action: String(row.action || ''),
+    actor: String(row.actor || ''),
+    reason: String(row.reason || ''),
+    before: safeParseJson(row.before_json, null),
+    after: safeParseJson(row.after_json, null),
+    evidence: safeParseJsonObject(row.evidence_json),
+    rolledBackMs: row.rolled_back_ms !== null && row.rolled_back_ms !== undefined ? Number(row.rolled_back_ms) : null
+  };
+}
+
+/**
+ * 查询某条记忆的修订历史（新到旧，只读 Fail-Open）
+ */
+export function listMemoryRevisions(memoryId, { dataDir, limit = 50 } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return [];
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 50)));
+    return db.prepare('SELECT * FROM memory_revisions WHERE memory_id = ? ORDER BY ts DESC, id DESC LIMIT ?')
+      .all(Math.trunc(Number(memoryId)), safeLimit)
+      .map(mapRevisionRow);
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 读取单条修订（只读 Fail-Open）
+ */
+export function getMemoryRevision(revisionId, { dataDir } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return null;
+    return mapRevisionRow(db.prepare('SELECT * FROM memory_revisions WHERE id = ?').get(Math.trunc(Number(revisionId))));
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 批量写入证据账本事件（送达、用到、守住、失守、漏送、误送、修订等；detail 入库前脱敏并限长）
+ */
+export function recordMemoryEvents(events, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { skipped: true, reason: 'exclusive_lock', inserted: 0 };
+    }
+    const list = (Array.isArray(events) ? events : []).filter((e) => e && typeof e === 'object');
+    if (list.length === 0) return { skipped: false, inserted: 0 };
+    const nowMs = normalizeNowMs(now);
+    const inserted = runWriteTransaction(dataDir, (db) => {
+      let count = 0;
+      for (const e of list) {
+        if (insertMemoryEventInTx(db, e, { now: nowMs }) > 0) count += 1;
+      }
+      return count;
+    });
+    return { skipped: false, inserted };
+  } catch {
+    return { skipped: false, inserted: 0 };
+  }
+}
+
+/**
+ * 查询某条记忆的证据账本（新到旧，只读 Fail-Open）
+ */
+export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return [];
+    const safeLimit = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 100)));
+    return db.prepare('SELECT * FROM memory_events WHERE memory_id = ? ORDER BY ts DESC, id DESC LIMIT ?')
+      .all(Math.trunc(Number(memoryId)), safeLimit)
+      .map((r) => ({
+        id: Number(r.id),
+        memoryId: Number(r.memory_id),
+        ts: Number(r.ts || 0),
+        eventType: String(r.event_type || ''),
+        conversationId: String(r.conversation_id || ''),
+        parentConversationId: String(r.parent_conversation_id || ''),
+        isSubsession: Number(r.is_subsession || 0) === 1,
+        channel: String(r.channel || ''),
+        workspaceHash: String(r.workspace_hash || ''),
+        detail: safeParseJsonObject(r.detail_json)
+      }));
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+const CONTENT_PATCH_FIELDS = Object.freeze({
+  title: 'title',
+  description: 'description',
+  body: 'guidance',
+  why: 'why',
+  howToApply: 'how_to_apply',
+  memoryType: 'memory_type',
+  category: 'category',
+  status: 'status',
+  tier: 'tier',
+  filePath: 'file_path',
+  contentHash: 'content_hash',
+  reviewDueMs: 'review_due_ms',
+  scope: 'scope',
+  workspaceHash: 'workspace_hash',
+  stackTag: 'stack_tag'
+});
+
+/**
+ * 在事务内把补丁应用到一条记忆并返回 { before, after }（不写修订记录；未找到返回 null）
+ * patch 字段：title / description / body / why / howToApply / memoryType / category / status / tier / pinned / hosts /
+ * filePath / contentHash / reviewDueMs / scope / workspaceHash / stackTag / triggers（数组，整体替换）
+ */
+export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now() } = {}) {
+  const id = Math.trunc(Number(memoryId));
+  const nowMs = normalizeNowMs(now);
+  const before = readSnapshotInTx(db, id);
+  if (!before) return null;
+  const sets = [];
+  const params = [];
+  for (const [key, column] of Object.entries(CONTENT_PATCH_FIELDS)) {
+    if (patch[key] === undefined) continue;
+    let value = patch[key];
+    if (key === 'memoryType' && !VALID_MEMORY_TYPES.has(String(value))) continue;
+    if (key === 'status' && !VALID_MEMORY_STATUSES.has(String(value))) continue;
+    if (key === 'tier' && !VALID_MEMORY_TIERS.has(String(value))) continue;
+    if (key === 'scope' && !VALID_MEMORY_SCOPES.has(String(value))) continue;
+    if (key === 'reviewDueMs') {
+      value = value === null ? null : (Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : null);
+    } else if (['title', 'description', 'body', 'why', 'howToApply'].includes(key)) {
+      value = redactCredentials(String(value ?? '')).text;
+      if (key === 'title') value = value.trim();
+      if (key === 'title' && !value) continue;
+    } else {
+      value = String(value ?? '');
+    }
+    sets.push(`${column} = ?`);
+    params.push(value);
+  }
+  if (patch.pinned !== undefined) {
+    sets.push('pinned = ?');
+    params.push(patch.pinned === true || Number(patch.pinned) === 1 ? 1 : 0);
+  }
+  if (patch.hosts !== undefined) {
+    sets.push('hosts_json = ?');
+    params.push(JSON.stringify(normalizeStringArrayUnique(patch.hosts).slice(0, 8)));
+  }
+  sets.push('updated_ms = ?');
+  params.push(nowMs);
+  db.prepare(`UPDATE project_memories SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+  if (Array.isArray(patch.triggers)) {
+    replaceTriggersInTx(db, id, normalizeTriggerInputs({ triggers: patch.triggers }), nowMs);
+  }
+  refreshMemoryFtsInTx(db, id);
+  return { before, after: readSnapshotInTx(db, id) };
+}
+
+/**
+ * 读取一条记忆的完整快照（事务内，供修订前后对比与回滚）
+ */
+export function readMemorySnapshotInTx(db, memoryId) {
+  return readSnapshotInTx(db, Math.trunc(Number(memoryId)));
+}
+
+/**
+ * 在事务内写入一条证据账本事件
+ */
+export function insertMemoryEventInTx(db, event = {}, { now = Date.now() } = {}) {
+  const memId = Math.trunc(Number(event.memoryId));
+  const type = String(event.eventType || event.type || '').trim();
+  if (!Number.isInteger(memId) || memId <= 0 || !type) return 0;
+  let detail = JSON.stringify(redactCredentialsDeep(sanitizePlainObject(event.detail)).value);
+  if (Buffer.byteLength(detail, 'utf8') > MAX_EVENT_DETAIL_BYTES) detail = '{"truncated":true}';
+  const res = db.prepare(`
+    INSERT INTO memory_events (
+      memory_id, ts, event_type, conversation_id, parent_conversation_id, is_subsession, channel, workspace_hash, detail_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    memId,
+    Number.isFinite(Number(event.ts)) && Number(event.ts) > 0 ? Math.trunc(Number(event.ts)) : normalizeNowMs(now),
+    type,
+    String(event.conversationId || ''),
+    String(event.parentConversationId || ''),
+    event.isSubsession ? 1 : 0,
+    String(event.channel || ''),
+    String(event.workspaceHash || ''),
+    detail
+  );
+  return Number(res.lastInsertRowid);
+}
+
+/**
+ * 修订一条记忆的内容（单事务：应用补丁 -> 写修订记录 -> 刷新检索行）
+ * 返回 { ok, before, after, revisionId } 或 { ok: false, reason }
+ */
+export function updateMemoryContent(memoryId, patch = {}, {
+  dataDir,
+  action = 'update',
+  actor = '',
+  reason = '',
+  evidence = {},
+  skipIfLocked = true,
+  now = Date.now()
+} = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { ok: false, skipped: true, reason: 'exclusive_lock' };
+    }
+    const id = Math.trunc(Number(memoryId));
+    if (!Number.isInteger(id) || id <= 0 || !patch || typeof patch !== 'object') {
+      return { ok: false, reason: 'invalid_params' };
+    }
+    const nowMs = normalizeNowMs(now);
+    return runWriteTransaction(dataDir, (db) => {
+      const applied = applyMemoryPatchInTx(db, id, patch, { now: nowMs });
+      if (!applied) return { ok: false, reason: 'not_found' };
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action,
+        actor,
+        reason,
+        before: applied.before,
+        after: applied.after,
+        evidence,
+        now: nowMs
+      });
+      return { ok: true, before: applied.before, after: applied.after, revisionId };
+    });
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/UNIQUE constraint failed/i.test(msg)) {
+      return { ok: false, reason: 'duplicate_title' };
+    }
+    return { ok: false, reason: 'db_error', error: msg };
+  }
+}
+
+/**
+ * 标记某条修订已被回滚（供回滚操作在恢复内容后调用）
+ */
+export function markMemoryRevisionRolledBack(revisionId, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) return { updated: 0, skipped: true };
+    const updated = runWriteTransaction(dataDir, (db) => Number(
+      db.prepare('UPDATE memory_revisions SET rolled_back_ms = ? WHERE id = ? AND rolled_back_ms IS NULL')
+        .run(normalizeNowMs(now), Math.trunc(Number(revisionId)))?.changes || 0
+    ));
+    return { updated };
+  } catch {
+    return { updated: 0 };
+  }
+}
+
+/**
+ * 在一个写事务内执行回调（遇 CLI 独占锁返回 { skipped: true }）；供记忆服务组合多步写入
+ */
+export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+    return { skipped: true, reason: 'exclusive_lock' };
+  }
+  return { skipped: false, value: runWriteTransaction(dataDir, fn) };
+}
+
+function escapeLikePattern(text) {
+  return String(text).replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function buildSearchSnippet(row, query) {
+  const fields = [row.description, row.guidance, row.why, row.how_to_apply].map((f) => String(f || ''));
+  const lowerQ = String(query || '').toLowerCase();
+  for (const f of fields) {
+    const idx = lowerQ ? f.toLowerCase().indexOf(lowerQ) : -1;
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 40);
+      return `${start > 0 ? '…' : ''}${f.slice(start, start + SEARCH_SNIPPET_CHARS).replace(/\s+/g, ' ')}`;
+    }
+  }
+  const first = fields.find((f) => f.trim()) || '';
+  return first.slice(0, SEARCH_SNIPPET_CHARS).replace(/\s+/g, ' ');
+}
+
+/**
+ * 全文检索记忆（FTS5 trigram 子串检索；关键词不足 3 字或 FTS5 不可用时参数化 LIKE 降级）
+ * 可见范围：指定工作区的项目记忆与仓库共享经验 + 全局 + 技术栈 + 已导入的外部记忆；默认排除已归档
+ */
+export function searchMemories({
+  dataDir,
+  query = '',
+  workspaceHash = '',
+  memoryType = '',
+  scopes = null,
+  includeArchived = false,
+  limit = 10
+} = {}) {
+  const q = String(query ?? '').trim();
+  const empty = { total: 0, items: [], degradedLike: false };
+  if (!q) return empty;
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return empty;
+    const safeLimit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.trunc(Number(limit) || 10)));
+    const ws = String(workspaceHash || '').trim();
+    const clauses = [];
+    const params = [];
+    if (!includeArchived) clauses.push("m.status <> 'archived'");
+    clauses.push(`(
+      m.scope IN ('global', 'stack')
+      OR (m.scope IN ('project_private', 'project_shared') AND ? <> '' AND m.workspace_hash = ?)
+    )`);
+    params.push(ws, ws);
+    if (memoryType && VALID_MEMORY_TYPES.has(String(memoryType))) {
+      clauses.push('m.memory_type = ?');
+      params.push(String(memoryType));
+    }
+    if (Array.isArray(scopes) && scopes.length > 0) {
+      const cleanScopes = scopes.filter((s) => VALID_MEMORY_SCOPES.has(String(s)));
+      if (cleanScopes.length > 0) {
+        clauses.push(`m.scope IN (${cleanScopes.map(() => '?').join(', ')})`);
+        params.push(...cleanScopes);
+      }
+    }
+    const where = clauses.join(' AND ');
+    const useFts = Array.from(q).length >= 3 && isMemoriesFtsReady(db);
+    let rows;
+    if (useFts) {
+      const ftsExpr = `"${q.replace(/"/g, '""')}"`;
+      rows = db.prepare(`
+        SELECT m.* FROM memories_fts f
+        JOIN project_memories m ON m.id = f.rowid
+        WHERE memories_fts MATCH ? AND ${where}
+        ORDER BY m.pinned DESC, bm25(memories_fts) ASC, m.updated_ms DESC
+        LIMIT ?
+      `).all(ftsExpr, ...params, safeLimit);
+    } else {
+      const like = `%${escapeLikePattern(q.toLowerCase())}%`;
+      rows = db.prepare(`
+        SELECT m.* FROM project_memories m
+        WHERE (
+          LOWER(m.title) LIKE ? ESCAPE '\\' OR LOWER(m.guidance) LIKE ? ESCAPE '\\'
+          OR LOWER(m.description) LIKE ? ESCAPE '\\' OR LOWER(m.why) LIKE ? ESCAPE '\\'
+          OR LOWER(m.how_to_apply) LIKE ? ESCAPE '\\'
+          OR m.id IN (SELECT memory_id FROM memory_triggers WHERE LOWER(value) LIKE ? ESCAPE '\\')
+        ) AND ${where}
+        ORDER BY m.pinned DESC, m.updated_ms DESC
+        LIMIT ?
+      `).all(like, like, like, like, like, like, ...params, safeLimit);
+    }
+    const triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
+    const items = rows.map((r) => {
+      const mapped = mapMemoryRow(r, triggerMap.get(Number(r.id)) || []);
+      return { ...mapped, snippet: buildSearchSnippet(r, q) };
+    });
+    return { total: items.length, items, degradedLike: !useFts };
+  } catch {
+    return empty;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 读取库元信息（schema_meta）中的指定键（只读 Fail-Open）
+ */
+export function readEvolutionMeta(key, { dataDir } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return '';
+    return String(db.prepare('SELECT value FROM schema_meta WHERE key = ?').get(String(key))?.value || '');
+  } catch {
+    return '';
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 写入库元信息（schema_meta）键值
+ */
+export function writeEvolutionMeta(key, value, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) return false;
+    runWriteTransaction(dataDir, (db) => {
+      db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(String(key), String(value));
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// =============================================================================
+// 9. 存量脱敏扫描与清洗（§10；扫描只报位置与类别，不回显凭据原文）
+// =============================================================================
+
+const SECRET_SCAN_COLUMNS = Object.freeze([
+  { table: 'friction_signals', text: ['target'], json: ['payload_json'] },
+  { table: 'evolution_inbox', text: ['title', 'rationale'], json: ['evidence_json', 'draft_payload_json'] },
+  { table: 'project_memories', text: ['title', 'guidance', 'description', 'why', 'how_to_apply'], json: ['source_evidence_json'] },
+  { table: 'memory_triggers', text: ['value'], json: ['evidence_json'] },
+  { table: 'memory_events', text: [], json: ['detail_json'] },
+  { table: 'memory_revisions', text: ['reason'], json: ['before_json', 'after_json', 'evidence_json'] },
+  { table: 'evolve_runs', text: [], json: ['summary_json'] },
+  { table: 'evolve_decisions', text: ['reason'], json: ['evidence_json'] }
+]);
+
+function countSecretsInValue(raw, isJson) {
+  const text = String(raw ?? '');
+  if (!text) return 0;
+  if (!isJson) return redactCredentials(text).count;
+  try {
+    return redactCredentialsDeep(JSON.parse(text)).count;
+  } catch {
+    return redactCredentials(text).count;
+  }
+}
+
+/**
+ * 只读扫描 evolution.db 存量凭据：返回 { total, byTable: { 表.列: 数量 }, findings: [{ table, column, id, labels }] }
+ */
+export function scanEvolutionSecrets({ dataDir, maxFindings = 200 } = {}) {
+  const result = { dbExists: false, total: 0, byTable: {}, findings: [] };
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return result;
+    result.dbExists = true;
+    for (const spec of SECRET_SCAN_COLUMNS) {
+      if (!tableExists(db, spec.table)) continue;
+      const cols = [...spec.text.map((c) => [c, false]), ...spec.json.map((c) => [c, true])];
+      const rows = db.prepare(`SELECT id, ${cols.map(([c]) => c).join(', ')} FROM ${spec.table}`).all();
+      for (const row of rows) {
+        for (const [col, isJson] of cols) {
+          const n = countSecretsInValue(row[col], isJson);
+          if (n <= 0) continue;
+          const key = `${spec.table}.${col}`;
+          result.byTable[key] = (result.byTable[key] || 0) + n;
+          result.total += n;
+          if (result.findings.length < maxFindings) {
+            const labels = isJson
+              ? (() => {
+                  try {
+                    return findCredentialLabelsDeep(JSON.parse(String(row[col])));
+                  } catch {
+                    return redactCredentials(String(row[col])).labels;
+                  }
+                })()
+              : redactCredentials(String(row[col])).labels;
+            result.findings.push({ table: spec.table, column: col, id: Number(row.id), count: n, labels });
+          }
+        }
+      }
+    }
+    return result;
+  } catch (err) {
+    return { ...result, error: String(err?.message || err) };
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+function findCredentialLabelsDeep(value) {
+  const labels = new Set();
+  const walk = (node, depth) => {
+    if (depth > 12) return;
+    if (typeof node === 'string') {
+      for (const l of redactCredentials(node).labels) labels.add(l);
+    } else if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+    } else if (node && typeof node === 'object') {
+      for (const v of Object.values(node)) walk(v, depth + 1);
+    }
+  };
+  walk(value, 0);
+  return [...labels];
+}
+
+/**
+ * 清洗 evolution.db 存量凭据（单事务；仅改写含凭据的单元格，记忆行同步刷新检索）：返回 { redacted, byTable }
+ */
+export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { ok: false, skipped: true, reason: 'exclusive_lock', redacted: 0, byTable: {} };
+    }
+    if (!existsSync(getEvolutionDbPath(dataDir))) return { ok: true, redacted: 0, byTable: {} };
+    const outcome = runWriteTransaction(dataDir, (db) => {
+      let redacted = 0;
+      const byTable = {};
+      const touchedMemories = new Set();
+      for (const spec of SECRET_SCAN_COLUMNS) {
+        if (!tableExists(db, spec.table)) continue;
+        const cols = [...spec.text.map((c) => [c, false]), ...spec.json.map((c) => [c, true])];
+        const rows = db.prepare(`SELECT id, ${cols.map(([c]) => c).join(', ')} FROM ${spec.table}`).all();
+        for (const row of rows) {
+          const sets = [];
+          const params = [];
+          for (const [col, isJson] of cols) {
+            const raw = row[col];
+            if (raw === null || raw === undefined || raw === '') continue;
+            let next = String(raw);
+            let n = 0;
+            if (isJson) {
+              try {
+                const res = redactCredentialsDeep(JSON.parse(String(raw)));
+                n = res.count;
+                if (n > 0) next = JSON.stringify(res.value);
+              } catch {
+                const res = redactCredentials(String(raw));
+                n = res.count;
+                next = res.text;
+              }
+            } else {
+              const res = redactCredentials(String(raw));
+              n = res.count;
+              next = res.text;
+            }
+            if (n <= 0) continue;
+            sets.push(`${col} = ?`);
+            params.push(next);
+            const key = `${spec.table}.${col}`;
+            byTable[key] = (byTable[key] || 0) + n;
+            redacted += n;
+          }
+          if (sets.length === 0) continue;
+          db.prepare(`UPDATE ${spec.table} SET ${sets.join(', ')} WHERE id = ?`).run(...params, row.id);
+          if (spec.table === 'project_memories') touchedMemories.add(Number(row.id));
+          if (spec.table === 'memory_triggers') {
+            const owner = db.prepare('SELECT memory_id FROM memory_triggers WHERE id = ?').get(row.id);
+            if (owner) touchedMemories.add(Number(owner.memory_id));
+          }
+        }
+      }
+      for (const id of touchedMemories) refreshMemoryFtsInTx(db, id);
+      return { redacted, byTable, touchedMemories: [...touchedMemories] };
+    });
+    return { ok: true, ...outcome };
+  } catch (err) {
+    return { ok: false, redacted: 0, byTable: {}, error: String(err?.message || err) };
+  }
+}
+
+/**
+ * 为带精确指纹触发器的记忆，从指纹对应的命令失败线索原文按 classifyErrorCategory 补报错类别触发器（记录证据来源）
+ * 返回 { added, byMemory: { 编号: [类别] } }
+ */
+export function backfillErrorCategoriesFromSignals({ dataDir, ids = null, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { ok: false, skipped: true, added: 0, byMemory: {} };
+    }
+    if (!existsSync(getEvolutionDbPath(dataDir))) return { ok: true, added: 0, byMemory: {} };
+    const nowMs = normalizeNowMs(now);
+    return runWriteTransaction(dataDir, (db) => {
+      const idFilter = Array.isArray(ids) && ids.length > 0
+        ? ` AND memory_id IN (${ids.map(() => '?').join(', ')})`
+        : '';
+      const fpRows = db.prepare(
+        `SELECT memory_id, value FROM memory_triggers WHERE kind = 'fingerprint'${idFilter}`
+      ).all(...(Array.isArray(ids) ? ids : []));
+      const sigStmt = db.prepare(
+        "SELECT id, payload_json FROM friction_signals WHERE fingerprint = ? AND signal_type IN ('cmd_fail', 'cmd_fail_then_fix') LIMIT 50"
+      );
+      const insStmt = db.prepare(
+        'INSERT OR IGNORE INTO memory_triggers (memory_id, kind, value, evidence_json, created_ms) VALUES (?, ?, ?, ?, ?)'
+      );
+      const byMemory = {};
+      let added = 0;
+      const perMemory = new Map();
+      for (const fp of fpRows) {
+        const memId = Number(fp.memory_id);
+        const fingerprint = String(fp.value);
+        for (const sig of sigStmt.all(fingerprint)) {
+          const payload = safeParseJsonObject(sig.payload_json);
+          const text = String(payload.errorSummary || payload.normalizedError || '');
+          const category = classifyErrorCategory(text);
+          if (!category || category === 'other' || isNoiseErrorCategory(category)) continue;
+          if (!perMemory.has(memId)) perMemory.set(memId, new Map());
+          const catMap = perMemory.get(memId);
+          if (!catMap.has(category)) catMap.set(category, { fingerprints: new Set(), signalIds: [] });
+          const entry = catMap.get(category);
+          entry.fingerprints.add(fingerprint);
+          if (entry.signalIds.length < 20) entry.signalIds.push(Number(sig.id));
+        }
+      }
+      for (const [memId, catMap] of perMemory.entries()) {
+        for (const [category, info] of catMap.entries()) {
+          const res = insStmt.run(memId, 'error_category', category, JSON.stringify({
+            from: 'fingerprint_signal',
+            fingerprints: [...info.fingerprints].slice(0, 20),
+            signalIds: info.signalIds
+          }), nowMs);
+          if (Number(res?.changes || 0) > 0) {
+            added += 1;
+            byMemory[memId] = [...(byMemory[memId] || []), category];
+          }
+        }
+        refreshMemoryFtsInTx(db, memId);
+      }
+      return { ok: true, added, byMemory };
+    });
+  } catch (err) {
+    return { ok: false, added: 0, byMemory: {}, error: String(err?.message || err) };
+  }
 }

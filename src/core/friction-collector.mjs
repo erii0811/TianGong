@@ -3,6 +3,7 @@
  * - 增量扫描近 24h 活跃、最多 20 个 Antigravity 会话的 transcript.jsonl 尾部（不整文件读取超大文件）
  * - 增量读取 ${PLUGIN_DATA}/events.jsonl（支持滚动压缩检测）提取 gate_intercept / escape_hatch
  * - 同步消化 pending-signals.jsonl 归并后的 memory_hit（回写 hit_count / last_hit_ms）与 user_correction（#memory-stale）
+ * - 兜底补记（§5.2）：识别用户消息里的显式记忆意图与纠正，同一轮模型没调 memory_save 时生成待审提案（附脱敏原话与本轮写入的文件）
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
  */
 
@@ -40,6 +41,7 @@ import {
   backfillSignalWorkspaces,
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
+  createInboxProposal,
   insertFrictionSignals,
   listConversationsMissingWorkspace,
   listRecordedWorkspaceMetas,
@@ -55,6 +57,16 @@ import {
   unwrapJsonString
 } from './insights-contract.mjs';
 import { workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
+import {
+  buildCorrectionProposal,
+  buildIntentProposal,
+  cleanUserInputText,
+  detectCorrections,
+  detectMemoryIntent,
+  isMemoryWriteToolName,
+  quoteForEvidence
+} from './memory-intent.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 
 export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
@@ -75,6 +87,9 @@ const BACKFILL_RETRY_MS = 6 * 3600 * 1000;
 const BACKFILL_TRIED_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_BACKFILL_TRIED = 200;
 const GIT_ROOT_MAX_DEPTH = 12;
+const INTENT_FINALIZE_IDLE_MS = 10 * 60 * 1000;
+const MAX_INTENT_WRITES = 12;
+const MAX_CONTEXT_SUMMARY_CHARS = 300;
 
 const COMMAND_TOOLS = new Set([
   'run_command',
@@ -325,9 +340,18 @@ export function extractToolCallsFromEntry(entry) {
       continue;
     }
 
+    if (isMemoryWriteToolName(rawName)) {
+      calls.push({ kind: 'memory_save', toolName: rawName, command: '', program: '', cwd, editPaths: [] });
+      continue;
+    }
+
     if (lower === 'call_mcp_tool') {
       const innerTool = unwrapText(args.ToolName ?? args.toolName);
       const innerArgs = parseToolArgs(args.Arguments ?? args.arguments);
+      if (isMemoryWriteToolName(innerTool)) {
+        calls.push({ kind: 'memory_save', toolName: innerTool, command: '', program: '', cwd, editPaths: [] });
+        continue;
+      }
       const innerCwd = unwrapText(innerArgs.cwd ?? innerArgs.Cwd) || cwd;
       if (/^(?:fast_)?apply_edits$/i.test(innerTool)) {
         const editPaths = [];
@@ -514,7 +538,10 @@ function createEmptySessionState(convId) {
     editCounts: {},
     emittedRepeats: [],
     evolveChecked: false,
-    evolveExcluded: false
+    evolveExcluded: false,
+    userTurns: 0,
+    lastAssistantSummary: '',
+    openIntent: null
   };
 }
 
@@ -541,7 +568,76 @@ function sanitizeSessionState(raw, convId) {
   }
   base.evolveChecked = raw.evolveChecked === true;
   base.evolveExcluded = raw.evolveExcluded === true;
+  base.userTurns = Number.isFinite(Number(raw.userTurns)) && Number(raw.userTurns) > 0 ? Math.trunc(Number(raw.userTurns)) : 0;
+  base.lastAssistantSummary = typeof raw.lastAssistantSummary === 'string'
+    ? raw.lastAssistantSummary.slice(0, MAX_CONTEXT_SUMMARY_CHARS)
+    : '';
+  base.openIntent = raw.openIntent && typeof raw.openIntent === 'object' && !Array.isArray(raw.openIntent)
+    ? {
+        ts: Number(raw.openIntent.ts) || 0,
+        lastActivityTs: Number(raw.openIntent.lastActivityTs) || 0,
+        quote: String(raw.openIntent.quote || ''),
+        intent: String(raw.openIntent.intent || ''),
+        corrections: Array.isArray(raw.openIntent.corrections) ? raw.openIntent.corrections.map(String).slice(0, 9) : [],
+        contextSummary: String(raw.openIntent.contextSummary || '').slice(0, MAX_CONTEXT_SUMMARY_CHARS),
+        writes: Array.isArray(raw.openIntent.writes) ? raw.openIntent.writes.map(String).slice(0, MAX_INTENT_WRITES) : [],
+        memorySaveCalls: Number(raw.openIntent.memorySaveCalls) || 0,
+        memorySaveOk: raw.openIntent.memorySaveOk === true,
+        memorySaveFailed: raw.openIntent.memorySaveFailed === true
+      }
+    : null;
   return base;
+}
+
+function summarizeAssistantContent(content) {
+  const text = typeof content === 'string' ? content : '';
+  if (!text.trim()) return '';
+  const compact = redactCredentialText(text).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(compact);
+  return chars.length > MAX_CONTEXT_SUMMARY_CHARS ? `${chars.slice(0, MAX_CONTEXT_SUMMARY_CHARS).join('')}…` : compact;
+}
+
+/**
+ * 收口一轮带记忆意图或纠正的用户消息：输出 memory_intent / user_feedback 线索（saved 标记本轮是否已调 memory_save）
+ */
+function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash }) {
+  const open = sessionState.openIntent;
+  sessionState.openIntent = null;
+  if (!open) return;
+  const saved = open.memorySaveOk || (open.memorySaveCalls > 0 && !open.memorySaveFailed);
+  const common = {
+    quote: open.quote,
+    saved,
+    memorySaveCalls: open.memorySaveCalls,
+    writes: open.writes,
+    ...(open.contextSummary ? { contextSummary: open.contextSummary } : {})
+  };
+  if (open.intent) {
+    const fp = createHash('sha256').update(`memory_intent|${conversationId}|${open.ts}`, 'utf8').digest('hex').slice(0, 16);
+    signals.push({
+      uid: computeSignalUid({ ts: open.ts, conversationId, signalType: 'memory_intent', target: open.intent, fingerprint: fp }),
+      ts: open.ts,
+      workspaceHash,
+      conversationId,
+      signalType: 'memory_intent',
+      target: open.intent,
+      fingerprint: fp,
+      payload: { ...common, trigger: open.intent }
+    });
+  }
+  for (const category of open.corrections) {
+    const fp = createHash('sha256').update(`user_feedback|${category}`, 'utf8').digest('hex').slice(0, 16);
+    signals.push({
+      uid: computeSignalUid({ ts: open.ts, conversationId, signalType: 'user_feedback', target: category, fingerprint: fp }),
+      ts: open.ts,
+      workspaceHash,
+      conversationId,
+      signalType: 'user_feedback',
+      target: category,
+      fingerprint: fp,
+      payload: { ...common, category }
+    });
+  }
 }
 
 /**
@@ -608,9 +704,53 @@ export function extractTranscriptFrictionSignals(
     const typeUpper = String(entry.type || '').toUpperCase();
     const entryTs = parseEntryTimestampMs(entry, fallbackTs);
 
+    if (typeUpper === 'USER_INPUT') {
+      const source = String(entry.source || '').toUpperCase();
+      if (source && source !== 'USER_EXPLICIT') continue;
+      finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
+      sessionState.userTurns = (Number(sessionState.userTurns) || 0) + 1;
+      const text = cleanUserInputText(entry.content);
+      if (!text) continue;
+      const intent = detectMemoryIntent(text);
+      const corrections = detectCorrections(text, { isFollowUp: sessionState.userTurns > 1 });
+      if (intent || corrections.length > 0) {
+        sessionState.openIntent = {
+          ts: entryTs,
+          lastActivityTs: entryTs,
+          quote: quoteForEvidence(text),
+          intent,
+          corrections,
+          contextSummary: sessionState.lastAssistantSummary || '',
+          writes: [],
+          memorySaveCalls: 0,
+          memorySaveOk: false,
+          memorySaveFailed: false
+        };
+      }
+      continue;
+    }
+
     if (typeUpper === 'PLANNER_RESPONSE') {
+      const summary = summarizeAssistantContent(entry.content);
+      if (summary) sessionState.lastAssistantSummary = summary;
       const calls = extractToolCallsFromEntry(entry);
+      const open = sessionState.openIntent;
+      if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
+        if (open && call.editPaths.length > 0) {
+          for (const p of call.editPaths) {
+            const display = String(p || '').replace(/\\/g, '/');
+            if (display && !open.writes.includes(display) && open.writes.length < MAX_INTENT_WRITES) {
+              open.writes.push(display);
+            }
+          }
+        }
+        if (call.kind === 'memory_save') {
+          if (open) open.memorySaveCalls += 1;
+          pendingQueue.push({ kind: 'memory_save', toolName: call.toolName, command: '', program: '', ts: entryTs });
+          if (pendingQueue.length > MAX_PENDING_TOOL_CALLS) pendingQueue.shift();
+          continue;
+        }
         if (!workspaceHash && call.cwd) {
           try {
             const derived = computeWorkspaceHash(call.cwd, { requireExists: false });
@@ -624,9 +764,11 @@ export function extractTranscriptFrictionSignals(
             recordFileEdit(p, entryTs, call.toolName);
           }
         }
-        if (call.kind === 'command' && call.command) {
+        // 命令原文入状态与线索前统一脱敏（密钥、令牌、口令、连接串）
+        const safeCommand = call.command ? redactCredentialText(call.command) : '';
+        if (call.kind === 'command' && safeCommand) {
           sessionState.lastCommand = {
-            command: call.command,
+            command: safeCommand,
             program: call.program,
             ts: entryTs
           };
@@ -634,7 +776,7 @@ export function extractTranscriptFrictionSignals(
         pendingQueue.push({
           kind: call.kind,
           toolName: call.toolName,
-          command: call.command,
+          command: safeCommand,
           program: call.program,
           truncatedBatchEdit: Boolean(call.truncatedBatchEdit),
           ts: entryTs
@@ -648,6 +790,16 @@ export function extractTranscriptFrictionSignals(
 
     if (typeUpper === 'GENERIC' && typeof entry.content === 'string') {
       let matchedCall = pendingQueue.length > 0 ? pendingQueue.shift() : null;
+
+      if (matchedCall?.kind === 'memory_save') {
+        const open = sessionState.openIntent;
+        if (open) {
+          open.lastActivityTs = entryTs;
+          if (entry.content.includes('记忆已保存') || entry.content.includes('记忆已修订')) open.memorySaveOk = true;
+          else if (entry.content.includes('记忆未保存') || entry.content.includes('记忆未修订')) open.memorySaveFailed = true;
+        }
+        continue;
+      }
 
       // 若截断批量编辑在工具参数中未解析出路径，从紧随其后的 GENERIC Applied edits 补齐计数
       if (matchedCall?.truncatedBatchEdit && entry.content.includes('Applied edits to ')) {
@@ -781,6 +933,10 @@ export function extractTranscriptFrictionSignals(
         }
       }
     }
+  }
+
+  if (sessionState.openIntent && fallbackTs - Number(sessionState.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
+    finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
   }
 
   sessionState.pendingToolCalls = pendingQueue.slice(-MAX_PENDING_TOOL_CALLS);
@@ -1448,6 +1604,34 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
 }
 
 /**
+ * 兜底补记（§5.2）：本轮没调 memory_save 的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案
+ */
+export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  const out = { created: 0, merged: 0, rejected: 0 };
+  for (const sig of Array.isArray(signals) ? signals : []) {
+    const type = String(sig?.signalType || '');
+    if (type !== 'memory_intent' && type !== 'user_feedback') continue;
+    const payload = sig.payload && typeof sig.payload === 'object' ? sig.payload : {};
+    if (payload.saved === true) continue;
+    const base = {
+      conversationId: String(sig.conversationId || ''),
+      workspaceHash: String(sig.workspaceHash || ''),
+      ts: Number(sig.ts) || 0,
+      quote: String(payload.quote || ''),
+      contextSummary: String(payload.contextSummary || '')
+    };
+    const proposal = type === 'memory_intent'
+      ? buildIntentProposal({ ...base, writes: Array.isArray(payload.writes) ? payload.writes : [] })
+      : buildCorrectionProposal({ ...base, category: String(payload.category || sig.target || '') });
+    const res = createInboxProposal(proposal, { dataDir, skipIfLocked, now });
+    if (res?.deduplicated) out.merged += 1;
+    else if (res?.id) out.created += 1;
+    else out.rejected += 1;
+  }
+  return out;
+}
+
+/**
  * 执行一次确定性摩擦采集：
  * 1. 若存在 CLI 独占锁（skipIfLocked=true），直接跳过
  * 2. 归并 pending-signals.jsonl
@@ -1471,7 +1655,9 @@ export function collectFrictionSignalsOnce({
     cmd_fail_then_fix: 0,
     repeat_file_edit: 0,
     gate_intercept: 0,
-    escape_hatch: 0
+    escape_hatch: 0,
+    memory_intent: 0,
+    user_feedback: 0
   };
   const baseResult = {
     skipped: false,
@@ -1541,6 +1727,14 @@ export function collectFrictionSignalsOnce({
       const wsHash = convWorkspaceMap.get(item.convId) || prev.workspaceHash || '';
 
       if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
+        // 无新内容但存在空闲超时的记忆意图时收口，避免会话停在最后一轮时漏掉兜底补记
+        if (prev.openIntent && nowMs - Number(prev.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
+          const pendingSignals = [];
+          finalizeOpenIntent(prev, pendingSignals, { conversationId: item.convId, workspaceHash: wsHash || prev.workspaceHash || '' });
+          collectedSignals.push(...pendingSignals);
+          state.sessions[item.convId] = prev;
+          stateDirty = true;
+        }
         continue;
       }
 
@@ -1617,6 +1811,7 @@ export function collectFrictionSignalsOnce({
           baseResult.signalsByType[sig.signalType] += 1;
         }
       }
+      baseResult.fallbackProposals = createFallbackMemoryProposals(collectedSignals, { dataDir, skipIfLocked, now: nowMs });
     }
 
     const feedback = consumeMemoryFeedbackSignals({
@@ -1648,6 +1843,7 @@ export function collectFrictionSignalsOnce({
       scannedSessions,
       inserted,
       signalsByType: baseResult.signalsByType,
+      fallbackProposals: baseResult.fallbackProposals || { created: 0, merged: 0 },
       mergedPending,
       feedback,
       backfilledWorkspaceSignals: backfill.updated

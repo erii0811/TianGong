@@ -3,6 +3,7 @@
  * 覆盖：>=150k 窗口命中、边界排除、同闲置区间去重、新请求重触发、cooldownSec 冷却后补、开关禁用、损坏文件 Fail-Open 与未读确认清零
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';

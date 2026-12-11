@@ -15,6 +15,7 @@ const SKIP_DIRS = new Set([
   'bin',
   'obj',
   '.claude',
+  '.tiangong',
   '.tmp',
   'build',
   'coverage',

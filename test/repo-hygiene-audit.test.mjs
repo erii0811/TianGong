@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -382,20 +383,20 @@ test('规则 (g)-(i): ps1_missing_bom、rule_size_exceeded、broken_markdown_lin
   assert.equal(warnRule?.severity, 'warn');
 });
 
-test('规则 (j) 与过滤边界: .claude/hygiene.json 的 noEmoji、syncTokens、ignorePaths、二进制/超大/内置忽略及损坏配置 Fail-Open', () => {
+test('规则 (j) 与过滤边界: .tiangong/hygiene.json 的 noEmoji、syncTokens、ignorePaths、二进制/超大/内置忽略及损坏配置 Fail-Open', () => {
   const ws = makeTempDir('tg-hygiene-cfg-');
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(join(ws, 'node_modules', 'pkg'), { recursive: true });
   mkdirSync(join(ws, 'dist'), { recursive: true });
   mkdirSync(join(ws, 'ignored'), { recursive: true });
   mkdirSync(join(ws, 'src'), { recursive: true });
 
   // 1) 损坏配置 Fail-Open
-  writeFileSync(join(ws, '.claude', 'hygiene.json'), '{broken json', 'utf8');
+  writeFileSync(join(ws, '.tiangong', 'hygiene.json'), '{broken json', 'utf8');
   assert.equal(loadProjectHygieneConfig(ws), null);
 
-  // 2) 正常 .claude/hygiene.json
-  writeFileSync(join(ws, '.claude', 'hygiene.json'), JSON.stringify({
+  // 2) 正常 .tiangong/hygiene.json
+  writeFileSync(join(ws, '.tiangong', 'hygiene.json'), JSON.stringify({
     ignorePaths: ['ignored/', '*.gen.txt'],
     noEmoji: true,
     syncTokens: [
@@ -708,7 +709,7 @@ test('hygiene-audit-cli: 端到端验证退出码 0 / 2 / 3 / 4、--staged、--g
 test('R1 回归(C1/C2): syncTokens 防路径穿越/symlink 逃逸与无正则 O(m*n) ignorePaths 防 ReDoS', () => {
   const root = makeTempDir('tg-hygiene-r1-sec-');
   const ws = join(root, 'workspace');
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(join(ws, 'src'), { recursive: true });
 
   // C1: 工作区外秘密文件 + 非字符串脏值 + 可选 symlink 逃逸
@@ -729,7 +730,7 @@ test('R1 回归(C1/C2): syncTokens 防路径穿越/symlink 逃逸与无正则 O(
   const probeFiles = ['../outside-secret.txt', outsidePath, 123, {}];
   if (symlinkCreated) probeFiles.push('link-secret.txt');
 
-  writeFileSync(join(ws, '.claude', 'hygiene.json'), JSON.stringify({
+  writeFileSync(join(ws, '.tiangong', 'hygiene.json'), JSON.stringify({
     ignorePaths: [123, { bad: true }, 'ignored/'],
     syncTokens: [
       {
@@ -750,7 +751,7 @@ test('R1 回归(C1/C2): syncTokens 防路径穿越/symlink 逃逸与无正则 O(
     '工作区外路径与非字符串脏值应被 loadProjectHygieneConfig 过滤'
   );
 
-  // 通过 .claude/hygiene.json 加载与直接传 opts.projectConfig 均不得读取工作区外文件或 symlink 逃逸目标
+  // 通过 .tiangong/hygiene.json 加载与直接传 opts.projectConfig 均不得读取工作区外文件或 symlink 逃逸目标
   const cfgProbeReport = auditWorkspaceHygiene(['src/app.mjs'], {
     workspaceRoot: ws,
     hasRemote: false
@@ -758,7 +759,7 @@ test('R1 回归(C1/C2): syncTokens 防路径穿越/symlink 逃逸与无正则 O(
   assert.equal(
     cfgProbeReport.findings.filter((f) => f.code === 'sync_token_missing').length,
     0,
-    'C1: 从 .claude/hygiene.json 加载时不得读取工作区外路径或 symlink 逃逸目标'
+    'C1: 从 .tiangong/hygiene.json 加载时不得读取工作区外路径或 symlink 逃逸目标'
   );
 
   // 即使绕过 loadProjectHygieneConfig 直接传 opts.projectConfig，checkSyncTokens 也必须拦截越界读取
@@ -1079,7 +1080,7 @@ test('终审回归(Major-2): auditWorkspaceHygiene、loadProjectHygieneConfig �
   const root = mkdtempSync(join(tmpdir(), 'tg-hygiene-major2-'));
   try {
     const ws = join(root, 'workspace');
-    mkdirSync(join(ws, '.claude'), { recursive: true });
+    mkdirSync(join(ws, '.tiangong'), { recursive: true });
     mkdirSync(join(ws, 'docs'), { recursive: true });
     mkdirSync(join(ws, 'src'), { recursive: true });
 
@@ -1092,7 +1093,7 @@ test('终审回归(Major-2): auditWorkspaceHygiene、loadProjectHygieneConfig �
 
     const symOutsideTxt = join(ws, 'sym-outside.txt');
     const symInsideMd = join(ws, 'sym-inside.md');
-    const symCfg = join(ws, '.claude', 'hygiene.json');
+    const symCfg = join(ws, '.tiangong', 'hygiene.json');
     let symOutsideCreated = false;
     let symInsideCreated = false;
     let symCfgCreated = false;
@@ -1116,7 +1117,7 @@ test('终审回归(Major-2): auditWorkspaceHygiene、loadProjectHygieneConfig �
     }
 
     if (symCfgCreated) {
-      assert.equal(loadProjectHygieneConfig(ws), null, 'Major-2: .claude/hygiene.json 为外部 symlink 时必须拒绝加载');
+      assert.equal(loadProjectHygieneConfig(ws), null, 'Major-2: .tiangong/hygiene.json 为外部 symlink 时必须拒绝加载');
     }
 
     const probeFiles = ['../outside.txt'];

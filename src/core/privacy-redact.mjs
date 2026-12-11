@@ -305,6 +305,313 @@ export function redactSensitiveObject(value, opts = {}) {
   }
 }
 
+// =============================================================================
+// 演进数据统一凭据规则（线索、即时记忆、提案证据入库前脱敏与存量扫描共用）
+// 覆盖四类：密钥（私钥/云厂商密钥）、令牌（平台令牌/JWT/Bearer）、口令（赋值/命令行参数）、连接串（含密码的连接串与带凭据 URL）
+// =============================================================================
+
+export const REDACTED_MARK_PREFIX = '[已脱敏';
+
+const CREDENTIAL_KEY_ENDINGS = [
+  'password', 'passwd', 'passphrase', 'secret', 'secretkey', 'clientsecret', 'apisecret',
+  'apikey', 'accesskey', 'privatekey', 'authkey', 'masterkey', 'encryptionkey', 'signingkey',
+  'token', 'accesstoken', 'authtoken', 'apitoken', 'bearertoken', 'refreshtoken', 'sessiontoken',
+  'csrftoken', 'idtoken', 'credential', 'credentials'
+];
+const CREDENTIAL_VALUE_SKIP_RE = /^(?:true|false|null|none|undefined|required|optional|string|number|boolean|object|secret|password|token|changeme|your[_-]?\w*|\*+|x{3,}|\.{3,}|-+)$/i;
+const CREDENTIAL_REFERENCE_RE = /^(?:\$\{?[A-Za-z_][\w:]*\}?|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|<[^>]*>|\[[^\]]*\]|process\.env\.\w+|\$env:\w+)$/;
+const MEMBER_ACCESS_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
+const CONN_CONTEXT_RE = /(?:server|data source|host|user id|uid|username|database|initial catalog|port)\s*=/i;
+
+function normalizeCredentialKey(rawKey) {
+  return String(rawKey || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function isCredentialKey(rawKey) {
+  const key = normalizeCredentialKey(rawKey);
+  if (!key || key.length > 80) return false;
+  return CREDENTIAL_KEY_ENDINGS.some((ending) => key.endsWith(ending));
+}
+
+/**
+ * 判断赋值/参数中的取值是否像真实凭据（排除占位符、变量引用、代码表达式与常见非凭据词）
+ */
+function looksLikeSecretValue(rawValue, { minLength = 6 } = {}) {
+  const value = String(rawValue || '').trim();
+  if (value.length < minLength || value.length > 512) return false;
+  if (value.startsWith(REDACTED_MARK_PREFIX)) return false;
+  if (CREDENTIAL_VALUE_SKIP_RE.test(value)) return false;
+  if (CREDENTIAL_REFERENCE_RE.test(value)) return false;
+  if (SECRET_PLACEHOLDER_RE.test(value)) return false;
+  if (/[()]/.test(value)) return false;
+  if (MEMBER_ACCESS_RE.test(value)) return false;
+  const hasDigit = /\d/.test(value);
+  const hasSymbol = /[!@#$%^&*+=/?~]/.test(value);
+  return hasDigit || hasSymbol || value.length >= 20;
+}
+
+/**
+ * 统一凭据规则：find(text) 返回 { start, end } 需替换的凭据片段（只覆盖密钥本体，保留键名与上下文）
+ */
+export const CREDENTIAL_RULES = Object.freeze([
+  {
+    id: 'private_key',
+    label: '私钥',
+    find(text) {
+      const out = [];
+      const re = new RegExp(PEM_BLOCK_RE.source, 'g');
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const firstLine = m[0].split(/\r?\n/, 1)[0] || '';
+        if (!LINE_PLACEHOLDER_RE.test(firstLine)) out.push({ start: m.index, end: m.index + m[0].length });
+      }
+      const headRe = /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[A-Za-z0-9+/=\r\n]{16,}/g;
+      while ((m = headRe.exec(text)) !== null) {
+        if (!out.some((s) => m.index >= s.start && m.index < s.end)) {
+          out.push({ start: m.index, end: m.index + m[0].length });
+        }
+      }
+      return out;
+    }
+  },
+  {
+    id: 'platform_token',
+    label: '令牌',
+    find(text) {
+      const out = [];
+      const patterns = [
+        /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/g,
+        /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}(?![A-Za-z0-9_])/g,
+        /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])/g,
+        /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
+        /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g
+      ];
+      for (const re of patterns) {
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          if (!SECRET_PLACEHOLDER_RE.test(m[0])) out.push({ start: m.index, end: m.index + m[0].length });
+        }
+      }
+      return out;
+    }
+  },
+  {
+    id: 'cloud_key',
+    label: '密钥',
+    find(text) {
+      const out = [];
+      const patterns = [
+        /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}(?![A-Za-z0-9_-])/g,
+        /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])/g,
+        /(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])/g
+      ];
+      for (const re of patterns) {
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          if (!SECRET_PLACEHOLDER_RE.test(m[0])) out.push({ start: m.index, end: m.index + m[0].length });
+        }
+      }
+      return out;
+    }
+  },
+  {
+    id: 'bearer_token',
+    label: '令牌',
+    find(text) {
+      const out = [];
+      const re = /\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const token = m[1];
+        if (SECRET_PLACEHOLDER_RE.test(token) || token.startsWith(REDACTED_MARK_PREFIX)) continue;
+        const start = m.index + m[0].length - token.length;
+        out.push({ start, end: start + token.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'url_credentials',
+    label: '连接串',
+    find(text) {
+      const out = [];
+      const re = /\b[a-z][a-z0-9+.-]*:\/\/([^\s:@/'"`]+):([^\s@/'"`]+)@/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const pwd = m[2];
+        if (pwd.length < 3 || CREDENTIAL_REFERENCE_RE.test(pwd) || SECRET_PLACEHOLDER_RE.test(pwd) || pwd.startsWith(REDACTED_MARK_PREFIX)) continue;
+        const start = m.index + m[0].length - 1 - pwd.length;
+        out.push({ start, end: start + pwd.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'connection_string_password',
+    label: '连接串',
+    find(text) {
+      const out = [];
+      if (!CONN_CONTEXT_RE.test(text)) return out;
+      const re = /(?<![A-Za-z0-9_])(?:password|pwd)\s*=\s*([^;'"`\s]{3,})/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const value = m[1];
+        if (value.startsWith(REDACTED_MARK_PREFIX) || CREDENTIAL_REFERENCE_RE.test(value) || SECRET_PLACEHOLDER_RE.test(value)) continue;
+        const start = m.index + m[0].length - value.length;
+        out.push({ start, end: start + value.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'secret_assignment',
+    label: '口令',
+    find(text) {
+      const out = [];
+      const re = /([A-Za-z_$][\w.$:-]{0,79})(["']?)\s*(?::|=)\s*(["'`]?)([^\s"'`;,)}\]]+)/g;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const key = m[1];
+        const value = m[4];
+        if (!isCredentialKey(key)) continue;
+        if (!looksLikeSecretValue(value)) continue;
+        const start = m.index + m[0].length - value.length;
+        out.push({ start, end: start + value.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'cli_secret_flag',
+    label: '口令',
+    find(text) {
+      const out = [];
+      const re = /--(password|passwd|pass|token|secret|api-key|apikey|access-key|client-secret)(?:=|\s+)(["']?)([^\s"']+)\2/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const value = m[3];
+        if (!looksLikeSecretValue(value, { minLength: 4 })) continue;
+        const start = m.index + m[0].length - value.length - (m[2] ? 1 : 0);
+        out.push({ start, end: start + value.length });
+      }
+      return out;
+    }
+  }
+]);
+
+function collectCredentialSpans(text) {
+  const spans = [];
+  for (const rule of CREDENTIAL_RULES) {
+    let found = [];
+    try {
+      found = rule.find(text);
+    } catch {
+      found = [];
+    }
+    for (const span of found) {
+      if (span && span.end > span.start) spans.push({ ...span, id: rule.id, label: rule.label });
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last && span.start < last.end) {
+      if (span.end > last.end) last.end = span.end;
+      continue;
+    }
+    merged.push({ ...span });
+  }
+  return merged;
+}
+
+/**
+ * 查找文本中的凭据片段（返回规则编号、类别与位置；不返回凭据原文）
+ */
+export function findCredentials(text) {
+  try {
+    if (text === null || text === undefined) return [];
+    const raw = typeof text === 'string' ? text : String(text);
+    if (!raw) return [];
+    return collectCredentialSpans(raw).map(({ id, label, start, end }) => ({ id, label, start, end }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 判断文本是否含凭据（返回首个命中的类别，未命中返回空串）
+ */
+export function detectCredentialLabel(text) {
+  const found = findCredentials(text);
+  return found.length > 0 ? found[0].label : '';
+}
+
+/**
+ * 统一凭据脱敏：把凭据本体替换为「[已脱敏:类别]」，保留键名与上下文供归因与检索
+ * 返回 { text, count, labels }
+ */
+export function redactCredentials(text) {
+  try {
+    if (text === null || text === undefined) return { text: '', count: 0, labels: [] };
+    const raw = typeof text === 'string' ? text : String(text);
+    if (!raw) return { text: '', count: 0, labels: [] };
+    const spans = collectCredentialSpans(raw);
+    if (spans.length === 0) return { text: raw, count: 0, labels: [] };
+    let out = '';
+    let cursor = 0;
+    for (const span of spans) {
+      out += raw.slice(cursor, span.start) + `${REDACTED_MARK_PREFIX}:${span.label}]`;
+      cursor = span.end;
+    }
+    out += raw.slice(cursor);
+    return { text: out, count: spans.length, labels: [...new Set(spans.map((s) => s.label))] };
+  } catch {
+    return { text: typeof text === 'string' ? text : '', count: 0, labels: [] };
+  }
+}
+
+/**
+ * 只返回脱敏后的文本（便捷封装）
+ */
+export function redactCredentialText(text) {
+  return redactCredentials(text).text;
+}
+
+/**
+ * 深度克隆并对对象/数组中的全部字符串执行统一凭据脱敏（不修改入参，防循环引用）
+ * 返回 { value, count }
+ */
+export function redactCredentialsDeep(value) {
+  let count = 0;
+  const walk = (node, depth, ancestors) => {
+    if (typeof node === 'string') {
+      const res = redactCredentials(node);
+      count += res.count;
+      return res.text;
+    }
+    if (node === null || node === undefined || typeof node !== 'object') return node;
+    if (ancestors.has(node) || depth >= MAX_REDACT_DEPTH) return Array.isArray(node) ? [] : {};
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1, ancestors));
+      const out = {};
+      for (const [key, val] of Object.entries(node)) {
+        if (FORBIDDEN_CLONE_KEYS.has(key)) continue;
+        out[key] = walk(val, depth + 1, ancestors);
+      }
+      return out;
+    } finally {
+      ancestors.delete(node);
+    }
+  };
+  try {
+    return { value: walk(value, 0, new Set()), count };
+  } catch {
+    return { value, count: 0 };
+  }
+}
+
 /**
  * 面向本地全文检索索引（search-fts.db）的仅凭据脱敏：
  * - 移除 Bidi 控制符与 \u0000/\u0001/\u0002 控制符；

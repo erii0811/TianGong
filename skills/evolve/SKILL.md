@@ -96,7 +96,7 @@ description: 对最近高摩擦会话做证据提炼，生成待审批演进提�
 提炼记忆类提案时，必须按实际适用边界选定最准确的 `targetKind`，并在 `draftPayload.scopeReason`（可选，不超过 200 字）中用一句话说明推荐该范围的理由，方便用户直接拍板：
 
 - `memory_private`（项目私有，仅本机当前仓库生效、不改 Git）：仅适用于当前仓库且偏个人习惯、本机环境或尚未形成团队规范的经验。
-- `memory_shared`（仓库共享，写入 `.claude/tiangong-memory.json` 随 Git 共享）：仅适用于当前仓库、但所有协作者都会踩坑的构建/单测/脚本/架构约束。
+- `memory_shared`（仓库共享，写入 `.tiangong/memory.json` 随 Git 共享）：仅适用于当前仓库、但所有协作者都会踩坑的构建/单测/脚本/架构约束。
 - `memory_stack`（技术栈记忆，跨仓库对同技术栈生效、不改 Git）：与特定语言/框架强绑定且可跨项目复用的避坑经验，必须提供非空 `stackTag`（如 `dotnet`、`typescript`、`powershell`）。
 - `memory_global`（全局记忆，跨所有仓库按需召回、不改 Git）：不限于单一项目或单一技术栈的通用本机工具链、Shell 或工作流避坑经验。
 

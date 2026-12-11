@@ -8,7 +8,15 @@
         "${PLUGIN_DATA}",
         "--plugin-root",
         "${PLUGIN_ROOT}"
-      ]
+      ],
+      "tools": {
+        "memory_save": {
+          "eager": true
+        },
+        "memory_get": {
+          "eager": true
+        }
+      }
     }
   }
 }

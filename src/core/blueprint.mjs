@@ -2,10 +2,10 @@
  * 天工（TianGong）Swarm 全链路 5 段式施工蓝图核心引擎
  *
  * 职责边界：
- * 1. 单一事实源：维护工作区 .claude/swarm-blueprint.json（零第三方依赖、原子锁写入）
+ * 1. 单一事实源：维护工作区 .tiangong/swarm-blueprint.json（零第三方依赖、原子锁写入）
  * 2. 确定性体检：路径包含/重叠检测、DAG 环与悬空依赖检测、5 段（Freeze/Build/Review/Verify/Land）完整性校验
  * 3. 自动双轨决策：无歧义且实机环境就绪时体检全绿直接置 ready 自动开干；有分叉或环境缺口自动置 needs_confirmation
- * 4. 下游投影联动：自动渲染 .claude/execution-board.md；多 Phase 工程蓝图自动联动初始化/推进 .claude/relay-state.json
+ * 4. 下游投影联动：自动渲染 .tiangong/execution-board.md；多 Phase 工程蓝图自动联动初始化/推进 .tiangong/relay-state.json
  */
 
 import { existsSync } from 'node:fs';
@@ -19,6 +19,13 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
+import {
+  REPO_PROCESS_FILE_REL_PATHS,
+  REPO_REL,
+  REPO_TIANGONG_DIRNAME,
+  ensureRepoTiangongMigrated,
+  getRepoTiangongPath
+} from './repo-tiangong.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import {
   DEFAULT_BOARD_REL_PATH,
@@ -38,7 +45,7 @@ const SCOPE_AUDIT_CACHE_MAX = 64;
 const scopeAuditCache = new Map();
 
 export const BLUEPRINT_VERSION = 1;
-export const BLUEPRINT_REL_PATH = '.claude/swarm-blueprint.json';
+export const BLUEPRINT_REL_PATH = REPO_REL.blueprint;
 export const BLUEPRINT_STAGES = Object.freeze(['freeze', 'build', 'review', 'verify', 'land']);
 
 const VALID_KINDS = new Set(['engineering', 'research']);
@@ -49,12 +56,7 @@ const VALID_WORKSPACE_MODES = new Set(['inherit', 'share', 'branch']);
 const VALID_REVIEW_STRATEGIES = new Set(['single', 'dual']);
 const VALID_VERIFY_MODES = new Set(['live', 'degraded', 'not_applicable']);
 
-const IGNORED_SCOPE_PREFIXES = Object.freeze([
-  '.claude/swarm-blueprint.json',
-  '.claude/relay-state.json',
-  '.claude/execution-board.md',
-  '.claude/pause-checkpoint.md'
-]);
+const IGNORED_SCOPE_PREFIXES = REPO_PROCESS_FILE_REL_PATHS;
 
 const MAX_RECOMMENDED_FILES_PER_SLICE = 8;
 const MAX_RECOMMENDED_SLICES_PER_WAVE = 6;
@@ -662,7 +664,8 @@ export function validateBlueprint(rawBp) {
 export function getWorkspaceBlueprintPath(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
   if (!root) return '';
-  return join(resolve(root), '.claude', 'swarm-blueprint.json');
+  ensureRepoTiangongMigrated(root);
+  return getRepoTiangongPath(root, 'blueprint');
 }
 
 export function bindBlueprintConversation(conversationId, workspaceRoot, { blueprintPath = '', dataDir, now = Date.now() } = {}) {
@@ -807,7 +810,7 @@ function formatStageTag(status) {
 }
 
 /**
- * 将结构化蓝图确定性渲染为可读的 .claude/execution-board.md（供人工审阅、抗压缩与 /handoff 复用）
+ * 将结构化蓝图确定性渲染为可读的 .tiangong/execution-board.md（供人工审阅、抗压缩与 /handoff 复用）
  */
 export function renderExecutionBoardMarkdown(bp) {
   const lines = [];
@@ -819,7 +822,7 @@ export function renderExecutionBoardMarkdown(bp) {
   if (bp.nonGoals.length > 0) {
     lines.push(`- 明确不做：${bp.nonGoals.join('；')}`);
   }
-  lines.push(`- 工作区模式：\`${bp.workspaceMode}\`；多阶段自动接力：${bp.relay.linked ? '已联动（.claude/relay-state.json）' : '未启用'}`);
+  lines.push(`- 工作区模式：\`${bp.workspaceMode}\`；多阶段自动接力：${bp.relay.linked ? '已联动（.tiangong/relay-state.json）' : '未启用'}`);
   if (bp.charterFiles.length > 0) {
     lines.push(`- 固定宪章：${bp.charterFiles.map((f) => `\`${f}\``).join('、')}`);
   }
@@ -962,7 +965,7 @@ export function initBlueprint(rawInput, {
     base.approvalHash = computeBlueprintHash(base);
   }
 
-  // 仅多 Phase 工程蓝图自动联动初始化当前工作区的 .claude/relay-state.json（严禁跨仓库复用其他目录旧绑定；同一活跃接力链内重 init 增量合并 stages 保留历史 hops）
+  // 仅多 Phase 工程蓝图自动联动初始化当前工作区的 .tiangong/relay-state.json（严禁跨仓库复用其他目录旧绑定；同一活跃接力链内重 init 增量合并 stages 保留历史 hops）
   const prevBp = existsSync(targetPath) ? readBlueprint(targetPath) : null;
   let relayInitResult = null;
   if (base.kind === 'engineering' && base.phases.length >= 2 && base.relay.autoEnabled !== false) {
@@ -1110,7 +1113,7 @@ export function approveBlueprint({
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .tiangong/swarm-blueprint.json' };
   }
 
   const res = updateBlueprint(targetPath, (cur) => {
@@ -1169,7 +1172,7 @@ export function advanceBlueprintStage({
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .tiangong/swarm-blueprint.json' };
   }
 
   const nextStatus = sanitizeStageStatus(status, 'completed');
@@ -1281,7 +1284,7 @@ export function advanceBlueprintStage({
   const targetPhase = saved.phases.find((p) => p.id === rmw.meta?.targetPhaseId) || getActiveBlueprintPhase(saved);
   const boardPath = syncExecutionBoardFile(saved);
 
-  // 联动推进 .claude/relay-state.json（仅当完成某 Phase 的 land 段且已联动时）
+  // 联动推进 .tiangong/relay-state.json（仅当完成某 Phase 的 land 段且已联动时）
   let relaySync = null;
   if (!sliceId && cleanStage === 'land' && nextStatus === 'completed' && saved.relay.linked) {
     const effectiveConvId = conversationId || saved.activeConversationId || '';
@@ -1393,7 +1396,7 @@ export function checkBlueprintWorkspaceScope({
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .tiangong/swarm-blueprint.json' };
   }
   const bp = readBlueprint(targetPath);
   if (!bp) {
@@ -1430,7 +1433,7 @@ export async function checkBlueprintWorkspaceScopeAsync({
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .tiangong/swarm-blueprint.json' };
   }
   const bp = readBlueprint(targetPath);
   if (!bp) {
@@ -1481,7 +1484,7 @@ function parsePorcelainStatusIntoSet(stOut, filesSet) {
     }
     pathPart = pathPart.replace(/^"(.*)"$/, '$1');
     const normalized = pathPart.replace(/\\/g, '/');
-    if (normalized === '.claude' || normalized === '.claude/') {
+    if (normalized === REPO_TIANGONG_DIRNAME || normalized === `${REPO_TIANGONG_DIRNAME}/`) {
       needsClaudeExpand = true;
     } else if (pathPart) {
       filesSet.add(pathPart);
@@ -1515,7 +1518,7 @@ function readGitChangedFiles(workspaceRoot, baseCommit = '') {
     if (needsClaudeExpand) {
       const claudeOut = execFileSync(
         'git',
-        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', '.claude'],
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', REPO_TIANGONG_DIRNAME],
         {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
@@ -1554,7 +1557,7 @@ async function readGitChangedFilesAsync(workspaceRoot, baseCommit = '') {
     if (needsClaudeExpand) {
       const { stdout: claudeOut } = await execFileAsync(
         'git',
-        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', '.claude'],
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', REPO_TIANGONG_DIRNAME],
         { encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 }
       );
       parsePorcelainStatusIntoSet(claudeOut, files);

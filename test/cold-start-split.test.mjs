@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -92,7 +93,7 @@ test('A3 冷启动分治: 切模型默认 terminate、仅闲置默认 warn、同
     assert.match(warnMsg, /闲置 90 分钟/);
     assert.match(warnMsg, /\$\d+\.\d{2}/);
     assert.match(warnMsg, /较热缓存单次多花约 \$\d+\.\d{2}/);
-    assert.match(warnMsg, /\.claude\/execution-board\.md/);
+    assert.match(warnMsg, /\.tiangong\/execution-board\.md/);
     assert.match(warnRes.injectSteps[1].systemMessage.systemMessage, /UI Craft 唤醒/);
 
     const warnEvents = readEvents({ dataDir: env.dataDir, rule: 'cold_start_idle_warn' });
@@ -227,7 +228,7 @@ test('A3 冷启动分治: coldStartIdleAction=terminate/off、coldStartModelSwit
     assert.equal(modelWarn1.terminationBehavior, undefined);
     assert.equal(modelWarn1.injectSteps?.length, 1);
     assert.match(modelWarn1.injectSteps[0].systemMessage.systemMessage, /模型变更/);
-    assert.match(modelWarn1.injectSteps[0].systemMessage.systemMessage, /\.claude\/execution-board\.md/);
+    assert.match(modelWarn1.injectSteps[0].systemMessage.systemMessage, /\.tiangong\/execution-board\.md/);
     const modelWarnEv = readEvents({ dataDir: env.dataDir, rule: 'cold_start_model_switch', action: 'warn' });
     assert.equal(modelWarnEv.length, 1);
 

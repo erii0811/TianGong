@@ -7,6 +7,7 @@
  * 4. getScultaInjectStats 与 buildCapabilitiesSnapshot({ dataDir }) 聚合统计与缺省/空库/损坏库 Fail-Open
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -523,8 +524,9 @@ test('getScultaInjectStats 与 buildCapabilitiesSnapshot 聚合精确且缺省/�
 
   // 7) 损坏库 Fail-Open 返回零值不抛错
   const corruptDir = makeTempDir('tg-sculta-corrupt-');
-  mkdirSync(join(corruptDir, 'db'), { recursive: true });
-  writeFileSync(getEvolutionDbPath(corruptDir), 'not-a-valid-sqlite-database', 'utf8');
+  const corruptDbPath = getEvolutionDbPath(corruptDir);
+  mkdirSync(dirname(corruptDbPath), { recursive: true });
+  writeFileSync(corruptDbPath, 'not-a-valid-sqlite-database', 'utf8');
   assert.deepEqual(getScultaInjectStats({ dataDir: corruptDir }), ZERO_STATS);
   assert.deepEqual(
     buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings, dataDir: corruptDir }).scultaInjectStats,

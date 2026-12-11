@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
@@ -33,6 +34,7 @@ import {
 } from '../src/core/evolution-store.mjs';
 import { appendPendingSignal, getPendingSignalsPath } from '../src/core/friction-log.mjs';
 import { getBridgeStatePath } from '../src/core/legacy-memory-bridge.mjs';
+import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { requestSidecar } from '../src/core/sidecar-client.mjs';
@@ -987,7 +989,7 @@ test('control-server: openConfig 拦截指向工作区外部的符号链接，�
   const openedFiles = [];
   const token = randomBytes(24).toString('hex');
 
-  symlinkSync(outsideDir, join(wsDir, '.claude'), process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(outsideDir, join(wsDir, '.tiangong'), process.platform === 'win32' ? 'junction' : 'dir');
 
   const ctrl = createControlServer({
     token,
@@ -2946,11 +2948,11 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(join(appDataDir, 'brain', 'conv-evo-1', '.system_generated', 'logs'), { recursive: true });
   mkdirSync(join(claudeProjectsDir, 'proj-demo', 'memory'), { recursive: true });
-  mkdirSync(join(wsDir, '.claude'), { recursive: true });
+  mkdirSync(join(wsDir, '.tiangong'), { recursive: true });
   mkdirSync(join(wsDir, 'docs'), { recursive: true });
 
   writeFileSync(
-    join(wsDir, '.claude', 'tiangong.json'),
+    join(wsDir, '.tiangong', 'policy.json'),
     JSON.stringify({ version: 1, stackTags: ['dotnet'] }, null, 2) + '\n',
     'utf8'
   );
@@ -2964,6 +2966,19 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
     '# 审查清单\n\n- 严禁在异步循环中同步阻塞读写大文件。\n',
     'utf8'
   );
+  writeFileSync(
+    join(wsDir, '.tiangong', 'memory.json'),
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { title: '仓库共享经验一', guidance: '修改 sample 前先跑定向单测。', category: 'lesson', keywords: ['sample'] },
+        { title: '仓库共享经验二', guidance: '异步循环中不得同步阻塞读写大文件。', category: 'lesson' }
+      ]
+    }, null, 2) + '\n',
+    'utf8'
+  );
+  // 开启 Claude 项目记忆导入（默认关闭）
+  updateTiangongConfig({ imports: { claude: { enabled: true } } }, resolveTiangongHomeForData(dataDir));
   writeFileSync(
     join(claudeProjectsDir, 'proj-demo', 'session.jsonl'),
     JSON.stringify({ type: 'user', cwd: wsDir, timestamp: new Date().toISOString() }) + '\n',
@@ -3042,8 +3057,9 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
     }, 6000, 25);
 
     const bridgedMems = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
-    assert.ok(bridgedMems.some((m) => m.sourceType === 'claude_bridge'));
-    assert.ok(bridgedMems.some((m) => m.sourceType === 'checklist_bridge'));
+    assert.ok(bridgedMems.some((m) => m.sourceType === 'external'), '开启导入后 Claude 项目记忆应以外部记忆只读导入');
+    assert.equal(bridgedMems.filter((m) => m.scope === 'project_shared' && m.sourceType === 'native').length, 2);
+    assert.equal(bridgedMems.some((m) => /审查清单|项目规范|异步循环中同步阻塞/.test(m.title)), false, '审查清单与 CLAUDE.md 不得同步为记忆');
 
     // 验证每日裁剪节流（evolutionPruneIntervalMs=60s 内不重复裁剪，跨过间隔后触发下一次裁剪）
     const pruneAtFirst = handle.getEvolutionStatus().lastPruneAt;
@@ -3060,7 +3076,7 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
     assert.equal(suggestions[wsHash]?.shouldSuggest, true);
     assert.equal(suggestions[wsHash]?.code, 'no_git');
     // 绝不自动改写配置文件
-    const repoCfgRaw = JSON.parse(readFileSync(join(wsDir, '.claude', 'tiangong.json'), 'utf8'));
+    const repoCfgRaw = JSON.parse(readFileSync(join(wsDir, '.tiangong', 'policy.json'), 'utf8'));
     assert.equal(repoCfgRaw.profile, undefined);
 
     // 1) Hook 追加 pending-signals.jsonl（含 cmd_fail + memory_hit + #memory-stale）
@@ -3176,9 +3192,16 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
   mkdirSync(join(wsDir1, 'docs'), { recursive: true });
   mkdirSync(join(wsDir2, 'docs'), { recursive: true });
 
-  writeFileSync(join(wsDir1, 'CLAUDE.md'), '# 仓库一\n\n独占锁期间不得推进桥接状态。\n', 'utf8');
+  const writeRepoMemory = (dir, entries) => {
+    mkdirSync(join(dir, '.tiangong'), { recursive: true });
+    writeFileSync(join(dir, '.tiangong', 'memory.json'), JSON.stringify({ version: 1, entries }, null, 2) + '\n', 'utf8');
+  };
+  writeRepoMemory(wsDir1, [
+    { title: '仓库一经验甲', guidance: '独占锁期间不得推进同步状态。', category: 'lesson' },
+    { title: '仓库一经验乙', guidance: '检查锁避让路径是否幂等。', category: 'lesson' }
+  ]);
   writeFileSync(join(wsDir1, 'docs', 'review-checklist.md'), '- 检查锁避让路径是否幂等。\n', 'utf8');
-  writeFileSync(join(wsDir2, 'CLAUDE.md'), '# 仓库二\n\n工作区切换配置后应自动触发桥接。\n', 'utf8');
+  writeRepoMemory(wsDir2, [{ title: '仓库二经验', guidance: '工作区切换配置后应自动触发同步。', category: 'lesson' }]);
 
   const wsHash1 = workspaceHash(wsDir1);
   const wsHash2 = workspaceHash(wsDir2);
@@ -3273,7 +3296,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
     // 验证从 state/*.json 中观测到的真实工作区也会自动纳入桥接与索引重建
     const wsDir3 = join(root, 'ws-three-from-state');
     mkdirSync(wsDir3, { recursive: true });
-    writeFileSync(join(wsDir3, 'CLAUDE.md'), '# 仓库三\n\n通过 state 观测工作区自动生成索引。\n', 'utf8');
+    writeRepoMemory(wsDir3, [{ title: '仓库三经验', guidance: '通过 state 观测工作区自动生成索引。', category: 'lesson' }]);
     mkdirSync(join(dataDir, 'state'), { recursive: true });
     writeFileSync(
       join(dataDir, 'state', 'conv-state-ws.json'),
@@ -3401,11 +3424,11 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(appDataDir, { recursive: true });
   mkdirSync(claudeProjectsDir, { recursive: true });
-  mkdirSync(join(wsDirA, '.claude'), { recursive: true });
+  mkdirSync(join(wsDirA, '.tiangong'), { recursive: true });
   mkdirSync(wsDirB, { recursive: true });
 
   writeFileSync(
-    join(wsDirA, '.claude', 'tiangong.json'),
+    join(wsDirA, '.tiangong', 'policy.json'),
     JSON.stringify({ version: 1, stackTags: ['dotnet'] }),
     'utf8'
   );
@@ -3519,9 +3542,8 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
       const stmt = db.prepare(`
         INSERT INTO project_memories (
           scope, workspace_hash, stack_tag, source_type, category, title, guidance,
-          path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
-          source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
-        ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '[]', '[]', '[]', '{}', 'active', 0, NULL, ?, ?)
+          code_anchors_json, source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
+        ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '{}', 'active', 0, NULL, ?, ?)
       `);
       // victim：最早 created_ms（将被归档），但拥有最高 updated_ms（此前排序排第一）
       const vRes = stmt.run(wsHashA, 'prune-victim-high-updated', '待归档记忆', baseTs - 100_000, baseTs + 50_000);

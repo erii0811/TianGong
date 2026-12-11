@@ -28,6 +28,7 @@ import {
 } from './settings.mjs';
 import { normalizeModelId } from './models.mjs';
 import { workspaceHash } from './workspace-key.mjs';
+import { REPO_TIANGONG_DIRNAME, ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 
 export const EFFECTIVE_POLICY_META_SYMBOL = Symbol.for('tiangong.projectPolicyMeta');
 
@@ -321,7 +322,7 @@ function safeWorkspaceHash(workspaceRoot) {
 
 export function getRepoPolicyPath(workspaceRoot) {
   if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return '';
-  return join(resolve(workspaceRoot.trim()), '.claude', 'tiangong.json');
+  return getRepoTiangongPath(workspaceRoot.trim(), 'policy');
 }
 
 export function getPrivatePolicyPath(workspaceRoot, { dataDir } = {}) {
@@ -331,7 +332,7 @@ export function getPrivatePolicyPath(workspaceRoot, { dataDir } = {}) {
 }
 
 /**
- * 读取并校验工作区共享配置 .claude/tiangong.json
+ * 读取并校验工作区共享配置 .tiangong/policy.json
  * - 严格路径防逃逸（realpathSync）、大小 <= 64KB、拒绝 UTF-8 BOM、校验 version === 1
  * - 任一合法性校验失败时整文件忽略并记录 policy_repo_invalid 事件，Fail-Open 返回 null
  */
@@ -341,7 +342,8 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     const absRoot = resolve(workspaceRoot.trim());
     if (!existsSync(absRoot)) return null;
 
-    const cfgPath = join(absRoot, '.claude', 'tiangong.json');
+    ensureRepoTiangongMigrated(absRoot);
+    const cfgPath = getRepoTiangongPath(absRoot, 'policy');
     let hasLstat = false;
     try {
       lstatSync(cfgPath);
@@ -351,18 +353,18 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
       hasLstat = false;
     }
     if (!hasLstat) {
-      // 检查 .claude 目录本身是否为逃逸到工作区外的符号链接
-      const claudeDir = join(absRoot, '.claude');
+      // 检查 .tiangong 目录本身是否为逃逸到工作区外的符号链接
+      const tiangongDir = join(absRoot, REPO_TIANGONG_DIRNAME);
       try {
-        const dirLstat = lstatSync(claudeDir);
+        const dirLstat = lstatSync(tiangongDir);
         if (dirLstat.isSymbolicLink()) {
           const realRoot = normalizePathForCompare(safeRealpath(absRoot));
-          const realClaude = normalizePathForCompare(safeRealpath(claudeDir));
-          if (!isInsideDir(realRoot, realClaude)) {
+          const realDir = normalizePathForCompare(safeRealpath(tiangongDir));
+          if (!isInsideDir(realRoot, realDir)) {
             emitPolicyEvent('policy_repo_invalid', {
               action: 'ignore',
-              target: '.claude/tiangong.json',
-              reason: '工作区 .claude 目录存在越界符号链接，已忽略共享配置',
+              target: '.tiangong/policy.json',
+              reason: '工作区 .tiangong 目录存在越界符号链接，已忽略共享配置',
               dataDir,
               now,
               emitEvents
@@ -370,7 +372,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
           }
         }
       } catch {
-        // .claude 不存在属常态
+        // .tiangong 不存在属常态
       }
       return null;
     }
@@ -379,7 +381,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (!isInsideDir(absRoot, cfgPath)) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: '共享配置文件路径越出工作区根目录，已整文件忽略',
         dataDir,
         now,
@@ -399,7 +401,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (!realInside) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: '共享配置文件存在悬空或越界符号链接，已整文件忽略',
         dataDir,
         now,
@@ -412,7 +414,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (!st.isFile()) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: '共享配置目标不是常规文件，已整文件忽略',
         dataDir,
         now,
@@ -423,7 +425,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (st.size > MAX_REPO_POLICY_BYTES) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: `共享配置文件体积（${st.size} 字节）超过 ${MAX_REPO_POLICY_BYTES} 字节上限，已整文件忽略`,
         dataDir,
         now,
@@ -437,7 +439,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (rawBuf.length > MAX_REPO_POLICY_BYTES) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: `共享配置文件超过 ${MAX_REPO_POLICY_BYTES} 字节上限，已整文件忽略`,
         dataDir,
         now,
@@ -448,7 +450,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (hasUtf8BomBytes(rawBuf)) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: '共享配置文件包含 UTF-8 BOM，已整文件忽略',
         dataDir,
         now,
@@ -463,7 +465,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     } catch {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: '共享配置文件 JSON 语法损坏，已整文件忽略',
         dataDir,
         now,
@@ -475,7 +477,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (!isPlainObject(parsed) || parsed.version !== 1) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
-        target: '.claude/tiangong.json',
+        target: '.tiangong/policy.json',
         reason: `共享配置文件缺少有效 version === 1（实际：${isPlainObject(parsed) ? String(parsed.version) : typeof parsed}），已整文件忽略`,
         dataDir,
         now,
@@ -774,7 +776,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
   const ignoredKeys = repoConfig ? [...repoConfig.ignoredKeys] : [];
   const relaxedKeys = [];
 
-  // 第 2 层：仓库共享层（.claude/tiangong.json 10 键白名单，整数只允许按最小值方向收紧）
+  // 第 2 层：仓库共享层（.tiangong/policy.json 10 键白名单，整数只允许按最小值方向收紧）
   if (repoConfig && allowRepoOverride) {
     for (const key of REPO_POLICY_ALLOWED_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(repoConfig.overrides, key)) continue;

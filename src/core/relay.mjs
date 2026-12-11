@@ -2,7 +2,7 @@
  * 天工（TianGong）多阶段大任务自动接力核心引擎
  *
  * 职责边界：
- * 1. 状态与绑定：维护工作区 .claude/relay-state.json 与会话绑定指针（零依赖、原子锁写入）
+ * 1. 状态与绑定：维护工作区 .tiangong/relay-state.json 与会话绑定指针（零依赖、原子锁写入）
  * 2. 客观水位评估：直接读取 Antigravity 本地 SQLite（ctxTokens/idle）、transcript.jsonl（增量 CHECKPOINT 计数）
  *    与 members.json（业务 worker 计数），按质量优先的可配置阈值输出精确决策
  * 3. 确定性拉起执行：校验单调防重锁、配额、工作树、在途 worker 后调用 ConversationService/CreateConversation，
@@ -27,17 +27,19 @@ import { isSafeConversationId } from './insights-contract.mjs';
 import { appendEvent } from './events.mjs';
 import { loadSettings } from './settings.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
+import {
+  REPO_PROCESS_FILE_REL_PATHS,
+  REPO_REL,
+  REPO_TIANGONG_DIRNAME,
+  ensureRepoTiangongMigrated,
+  getRepoTiangongPath
+} from './repo-tiangong.mjs';
 
 export const RELAY_STATE_VERSION = 1;
-export const RELAY_STATE_REL_PATH = '.claude/relay-state.json';
-export const DEFAULT_BOARD_REL_PATH = '.claude/execution-board.md';
+export const RELAY_STATE_REL_PATH = REPO_REL.relayState;
+export const DEFAULT_BOARD_REL_PATH = REPO_REL.board;
 
-const IGNORED_DIRTY_PREFIXES = Object.freeze([
-  '.claude/swarm-blueprint.json',
-  '.claude/relay-state.json',
-  '.claude/execution-board.md',
-  '.claude/pause-checkpoint.md'
-]);
+const IGNORED_DIRTY_PREFIXES = REPO_PROCESS_FILE_REL_PATHS;
 
 const CHECKPOINT_LINE_RE = /"type"\s*:\s*"CHECKPOINT"/;
 
@@ -62,7 +64,8 @@ function dedupeStrings(arr) {
 export function getWorkspaceRelayStatePath(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
   if (!root) return '';
-  return join(resolve(root), '.claude', 'relay-state.json');
+  ensureRepoTiangongMigrated(root);
+  return getRepoTiangongPath(root, 'relayState');
 }
 
 export function bindRelayConversation(conversationId, workspaceRoot, { statePath = '', dataDir, now = Date.now() } = {}) {
@@ -338,7 +341,7 @@ export function markRelayStageCompleted({
 }) {
   const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
   if (!resolvedPath || !existsSync(resolvedPath)) {
-    throw new Error('未找到接力状态文件 .claude/relay-state.json');
+    throw new Error('未找到接力状态文件 .tiangong/relay-state.json');
   }
 
   let completedStage = null;
@@ -362,7 +365,7 @@ export function markRelayStageCompleted({
   // 直接通过 relay-cli complete-stage 收口阶段时，反向同步同工作区蓝图的对应 Phase land 状态，消除蓝图与接力双源漂移
   if (syncBlueprint !== false && completedStage && nextState?.workspaceRoot) {
     try {
-      const bpPath = join(resolve(nextState.workspaceRoot), '.claude', 'swarm-blueprint.json');
+      const bpPath = getRepoTiangongPath(nextState.workspaceRoot, 'blueprint');
       if (existsSync(bpPath)) {
         withFileLockSync(`${bpPath}.lock`, () => {
           const rawBp = readFileSyncWithRetry(bpPath);
@@ -767,7 +770,7 @@ function inspectGitWorkspace(workspaceRoot) {
   }
 
   try {
-    // 不使用全局 -uall 避免大仓库未跟踪目录引发 ENOBUFS/卡顿；若出现折叠的 .claude/ 目录再做定向子探测
+    // 不使用全局 -uall 避免大仓库未跟踪目录引发 ENOBUFS/卡顿；若出现折叠的 .tiangong/ 目录再做定向子探测
     const statusRaw = execFileSync('git', ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -778,7 +781,7 @@ function inspectGitWorkspace(workspaceRoot) {
     const expandedPaths = [];
     let needsClaudeExpand = false;
     for (const rel of rawPaths) {
-      if (rel === '.claude' || rel === '.claude/') {
+      if (rel === REPO_TIANGONG_DIRNAME || rel === `${REPO_TIANGONG_DIRNAME}/`) {
         needsClaudeExpand = true;
       } else {
         expandedPaths.push(rel);
@@ -787,7 +790,7 @@ function inspectGitWorkspace(workspaceRoot) {
     if (needsClaudeExpand) {
       const claudeRaw = execFileSync(
         'git',
-        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', '.claude'],
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', REPO_TIANGONG_DIRNAME],
         {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
@@ -828,7 +831,7 @@ export function buildRelayPrompt(state, {
   const agyRoot = normalizeSlashPath(getAntigravityRoot(appDataDir));
   const nativeSwarmSkillPath = `${agyRoot}/builtin/skills/native_swarm/SKILL.md`;
   const swarmPaneSkillPath = `${agyRoot}/builtin/skills/swarm_pane/SKILL.md`;
-  const blueprintAbs = state.workspaceRoot ? join(resolve(state.workspaceRoot), '.claude', 'swarm-blueprint.json') : '';
+  const blueprintAbs = state.workspaceRoot ? getRepoTiangongPath(state.workspaceRoot, 'blueprint') : '';
   const hasBlueprintFile = Boolean(blueprintAbs && existsSync(blueprintAbs));
 
   const lines = [];
@@ -861,8 +864,8 @@ export function buildRelayPrompt(state, {
       lines.push(`- 宪章/规范文件：${normalizeSlashPath(cf)}`);
     }
   }
-  if (hasBlueprintFile && !state.charterFiles.some((f) => normalizeSlashPath(f).endsWith('.claude/swarm-blueprint.json'))) {
-    lines.push('- 全链路施工蓝图：.claude/swarm-blueprint.json');
+  if (hasBlueprintFile && !state.charterFiles.some((f) => normalizeSlashPath(f).endsWith('.tiangong/swarm-blueprint.json'))) {
+    lines.push('- 全链路施工蓝图：.tiangong/swarm-blueprint.json');
   }
   lines.push(`- 当前交接板：${normalizeSlashPath(state.boardFile)}`);
   lines.push(`- 接力状态文件：${RELAY_STATE_REL_PATH}`);
@@ -942,12 +945,12 @@ export async function executeRelayHandoff({
   const sr = resolvedSettings.modules.quotaGuard.sessionRelay;
   const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
   if (!resolvedPath || !existsSync(resolvedPath)) {
-    return { ok: false, code: 'STATE_NOT_FOUND', message: '未找到接力状态文件 .claude/relay-state.json，请先执行 init。' };
+    return { ok: false, code: 'STATE_NOT_FOUND', message: '未找到接力状态文件 .tiangong/relay-state.json，请先执行 init。' };
   }
 
   const state = readRelayState(resolvedPath);
   if (!state) {
-    return { ok: false, code: 'STATE_CORRUPTED', message: '接力状态文件 .claude/relay-state.json 解析失败。' };
+    return { ok: false, code: 'STATE_CORRUPTED', message: '接力状态文件 .tiangong/relay-state.json 解析失败。' };
   }
   if (!state.enabled || state.hardStopped) {
     return {
@@ -1163,7 +1166,7 @@ export async function executeRelayHandoff({
 
   // 若工作区存在全链路蓝图文件，同步将下一棒会话绑定到该蓝图并更新 activeConversationId
   try {
-    const bpPath = join(resolve(state.workspaceRoot), '.claude', 'swarm-blueprint.json');
+    const bpPath = getRepoTiangongPath(state.workspaceRoot, 'blueprint');
     if (existsSync(bpPath)) {
       withFileLockSync(`${bpPath}.lock`, () => {
         const rawBp = readFileSyncWithRetry(bpPath);

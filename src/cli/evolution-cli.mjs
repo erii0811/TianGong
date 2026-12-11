@@ -1,7 +1,8 @@
 /**
  * 天工（TianGong）主动演进与记忆 CLI（打包至 dist/evolution-cli.mjs）
  * - 零第三方运行时依赖，UTF-8 无 BOM
- * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）
+ * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）/
+ *   migrate（产品迁移）/ migration-status（只读）/ scan-secrets（只读脱敏扫描）/ redact-secrets（独占锁清洗）/ reconcile（记忆文件对账）
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
@@ -23,8 +24,12 @@ import {
   isExclusiveLockActive,
   listInboxProposals,
   recordWorkspaceMeta,
+  redactEvolutionSecrets,
+  scanEvolutionSecrets,
   withExclusiveLock
 } from '../core/evolution-store.mjs';
+import { reconcileMemoryFiles, scanMemoryFileSecrets } from '../core/memory-service.mjs';
+import { getProductMigrationStatus, runProductMigration } from '../core/product-migration.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
 import { loadSettings } from '../core/settings.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
@@ -48,7 +53,7 @@ const VALUE_FLAGS = new Set([
   'until-id',
   'cutoff-ts'
 ]);
-const BOOL_FLAGS = new Set(['json', 'help']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
 
 function hasBomPrefix(buf) {
@@ -187,6 +192,11 @@ function emitUsage(writeOut) {
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
+    '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
+    '  migration-status  [--data-dir <dir>] [--json]                  查看迁移结果',
+    '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库与记忆文件中的凭据（有命中时退出码 2）',
+    '  redact-secrets    [--data-dir <dir>] [--json]                  清洗存量库中的凭据（独占锁）',
+    '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
     '',
     '退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受'
   ];
@@ -276,7 +286,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
   if (!command) {
-    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（scan | evidence | import-proposals | mark-reviewed | list | status）' });
+    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（scan | evidence | import-proposals | mark-reviewed | list | status | migrate | migration-status | scan-secrets | redact-secrets | reconcile）' });
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
 
@@ -485,6 +495,46 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         exclusiveLock: lockState
       });
       return EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'migrate') {
+      const res = runProductMigration({ dataDir, now: nowMs, force: Boolean(flags.force) });
+      emitJson(writeOut, { ...res, ok: res.ok !== false });
+      return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'migration-status') {
+      emitJson(writeOut, { ok: true, ...getProductMigrationStatus({ dataDir }) });
+      return EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'scan-secrets') {
+      const dbScan = scanEvolutionSecrets({ dataDir });
+      const fileScan = scanMemoryFileSecrets({ dataDir });
+      const total = Number(dbScan.total || 0) + Number(fileScan.total || 0);
+      emitJson(writeOut, {
+        ok: true,
+        clean: total === 0,
+        total,
+        database: dbScan,
+        memoryFiles: fileScan
+      });
+      return total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
+    }
+
+    if (command === 'redact-secrets') {
+      const res = withExclusiveLock(
+        () => redactEvolutionSecrets({ dataDir, skipIfLocked: false, now: nowMs }),
+        { dataDir, now: nowMs }
+      );
+      emitJson(writeOut, { ...res, ok: res.ok !== false });
+      return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'reconcile') {
+      const res = reconcileMemoryFiles({ dataDir, now: nowMs });
+      emitJson(writeOut, { ...res, ok: res.ok !== false });
+      return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
     }
 
     emitJson(writeOut, { ok: false, command, error: `未知子命令：${command}` });

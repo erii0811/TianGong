@@ -1735,7 +1735,7 @@ function checkSecRule(cmd, pathCtx, hygieneCache) {
   for (const t of targets) {
     if (!isSensitiveSecretFilename(t)) continue;
 
-    // 只有确实落在工作区内部的目标才允许查询 .claude/hygiene.json 的 ignorePaths 豁免
+    // 只有确实落在工作区内部的目标才允许查询 .tiangong/hygiene.json 的 ignorePaths 豁免
     const wsCheck = inspectTargetWithinWorkspace(t, pathCtx, { allowWorkspaceRootSelf: false });
     if (wsCheck.safe && wsCheck.workspaceRoot && wsCheck.relPath) {
       let ignorePaths = hygieneCache.get(wsCheck.workspaceRoot);
@@ -1752,7 +1752,7 @@ function checkSecRule(cmd, pathCtx, hygieneCache) {
       rule: 'safety_fence_secret',
       defaultAction: 'deny',
       summary: `${cmd.program} 尝试明文读取凭据文件 (${t})`,
-      reason: `【天工安全围栏·凭据保护】已拦截明文读取敏感凭据文件（${t}）。示例模板（.env.example/.sample/.template/.dist）及项目 .claude/hygiene.json 显式忽略路径可豁免；如确需读取，请在消息中加入 #allow-danger 单次放行。`
+      reason: `【天工安全围栏·凭据保护】已拦截明文读取敏感凭据文件（${t}）。示例模板（.env.example/.sample/.template/.dist）及项目 .tiangong/hygiene.json 显式忽略路径可豁免；如确需读取，请在消息中加入 #allow-danger 单次放行。`
     };
   }
   return null;

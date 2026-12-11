@@ -8,6 +8,7 @@
  * 5. P1/P2 收口：Agent Plugins 1.1.0 归因、默认快捷键避让与老用户保留、relay-cli 沙箱网络隔离提示与技能正文同步
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

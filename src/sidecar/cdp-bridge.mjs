@@ -55,6 +55,8 @@ import { readSessionFleetAsync } from '../core/fleet-view.mjs';
 import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok.mjs';
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
 import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
+import { resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
+import { applyMemoryPatch, materializeMemoryFile } from '../core/memory-service.mjs';
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
@@ -159,9 +161,9 @@ const VALID_PROJECT_PROFILES_SET = new Set(PROJECT_PROFILES);
 const VALID_SESSION_SEARCH_SOURCES_SET = new Set(SESSION_SEARCH_SOURCES);
 
 const REPO_WRITE_PATHS_BY_EFFECTIVE_KIND = Object.freeze({
-  hygiene_rule: '.claude/hygiene.json',
-  checklist_item: 'docs/review-checklist.md',
-  memory_shared: '.claude/tiangong-memory.json'
+  hygiene_rule: '.tiangong/hygiene.json',
+  checklist_item: '.tiangong/review-checklist.md',
+  memory_shared: '.tiangong/memory.json'
 });
 
 const MEMORY_TARGET_KINDS_SET = new Set([
@@ -176,6 +178,7 @@ const MEMORY_INDEX_TARGET_KINDS = new Set([
   'memory_shared',
   'memory_stack',
   'memory_global',
+  'memory_update',
   'stale_cleanup'
 ]);
 
@@ -251,6 +254,7 @@ const POLICY_KEY_LABELS = Object.freeze({
   'sessionRelay.confirmRunningTimeoutSec': '接力确认超时（秒）',
   'evolution.enabled': '启用主动演进与跨端记忆',
   'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
+  'evolution.instantMemoryEnabled': '启用即时记忆（memory_* 工具与兜底补记）',
   'evolution.memoryRecallEnabled': '启用对话前记忆召回注入',
   'evolution.memoryRecallMaxChars': '单条记忆召回最大字符数',
   'evolution.memoryRecallMaxPerTurn': '每轮记忆召回最大条数',
@@ -2621,8 +2625,27 @@ export function createCdpBridge(options = {}) {
             requiresConfirmation: true,
             proposalId: proposal.id,
             targetKind: effectiveTargetKind,
-            targetPath: REPO_WRITE_PATHS_BY_EFFECTIVE_KIND[effectiveTargetKind]
+            targetPath: effectiveTargetKind === 'checklist_item' && resolvedWsRoot
+              ? (resolveReviewChecklistPath(resolvedWsRoot, { forWrite: true }).rel || REPO_WRITE_PATHS_BY_EFFECTIVE_KIND.checklist_item)
+              : REPO_WRITE_PATHS_BY_EFFECTIVE_KIND[effectiveTargetKind]
           };
+        }
+
+        // 修订或删除仓库共享经验同样改写仓库文件，需与写入共享经验一样先确认路径
+        if (action !== 'reject' && effectiveTargetKind === 'memory_update' && params?.confirmSharedWrite !== true) {
+          const targetMemoryId = Number(proposal.draftPayload?.memoryId);
+          const targetMemory = Number.isInteger(targetMemoryId) && targetMemoryId > 0
+            ? listProjectMemories({ dataDir, ids: [targetMemoryId] })[0]
+            : null;
+          if (targetMemory?.scope === 'project_shared') {
+            return {
+              ok: false,
+              requiresConfirmation: true,
+              proposalId: proposal.id,
+              targetKind: effectiveTargetKind,
+              targetPath: REPO_WRITE_PATHS_BY_EFFECTIVE_KIND.memory_shared
+            };
+          }
         }
 
         if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
@@ -2660,7 +2683,10 @@ export function createCdpBridge(options = {}) {
         if (decision === 'approved' && MEMORY_INDEX_TARGET_KINDS.has(res.targetKind)) {
           const targetScope = res.targetKind === 'memory_stack'
             ? 'stack'
-            : (res.targetKind === 'memory_global' || res.targetKind === 'stale_cleanup' ? 'global' : '');
+            : (res.targetKind === 'memory_global' || res.targetKind === 'stale_cleanup' ||
+              (res.targetKind === 'memory_update' && (res.memoryScope === 'global' || res.memoryScope === 'stack'))
+              ? 'global'
+              : '');
           const resolvedWsHash = resolvedWsRoot ? safeComputeWorkspaceHash(resolvedWsRoot) : '';
           const targetWsHash = resolvedWsHash || proposal.workspaceHash;
           const alignedWsRoot = resolvedWsHash && resolvedWsHash === targetWsHash ? resolvedWsRoot : '';
@@ -2852,6 +2878,15 @@ export function createCdpBridge(options = {}) {
           recordWorkspaceMeta(wsHash, { workspaceRoot: normalizedWsRoot, dataDir, now });
         }
 
+        // 面板新增或编辑的天工记忆同步写成记忆文件（仓库共享经验以仓库 .tiangong/memory.json 为内容层）
+        if (rawScope !== 'project_shared') {
+          materializeMemoryFile(upsertRes.id, {
+            workspaceRoot: normalizedWsRoot || resolveObservedWorkspaceRootByHash(wsHash),
+            actor: 'panel',
+            reason: upsertRes.created ? '面板新增记忆' : '面板编辑记忆'
+          }, { dataDir, now });
+        }
+
         const alignedRebuildRoot =
           normalizedWsRoot && safeComputeWorkspaceHash(normalizedWsRoot) === wsHash
             ? normalizedWsRoot
@@ -2901,11 +2936,17 @@ export function createCdpBridge(options = {}) {
         }
 
         const now = Date.now();
-        const updRes = updateMemoryStatus(memId, status, { dataDir, now, skipIfLocked: true });
-        if (updRes?.skipped && updRes.reason === 'exclusive_lock') {
+        // 归档时记忆文件移出内容层、恢复时重新写出，修订历史保留原文且可撤销
+        const updRes = existing.sourceType === 'native'
+          ? applyMemoryPatch(memId, { status }, { reason: `面板将状态改为 ${status}`, actor: 'panel', source: 'panel' }, { dataDir, now })
+          : (() => {
+              const r = updateMemoryStatus(memId, status, { dataDir, now, skipIfLocked: true });
+              return r?.skipped ? { ok: false, code: 'LOCKED' } : { ok: Number(r?.updated || 0) > 0 };
+            })();
+        if (updRes?.code === 'LOCKED') {
           throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可更新记忆状态。', 'EXCLUSIVE_LOCK', 409);
         }
-        if (!updRes || updRes.updated === 0) {
+        if (!updRes?.ok) {
           throw createCodedError('更新项目记忆状态失败。', 'INTERNAL_ERROR', 500);
         }
 
@@ -2926,7 +2967,7 @@ export function createCdpBridge(options = {}) {
           ok: true,
           id: memId,
           status,
-          updated: updRes.updated,
+          updated: 1,
           rebuiltWorkspaces
         };
       }

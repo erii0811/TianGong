@@ -1,0 +1,1108 @@
+/**
+ * 天工（TianGong）即时记忆服务：memory_save / update / forget / get / search 的领域实现
+ * - 路由按 §2.5（memory-routing.mjs）：项目记忆当场生效、可撤销；全局记忆、仓库共享经验、技术栈记忆进收件箱审批
+ * - 内容层是 <天工目录>/memory/ 下的记忆文件（一条一个 .md，各目录维护 MEMORY.md 索引）；evolution.db 是统一索引、
+ *   修订历史（可回滚）与证据账本
+ * - 记忆文件被手工增删改时由 reconcileMemoryFiles 回写索引
+ * - 全链路 Fail-Open：任何异常返回结构化错误，不抛到宿主
+ */
+
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import {
+  MEMORY_TYPES
+} from './evolution-contract.mjs';
+import {
+  applyMemoryPatchInTx,
+  createInboxProposal,
+  deleteMemoryRowInTx,
+  getMemoryRevision,
+  insertMemoryEventInTx,
+  insertMemoryRevisionInTx,
+  insertMemoryRowInTx,
+  listProjectMemories,
+  markMemoryRevisionRolledBack,
+  openEvolutionDb,
+  readMemoryIndex,
+  readMemorySnapshotInTx,
+  readWorkspaceMeta,
+  rebuildMemoryIndex,
+  recordMemoryEvents,
+  recordWorkspaceMeta,
+  searchMemories,
+  withEvolutionWriteTransaction
+} from './evolution-store.mjs';
+import {
+  computeMemoryContentHash,
+  deleteMemoryFile,
+  MEMORY_INDEX_FILENAME,
+  readMemoryFile,
+  resolveMemoryFileDir,
+  writeMemoryFile,
+  writeMemoryIndexFile
+} from './memory-files.mjs';
+import {
+  routeMemorySaveInput,
+  validateMemoryPatch,
+  validateMemorySaveInput
+} from './memory-routing.mjs';
+import {
+  getGlobalMemoryDir,
+  getProjectsMemoryRoot,
+  listProjectMemoryDirs,
+  resolveTiangongHomeForData
+} from './tiangong-home.mjs';
+import { findCredentials } from './privacy-redact.mjs';
+import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
+
+const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
+const DUPLICATE_SIMILARITY = 0.6;
+const RELATED_SIMILARITY = 0.35;
+const MAX_SIMILAR_REPORTED = 5;
+const MAX_GET_IDS = 10;
+const MAX_SEARCH_RESULTS = 20;
+
+function nowOf(now) {
+  const n = Number(now);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : Date.now();
+}
+
+function fail(code, message, extra = {}) {
+  return { ok: false, code, message, ...extra };
+}
+
+function homeOf(ctx = {}) {
+  return ctx.tiangongHome ? resolve(ctx.tiangongHome) : resolveTiangongHomeForData(ctx.dataDir);
+}
+
+function scopeLabel(scope) {
+  if (scope === 'global') return '全局记忆';
+  if (scope === 'stack') return '技术栈记忆';
+  if (scope === 'project_shared') return '仓库共享经验';
+  return '项目记忆';
+}
+
+function resolveWorkspace(workspaceRoot) {
+  const raw = String(workspaceRoot || '').trim();
+  if (!raw) return null;
+  try {
+    const normRoot = normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: true });
+    return { normRoot, wsHash: computeWorkspaceHash(normRoot, { requireExists: false }) };
+  } catch {
+    return null;
+  }
+}
+
+// =============================================================================
+// 相似度（查重与冲突提示）
+// =============================================================================
+
+function bigramSet(text) {
+  const s = String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+  const chars = Array.from(s);
+  const out = new Set();
+  for (let i = 0; i + 1 < chars.length; i += 1) out.add(chars[i] + chars[i + 1]);
+  if (chars.length === 1) out.add(chars[0]);
+  return out;
+}
+
+function jaccard(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter += 1;
+  return inter / (a.size + b.size - inter);
+}
+
+function normalizeTitleKey(title) {
+  return String(title || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 在可见范围（本工作区项目记忆与仓库共享经验 + 全局 + 技术栈）内找相似记忆：
+ * 标题相同或综合相似度 >= 0.6 记为疑似重复，>= 0.35 记为相关（可能冲突）
+ */
+export function findSimilarMemories({ title, body, workspaceHash = '', excludeId = 0 }, ctx = {}) {
+  const candidates = listProjectMemories({ dataDir: ctx.dataDir, excludeArchived: true })
+    .filter((m) => m.id !== excludeId)
+    .filter((m) => m.scope === 'global' || m.scope === 'stack' ||
+      (workspaceHash && m.workspaceHash === workspaceHash));
+  const titleKey = normalizeTitleKey(title);
+  const titleGrams = bigramSet(title);
+  const bodyGrams = bigramSet(`${title} ${body}`);
+  const scored = [];
+  for (const m of candidates) {
+    const exactTitle = normalizeTitleKey(m.title) === titleKey;
+    const titleSim = jaccard(titleGrams, bigramSet(m.title));
+    const bodySim = jaccard(bodyGrams, bigramSet(`${m.title} ${m.guidance}`));
+    const score = exactTitle ? 1 : Math.max(titleSim * 0.6 + bodySim * 0.4, bodySim);
+    if (score >= RELATED_SIMILARITY) {
+      scored.push({
+        id: m.id,
+        title: m.title,
+        memoryType: m.memoryType,
+        scope: m.scope,
+        score: Math.round(score * 100) / 100,
+        relation: exactTitle || score >= DUPLICATE_SIMILARITY ? 'duplicate' : 'related'
+      });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.id - b.id);
+  return scored.slice(0, MAX_SIMILAR_REPORTED);
+}
+
+// =============================================================================
+// 文件与索引维护
+// =============================================================================
+
+function snapshotToFileMemory(snap) {
+  return {
+    id: snap.id,
+    title: snap.title,
+    description: snap.description,
+    memoryType: snap.memoryType,
+    scope: snap.scope,
+    stackTag: snap.stackTag,
+    hosts: snap.hosts,
+    body: snap.body,
+    why: snap.why,
+    howToApply: snap.howToApply,
+    filePath: snap.filePath
+  };
+}
+
+/**
+ * 事务内：把记忆行写成文件并回写 file_path / content_hash；返回写后快照。仓库共享经验与外部记忆不落天工目录
+ */
+function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '', createdMs = 0 } = {}) {
+  const snap = readMemorySnapshotInTx(db, memoryId);
+  if (!snap) throw new Error(`记忆 #${memoryId} 不存在`);
+  if (snap.scope === 'project_shared' || snap.status === 'archived') return snap;
+  const row = db.prepare('SELECT source_type, created_ms, updated_ms FROM project_memories WHERE id = ?').get(memoryId);
+  if (String(row?.source_type || 'native') !== 'native') return snap;
+  const res = writeMemoryFile({
+    ...snapshotToFileMemory(snap),
+    workspaceHash: snap.workspaceHash,
+    createdMs: createdMs || Number(row?.created_ms || 0),
+    updatedMs: Number(row?.updated_ms || 0)
+  }, { tiangongHome, workspaceRoot });
+  if (!res.ok) throw new Error(`写入记忆文件失败：${res.error || res.reason}`);
+  db.prepare('UPDATE project_memories SET file_path = ?, content_hash = ? WHERE id = ?')
+    .run(res.filePath, res.contentHash, memoryId);
+  return readMemorySnapshotInTx(db, memoryId);
+}
+
+function sortForIndex(a, b) {
+  const ta = TYPE_ORDER[a.memoryType] ?? 9;
+  const tb = TYPE_ORDER[b.memoryType] ?? 9;
+  if (ta !== tb) return ta - tb;
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  const la = Number(a.lastHitMs || 0);
+  const lb = Number(b.lastHitMs || 0);
+  if (la !== lb) return lb - la;
+  return Number(b.updatedMs || 0) - Number(a.updatedMs || 0) || a.id - b.id;
+}
+
+/**
+ * 重写全局目录或某个项目目录的 MEMORY.md（按 feedback -> user -> lesson -> project -> reference 排序）
+ */
+export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}) {
+  const tiangongHome = homeOf(ctx);
+  if (scope === 'global' || scope === 'stack') {
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, status: 'active', sourceType: 'native' })
+      .filter((m) => (m.scope === 'global' || m.scope === 'stack') && m.filePath);
+    rows.sort(sortForIndex);
+    return writeMemoryIndexFile(getGlobalMemoryDir({ tiangongHome }), rows, { heading: '全局记忆索引' });
+  }
+  if (scope === 'project_private' && workspaceHash) {
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, workspaceHash, scope: 'project_private', status: 'active', sourceType: 'native' })
+      .filter((m) => m.filePath);
+    const dir = rows[0]?.filePath ? dirname(rows[0].filePath) : resolveMemoryFileDir({ scope, workspaceHash, tiangongHome, create: false });
+    if (!dir) return { ok: false, reason: 'no_memory_dir' };
+    rows.sort(sortForIndex);
+    const meta = readWorkspaceMeta(workspaceHash, { dataDir: ctx.dataDir });
+    const heading = meta?.name ? `${meta.name} 项目记忆索引` : '项目记忆索引';
+    return writeMemoryIndexFile(dir, rows, { heading });
+  }
+  return { ok: false, reason: 'unsupported_scope' };
+}
+
+function collectStackTagsFromIndex(wsHash, dataDir) {
+  const prev = readMemoryIndex(wsHash, { dataDir });
+  if (!Array.isArray(prev?.entries)) return [];
+  return [...new Set(prev.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))];
+}
+
+/**
+ * 写入后刷新：目录索引 MEMORY.md 与宿主侧送达索引缓存（尽力而为，失败不影响写入结果）
+ */
+function refreshAfterWrite({ scope, workspaceHash = '' }, ctx = {}) {
+  try {
+    regenerateMemoryDirIndex({ scope, workspaceHash }, ctx);
+  } catch {
+    // 目录索引刷新 Fail-Open
+  }
+  if (!ctx.dataDir) return;
+  try {
+    if (workspaceHash && (scope === 'project_private' || scope === 'project_shared')) {
+      rebuildMemoryIndex(workspaceHash, { dataDir: ctx.dataDir, stackTags: collectStackTagsFromIndex(workspaceHash, ctx.dataDir) });
+    }
+  } catch {
+    // 送达索引刷新 Fail-Open
+  }
+}
+
+// =============================================================================
+// memory_save
+// =============================================================================
+
+function buildProposalDraft(value, route) {
+  return {
+    title: value.title,
+    guidance: value.body,
+    category: value.type,
+    memoryType: value.type,
+    description: value.description,
+    why: value.why,
+    howToApply: value.howToApply,
+    hosts: value.hosts,
+    triggers: value.triggers.map((t) => ({ kind: t.kind, value: t.value })),
+    ...(value.supersedes.length > 0 ? { supersedes: value.supersedes } : {}),
+    routeKind: route.kind
+  };
+}
+
+/**
+ * 即时记忆写入（§5.1）：校验 -> 路由 -> 项目记忆当场写入（文件 + 索引 + 修订）或生成收件箱提案
+ * ctx：{ dataDir, tiangongHome?, now?, actor?, conversationId?, source? }
+ */
+export function saveMemory(input = {}, ctx = {}) {
+  try {
+    const checked = validateMemorySaveInput(input);
+    if (!checked.ok) return checked;
+    const value = checked.value;
+    const warnings = [...checked.warnings];
+    const route = routeMemorySaveInput({ ...value, workspaceRoot: value.workspaceRoot });
+    const nowMs = nowOf(ctx.now);
+    const actor = String(ctx.actor || 'model');
+    const tiangongHome = homeOf(ctx);
+
+    let ws = null;
+    if (value.workspaceRoot) {
+      ws = resolveWorkspace(value.workspaceRoot);
+      if (!ws) return fail('INVALID_WORKSPACE', `工作区路径不存在或无法访问：${value.workspaceRoot}`);
+    }
+    if ((route.scope === 'project_private' || route.scope === 'project_shared') && !ws) {
+      return fail('MISSING_WORKSPACE', `${scopeLabel(route.scope)}需要提供 workspaceRoot（当前工作区绝对路径）`);
+    }
+
+    const similar = findSimilarMemories({
+      title: value.title,
+      body: value.body,
+      workspaceHash: ws?.wsHash || ''
+    }, ctx);
+
+    if (route.governance === 'inbox') {
+      const proposal = createInboxProposal({
+        targetKind: route.inboxKind,
+        workspaceHash: ws?.wsHash || '',
+        title: value.title,
+        rationale: value.why || value.description || '会话中经 memory_save 提交的即时记忆',
+        evidence: {
+          source: String(ctx.source || 'memory_save'),
+          routeKind: route.kind,
+          ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {}),
+          ...(ws ? { workspaceRoot: ws.normRoot } : {})
+        },
+        draftPayload: buildProposalDraft(value, route)
+      }, { dataDir: ctx.dataDir, now: nowMs });
+      if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+      if (proposal.rejected) {
+        return fail(proposal.reason === 'inbox_full' ? 'INBOX_FULL' : 'PROPOSAL_REJECTED',
+          proposal.reason === 'inbox_full' ? '演进收件箱已满，请先在面板处理待审提案' : `提案被拒：${proposal.reason || ''}`);
+      }
+      return {
+        ok: true,
+        governance: 'inbox',
+        route: route.kind,
+        target: route.target,
+        scope: route.scope,
+        proposalId: proposal.id || null,
+        deduplicated: Boolean(proposal.deduplicated),
+        similar,
+        warnings,
+        message: `已提交${scopeLabel(route.scope)}提案 #${proposal.id}，用户在天工面板收件箱批准后生效`
+      };
+    }
+
+    // 项目记忆：当场生效
+    const wsHash = ws.wsHash;
+    recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
+    const filesToDelete = [];
+    let createdFile = '';
+    const outcome = withEvolutionWriteTransaction((db) => {
+      const existing = db.prepare(
+        "SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = 'project_private' AND title = ? AND source_type = 'native'"
+      ).get(wsHash, value.title);
+      let memoryId;
+      let action;
+      let before = null;
+      if (existing) {
+        memoryId = Number(existing.id);
+        action = 'update';
+        const applied = applyMemoryPatchInTx(db, memoryId, {
+          body: value.body,
+          why: value.why,
+          howToApply: value.howToApply,
+          description: value.description,
+          memoryType: value.type,
+          hosts: value.hosts,
+          status: 'active',
+          ...(value.triggers.length > 0 ? { triggers: value.triggers } : {})
+        }, { now: nowMs });
+        before = applied.before;
+      } else {
+        action = 'create';
+        memoryId = insertMemoryRowInTx(db, {
+          scope: 'project_private',
+          workspaceHash: wsHash,
+          sourceType: 'native',
+          category: value.type,
+          memoryType: value.type,
+          title: value.title,
+          guidance: value.body,
+          description: value.description,
+          why: value.why,
+          howToApply: value.howToApply,
+          hosts: value.hosts,
+          triggers: value.triggers,
+          tier: value.triggers.length > 0 ? 'T2' : 'T1',
+          governance: 'auto',
+          sourceEvidence: {
+            source: String(ctx.source || 'memory_save'),
+            ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {})
+          }
+        }, { now: nowMs });
+      }
+      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: ws.normRoot });
+      if (action === 'create') createdFile = after.filePath;
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId,
+        action,
+        actor,
+        reason: action === 'create' ? '即时记忆写入' : '同名记忆按新内容修订',
+        before,
+        after,
+        evidence: { source: String(ctx.source || 'memory_save'), ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {}) },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId,
+        eventType: action === 'create' ? 'created' : 'updated',
+        conversationId: ctx.conversationId || '',
+        workspaceHash: wsHash,
+        channel: 'memory_save',
+        detail: { revisionId }
+      }, { now: nowMs });
+
+      const superseded = [];
+      for (const oldId of value.supersedes) {
+        if (oldId === memoryId) continue;
+        const old = readMemorySnapshotInTx(db, oldId);
+        if (!old || old.scope !== 'project_private' || old.workspaceHash !== wsHash || old.status === 'archived') continue;
+        const applied = applyMemoryPatchInTx(db, oldId, { status: 'archived', filePath: '', contentHash: '' }, { now: nowMs });
+        insertMemoryRevisionInTx(db, {
+          memoryId: oldId,
+          action: 'supersede',
+          actor,
+          reason: `被 #${memoryId} 取代`,
+          before: applied.before,
+          after: applied.after,
+          evidence: { supersededBy: memoryId },
+          now: nowMs
+        });
+        insertMemoryEventInTx(db, {
+          memoryId: oldId,
+          eventType: 'corrected',
+          conversationId: ctx.conversationId || '',
+          workspaceHash: wsHash,
+          channel: 'memory_save',
+          detail: { supersededBy: memoryId }
+        }, { now: nowMs });
+        if (old.filePath) filesToDelete.push(old.filePath);
+        superseded.push(oldId);
+      }
+      return { memoryId, action, revisionId, filePath: after.filePath, superseded };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    const res = outcome.value;
+    for (const p of filesToDelete) deleteMemoryFile(p, { tiangongHome });
+    refreshAfterWrite({ scope: 'project_private', workspaceHash: wsHash }, ctx);
+    return {
+      ok: true,
+      governance: 'immediate',
+      route: route.kind,
+      target: route.target,
+      scope: 'project_private',
+      id: res.memoryId,
+      action: res.action,
+      revisionId: res.revisionId,
+      filePath: res.filePath,
+      superseded: res.superseded,
+      similar: similar.filter((s) => s.id !== res.memoryId),
+      warnings,
+      message: res.action === 'create'
+        ? `已记到项目记忆 #${res.memoryId}（当场生效，可在天工面板撤销）`
+        : `同名项目记忆 #${res.memoryId} 已按新内容修订（可在天工面板撤销）`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `写入记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// memory_update / memory_forget
+// =============================================================================
+
+function loadMemoryOrFail(id, ctx) {
+  const numId = Math.trunc(Number(id));
+  if (!Number.isInteger(numId) || numId <= 0) return { error: fail('INVALID_PARAMS', 'id 必须为正整数') };
+  const list = listProjectMemories({ dataDir: ctx.dataDir, ids: [numId] });
+  const mem = list[0];
+  if (!mem) return { error: fail('NOT_FOUND', `未找到记忆 #${numId}`) };
+  if (mem.sourceType === 'external') {
+    return { error: fail('READ_ONLY', `#${numId} 是外部导入的只读记忆，需先在天工面板「转为天工记忆」后再修订`) };
+  }
+  return { mem };
+}
+
+function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
+  const proposal = createInboxProposal({
+    targetKind: 'memory_update',
+    workspaceHash: mem.workspaceHash || '',
+    title: `${action === 'forget' ? '删除' : '修订'}${scopeLabel(mem.scope)} #${mem.id}：${mem.title}`.slice(0, 120),
+    rationale: reason,
+    evidence: {
+      source: String(ctx.source || `memory_${action}`),
+      memoryId: mem.id,
+      ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {})
+    },
+    draftPayload: { memoryId: mem.id, action, patch, reason },
+    dedupeKey: `memory_update:${mem.id}:${action}:${computeMemoryContentHash(JSON.stringify(patch))}`
+  }, { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
+  if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  if (proposal.rejected) return fail('INBOX_FULL', '演进收件箱已满，请先在面板处理待审提案');
+  return {
+    ok: true,
+    governance: 'inbox',
+    id: mem.id,
+    proposalId: proposal.id || null,
+    message: `${scopeLabel(mem.scope)}的${action === 'forget' ? '删除' : '修订'}已提交为提案 #${proposal.id}，批准后生效`
+  };
+}
+
+/**
+ * 按补丁修订一条记忆并写修订历史（事务内：补丁 -> 重写文件 -> 修订记录 -> 账本），供即时修订与审批落地共用
+ */
+export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model', source = '', conversationId = '' } = {}, ctx = {}) {
+  const nowMs = nowOf(ctx.now);
+  const tiangongHome = homeOf(ctx);
+  let scope = '';
+  let wsHash = '';
+  const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
+  const outcome = withEvolutionWriteTransaction((db) => {
+    const applied = applyMemoryPatchInTx(db, memoryId, effectivePatch, { now: nowMs });
+    if (!applied) return { ok: false, code: 'NOT_FOUND' };
+    scope = applied.after.scope;
+    wsHash = applied.after.workspaceHash;
+    const meta = wsHash ? readWorkspaceMeta(wsHash, { dataDir: ctx.dataDir }) : null;
+    const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '' });
+    const revisionId = insertMemoryRevisionInTx(db, {
+      memoryId,
+      action: 'update',
+      actor,
+      reason,
+      before: applied.before,
+      after,
+      evidence: { source: source || 'memory_update', ...(conversationId ? { conversationId } : {}) },
+      now: nowMs
+    });
+    insertMemoryEventInTx(db, {
+      memoryId,
+      eventType: 'updated',
+      conversationId,
+      workspaceHash: wsHash,
+      channel: source || 'memory_update',
+      detail: { revisionId, reason }
+    }, { now: nowMs });
+    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after };
+  }, { dataDir: ctx.dataDir, now: nowMs });
+  if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  const res = outcome.value;
+  if (!res.ok) return fail(res.code || 'UPDATE_FAILED', '修订失败');
+  if (res.before?.filePath && (!res.after?.filePath || resolve(res.before.filePath) !== resolve(res.after.filePath))) {
+    deleteMemoryFile(res.before.filePath, { tiangongHome });
+  }
+  refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
+  return { ok: true, revisionId: res.revisionId, filePath: res.filePath };
+}
+
+/**
+ * 删除一条记忆（事务内：快照 -> 删行 -> 修订记录；提交后删文件并刷新索引），供即时删除与审批落地共用
+ */
+export function applyMemoryForget(memoryId, { reason = '', actor = 'model', source = '', conversationId = '', action = 'forget' } = {}, ctx = {}) {
+  const nowMs = nowOf(ctx.now);
+  const tiangongHome = homeOf(ctx);
+  const outcome = withEvolutionWriteTransaction((db) => {
+    const before = readMemorySnapshotInTx(db, memoryId);
+    if (!before) return { ok: false, code: 'NOT_FOUND' };
+    deleteMemoryRowInTx(db, memoryId);
+    const revisionId = insertMemoryRevisionInTx(db, {
+      memoryId,
+      action,
+      actor,
+      reason,
+      before,
+      after: null,
+      evidence: { source: source || 'memory_forget', ...(conversationId ? { conversationId } : {}) },
+      now: nowMs
+    });
+    insertMemoryEventInTx(db, {
+      memoryId,
+      eventType: 'forgotten',
+      conversationId,
+      workspaceHash: before.workspaceHash,
+      channel: source || 'memory_forget',
+      detail: { revisionId, reason }
+    }, { now: nowMs });
+    return { ok: true, revisionId, before };
+  }, { dataDir: ctx.dataDir, now: nowMs });
+  if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  const res = outcome.value;
+  if (!res.ok) return fail(res.code || 'FORGET_FAILED', '删除失败');
+  if (res.before.filePath) deleteMemoryFile(res.before.filePath, { tiangongHome });
+  refreshAfterWrite({ scope: res.before.scope, workspaceHash: res.before.workspaceHash }, ctx);
+  return { ok: true, revisionId: res.revisionId, before: res.before };
+}
+
+/**
+ * memory_update：项目记忆当场修订（可撤销）；全局记忆、仓库共享经验、技术栈记忆生成修订提案
+ */
+export function updateMemory(input = {}, ctx = {}) {
+  try {
+    const loaded = loadMemoryOrFail(input.id, ctx);
+    if (loaded.error) return loaded.error;
+    const mem = loaded.mem;
+    const checked = validateMemoryPatch(input, { currentType: mem.memoryType });
+    if (!checked.ok) return checked;
+    const { patch, reason } = checked.value;
+    if (mem.scope !== 'project_private') {
+      return proposeMemoryChange(mem, { action: 'update', patch, reason }, ctx);
+    }
+    const res = applyMemoryPatch(mem.id, patch, {
+      reason,
+      actor: String(ctx.actor || 'model'),
+      source: String(ctx.source || 'memory_update'),
+      conversationId: String(ctx.conversationId || '')
+    }, ctx);
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      governance: 'immediate',
+      id: mem.id,
+      revisionId: res.revisionId,
+      filePath: res.filePath,
+      message: `项目记忆 #${mem.id} 已修订（可在天工面板撤销）`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `修订记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * memory_forget：项目记忆当场删除（修订历史保留快照，可撤销）；其余作用域生成删除提案
+ */
+export function forgetMemory(input = {}, ctx = {}) {
+  try {
+    const loaded = loadMemoryOrFail(input.id, ctx);
+    if (loaded.error) return loaded.error;
+    const mem = loaded.mem;
+    const reason = String(input.reason ?? '').trim();
+    if (Array.from(reason).length < 2) return fail('MISSING_REASON', '删除必须写明原因 reason');
+    if (mem.scope !== 'project_private') {
+      return proposeMemoryChange(mem, { action: 'forget', reason }, ctx);
+    }
+    const res = applyMemoryForget(mem.id, {
+      reason,
+      actor: String(ctx.actor || 'model'),
+      source: String(ctx.source || 'memory_forget'),
+      conversationId: String(ctx.conversationId || '')
+    }, ctx);
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      governance: 'immediate',
+      id: mem.id,
+      revisionId: res.revisionId,
+      message: `项目记忆 #${mem.id} 已删除（修订历史保留原文，可在天工面板撤销）`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `删除记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// memory_get / memory_search
+// =============================================================================
+
+/**
+ * memory_get：按编号取全文（记忆文件为准，文件不可读时退回索引内容），并记一条 memory_get 送达
+ */
+export function getMemories(input = {}, ctx = {}) {
+  try {
+    const rawIds = Array.isArray(input.ids) ? input.ids : (input.id !== undefined ? [input.id] : []);
+    const ids = [...new Set(rawIds.map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))];
+    if (ids.length === 0) return fail('INVALID_PARAMS', 'ids 至少包含一个正整数编号');
+    if (ids.length > MAX_GET_IDS) return fail('TOO_MANY', `一次最多取 ${MAX_GET_IDS} 条`);
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, ids });
+    const byId = new Map(rows.map((m) => [m.id, m]));
+    const items = [];
+    const missing = [];
+    for (const id of ids) {
+      const m = byId.get(id);
+      if (!m) {
+        missing.push(id);
+        continue;
+      }
+      let body = m.guidance;
+      let why = m.why;
+      let howToApply = m.howToApply;
+      if (m.filePath && m.sourceType === 'native') {
+        const file = readMemoryFile(m.filePath);
+        if (file && file.body) {
+          body = file.body;
+          why = file.why || why;
+          howToApply = file.howToApply || howToApply;
+        }
+      }
+      items.push({
+        id: m.id,
+        title: m.title,
+        memoryType: m.memoryType,
+        scope: m.scope,
+        status: m.status,
+        tier: m.tier,
+        hosts: m.hosts,
+        description: m.description,
+        body,
+        why,
+        howToApply,
+        triggers: m.triggers.filter((t) => t.kind !== 'fingerprint').map((t) => ({ kind: t.kind, value: t.value })),
+        filePath: m.filePath,
+        sourceType: m.sourceType,
+        updatedMs: m.updatedMs
+      });
+    }
+    if (items.length > 0) {
+      recordMemoryEvents(items.map((it) => ({
+        memoryId: it.id,
+        eventType: 'delivered',
+        channel: 'memory_get',
+        conversationId: String(ctx.conversationId || ''),
+        workspaceHash: byId.get(it.id)?.workspaceHash || ''
+      })), { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
+    }
+    return { ok: true, items, missing };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `读取记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * memory_search：FTS5 trigram 子串检索（不足 3 字或不可用时 LIKE 降级），覆盖天工记忆与已导入的外部记忆
+ */
+export function searchMemoryEntries(input = {}, ctx = {}) {
+  try {
+    const query = String(input.query ?? '').trim();
+    if (!query) return fail('INVALID_PARAMS', 'query 不能为空');
+    if (Array.from(query).length > 200) return fail('TOO_LONG', 'query 不能超过 200 字');
+    let wsHash = '';
+    if (input.workspaceRoot) {
+      const ws = resolveWorkspace(input.workspaceRoot);
+      if (ws) wsHash = ws.wsHash;
+    }
+    const type = String(input.type || '').trim();
+    if (type && !MEMORY_TYPES.includes(type)) return fail('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`);
+    const limit = Math.max(1, Math.min(MAX_SEARCH_RESULTS, Math.trunc(Number(input.limit) || 8)));
+    const res = searchMemories({ dataDir: ctx.dataDir, query, workspaceHash: wsHash, memoryType: type, limit });
+    return {
+      ok: true,
+      degradedLike: res.degradedLike,
+      items: res.items.map((m) => ({
+        id: m.id,
+        title: m.title,
+        memoryType: m.memoryType,
+        scope: m.scope,
+        sourceType: m.sourceType,
+        snippet: m.snippet,
+        howToApply: m.howToApply
+      }))
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `检索记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// 审批落地与回滚（供收件箱审批、面板撤销调用）
+// =============================================================================
+
+/**
+ * 把已入库的记忆写成记忆文件并补修订、账本（审批通过、产品迁移共用；仓库共享经验与外部记忆不落天工目录）
+ */
+export function materializeMemoryFile(memoryId, { proposalId = 0, workspaceRoot = '', actor = 'approval', reason = '' } = {}, ctx = {}) {
+  try {
+    const nowMs = nowOf(ctx.now);
+    const tiangongHome = homeOf(ctx);
+    let scope = '';
+    let wsHash = '';
+    const outcome = withEvolutionWriteTransaction((db) => {
+      const snap = readMemorySnapshotInTx(db, memoryId);
+      if (!snap) return { ok: false };
+      scope = snap.scope;
+      wsHash = snap.workspaceHash;
+      const prevRevision = db.prepare('SELECT COUNT(*) AS c FROM memory_revisions WHERE memory_id = ?').get(memoryId);
+      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot });
+      insertMemoryRevisionInTx(db, {
+        memoryId,
+        action: Number(prevRevision?.c || 0) > 0 ? 'update' : 'create',
+        actor,
+        reason: reason || (proposalId ? `收件箱提案 #${proposalId} 已批准` : '审批通过'),
+        before: Number(prevRevision?.c || 0) > 0 ? snap : null,
+        after,
+        evidence: proposalId ? { proposalId } : {},
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId,
+        eventType: 'created',
+        workspaceHash: wsHash,
+        channel: actor,
+        detail: proposalId ? { proposalId } : {}
+      }, { now: nowMs });
+      return { ok: true, filePath: after.filePath };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped || !outcome.value?.ok) return { ok: false };
+    refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
+    return { ok: true, filePath: outcome.value.filePath };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * 回滚一条修订（面板撤销）：创建 -> 删除；删除 -> 按原编号恢复；其余 -> 恢复为修订前快照。回滚本身也写修订
+ */
+export function rollbackMemoryRevision(revisionId, ctx = {}) {
+  try {
+    const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
+    if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
+    if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
+    const actor = String(ctx.actor || 'panel');
+    const reason = `撤销修订 #${rev.id}（${rev.action}）`;
+    const nowMs = nowOf(ctx.now);
+    const tiangongHome = homeOf(ctx);
+    let res;
+    if (!rev.before) {
+      res = applyMemoryForget(rev.memoryId, { reason, actor, source: 'rollback' }, ctx);
+    } else if (!rev.after) {
+      const snap = rev.before;
+      const meta = snap.workspaceHash ? readWorkspaceMeta(snap.workspaceHash, { dataDir: ctx.dataDir }) : null;
+      const outcome = withEvolutionWriteTransaction((db) => {
+        if (readMemorySnapshotInTx(db, snap.id)) return { ok: false, code: 'CONFLICT' };
+        insertMemoryRowInTx(db, {
+          scope: snap.scope,
+          workspaceHash: snap.workspaceHash,
+          stackTag: snap.stackTag,
+          sourceType: 'native',
+          category: snap.category || snap.memoryType,
+          memoryType: snap.memoryType,
+          title: snap.title,
+          guidance: snap.body,
+          description: snap.description,
+          why: snap.why,
+          howToApply: snap.howToApply,
+          hosts: snap.hosts,
+          triggers: snap.triggers,
+          status: snap.status,
+          tier: snap.tier,
+          pinned: snap.pinned,
+          reviewDueMs: snap.reviewDueMs,
+          governance: 'auto'
+        }, { now: nowMs, restoreId: snap.id });
+        const after = snap.status === 'archived'
+          ? readMemorySnapshotInTx(db, snap.id)
+          : persistMemoryFileInTx(db, snap.id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '' });
+        const revisionIdNew = insertMemoryRevisionInTx(db, {
+          memoryId: snap.id, action: 'restore', actor, reason, before: null, after, evidence: { rollbackOf: rev.id }, now: nowMs
+        });
+        insertMemoryEventInTx(db, {
+          memoryId: snap.id, eventType: 'restored', workspaceHash: snap.workspaceHash, channel: 'rollback', detail: { rollbackOf: rev.id }
+        }, { now: nowMs });
+        return { ok: true, revisionId: revisionIdNew };
+      }, { dataDir: ctx.dataDir, now: nowMs });
+      if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+      res = outcome.value.ok ? outcome.value : fail(outcome.value.code || 'RESTORE_FAILED', '恢复失败：同编号记忆已存在');
+      if (res.ok) refreshAfterWrite({ scope: snap.scope, workspaceHash: snap.workspaceHash }, ctx);
+    } else {
+      const b = rev.before;
+      res = applyMemoryPatch(rev.memoryId, {
+        title: b.title,
+        body: b.body,
+        why: b.why,
+        howToApply: b.howToApply,
+        description: b.description,
+        memoryType: b.memoryType,
+        status: b.status,
+        tier: b.tier,
+        pinned: b.pinned,
+        hosts: b.hosts,
+        triggers: b.triggers,
+        reviewDueMs: b.reviewDueMs
+      }, { reason, actor, source: 'rollback' }, ctx);
+    }
+    if (!res.ok) return res;
+    markMemoryRevisionRolledBack(rev.id, { dataDir: ctx.dataDir, now: nowMs });
+    return { ok: true, memoryId: rev.memoryId, revisionId: res.revisionId || null };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `撤销修订失败：${String(err?.message || err)}`);
+  }
+}
+
+// =============================================================================
+// 文件与索引对账（记忆文件被手工增删改时回写索引）
+// =============================================================================
+
+function pathKey(p) {
+  const r = resolve(String(p || ''));
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
+function listMemoryMdFiles(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.md') && e.name.toUpperCase() !== MEMORY_INDEX_FILENAME.toUpperCase())
+      .map((e) => join(dir, e.name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 对账记忆文件与索引：手工修改 -> 按文件内容修订；手工删除 -> 删除索引行（修订保留快照）；
+ * 手工新增 -> 建索引行；按文件头编号匹配的改名 -> 更新路径。返回统计
+ */
+export function reconcileMemoryFiles(ctx = {}) {
+  const stats = { scanned: 0, updated: 0, removed: 0, added: 0, relinked: 0, archivedDetached: 0, skipped: 0 };
+  try {
+    const tiangongHome = homeOf(ctx);
+    const memRoot = dirname(getGlobalMemoryDir({ tiangongHome }));
+    if (!existsSync(memRoot)) return { ok: true, ...stats };
+    const nowMs = nowOf(ctx.now);
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
+      .filter((m) => m.filePath && m.scope !== 'project_shared');
+    const referenced = new Map(rows.map((m) => [pathKey(m.filePath), m]));
+    const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
+    const unreferenced = [];
+    for (const dir of dirs) {
+      for (const file of listMemoryMdFiles(dir)) {
+        stats.scanned += 1;
+        if (!referenced.has(pathKey(file))) unreferenced.push(file);
+      }
+    }
+    const unrefById = new Map();
+    const parsedUnref = new Map();
+    for (const file of unreferenced) {
+      const parsed = readMemoryFile(file);
+      if (!parsed) continue;
+      parsedUnref.set(file, parsed);
+      if (parsed.id) unrefById.set(parsed.id, file);
+    }
+    const touched = new Map();
+    const touch = (scope, wsHash) => touched.set(`${scope}\u0000${wsHash}`, { scope, workspaceHash: wsHash });
+
+    for (const m of rows) {
+      if (m.status === 'archived') {
+        // 经其他路径（裁剪、清理提案）归档的记忆：文件移出内容层，原文留在修订历史
+        const res = applyMemoryPatch(m.id, { status: 'archived' }, { reason: '记忆已归档，文件移出记忆目录', actor: 'system', source: 'reconcile' }, ctx);
+        if (res.ok) stats.archivedDetached += 1;
+        continue;
+      }
+      const fileExists = existsSync(m.filePath);
+      if (!fileExists) {
+        const relinkFile = unrefById.get(m.id);
+        if (relinkFile) {
+          const parsed = parsedUnref.get(relinkFile);
+          withEvolutionWriteTransaction((db) => {
+            db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ?').run(relinkFile, m.id);
+          }, { dataDir: ctx.dataDir, now: nowMs });
+          parsedUnref.delete(relinkFile);
+          stats.relinked += 1;
+          if (parsed && parsed.contentHash !== m.contentHash) {
+            applyFileEdit(m, parsed, ctx);
+            stats.updated += 1;
+          }
+          touch(m.scope, m.workspaceHash);
+          continue;
+        }
+        if (!existsSync(dirname(m.filePath))) {
+          stats.skipped += 1;
+          continue;
+        }
+        applyMemoryForget(m.id, { reason: '记忆文件已被手工删除', actor: 'file', source: 'reconcile' }, ctx);
+        stats.removed += 1;
+        continue;
+      }
+      const parsed = readMemoryFile(m.filePath);
+      if (!parsed) {
+        stats.skipped += 1;
+        continue;
+      }
+      if (parsed.contentHash === m.contentHash) continue;
+      if (applyFileEdit(m, parsed, ctx)) stats.updated += 1;
+    }
+
+    for (const [file, parsed] of parsedUnref.entries()) {
+      if (!parsed.title || !parsed.body) {
+        stats.skipped += 1;
+        continue;
+      }
+      const owner = ownerForMemoryDir(dirname(file), tiangongHome);
+      if (!owner) {
+        stats.skipped += 1;
+        continue;
+      }
+      const memoryType = MEMORY_TYPES.includes(parsed.memoryType) ? parsed.memoryType : 'lesson';
+      const outcome = withEvolutionWriteTransaction((db) => {
+        const dup = db.prepare('SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ?')
+          .get(owner.workspaceHash, owner.scope, parsed.title);
+        if (dup) return { ok: false };
+        const id = insertMemoryRowInTx(db, {
+          scope: owner.scope,
+          workspaceHash: owner.workspaceHash,
+          sourceType: 'native',
+          category: memoryType,
+          memoryType,
+          title: parsed.title,
+          guidance: parsed.body,
+          description: parsed.description,
+          why: parsed.why,
+          howToApply: parsed.howToApply,
+          hosts: parsed.hosts,
+          filePath: file,
+          contentHash: parsed.contentHash,
+          governance: 'approved'
+        }, { now: nowMs });
+        const after = readMemorySnapshotInTx(db, id);
+        insertMemoryRevisionInTx(db, {
+          memoryId: id, action: 'create', actor: 'file', reason: '手工新增的记忆文件', before: null, after, evidence: {}, now: nowMs
+        });
+        return { ok: true };
+      }, { dataDir: ctx.dataDir, now: nowMs });
+      if (outcome.value?.ok) {
+        stats.added += 1;
+        touch(owner.scope, owner.workspaceHash);
+      } else {
+        stats.skipped += 1;
+      }
+    }
+    for (const t of touched.values()) refreshAfterWrite(t, ctx);
+    return { ok: true, ...stats };
+  } catch (err) {
+    return { ok: false, ...stats, error: String(err?.message || err) };
+  }
+}
+
+function readWorkspaceHashInDir(dir) {
+  try {
+    const p = join(dir, 'workspace.json');
+    const st = statSync(p);
+    if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024) return '';
+    const parsed = JSON.parse(readFileSync(p, 'utf8'));
+    return String(parsed?.workspaceHash || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 由记忆文件所在目录推断归属：全局目录 -> global；项目目录 -> 按 workspace.json 的工作区哈希归为项目记忆
+ */
+function ownerForMemoryDir(dir, tiangongHome) {
+  if (pathKey(dir) === pathKey(getGlobalMemoryDir({ tiangongHome }))) return { scope: 'global', workspaceHash: '' };
+  if (pathKey(dirname(dir)) !== pathKey(getProjectsMemoryRoot({ tiangongHome }))) return null;
+  const wsHash = readWorkspaceHashInDir(dir);
+  return wsHash ? { scope: 'project_private', workspaceHash: wsHash } : null;
+}
+
+function applyFileEdit(m, parsed, ctx) {
+  if (!parsed.title || !parsed.body) return false;
+  const patch = {
+    title: parsed.title,
+    body: parsed.body,
+    why: parsed.why,
+    howToApply: parsed.howToApply,
+    description: parsed.description,
+    ...(MEMORY_TYPES.includes(parsed.memoryType) ? { memoryType: parsed.memoryType } : {}),
+    hosts: parsed.hosts,
+    contentHash: parsed.contentHash
+  };
+  const nowMs = nowOf(ctx.now);
+  const outcome = withEvolutionWriteTransaction((db) => {
+    const applied = applyMemoryPatchInTx(db, m.id, patch, { now: nowMs });
+    if (!applied) return { ok: false };
+    insertMemoryRevisionInTx(db, {
+      memoryId: m.id, action: 'update', actor: 'file', reason: '记忆文件被手工修改', before: applied.before, after: applied.after, evidence: {}, now: nowMs
+    });
+    return { ok: true };
+  }, { dataDir: ctx.dataDir, now: nowMs });
+  if (outcome.value?.ok) refreshAfterWrite({ scope: m.scope, workspaceHash: m.workspaceHash }, ctx);
+  return Boolean(outcome.value?.ok);
+}
+
+
+/**
+ * 只读扫描天工记忆目录（全局与各项目目录的 .md / workspace.json）中的凭据：只报文件与类别，不回显原文
+ */
+export function scanMemoryFileSecrets(ctx = {}) {
+  const result = { total: 0, files: [] };
+  try {
+    const tiangongHome = homeOf(ctx);
+    const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
+    for (const dir of dirs) {
+      let names = [];
+      try {
+        names = readdirSync(dir).filter((n) => /\.(?:md|json)$/i.test(n));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const file = join(dir, name);
+        try {
+          const st = statSync(file);
+          if (!st.isFile() || st.size > 1024 * 1024) continue;
+          const found = findCredentials(readFileSync(file, 'utf8'));
+          if (found.length > 0) {
+            result.total += found.length;
+            result.files.push({ file, count: found.length, labels: [...new Set(found.map((f) => f.label))] });
+          }
+        } catch {
+          // 单文件读取失败跳过
+        }
+      }
+    }
+  } catch {
+    // Fail-Open
+  }
+  return result;
+}

@@ -6,6 +6,7 @@
  *       events.jsonl 增量及压缩恢复 / 超大 transcript 尾部截读 / CLI 独占锁避让。
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

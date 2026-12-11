@@ -2,6 +2,7 @@
  * 天工（TianGong）C8 跨端记忆桥接与 Windows 路径零碰撞单元测试
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -35,7 +36,6 @@ import {
   MAX_BRIDGE_KEYWORDS,
   computeBridgeContentHash,
   getBridgeStatePath,
-  parseChecklistMarkdown,
   parseLegacyMemoryMarkdown,
   resolveClaudeProjectDirsForWorkspace,
   syncLegacyMemoriesForWorkspace
@@ -260,10 +260,10 @@ test('resolveClaudeProjectDirsForWorkspace: jsonl cwd 优先匹配（含多行�
 });
 
 // =============================================================================
-// 3. Markdown / CLAUDE.md / review-checklist / tiangong-memory.json 解析与提取
+// 3. 外部记忆 Markdown 解析与提取
 // =============================================================================
 
-test('parseLegacyMemoryMarkdown & parseChecklistMarkdown: frontmatter/截断/关键词/路径/错误指纹解析', () => {
+test('parseLegacyMemoryMarkdown: frontmatter/截断/关键词/路径/错误指纹解析', () => {
   const longBody = '请严格遵守原子写与锁协议，避免多进程写冲突。'.repeat(40);
   const rawMd = [
     '---',
@@ -276,7 +276,7 @@ test('parseLegacyMemoryMarkdown & parseChecklistMarkdown: frontmatter/截断/关
     '',
     longBody,
     '',
-    '核心模块位于 `src/core/evolution-store.mjs`、`src/core/atomic-fs.mjs`、`scripts/build.mjs`、`.claude/tiangong.json`、`docs/review-checklist.md`、`src/modules/**`、`package.json`、`test/evolution-store.test.mjs`、`src/core/friction-log.mjs`、`src/core/workspace-key.mjs`、`src/extra/ignored-11th.mjs`。',
+    '核心模块位于 `src/core/evolution-store.mjs`、`src/core/atomic-fs.mjs`、`scripts/build.mjs`、`.tiangong/policy.json`、`docs/review-checklist.md`、`src/modules/**`、`package.json`、`test/evolution-store.test.mjs`、`src/core/friction-log.mjs`、`src/core/workspace-key.mjs`、`src/extra/ignored-11th.mjs`。',
     '',
     '高频关键词：`BEGIN IMMEDIATE`、`BEGIN IMMEDIATE`、`BEGIN IMMEDIATE`、`atomicWriteFileSync`、`atomicWriteFileSync`、`busy_timeout`、`WAL`、`Fail-Open`、`node:sqlite`、`EPERM`、`EBUSY`、`tenth_keyword`、`a`、`this_snippet_is_definitely_longer_than_forty_eight_characters_so_skip`。',
     '',
@@ -315,10 +315,10 @@ test('parseLegacyMemoryMarkdown & parseChecklistMarkdown: frontmatter/截断/关
   assert.deepEqual(parsed.errorSignatures, [expectedFp1, expectedFp2]);
   assert.ok(parsed.errorSignatures.length <= MAX_MEMORY_ERROR_SIGNATURES);
 
-  // 无 frontmatter 的 CLAUDE.md 回退首个标题与文件名
+  // 无 frontmatter 的记忆文件回退首个标题与文件名
   const noFm = parseLegacyMemoryMarkdown('# 项目约定\n\n统一使用 `atomicWriteFileSync` 落盘。', {
-    filePath: '/repo/CLAUDE.md',
-    fallbackTitle: 'CLAUDE'
+    filePath: '/repo/memory/plain.md',
+    fallbackTitle: 'plain'
   });
   assert.equal(noFm.title, '项目约定');
   assert.equal(noFm.category, '项目约定');
@@ -346,30 +346,6 @@ test('parseLegacyMemoryMarkdown & parseChecklistMarkdown: frontmatter/截断/关
   const lastCode = parsedNested.guidance.charCodeAt(parsedNested.guidance.length - 1);
   assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false, '800 字截断不可留下孤立高代理码元');
 
-  // checklist 按列表项拆分，合并缩进子项且忽略围栏代码块内的连字符
-  const checklistText = [
-    '# 审查清单',
-    '',
-    '- **严禁使用 innerHTML**：`src/ui/*` 与 `src/sidecar/*` 严禁写入 `innerHTML`。',
-    '- **多脚本焦点冲突**：修改 `<dialog>` 须检查三端脚本：',
-    '  - 捕获期 `Escape` 让权顶层弹窗',
-    '  - 关闭弹窗后归还焦点至触发按钮',
-    '',
-    '```diff',
-    '- deleted line should not become checklist rule',
-    '```'
-  ].join('\n');
-
-  const checklistItems = parseChecklistMarkdown(checklistText, { filePath: 'docs/review-checklist.md' });
-  assert.equal(checklistItems.length, 2);
-  assert.equal(checklistItems[0].category, 'review_rule');
-  assert.equal(checklistItems[0].title, '严禁使用 innerHTML');
-  assert.ok(checklistItems[0].pathGlobs.includes('src/ui/*'));
-  assert.ok(checklistItems[0].keywords.includes('innerHTML'));
-  assert.equal(checklistItems[1].title, '多脚本焦点冲突');
-  assert.ok(checklistItems[1].guidance.includes('捕获期 `Escape` 让权顶层弹窗'));
-  assert.ok(checklistItems[1].guidance.includes('关闭弹窗后归还焦点至触发按钮'));
-
   // 幂等内容哈希：空白归一化一致，改 scope 或 title 即变化
   assert.equal(
     computeBridgeContentHash('project_private', '标题  A', '第一行\n  第二行 '),
@@ -382,19 +358,19 @@ test('parseLegacyMemoryMarkdown & parseChecklistMarkdown: frontmatter/截断/关
 });
 
 // =============================================================================
-// 4. 全链路增量同步（5 类源、BOM 拒绝、未变零写库、锁回退、原文件零改写）
+// 4. 全链路增量同步（仓库共享经验 + 开启导入时的 Claude 外部记忆；BOM 拒绝、未变零写库、锁回退、原文件零改写）
 // =============================================================================
 
-test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、增量跳过与独占锁保护', async () => {
+test('syncLegacyMemoriesForWorkspace: 仓库共享经验与开启导入的外部记忆同步、审查清单与 CLAUDE.md 不再同步、BOM 拒绝、增量跳过与独占锁保护', async () => {
   const base = makeTempDir('tg-sync-full-');
   const dataDir = join(base, 'plugin-data');
   const claudeProjects = join(base, 'claude-projects');
   const ws = join(base, 'demo-workspace');
 
   mkdirSync(join(ws, 'docs'), { recursive: true });
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
 
-  // 准备匹配的 Claude 项目目录及 memory/*.md（含 MEMORY.md 索引文件）
+  // Claude 项目目录及 memory/*.md（含 MEMORY.md 索引文件）
   const claudeProjectDir = join(claudeProjects, encodeClaudeDirName(ws));
   const memDir = join(claudeProjectDir, 'memory');
   mkdirSync(memDir, { recursive: true });
@@ -409,18 +385,16 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   );
   writeFileSync(memIndexFile, '# Memory Index\n- [构建缓存规范](feedback_build.md)\n', 'utf8');
 
-  // 准备项目根 CLAUDE.md
+  // 项目 CLAUDE.md 与审查清单：规则不是记忆，不同步
   const claudeMdFile = join(ws, 'CLAUDE.md');
   writeFileSync(claudeMdFile, '# 仓库级约定\n\n所有配置文件保持 UTF-8 无 BOM。\n', 'utf8');
-
-  // 准备两处 review-checklist.md
   const docsChecklist = join(ws, 'docs', 'review-checklist.md');
-  const claudeChecklist = join(ws, '.claude', 'review-checklist.md');
-  writeFileSync(docsChecklist, '- **清单条目一**：禁止遗留临时测试文件。\n- **清单条目二**：验证 `atomicWriteFileSync`。\n', 'utf8');
-  writeFileSync(claudeChecklist, '- **清单条目三**：检查 `.claude/tiangong.json` 白名单。\n', 'utf8');
+  const tgChecklist = join(ws, '.tiangong', 'review-checklist.md');
+  writeFileSync(docsChecklist, '- **清单条目一**：禁止遗留临时测试文件。\n', 'utf8');
+  writeFileSync(tgChecklist, '- **清单条目三**：检查 `.tiangong/policy.json` 白名单。\n', 'utf8');
 
-  // 准备合法 .claude/tiangong-memory.json
-  const mirrorFile = join(ws, '.claude', 'tiangong-memory.json');
+  // 仓库共享经验 .tiangong/memory.json
+  const mirrorFile = join(ws, '.tiangong', 'memory.json');
   writeFileSync(
     mirrorFile,
     JSON.stringify({
@@ -430,6 +404,9 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
           category: 'cmd_pattern',
           title: '共享镜像规则',
           guidance: '运行单测请使用 node --test',
+          why: '仓库统一用内置测试运行器',
+          howToApply: '运行或新增单测时',
+          memoryType: 'lesson',
           pathGlobs: ['test/**'],
           keywords: ['node --test']
         }
@@ -438,21 +415,35 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
     'utf8'
   );
 
-  // 记录全部外部原文件的 mtime 与字节内容快照，确认同步全程只读零改写
-  const trackedOriginals = [memFile, memIndexFile, claudeMdFile, docsChecklist, claudeChecklist, mirrorFile];
+  const trackedOriginals = [memFile, memIndexFile, claudeMdFile, docsChecklist, tgChecklist, mirrorFile];
   const beforeSnapshots = trackedOriginals.map((p) => ({
     path: p,
     mtimeMs: statSync(p).mtimeMs,
     bytes: readFileSync(p)
   }));
 
+  // 0) 未开启导入（默认）：只同步仓库共享经验，不读取 Claude 目录
+  const upsertsDefault = [];
+  const r0 = await syncLegacyMemoriesForWorkspace(ws, {
+    dataDir: join(base, 'plugin-data-default'),
+    claudeProjectsDir: claudeProjects,
+    upsertMemory: (mem) => {
+      upsertsDefault.push(mem);
+      return { skipped: false };
+    },
+    rebuildIndex: () => {}
+  });
+  assert.equal(r0.scannedFiles, 1, '未开启导入时只扫描 .tiangong/memory.json');
+  assert.deepEqual(upsertsDefault.map((m) => m.title), ['共享镜像规则']);
+
   const upserts = [];
   let rebuildCalls = 0;
 
-  // 1) 首次全量同步
+  // 1) 开启导入后首次全量同步
   const r1 = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     stackTags: ['nodejs'],
     now: 1700000000000,
     upsertMemory: (mem) => {
@@ -468,22 +459,23 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
 
   assert.equal(r1.ok, true);
   assert.equal(r1.workspaceHash, workspaceHash(ws));
-  assert.equal(r1.scannedFiles, 5, '应扫描 mem/CLAUDE/2份checklist/mirror 共 5 个文件（排除 MEMORY.md）');
-  assert.equal(r1.changedFiles, 5);
-  assert.equal(r1.upsertedCount, 6, '1 private + 1 CLAUDE + 3 checklist + 1 mirror = 6 条记忆');
+  assert.equal(r1.scannedFiles, 2, '应扫描 Claude 记忆与 .tiangong/memory.json 共 2 个文件（排除 MEMORY.md、CLAUDE.md 与审查清单）');
+  assert.equal(r1.changedFiles, 2);
+  assert.equal(r1.upsertedCount, 2);
   assert.equal(r1.skippedLocked, false);
   assert.equal(rebuildCalls, 1);
 
   const byTitle = new Map(upserts.map((m) => [m.title, m]));
   assert.equal(byTitle.get('构建缓存规范').scope, 'project_private');
-  assert.equal(byTitle.get('构建缓存规范').sourceType, 'claude_bridge');
-  assert.equal(byTitle.get('仓库级约定').scope, 'project_shared');
-  assert.equal(byTitle.get('仓库级约定').sourceType, 'claude_bridge');
-  assert.equal(byTitle.get('清单条目一').category, 'review_rule');
-  assert.equal(byTitle.get('清单条目一').sourceType, 'checklist_bridge');
-  assert.equal(byTitle.get('清单条目三').sourceType, 'checklist_bridge');
+  assert.equal(byTitle.get('构建缓存规范').sourceType, 'external');
+  assert.equal(byTitle.get('构建缓存规范').memoryType, 'feedback');
+  assert.equal(byTitle.get('构建缓存规范').externalRef, memFile);
   assert.equal(byTitle.get('共享镜像规则').scope, 'project_shared');
   assert.equal(byTitle.get('共享镜像规则').sourceType, 'native');
+  assert.equal(byTitle.get('共享镜像规则').why, '仓库统一用内置测试运行器');
+  assert.equal(byTitle.get('共享镜像规则').howToApply, '运行或新增单测时');
+  assert.equal(byTitle.has('仓库级约定'), false, '项目 CLAUDE.md 不得同步为记忆');
+  assert.equal([...byTitle.keys()].some((k) => k.startsWith('清单条目')), false, '审查清单不得同步为记忆');
 
   const statePath = getBridgeStatePath(r1.workspaceHash, dataDir);
   assert.equal(existsSync(statePath), true);
@@ -494,7 +486,6 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
     'bridge-state.json 禁止带 UTF-8 BOM'
   );
 
-  // 验证原文件 mtime 与内容绝对零改写
   for (const snap of beforeSnapshots) {
     assert.equal(statSync(snap.path).mtimeMs, snap.mtimeMs, `原文件 mtime 不得变化：${snap.path}`);
     assert.deepEqual(readFileSync(snap.path), snap.bytes, `原文件内容不得变化：${snap.path}`);
@@ -506,6 +497,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const r2 = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upserts2.push(mem);
       return { skipped: false };
@@ -515,7 +507,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
     }
   });
   assert.equal(r2.ok, true);
-  assert.equal(r2.scannedFiles, 5);
+  assert.equal(r2.scannedFiles, 2);
   assert.equal(r2.changedFiles, 0);
   assert.equal(r2.upsertedCount, 0);
   assert.equal(upserts2.length, 0);
@@ -523,11 +515,12 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
 
   // 3) 仅更新文件 mtimeMs 但内容 hash 不变 -> 依然跳过写库
   const futureDate = new Date(Date.now() + 60_000);
-  utimesSync(claudeMdFile, futureDate, futureDate);
+  utimesSync(mirrorFile, futureDate, futureDate);
   const upsertsTouch = [];
   const rTouch = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upsertsTouch.push(mem);
       return { skipped: false };
@@ -547,6 +540,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const rLocked = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     skipIfLocked: true,
     upsertMemory: () => ({ skipped: true, reason: 'exclusive_lock' }),
     rebuildIndex: () => {
@@ -563,6 +557,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const rUnlocked = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upsertsUnlock.push(mem);
       return { skipped: false };
@@ -578,7 +573,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   assert.ok(upsertsUnlock[0].guidance.includes('更新后的构建提示'));
   assert.equal(rebuildUnlock, 1);
 
-  // 6) .claude/tiangong-memory.json 含 UTF-8 BOM 与超 256KB 文件必须整文件忽略
+  // 6) .tiangong/memory.json 含 UTF-8 BOM 与超 256KB 外部记忆文件必须整文件忽略
   writeFileSync(
     mirrorFile,
     Buffer.concat([
@@ -590,6 +585,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const rBom = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upsertsBom.push(mem);
       return { skipped: false };
@@ -605,6 +601,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const rOversize = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upsertsOversize.push(mem);
       return { skipped: false };
@@ -613,11 +610,12 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   assert.equal(upsertsOversize.length, 0);
   assert.ok(rOversize.errors.some((e) => e.includes('256KB')));
 
-  // 7) 损坏 JSON 与非法 version 的 tiangong-memory.json 必须 Fail-Open 忽略
+  // 7) 损坏 JSON 与非法 version 的 memory.json 必须 Fail-Open 忽略
   writeFileSync(mirrorFile, '{not-valid-json', 'utf8');
   const rBadJson = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => {
       throw new Error('损坏镜像文件不应触发写入');
     }
@@ -629,6 +627,7 @@ test('syncLegacyMemoriesForWorkspace: 5 类数据源全量同步、BOM 拒绝、
   const rBadVer = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => {
       throw new Error('非法 schema version 不应触发写入');
     }
@@ -642,7 +641,7 @@ test('syncLegacyMemoriesForWorkspace 与 evolution-store 默认动态联动及�
   const dataDir = join(base, 'plugin-data');
   const claudeProjects = join(base, 'claude-projects');
   const ws = join(base, 'real-store-ws');
-  mkdirSync(join(ws, 'docs'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
 
   const claudeProjectDir = join(claudeProjects, encodeClaudeDirName(ws));
   mkdirSync(join(claudeProjectDir, 'memory'), { recursive: true });
@@ -653,8 +652,8 @@ test('syncLegacyMemoriesForWorkspace 与 evolution-store 默认动态联动及�
     'utf8'
   );
   writeFileSync(
-    join(ws, 'docs', 'review-checklist.md'),
-    '- **真实清单规则**：检查 `evolution.db` 单写者约束。\n',
+    join(ws, '.tiangong', 'memory.json'),
+    JSON.stringify({ version: 1, entries: [{ title: '真实共享经验', guidance: '检查 evolution.db 单写者约束。', category: 'lesson' }] }),
     'utf8'
   );
 
@@ -663,7 +662,8 @@ test('syncLegacyMemoriesForWorkspace 与 evolution-store 默认动态联动及�
 
   const lockedRes = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
-    claudeProjectsDir: claudeProjects
+    claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true
   });
   assert.equal(lockedRes.skippedLocked, true);
   assert.equal(lockedRes.upsertedCount, 0);
@@ -673,7 +673,8 @@ test('syncLegacyMemoriesForWorkspace 与 evolution-store 默认动态联动及�
 
   const okRes = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
-    claudeProjectsDir: claudeProjects
+    claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.skippedLocked, false);
@@ -681,9 +682,10 @@ test('syncLegacyMemoriesForWorkspace 与 evolution-store 默认动态联动及�
 
   const stored = listProjectMemories({ dataDir, workspaceHash: okRes.workspaceHash });
   assert.equal(stored.length, 2);
+  assert.equal(stored.filter((m) => m.sourceType === 'external').length, 1);
   const idx = readMemoryIndex(okRes.workspaceHash, { dataDir });
   assert.ok(idx);
-  assert.equal(idx.entries.length, 2);
+  assert.equal(idx.entries.length, 2, '已导入且关联本工作区的外部记忆随天工记忆一起进入送达索引');
 });
 
 test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+新增遇锁及索引重建抛错均不推进 bridge-state.json', async () => {
@@ -691,13 +693,15 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
   const dataDir = join(base, 'plugin-data');
   const claudeProjects = join(base, 'claude-projects');
   const ws = join(base, 'ws-partial-lock');
-  mkdirSync(join(ws, 'docs'), { recursive: true });
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
 
-  const claudeMd = join(ws, 'CLAUDE.md');
-  const docsChecklist = join(ws, 'docs', 'review-checklist.md');
-  writeFileSync(claudeMd, '# 仓库约定\n\n保持文件 UTF-8 无 BOM。\n', 'utf8');
-  writeFileSync(docsChecklist, '- **条文一**：禁止跳过锁状态推进。\n', 'utf8');
+  const claudeProjectDir = join(claudeProjects, encodeClaudeDirName(ws));
+  const memDir = join(claudeProjectDir, 'memory');
+  mkdirSync(memDir, { recursive: true });
+  writeFileSync(join(claudeProjectDir, 's1.jsonl'), JSON.stringify({ cwd: ws }) + '\n', 'utf8');
+  writeFileSync(join(memDir, 'a.md'), '---\nname: 仓库约定\ntype: project\n---\n\n保持文件 UTF-8 无 BOM。\n', 'utf8');
+  const mirrorFile = join(ws, '.tiangong', 'memory.json');
+  writeFileSync(mirrorFile, JSON.stringify({ version: 1, entries: [{ title: '条文一', guidance: '禁止跳过锁状态推进。' }] }), 'utf8');
 
   const wsHash = workspaceHash(ws);
   const statePath = getBridgeStatePath(wsHash, dataDir);
@@ -708,6 +712,7 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
   const rPartialLock = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => {
       callIndex += 1;
       if (callIndex === 1) return { skipped: false };
@@ -728,6 +733,7 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
   const rUnlocked = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: (mem) => {
       upsertedUnlocked.push(mem);
       return { skipped: false };
@@ -745,14 +751,14 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
 
   // 2) 删除旧源文件 + 新增源文件遇锁 -> 不改写 bridge-state.json
   const stateBeforeDelLock = readFileSync(statePath, 'utf8');
-  rmSync(docsChecklist, { force: true });
-  const claudeChecklist = join(ws, '.claude', 'review-checklist.md');
-  writeFileSync(claudeChecklist, '- **新增条文**：测试删旧加新遇锁。\n', 'utf8');
+  rmSync(mirrorFile, { force: true });
+  writeFileSync(join(memDir, 'b.md'), '---\nname: 新增条文\ntype: project\n---\n\n测试删旧加新遇锁。\n', 'utf8');
 
   let rebuildOnDelLock = 0;
   const rDelLock = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => ({ skipped: true, reason: 'exclusive_lock' }),
     rebuildIndex: () => {
       rebuildOnDelLock += 1;
@@ -766,6 +772,7 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
   const rRebuildErr = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => ({ skipped: false }),
     rebuildIndex: () => {
       throw new Error('simulated rebuild error');
@@ -781,6 +788,7 @@ test('syncLegacyMemoriesForWorkspace (Major-1): 多文件部分遇锁、删旧+�
   const rFinal = await syncLegacyMemoriesForWorkspace(ws, {
     dataDir,
     claudeProjectsDir: claudeProjects,
+    claudeImportEnabled: true,
     upsertMemory: () => ({ skipped: false }),
     rebuildIndex: () => {
       rebuildFinal += 1;

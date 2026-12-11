@@ -49,12 +49,13 @@ export interface EvolutionViewController {
 }
 
 const TARGET_KIND_META: Record<EvolutionTargetKind, { label: string; tone: string; sharedPath?: string }> = {
-  memory_private: { label: '项目私有记忆', tone: 'is-muted', sharedPath: '.claude/tiangong-memory.json' },
-  memory_shared: { label: '仓库共享记忆', tone: 'is-warn', sharedPath: '.claude/tiangong-memory.json' },
+  memory_private: { label: '项目私有记忆', tone: 'is-muted' },
+  memory_shared: { label: '仓库共享记忆', tone: 'is-warn', sharedPath: '.tiangong/memory.json' },
   memory_stack: { label: '技术栈记忆', tone: 'is-info' },
   memory_global: { label: '全局记忆', tone: 'is-ok' },
-  hygiene_rule: { label: '仓库卫生规则', tone: 'is-warn', sharedPath: '.claude/hygiene.json' },
-  checklist_item: { label: '审改检查项', tone: 'is-warn', sharedPath: 'docs/review-checklist.md' },
+  memory_update: { label: '记忆修订', tone: 'is-info' },
+  hygiene_rule: { label: '仓库卫生规则', tone: 'is-warn', sharedPath: '.tiangong/hygiene.json' },
+  checklist_item: { label: '审改检查项', tone: 'is-warn', sharedPath: '.tiangong/review-checklist.md' },
   skill_draft: { label: '技能草案', tone: 'is-info' },
   tiangong_calibration: { label: '天工参数校准', tone: 'is-info' },
   stale_cleanup: { label: '过期记忆清理', tone: 'is-muted' }
@@ -94,10 +95,10 @@ const MEMORY_SCOPE_LABELS: Record<EvolutionMemoryScope, string> = {
 };
 
 const MEMORY_SCOPE_DESCRIPTIONS: Record<EvolutionMemoryScope, string> = {
-  project_private: '仅存本机，只在当前仓库按需召回，不提交 Git',
-  project_shared: '双写至仓库 .claude/tiangong-memory.json，随 Git 团队共享，仅当前仓库生效',
+  project_private: '存在天工目录的项目记忆文件，只在当前仓库送达，不提交 Git',
+  project_shared: '双写至仓库 .tiangong/memory.json，随 Git 团队共享，仅当前仓库生效',
   stack: '仅存本机，绑定技术栈标签后跨仓库对同类项目自动生效',
-  global: '仅存本机，跨所有仓库按需召回'
+  global: '存在天工目录的全局记忆文件，跨所有仓库送达'
 };
 
 const DEFAULT_EVOLVE_SUGGEST_THRESHOLD = 20;
@@ -204,7 +205,7 @@ function resolveProposalSharedPath(
 ): string {
   const target = effectiveKind || item.targetKind;
   if (target === 'memory_shared') {
-    return '.claude/tiangong-memory.json';
+    return '.tiangong/memory.json';
   }
   const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
   const candidates = [draft.relativePath, draft.targetPath, draft.sourceFile, draft.filePath];
@@ -213,7 +214,7 @@ function resolveProposalSharedPath(
       return cand.trim();
     }
   }
-  return TARGET_KIND_META[target]?.sharedPath || '.claude/tiangong-shared.json';
+  return TARGET_KIND_META[target]?.sharedPath || '.tiangong/';
 }
 
 function getApproveButtonMeta(kind: EvolutionTargetKind): {
@@ -275,7 +276,7 @@ function buildRecommendationInfo(
       };
     case 'memory_shared':
       return {
-        summary: `仓库共享记忆（${projectLabel} / .claude/tiangong-memory.json · 随 Git 团队共享）`,
+        summary: `仓库共享记忆（${projectLabel} / .tiangong/memory.json · 随 Git 团队共享）`,
         reason: rawReason
       };
     case 'hygiene_rule':
@@ -2262,7 +2263,7 @@ export function mountEvolutionView(
       if (policyData && policyData.profile !== profile && policyData.profileSource === 'repo') {
         const lockedLabel = PROFILE_LABELS[policyData.profile] || policyData.profile;
         options.onStatus?.(
-          `已保存本机私有偏好，但当前生效画像仍由仓库 .claude/tiangong.json（${lockedLabel}）优先锁定`,
+          `已保存本机私有偏好，但当前生效画像仍由仓库 .tiangong/policy.json（${lockedLabel}）优先锁定`,
           true
         );
       } else {

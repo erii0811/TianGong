@@ -5,6 +5,7 @@
  * - 覆盖：servers.killPortOwner（防TOCTOU/confirmPid校验/PID<100/宿主PID/受保护系统进程）与 /servers/* 新路由
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -409,7 +410,7 @@ test('servers.killPortOwner 与控制面 /servers/*：防 TOCTOU、系统进程�
     const groupsBody = await groupsRes.json();
     assert.equal(groupsBody.ok, true);
     assert.equal(groupsBody.saved, true);
-    assert.equal(existsSync(join(wsDir, '.claude', 'launch.json')), true);
+    assert.equal(existsSync(join(wsDir, '.tiangong', 'launch.json')), true);
     assert.ok(wsChangedEvents.length >= 1);
 
     // 9. /servers/start 与 /servers/stop 的 group 路由与互斥校验

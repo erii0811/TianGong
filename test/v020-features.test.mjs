@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -140,8 +141,8 @@ function makeReviewEntry(stepIndex) {
 
 test('v0.20 Unhobbling 规则瘦身、方案盲审与 sculta-3d 技能契约', () => {
   const agentsBuf = readFileSync('rules/AGENTS.md');
-  // v0.20 瘦身至 10766B，v0.21 仅允许净增 <=600B（仍严守 <=12288B 红线）
-  assert.ok(agentsBuf.length <= 11600, `rules/AGENTS.md 应保持在瘦身预算内 (<=11600B)，当前 ${agentsBuf.length}B`);
+  // v0.20 瘦身至 10766B，v0.21 仅允许净增 <=600B；v0.23 新增即时记忆协议（净增约 1KB），整体严守 <=12288B 红线
+  assert.ok(agentsBuf.length <= 12288, `rules/AGENTS.md 应保持在瘦身预算内 (<=12288B)，当前 ${agentsBuf.length}B`);
 
   const reviewMd = readFileSync('skills/review/SKILL.md', 'utf8');
   assert.match(reviewMd, /编码前设计文档 \/ 规格盲审/);
@@ -412,7 +413,7 @@ test('v0.20 daily-review-stats 端到端记录与去重（拦截/通过/定向�
   }
 });
 
-test('v0.20 UI Craft 设计真相源探测：优先 .claude/design-system.md，次选根目录 DESIGN.md', () => {
+test('v0.20 UI Craft 设计真相源探测：优先 .tiangong/design-system.md，次选根目录 DESIGN.md', () => {
   const wsOnlyDesign = mkdtempSync(join(tmpdir(), 'tg-v020-design-only-'));
   const wsBoth = mkdtempSync(join(tmpdir(), 'tg-v020-design-both-'));
   const wsNone = mkdtempSync(join(tmpdir(), 'tg-v020-design-none-'));
@@ -420,10 +421,10 @@ test('v0.20 UI Craft 设计真相源探测：优先 .claude/design-system.md，�
     writeFileSync(join(wsOnlyDesign, 'DESIGN.md'), '# Design System\n', 'utf8');
     assert.ok(findProjectDesignSystemPath([wsOnlyDesign]).endsWith('/DESIGN.md'));
 
-    mkdirSync(join(wsBoth, '.claude'), { recursive: true });
-    writeFileSync(join(wsBoth, '.claude', 'design-system.md'), '# Claude DS\n', 'utf8');
+    mkdirSync(join(wsBoth, '.tiangong'), { recursive: true });
+    writeFileSync(join(wsBoth, '.tiangong', 'design-system.md'), '# Claude DS\n', 'utf8');
     writeFileSync(join(wsBoth, 'DESIGN.md'), '# Root DS\n', 'utf8');
-    assert.ok(findProjectDesignSystemPath([wsBoth]).endsWith('/.claude/design-system.md'));
+    assert.ok(findProjectDesignSystemPath([wsBoth]).endsWith('/.tiangong/design-system.md'));
 
     assert.equal(findProjectDesignSystemPath([wsNone]), '');
   } finally {

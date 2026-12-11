@@ -3,6 +3,7 @@
  * 覆盖：R1 黄金命令对、D6+R2 门禁校准、R3 僵尸清理、D5 代码/依赖锚点防腐、D4 全 7 类落盘（含 BOM/损坏拒绝）、独占锁让步与提案校验
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -45,6 +46,7 @@ import {
 } from '../src/core/evolution-engine.mjs';
 import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/repo-hygiene-audit.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
+import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
 
 const tempDirs = [];
 
@@ -114,12 +116,12 @@ test('validateProposalInput: 覆盖 D3 合法提案 token 税估算与各类非�
     false
   );
 
-  // guidance > 800
+  // guidance 超过记忆正文上限（与即时记忆 body 上限一致）
   assert.equal(
     validateProposalInput({
       targetKind: 'memory_private',
       title: '长 guidance',
-      draftPayload: { guidance: 'x'.repeat(801) }
+      draftPayload: { guidance: 'x'.repeat(MAX_MEMORY_BODY_CHARS + 1) }
     }).ok,
     false
   );
@@ -661,7 +663,7 @@ test('D6 transcript.jsonl 写入工具检测与 D4 targetMode=private 降级及 
   assert.equal(mRes.d6.processedInjects, 1);
   assert.equal(mRes.d6.edited, 1);
 
-  // targetMode='private' 覆盖 memory_shared 提案：仅落私有库，不创建 .claude/tiangong-memory.json
+  // targetMode='private' 覆盖 memory_shared 提案：仅落私有库，不创建 .tiangong/memory.json
   const pSharedProp = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -682,7 +684,7 @@ test('D6 transcript.jsonl 写入工具检测与 D4 targetMode=private 降级及 
   });
   assert.equal(privOverride.ok, true);
   assert.equal(privOverride.targetKind, 'memory_private');
-  assert.equal(existsSync(join(wsRoot, '.claude', 'tiangong-memory.json')), false);
+  assert.equal(existsSync(join(wsRoot, '.tiangong', 'memory.json')), false);
   assert.equal(listProjectMemories({ dataDir, workspaceHash: wsHash, scope: 'project_private' }).length, 1);
 
   // checklist_item 向已存在文件追加新小节
@@ -778,7 +780,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(resShared1.ok, true);
   assert.equal(resShared2.ok, true);
 
-  const mirrorPath = join(wsRoot, '.claude', 'tiangong-memory.json');
+  const mirrorPath = join(wsRoot, '.tiangong', 'memory.json');
   const mirrorBytes = readFileSync(mirrorPath);
   assert.equal(mirrorBytes[0] === 0xef, false, '写入的 tiangong-memory.json 不得带 BOM');
   const mirrorDoc = JSON.parse(mirrorBytes.toString('utf8'));
@@ -809,7 +811,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(resPromote.targetKind, 'memory_shared');
   assert.equal(JSON.parse(readFileSync(mirrorPath, 'utf8')).entries.length, 2);
 
-  // 3) hygiene_rule（写入 .claude/hygiene.json 并验证被 repo-hygiene-audit 识别）
+  // 3) hygiene_rule（写入 .tiangong/hygiene.json 并验证被 repo-hygiene-audit 识别）
   const pHyg = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -852,7 +854,8 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pChk1.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
   assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pChk1.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
   assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pChk2.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
-  const chkText = readFileSync(join(wsRoot, 'docs', 'review-checklist.md'), 'utf8');
+  // 新建审查清单默认写到仓库 .tiangong/review-checklist.md
+  const chkText = readFileSync(join(wsRoot, '.tiangong', 'review-checklist.md'), 'utf8');
   assert.match(chkText, /^# 项目代码审查自检清单/m);
   assert.equal(chkText.match(/写库前检查 CLI 独占锁/g).length, 1, 'checklist_item 重复审批必须全文去重');
   assert.equal(chkText.match(/## 并发与锁/g).length, 1, '同小节应追加在同一标题下');
@@ -913,13 +916,13 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
 
   // 9) BOM 与损坏 JSON 拒绝写入验证（tiangong-memory.json & hygiene.json）
   const bomWs = makeTempDir('tg-d4-bom-');
-  mkdirSync(join(bomWs, '.claude'), { recursive: true });
+  mkdirSync(join(bomWs, '.tiangong'), { recursive: true });
   const bomPrefix = Buffer.from([0xef, 0xbb, 0xbf]);
   writeFileSync(
-    join(bomWs, '.claude', 'tiangong-memory.json'),
+    join(bomWs, '.tiangong', 'memory.json'),
     Buffer.concat([bomPrefix, Buffer.from('{"version":1,"entries":[]}', 'utf8')])
   );
-  writeFileSync(join(bomWs, '.claude', 'hygiene.json'), '{broken json', 'utf8');
+  writeFileSync(join(bomWs, '.tiangong', 'hygiene.json'), '{broken json', 'utf8');
 
   const bomWsHash = computeWorkspaceHash(bomWs);
   const pBomMem = createInboxProposal(
@@ -929,7 +932,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   const bomMemRes = applyInboxProposalDecision({ dataDir, proposalId: pBomMem.id, decision: 'approved', workspaceRoot: bomWs, now });
   assert.equal(bomMemRes.ok, false);
   assert.equal(bomMemRes.reason, 'bom_rejected');
-  assert.equal(readFileSync(join(bomWs, '.claude', 'tiangong-memory.json'))[0], 0xef, '含 BOM 文件必须保持原样不被覆盖');
+  assert.equal(readFileSync(join(bomWs, '.tiangong', 'memory.json'))[0], 0xef, '含 BOM 文件必须保持原样不被覆盖');
 
   const pCorruptHyg = createInboxProposal(
     { workspaceHash: bomWsHash, targetKind: 'hygiene_rule', title: '损坏 JSON 拒写', rationale: 'r', draftPayload: { pattern: 'foo', message: 'm', severity: 'warn' } },
@@ -938,7 +941,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   const corruptHygRes = applyInboxProposalDecision({ dataDir, proposalId: pCorruptHyg.id, decision: 'approved', workspaceRoot: bomWs, now });
   assert.equal(corruptHygRes.ok, false);
   assert.equal(corruptHygRes.reason, 'invalid_json');
-  assert.equal(readFileSync(join(bomWs, '.claude', 'hygiene.json'), 'utf8'), '{broken json', '损坏 hygiene.json 必须保持原样不被覆盖');
+  assert.equal(readFileSync(join(bomWs, '.tiangong', 'hygiene.json'), 'utf8'), '{broken json', '损坏 hygiene.json 必须保持原样不被覆盖');
   assert.equal(listInboxProposals({ dataDir, workspaceHash: bomWsHash, status: 'pending' }).length, 2, '写文件失败时提案必须维持 pending');
 });
 
@@ -1113,7 +1116,7 @@ test('Major-3 D4 memory_private 缺哈希拦截与 memory_shared 写库/决策�
   assert.equal(listProjectMemories({ dataDir, scope: 'project_private' }).length, 0);
   assert.equal(listInboxProposals({ dataDir, workspaceHash: '', status: 'pending' }).length, 1);
 
-  // 2) memory_shared 原不存在 .claude/tiangong-memory.json，写文件后 DB upsert 失败 -> 回滚删除新文件
+  // 2) memory_shared 原不存在 .tiangong/memory.json，写文件后 DB upsert 失败 -> 回滚删除新文件
   const pSharedNew = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -1124,7 +1127,7 @@ test('Major-3 D4 memory_private 缺哈希拦截与 memory_shared 写库/决策�
     },
     { dataDir, now }
   );
-  const mirrorPath = join(wsRoot, '.claude', 'tiangong-memory.json');
+  const mirrorPath = join(wsRoot, '.tiangong', 'memory.json');
 
   let dbTrig = openEvolutionDb({ dataDir });
   try {
@@ -1152,8 +1155,8 @@ test('Major-3 D4 memory_private 缺哈希拦截与 memory_shared 写库/决策�
     dbTrig.close();
   }
 
-  // 3) memory_shared 原已存在 .claude/tiangong-memory.json，写文件且 upsert 后 decide 失败 -> 内容精确还原且不留半写记忆
-  mkdirSync(join(wsRoot, '.claude'), { recursive: true });
+  // 3) memory_shared 原已存在 .tiangong/memory.json，写文件且 upsert 后 decide 失败 -> 内容精确还原且不留半写记忆
+  mkdirSync(join(wsRoot, '.tiangong'), { recursive: true });
   const initialMirrorJson = JSON.stringify({
     version: 1,
     entries: [{ category: 'arch', title: '既有共享记忆', guidance: '保留原内容' }]
@@ -1574,7 +1577,7 @@ test('validateProposalInput & applyInboxProposalDecision: scopeReason 保留、4
     normalizeWorkspaceRoot(wsDir, { collapseWorktree: true, requireExists: true })
   );
 
-  // 3) memory_global -> 覆盖落盘为 memory_shared（双写仓库 .claude/tiangong-memory.json）
+  // 3) memory_global -> 覆盖落盘为 memory_shared（双写仓库 .tiangong/memory.json）
   const propGlobalToShared = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -1595,7 +1598,7 @@ test('validateProposalInput & applyInboxProposalDecision: scopeReason 保留、4
   });
   assert.equal(resShared.ok, true);
   assert.equal(resShared.targetKind, 'memory_shared');
-  assert.equal(existsSync(join(wsDir, '.claude', 'tiangong-memory.json')), true);
+  assert.equal(existsSync(join(wsDir, '.tiangong', 'memory.json')), true);
 
   // 4) memory_private -> 升级落盘为 memory_global（workspace_hash 置空）
   const propPrivToGlobal = createInboxProposal(

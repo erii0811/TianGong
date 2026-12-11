@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -855,7 +856,7 @@ test('全链路低配额收尾：子代理与工作流禁新派、主会话汇�
     const customBrakeMsg = customSubBrake.injectSteps[0].systemMessage.systemMessage;
     assert.match(customBrakeMsg, /低配额紧急刹车/);
     assert.match(customBrakeMsg, /不动 Git 暂存区/);
-    assert.match(customBrakeMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+    assert.match(customBrakeMsg, /严禁子会话自行写入 \.tiangong\/execution-board\.md/);
 
     // 5. 只读/沙箱子代理（research）触线 -> 收到只读刹车指令（不尝试写项目文件，严禁写交接板）
     env.addChild('sub-res-1', 'research', 'c-root-custom', 0, 'CASCADE_RUN_STATUS_RUNNING');
@@ -866,7 +867,7 @@ test('全链路低配额收尾：子代理与工作流禁新派、主会话汇�
     }, { ...env, now });
     const resBrakeMsg = resBrake.injectSteps[0].systemMessage.systemMessage;
     assert.match(resBrakeMsg, /不要尝试写入项目文件/);
-    assert.match(resBrakeMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+    assert.match(resBrakeMsg, /严禁子会话自行写入 \.tiangong\/execution-board\.md/);
 
     // 6. Swarm 二级 helper worker 在 5h=4.5% 即感知主 Swarm 活跃并触发预警刹车（且禁再派下级）
     env.addChild('sw-w1', 's4-api', 'c-root-swarm', 0, 'CASCADE_RUN_STATUS_RUNNING');
@@ -881,7 +882,7 @@ test('全链路低配额收尾：子代理与工作流禁新派、主会话汇�
     const helperSoftMsg = helperSoft.injectSteps[0].systemMessage.systemMessage;
     assert.match(helperSoftMsg, /Swarm worker/);
     assert.match(helperSoftMsg, /向 Coordinator\/父级回报/);
-    assert.match(helperSoftMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+    assert.match(helperSoftMsg, /严禁子会话自行写入 \.tiangong\/execution-board\.md/);
 
     const helperBlockAdd = dispatchHookEvent('PreToolUse', {
       conversationId: 'sw-helper',
@@ -1006,7 +1007,7 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
       invocationNum: 0,
       lastUserInput: '继续'
     }, { ...env, now });
-    assert.match(wfBrake.injectSteps[0].systemMessage.systemMessage, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+    assert.match(wfBrake.injectSteps[0].systemMessage.systemMessage, /严禁子会话自行写入 \.tiangong\/execution-board\.md/);
 
     // M4：worker 传自身名自切、Coordinator 切二级 helper、以及 monitor 省略 name 均受保护
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
@@ -2185,7 +2186,7 @@ test('v2.38.0 适配: 定时自动化同会话续跑豁免冷启动熔断闸与�
     }, { ...env, now: now + 1000 });
     const autoMsg = lowQuotaAuto.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.match(autoMsg, /定时自动化会话/);
-    assert.match(autoMsg, /无需创建 \.claude\/execution-board\.md/);
+    assert.match(autoMsg, /无需创建 \.tiangong\/execution-board\.md/);
     const latestEvt = readEvents({ dataDir: env.dataDir })[0];
     assert.equal(latestEvt?.target, '定时自动化强收尾');
   } finally {
@@ -2256,11 +2257,11 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     assert.equal(communityHit.injectSteps?.length, 1);
     assert.match(communityHit.injectSteps[0].systemMessage.systemMessage, /推荐 Preset：B端PC/);
 
-    // 2) 信号 A（invocationNum === 0）命中前端改造意图 + B端PC Preset + .claude/design-system.md 探测（严格 3-4 行、无 metadata）
+    // 2) 信号 A（invocationNum === 0）命中前端改造意图 + B端PC Preset + .tiangong/design-system.md 探测（严格 3-4 行、无 metadata）
     const wsB = join(env.root, 'ws-b-pc');
-    mkdirSync(join(wsB, '.claude'), { recursive: true });
+    mkdirSync(join(wsB, '.tiangong'), { recursive: true });
     writeFileSync(join(wsB, 'package.json'), JSON.stringify({ dependencies: { antd: '^5.0.0', echarts: '^5.5.0' } }), 'utf8');
-    writeFileSync(join(wsB, '.claude', 'design-system.md'), '# Design System\n', 'utf8');
+    writeFileSync(join(wsB, '.tiangong', 'design-system.md'), '# Design System\n', 'utf8');
 
     const sigA = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-uc-siga',
@@ -2273,7 +2274,7 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     const sigAMsg = sigA.injectSteps[0].systemMessage.systemMessage;
     assert.match(sigAMsg, /skills\/ui-craft\/SKILL\.md/);
     assert.match(sigAMsg, /推荐 Preset：B端PC/);
-    assert.ok(sigAMsg.includes('.claude/design-system.md'));
+    assert.ok(sigAMsg.includes('.tiangong/design-system.md'));
     assert.match(sigAMsg, /modern-web-guidance/);
     assert.match(sigAMsg, /#skip-ui-craft/);
     assert.equal(sigAMsg.split('\n').length, 4);
@@ -2982,9 +2983,9 @@ test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行�
 
     // 3) 已 close 为 completed 且全部阶段 review 已 completed 的本会话蓝图，即使末位 worker 为 fixer 也应豁免 Gate 1
     const wsClosedOk = join(env.root, 'ws-bp-closed-ok');
-    mkdirSync(join(wsClosedOk, '.claude'), { recursive: true });
+    mkdirSync(join(wsClosedOk, '.tiangong'), { recursive: true });
     const convBpClosedOk = 'c-stop-bp-closed-ok';
-    writeFileSync(join(wsClosedOk, '.claude', 'swarm-blueprint.json'), JSON.stringify({
+    writeFileSync(join(wsClosedOk, '.tiangong', 'swarm-blueprint.json'), JSON.stringify({
       version: 1,
       id: 'bp-closed-ok',
       kind: 'engineering',
@@ -3017,9 +3018,9 @@ test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行�
 
     // 4) 反向对照：蓝图 status=completed 但存在 review=pending（未审强关）严禁豁免，必须拦截提醒
     const wsClosedSkip = join(env.root, 'ws-bp-closed-unreviewed');
-    mkdirSync(join(wsClosedSkip, '.claude'), { recursive: true });
+    mkdirSync(join(wsClosedSkip, '.tiangong'), { recursive: true });
     const convBpClosedSkip = 'c-stop-bp-closed-unreviewed';
-    writeFileSync(join(wsClosedSkip, '.claude', 'swarm-blueprint.json'), JSON.stringify({
+    writeFileSync(join(wsClosedSkip, '.tiangong', 'swarm-blueprint.json'), JSON.stringify({
       version: 1,
       id: 'bp-closed-unreviewed',
       kind: 'engineering',

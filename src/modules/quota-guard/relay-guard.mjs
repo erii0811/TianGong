@@ -2,7 +2,7 @@
  * Quota Guard - 长任务阶段自动接力 Hook 联动守卫（PreInvocation 规则 11 + Stop 防忘拉兜底）
  *
  * 护栏与防误伤机制：
- * 1. 仅对已显式绑定 .claude/relay-state.json 的顶层主会话生效（未登记接力的交互会话 O(1) 零开销短路）
+ * 1. 仅对已显式绑定 .tiangong/relay-state.json 的顶层主会话生效（未登记接力的交互会话 O(1) 零开销短路）
  * 2. PreInvocation 亮灯不打断当前工作：去重提示本阶段/本卡提交闭环并退役 worker 后执行 relay-cli.mjs handoff
  * 3. Stop 仅在 NO_TOOL_CALL + fullyIdle + !continuationActive + executionNum === 0 + 无在途业务 worker + 非低配额
  *    + 已越换棒红线 + 仍有剩余阶段 + 尚未拉起下一棒时兜底拦截 1 次（按阶段与棒次持久化去重）
@@ -78,7 +78,7 @@ function buildPreInvocationRelayMessage(evalRes, conversationId = '') {
   const cliPath = resolveRelayCliPath();
   const nextStage = evalRes.targetStage;
   const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '剩余阶段';
-  const boardFile = String(evalRes.state?.boardFile || '.claude/execution-board.md').replace(/\\/g, '/');
+  const boardFile = String(evalRes.state?.boardFile || '.tiangong/execution-board.md').replace(/\\/g, '/');
 
   return [
     `【天工阶段接力换棒提醒】当前主会话已触达质量/成本换棒红线（${evalRes.reasons.join('；')}）。`,
@@ -96,7 +96,7 @@ function buildStopRelayGateReason(evalRes, conversationId = '') {
   const cliPath = resolveRelayCliPath();
   const nextStage = evalRes.targetStage;
   const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '后续阶段';
-  const boardFile = String(evalRes.state?.boardFile || '.claude/execution-board.md').replace(/\\/g, '/');
+  const boardFile = String(evalRes.state?.boardFile || '.tiangong/execution-board.md').replace(/\\/g, '/');
 
   return [
     `【天工阶段接力防忘拉兜底】检测到本会话已绑定自动接力计划且触达换棒红线（${evalRes.reasons.join('；')}），尚有未完成阶段（下一步：${stageDesc}），但尚未拉起下一棒新会话。`,

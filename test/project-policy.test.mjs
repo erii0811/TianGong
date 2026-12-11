@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -196,7 +197,7 @@ test('四层合并: 全局非默认保留、light_mode 画像差异、仓库白�
     assert.equal(heavyRes.sources['dailyReview.enabled'], 'global');
 
     // 2. 第 3 层：仓库声明 light_mode + 第 2 层：白名单收紧与开关覆盖 + stackTags
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(
       getRepoPolicyPath(env.workspaceRoot),
       JSON.stringify({
@@ -317,7 +318,7 @@ test('仓库配置安全边界: 放宽阈值被拒、硬拒绝键拦截、BOM/�
   const env = createTestEnv('tg-policy-sec-');
   const now = 1_798_200_000_000;
   try {
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     const repoPath = getRepoPolicyPath(env.workspaceRoot);
 
     const base = cloneDefaults();
@@ -745,7 +746,7 @@ test('Hook 策略直连与分发: light_mode 放行审查/实机/蓝图但保留
     env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
 
     // 配置工作区为 light_mode
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(
       getRepoPolicyPath(env.workspaceRoot),
       JSON.stringify({ version: 1, profile: 'light_mode' }),
@@ -928,8 +929,8 @@ test('策略安全回归 (M2): modules.quotaGuard.enabled 映射不碰撞且仓�
 
     const base = cloneDefaults();
 
-    // 1. 仓库共享层（.claude/tiangong.json）与私有层（policy.json）同时尝试关闭主总开关
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    // 1. 仓库共享层（.tiangong/policy.json）与私有层（policy.json）同时尝试关闭主总开关
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(
       getRepoPolicyPath(env.workspaceRoot),
       JSON.stringify({

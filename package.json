@@ -8,7 +8,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:release": "node scripts/build-release.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --import ./test/helpers/isolate-tiangong-home.mjs test/*.test.mjs",
     "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\""
   },
   "dependencies": {

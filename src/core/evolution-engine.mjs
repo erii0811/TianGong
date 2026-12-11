@@ -28,13 +28,15 @@ import {
   MAX_HYGIENE_RULE_FILES,
   MAX_HYGIENE_RULE_MESSAGE_CHARS,
   MAX_HYGIENE_RULE_PATTERN_CHARS,
+  MAX_MEMORY_BODY_CHARS,
   MAX_MEMORY_ERROR_SIGNATURES,
   MAX_MEMORY_GLOBS,
   MAX_MEMORY_KEYWORDS,
   MAX_MEMORY_TITLE_CHARS,
   MAX_PROPOSAL_RATIONALE_CHARS,
   MAX_SKILL_DRAFT_BYTES,
-  MAX_STACK_TAG_LEN
+  MAX_STACK_TAG_LEN,
+  MEMORY_TYPES
 } from './evolution-contract.mjs';
 import {
   checkExclusiveLockSkip,
@@ -45,6 +47,7 @@ import {
   listProjectMemories,
   openEvolutionDb,
   readMemoryIndex,
+  readWorkspaceMeta,
   rebuildMemoryIndex,
   recordWorkspaceMeta,
   upsertProjectMemory
@@ -55,7 +58,10 @@ import {
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
+import { applyMemoryForget, applyMemoryPatch, materializeMemoryFile } from './memory-service.mjs';
+import { validateTriggerParams } from './memory-routing.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
+import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
 import { resolveSafeLsOrigin } from './quota-sampler.mjs';
 import { loadSettings } from './settings.mjs';
 import {
@@ -551,6 +557,96 @@ function validateCodeAnchorsField(raw) {
  * 校验演进提案输入（供 CLI import-proposals 与面板 RPC 共用）
  * @returns {{ ok: true, value: object } | { ok: false, reason: string }}
  */
+const MEMORY_PATCH_STRING_FIELDS = Object.freeze({
+  title: MAX_MEMORY_TITLE_CHARS,
+  body: MAX_MEMORY_BODY_CHARS,
+  why: MAX_MEMORY_BODY_CHARS,
+  howToApply: MAX_MEMORY_BODY_CHARS,
+  description: MAX_SCOPE_REASON_CHARS
+});
+const VALID_MEMORY_TYPE_SET = new Set(MEMORY_TYPES);
+
+/**
+ * 校验记忆类提案草案里的即时记忆扩展字段（类型、为什么、适用条件、宿主、触发器、取代）
+ */
+function validateMemoryDraftExtras(draft) {
+  const out = {};
+  const rawType = draft.memoryType ?? draft.type;
+  if (rawType !== undefined && rawType !== null && rawType !== '') {
+    if (!VALID_MEMORY_TYPE_SET.has(String(rawType))) {
+      return { ok: false, reason: `draftPayload.memoryType 必须为 ${MEMORY_TYPES.join(' / ')} 之一` };
+    }
+    out.memoryType = String(rawType);
+  }
+  for (const key of ['description', 'why', 'howToApply']) {
+    if (draft[key] === undefined || draft[key] === null) continue;
+    if (typeof draft[key] !== 'string') return { ok: false, reason: `draftPayload.${key} 必须为字符串` };
+    const value = draft[key].trim();
+    const limit = key === 'description' ? MAX_SCOPE_REASON_CHARS : MAX_MEMORY_BODY_CHARS;
+    if (value.length > limit) return { ok: false, reason: `draftPayload.${key} 超过 ${limit} 字上限` };
+    if (value) out[key] = value;
+  }
+  if (draft.hosts !== undefined && draft.hosts !== null) {
+    const hostsCheck = validateStringArrayField(draft.hosts, 'draftPayload.hosts', 4, { maxItemChars: 32 });
+    if (!hostsCheck.ok) return hostsCheck;
+    if (hostsCheck.value.length > 0) out.hosts = hostsCheck.value;
+  }
+  if (Array.isArray(draft.triggers)) {
+    const grouped = { errorCategories: [], commands: [], paths: [], keywords: [], behaviors: [] };
+    const kindToField = { error_category: 'errorCategories', command: 'commands', path: 'paths', keyword: 'keywords', behavior: 'behaviors' };
+    for (const t of draft.triggers) {
+      const field = kindToField[String(t?.kind || '')];
+      if (field && typeof t.value === 'string') grouped[field].push(t.value);
+    }
+    const trigCheck = validateTriggerParams(grouped);
+    if (!trigCheck.ok) return { ok: false, reason: trigCheck.message };
+    if (trigCheck.value.length > 0) out.triggers = trigCheck.value.map((t) => ({ kind: t.kind, value: t.value }));
+  }
+  if (Array.isArray(draft.supersedes)) {
+    const ids = [...new Set(draft.supersedes.map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))].slice(0, 10);
+    if (ids.length > 0) out.supersedes = ids;
+  }
+  if (typeof draft.routeKind === 'string' && draft.routeKind.trim()) {
+    out.routeKind = draft.routeKind.trim().slice(0, 40);
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * 校验记忆修订提案的补丁（字段白名单 + 长度上限）
+ */
+function validateMemoryUpdatePatch(rawPatch) {
+  if (!isPlainObject(rawPatch)) return { ok: false, reason: 'memory_update.patch 必须为对象' };
+  const out = {};
+  for (const [key, limit] of Object.entries(MEMORY_PATCH_STRING_FIELDS)) {
+    if (rawPatch[key] === undefined) continue;
+    if (typeof rawPatch[key] !== 'string') return { ok: false, reason: `memory_update.patch.${key} 必须为字符串` };
+    const value = rawPatch[key].trim();
+    if (value.length > limit) return { ok: false, reason: `memory_update.patch.${key} 超过 ${limit} 字上限` };
+    if (key === 'title' && !value) return { ok: false, reason: 'memory_update.patch.title 不能为空' };
+    out[key] = value;
+  }
+  if (rawPatch.memoryType !== undefined) {
+    if (!VALID_MEMORY_TYPE_SET.has(String(rawPatch.memoryType))) {
+      return { ok: false, reason: 'memory_update.patch.memoryType 非法' };
+    }
+    out.memoryType = String(rawPatch.memoryType);
+  }
+  if (rawPatch.hosts !== undefined) {
+    const hostsCheck = validateStringArrayField(rawPatch.hosts, 'memory_update.patch.hosts', 4, { maxItemChars: 32 });
+    if (!hostsCheck.ok) return hostsCheck;
+    out.hosts = hostsCheck.value;
+  }
+  if (Array.isArray(rawPatch.triggers)) {
+    out.triggers = rawPatch.triggers
+      .filter((t) => isPlainObject(t) && typeof t.kind === 'string' && typeof t.value === 'string')
+      .slice(0, 50)
+      .map((t) => ({ kind: t.kind, value: t.value.slice(0, 160) }));
+  }
+  if (Object.keys(out).length === 0) return { ok: false, reason: 'memory_update.patch 至少包含一项修订' };
+  return { ok: true, value: out };
+}
+
 export function validateProposalInput(raw) {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: '提案必须为 JSON 对象' };
@@ -618,8 +714,8 @@ export function validateProposalInput(raw) {
       return { ok: false, reason: `${targetKind} 的 draftPayload.guidance 必须为非空字符串` };
     }
     const guidance = draft.guidance.trim();
-    if (guidance.length > MAX_FULL_GUIDANCE_CHARS) {
-      return { ok: false, reason: `draftPayload.guidance 长度超过 ${MAX_FULL_GUIDANCE_CHARS} 字上限` };
+    if (guidance.length > MAX_MEMORY_BODY_CHARS) {
+      return { ok: false, reason: `draftPayload.guidance 长度超过 ${MAX_MEMORY_BODY_CHARS} 字上限` };
     }
 
     let category = 'general';
@@ -670,16 +766,41 @@ export function validateProposalInput(raw) {
     }
     const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
 
+    const memFields = validateMemoryDraftExtras(draft);
+    if (!memFields.ok) return memFields;
+
     validatedDraft = {
       category,
       title: memTitle,
       guidance,
+      ...memFields.value,
       pathGlobs: globsCheck.value,
       errorSignatures: sigsCheck.value,
       keywords: kwCheck.value,
       ...(anchorsCheck.value.length > 0 ? { codeAnchors: anchorsCheck.value } : {}),
       ...(stackTag ? { stackTag } : {}),
       ...(scopeReason ? { scopeReason } : {})
+    };
+  } else if (targetKind === 'memory_update') {
+    const memoryId = Math.trunc(Number(draft.memoryId));
+    if (!Number.isInteger(memoryId) || memoryId <= 0) {
+      return { ok: false, reason: 'memory_update.memoryId 必须为正整数' };
+    }
+    const action = draft.action === 'forget' ? 'forget' : (draft.action === 'update' ? 'update' : '');
+    if (!action) {
+      return { ok: false, reason: "memory_update.action 仅允许 'update' 或 'forget'" };
+    }
+    const reasonText = typeof draft.reason === 'string' ? draft.reason.trim() : '';
+    if (!reasonText) {
+      return { ok: false, reason: 'memory_update.reason 不能为空' };
+    }
+    const patchCheck = action === 'update' ? validateMemoryUpdatePatch(draft.patch) : { ok: true, value: {} };
+    if (!patchCheck.ok) return patchCheck;
+    validatedDraft = {
+      memoryId,
+      action,
+      reason: safeTruncateChars(reasonText, MAX_PROPOSAL_RATIONALE_CHARS),
+      patch: patchCheck.value
     };
   } else if (targetKind === 'hygiene_rule') {
     if (typeof draft.pattern !== 'string' || !draft.pattern.trim()) {
@@ -2154,8 +2275,9 @@ function getProposalById(dataDir, proposalId) {
   }
 }
 
-function writeSharedMemoryMirror({ workspaceRoot, entry }) {
-  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, '.claude/tiangong-memory.json', {
+function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
+  ensureRepoTiangongMigrated(workspaceRoot);
+  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, REPO_REL.memory, {
     requireFileExists: false
   });
   if (!pathCheck.ok) {
@@ -2171,19 +2293,19 @@ function writeSharedMemoryMirror({ workspaceRoot, entry }) {
       if (existsSync(targetPath)) {
         const rawBuf = readFileSyncWithRetry(targetPath, { encoding: null });
         if (!rawBuf || rawBuf.length === 0) {
-          return { ok: false, reason: 'invalid_json', error: '.claude/tiangong-memory.json 为空或损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/memory.json 为空或损坏，拒绝写入' };
         }
         if (hasBomPrefix(rawBuf)) {
-          return { ok: false, reason: 'bom_rejected', error: '.claude/tiangong-memory.json 包含 UTF-8 BOM，拒绝写入' };
+          return { ok: false, reason: 'bom_rejected', error: '.tiangong/memory.json 包含 UTF-8 BOM，拒绝写入' };
         }
         let parsed;
         try {
           parsed = JSON.parse(rawBuf.toString('utf8'));
         } catch {
-          return { ok: false, reason: 'invalid_json', error: '.claude/tiangong-memory.json JSON 语法损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/memory.json JSON 语法损坏，拒绝写入' };
         }
         if (!isPlainObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
-          return { ok: false, reason: 'invalid_schema', error: '.claude/tiangong-memory.json Schema 非法（需 version:1 与 entries 数组），拒绝写入' };
+          return { ok: false, reason: 'invalid_schema', error: '.tiangong/memory.json Schema 非法（需 version:1 与 entries 数组），拒绝写入' };
         }
         existedBefore = true;
         prevBuf = Buffer.from(rawBuf);
@@ -2194,21 +2316,29 @@ function writeSharedMemoryMirror({ workspaceRoot, entry }) {
       }
 
       const normTitle = entry.title.trim();
-      const idx = doc.entries.findIndex((e) => String(e.title || '').trim() === normTitle);
-      if (idx >= 0) {
+      const matchTitle = String(entry.matchTitle || normTitle).trim();
+      const idx = doc.entries.findIndex((e) => String(e.title || '').trim() === matchTitle);
+      if (remove) {
+        if (idx < 0) return { ok: true, filePath: targetPath, removed: false, snapshot: { existedBefore, prevBuf } };
+        doc.entries.splice(idx, 1);
+      } else if (idx >= 0) {
         const prev = doc.entries[idx];
+        const { matchTitle: _ignored, ...cleanEntry } = entry;
         doc.entries[idx] = {
           ...sanitizePlainObject(prev),
+          ...sanitizePlainObject(cleanEntry),
           category: entry.category || String(prev.category || 'general'),
           title: normTitle,
           guidance: entry.guidance || String(prev.guidance || ''),
-          pathGlobs: mergeStringArraysUnique(prev.pathGlobs, entry.pathGlobs),
-          errorSignatures: mergeStringArraysUnique(prev.errorSignatures, entry.errorSignatures),
-          keywords: mergeStringArraysUnique(prev.keywords, entry.keywords),
+          pathGlobs: entry.replaceTriggers ? (entry.pathGlobs || []) : mergeStringArraysUnique(prev.pathGlobs, entry.pathGlobs),
+          errorSignatures: entry.replaceTriggers ? (entry.errorSignatures || []) : mergeStringArraysUnique(prev.errorSignatures, entry.errorSignatures),
+          keywords: entry.replaceTriggers ? (entry.keywords || []) : mergeStringArraysUnique(prev.keywords, entry.keywords),
           codeAnchors: mergeCodeAnchorsUnique(prev.codeAnchors, entry.codeAnchors)
         };
+        delete doc.entries[idx].replaceTriggers;
       } else {
-        doc.entries.push(entry);
+        const { matchTitle: _ignored, replaceTriggers: _ignored2, ...cleanEntry } = entry;
+        doc.entries.push(cleanEntry);
       }
 
       atomicWriteFileSync(targetPath, `${JSON.stringify(doc, null, 2)}\n`);
@@ -2244,7 +2374,8 @@ function markProposalApproved(proposalId, resolvedDataDir, nowMs) {
 }
 
 function writeHygieneCustomRule({ workspaceRoot, rule }) {
-  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, '.claude/hygiene.json', {
+  ensureRepoTiangongMigrated(workspaceRoot);
+  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, REPO_REL.hygiene, {
     requireFileExists: false
   });
   if (!pathCheck.ok) {
@@ -2258,22 +2389,22 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
       if (existsSync(targetPath)) {
         const rawBuf = readFileSyncWithRetry(targetPath, { encoding: null });
         if (!rawBuf || rawBuf.length === 0) {
-          return { ok: false, reason: 'invalid_json', error: '.claude/hygiene.json 为空或损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json 为空或损坏，拒绝写入' };
         }
         if (hasBomPrefix(rawBuf)) {
-          return { ok: false, reason: 'bom_rejected', error: '.claude/hygiene.json 包含 UTF-8 BOM，拒绝写入' };
+          return { ok: false, reason: 'bom_rejected', error: '.tiangong/hygiene.json 包含 UTF-8 BOM，拒绝写入' };
         }
         let parsed;
         try {
           parsed = JSON.parse(rawBuf.toString('utf8'));
         } catch {
-          return { ok: false, reason: 'invalid_json', error: '.claude/hygiene.json JSON 语法损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json JSON 语法损坏，拒绝写入' };
         }
         if (!isPlainObject(parsed)) {
-          return { ok: false, reason: 'invalid_json', error: '.claude/hygiene.json 根节点必须为对象，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json 根节点必须为对象，拒绝写入' };
         }
         if (parsed.customRules !== undefined && !Array.isArray(parsed.customRules)) {
-          return { ok: false, reason: 'invalid_schema', error: '.claude/hygiene.json 的 customRules 必须为数组，拒绝写入' };
+          return { ok: false, reason: 'invalid_schema', error: '.tiangong/hygiene.json 的 customRules 必须为数组，拒绝写入' };
         }
         doc = {
           ...sanitizePlainObject(parsed),
@@ -2298,7 +2429,7 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
       return { ok: true, filePath: targetPath };
     });
   } catch (err) {
-    return { ok: false, reason: 'write_failed', error: String(err?.message || '写入 .claude/hygiene.json 失败') };
+    return { ok: false, reason: 'write_failed', error: String(err?.message || '写入 .tiangong/hygiene.json 失败') };
   }
 }
 
@@ -2311,7 +2442,9 @@ function normalizeChecklistBulletText(rawLine) {
 }
 
 function writeChecklistItem({ workspaceRoot, heading, item }) {
-  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, 'docs/review-checklist.md', {
+  ensureRepoTiangongMigrated(workspaceRoot);
+  const checklistTarget = resolveReviewChecklistPath(workspaceRoot, { forWrite: true });
+  const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, checklistTarget.rel || REPO_REL.reviewChecklist, {
     requireFileExists: false
   });
   if (!pathCheck.ok) {
@@ -2391,8 +2524,139 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
       return { ok: true, filePath: targetPath, deduplicated: false };
     });
   } catch (err) {
-    return { ok: false, reason: 'write_failed', error: String(err?.message || '写入 docs/review-checklist.md 失败') };
+    return { ok: false, reason: 'write_failed', error: String(err?.message || '写入审查清单失败') };
   }
+}
+
+/**
+ * 把提案草案里的即时记忆扩展字段转成 upsertProjectMemory 入参（类型缺省按 category 推断，未知按 lesson）
+ */
+function buildMemoryExtrasForUpsert(vd) {
+  const memoryType = vd.memoryType || (MEMORY_TYPES.includes(String(vd.category || '')) ? String(vd.category) : 'lesson');
+  return {
+    memoryType,
+    ...(vd.description ? { description: vd.description } : {}),
+    ...(vd.why ? { why: vd.why } : {}),
+    ...(vd.howToApply ? { howToApply: vd.howToApply } : {}),
+    ...(Array.isArray(vd.hosts) && vd.hosts.length > 0 ? { hosts: vd.hosts } : {}),
+    ...(Array.isArray(vd.triggers) && vd.triggers.length > 0 ? { triggers: vd.triggers, tier: 'T2' } : {})
+  };
+}
+
+/**
+ * 仓库共享经验条目（.tiangong/memory.json）里的扩展字段
+ */
+function buildSharedEntryExtras(extras) {
+  return {
+    memoryType: extras.memoryType,
+    ...(extras.description ? { description: extras.description } : {}),
+    ...(extras.why ? { why: extras.why } : {}),
+    ...(extras.howToApply ? { howToApply: extras.howToApply } : {}),
+    ...(extras.hosts ? { hosts: extras.hosts } : {}),
+    ...(extras.triggers ? { triggers: extras.triggers } : {})
+  };
+}
+
+/**
+ * 审批通过后归档被取代的记忆（仅限天工自己的记忆；修订历史保留原文）
+ */
+function archiveSupersededMemories(ids, newId, { dataDir, now }) {
+  const out = [];
+  for (const rawId of Array.isArray(ids) ? ids : []) {
+    const id = Math.trunc(Number(rawId));
+    if (!Number.isInteger(id) || id <= 0 || id === newId) continue;
+    const res = applyMemoryPatch(id, { status: 'archived' }, {
+      reason: `被 #${newId} 取代`,
+      actor: 'approval',
+      source: 'approval'
+    }, { dataDir, now });
+    if (res.ok) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * 记忆修订 / 删除提案的落地：仓库共享经验同步改写 .tiangong/memory.json，其余作用域改写天工记忆文件
+ */
+function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedWsRoot, resolvedDataDir, stackTags, nowMs }) {
+  const validation = validateProposalInput({ ...proposal, targetKind: 'memory_update', draftPayload: draft });
+  if (!validation.ok) {
+    return { ok: false, skipped: false, reason: 'invalid_proposal', error: validation.reason };
+  }
+  const vd = validation.value.draftPayload;
+  const mem = listProjectMemories({ dataDir: resolvedDataDir, ids: [vd.memoryId] })[0] || null;
+  if (!mem) {
+    return { ok: false, skipped: false, reason: 'memory_not_found', error: `记忆 #${vd.memoryId} 已不存在` };
+  }
+  if (mem.sourceType === 'external') {
+    return { ok: false, skipped: false, reason: 'read_only_memory', error: '外部导入的记忆只读，需先转为天工记忆' };
+  }
+
+  let fileRes = null;
+  if (mem.scope === 'project_shared') {
+    const meta = readWorkspaceMeta(mem.workspaceHash, { dataDir: resolvedDataDir });
+    const repoRoot = (typeof workspaceRoot === 'string' && workspaceRoot.trim()) ? workspaceRoot.trim() : (meta?.workspaceRoot || '');
+    if (!repoRoot) {
+      return { ok: false, skipped: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
+    }
+    const patch = vd.patch || {};
+    const triggers = Array.isArray(patch.triggers) ? patch.triggers : null;
+    const entry = {
+      matchTitle: mem.title,
+      category: mem.category,
+      title: patch.title || mem.title,
+      guidance: patch.body || mem.guidance,
+      memoryType: patch.memoryType || mem.memoryType,
+      ...(patch.description !== undefined ? { description: patch.description } : (mem.description ? { description: mem.description } : {})),
+      ...(patch.why !== undefined ? { why: patch.why } : (mem.why ? { why: mem.why } : {})),
+      ...(patch.howToApply !== undefined ? { howToApply: patch.howToApply } : (mem.howToApply ? { howToApply: mem.howToApply } : {})),
+      ...(patch.hosts !== undefined ? { hosts: patch.hosts } : (mem.hosts.length > 0 ? { hosts: mem.hosts } : {})),
+      ...(triggers ? {
+        replaceTriggers: true,
+        triggers,
+        pathGlobs: triggers.filter((t) => t.kind === 'path').map((t) => t.value),
+        keywords: triggers.filter((t) => t.kind === 'keyword').map((t) => t.value),
+        errorSignatures: []
+      } : {})
+    };
+    fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, remove: vd.action === 'forget' });
+    if (!fileRes.ok) {
+      return { ok: false, skipped: false, reason: fileRes.reason, error: fileRes.error };
+    }
+  }
+
+  const ctx = { dataDir: resolvedDataDir, now: nowMs };
+  const res = vd.action === 'forget'
+    ? applyMemoryForget(mem.id, { reason: vd.reason, actor: 'approval', source: 'approval' }, ctx)
+    : applyMemoryPatch(mem.id, vd.patch, { reason: vd.reason, actor: 'approval', source: 'approval' }, ctx);
+  if (!res.ok) {
+    if (fileRes?.ok && fileRes.snapshot) rollbackSharedMemoryMirror(fileRes.filePath, fileRes.snapshot);
+    return { ok: false, skipped: false, reason: 'memory_update_failed', error: res.message || '记忆修订失败' };
+  }
+  if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
+    return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
+  }
+  const rebuilt = rebuildAffectedWorkspaceIndexes({
+    dataDir: resolvedDataDir,
+    workspaceHash: mem.workspaceHash,
+    workspaceRoot: normalizedWsRoot || '',
+    stackTags,
+    includeAllIndexed: mem.scope === 'global' || mem.scope === 'stack',
+    now: nowMs
+  });
+  return {
+    ok: true,
+    skipped: false,
+    proposalId: proposal.id,
+    decision: 'approved',
+    targetKind: 'memory_update',
+    memoryId: mem.id,
+    memoryScope: mem.scope,
+    action: vd.action,
+    revisionId: res.revisionId || null,
+    ...(fileRes?.filePath ? { filePath: fileRes.filePath } : {}),
+    rebuiltWorkspaces: rebuilt
+  };
 }
 
 /**
@@ -2531,6 +2795,7 @@ export function applyInboxProposalDecision({
         stackTag: scope === 'stack' ? (vd.stackTag || '') : '',
         sourceType: 'native',
         category: vd.category,
+        ...buildMemoryExtrasForUpsert(vd),
         title: vd.title,
         guidance: vd.guidance,
         pathGlobs: vd.pathGlobs,
@@ -2538,6 +2803,7 @@ export function applyInboxProposalDecision({
         keywords: vd.keywords,
         codeAnchors: vd.codeAnchors || [],
         sourceEvidence: { ...proposal.evidence, proposalId: proposal.id },
+        governance: 'approved',
         status: 'active'
       },
       { dataDir: resolvedDataDir, skipIfLocked: false, now: nowMs }
@@ -2553,6 +2819,11 @@ export function applyInboxProposalDecision({
     if (scope === 'project_private' && memWsHash && normalizedWsRoot && normalizedWsHash === memWsHash) {
       recordWorkspaceMeta(memWsHash, { workspaceRoot: normalizedWsRoot, dataDir: resolvedDataDir, now: nowMs });
     }
+    materializeMemoryFile(upsertRes.id, {
+      proposalId: proposal.id,
+      workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : ''
+    }, { dataDir: resolvedDataDir, now: nowMs });
+    const superseded = archiveSupersededMemories(vd.supersedes, upsertRes.id, { dataDir: resolvedDataDir, now: nowMs });
 
     const rebuildWsHash = scope === 'project_private'
       ? memWsHash
@@ -2574,8 +2845,21 @@ export function applyInboxProposalDecision({
       decision: 'approved',
       targetKind: effectiveKind,
       memoryId: upsertRes.id,
+      superseded,
       rebuiltWorkspaces: rebuilt
     };
+  }
+
+  if (effectiveKind === 'memory_update') {
+    return applyMemoryUpdateProposal({
+      proposal,
+      draft,
+      workspaceRoot,
+      normalizedWsRoot,
+      resolvedDataDir,
+      stackTags,
+      nowMs
+    });
   }
 
   if (effectiveKind === 'memory_shared') {
@@ -2601,10 +2885,12 @@ export function applyInboxProposalDecision({
     }
 
     const vd = validation.value.draftPayload;
+    const extras = buildMemoryExtrasForUpsert(vd);
     const mirrorEntry = {
       category: vd.category,
       title: vd.title,
       guidance: vd.guidance,
+      ...buildSharedEntryExtras(extras),
       pathGlobs: vd.pathGlobs,
       errorSignatures: vd.errorSignatures,
       keywords: vd.keywords,
@@ -2622,13 +2908,15 @@ export function applyInboxProposalDecision({
         scope: 'project_shared',
         sourceType: 'native',
         category: vd.category,
+        ...extras,
         title: vd.title,
         guidance: vd.guidance,
         pathGlobs: vd.pathGlobs,
         errorSignatures: vd.errorSignatures,
         keywords: vd.keywords,
         codeAnchors: vd.codeAnchors || [],
-        sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: '.claude/tiangong-memory.json' },
+        sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
+        governance: 'approved',
         status: 'active'
       },
       { dataDir: resolvedDataDir, skipIfLocked: false, now: nowMs }

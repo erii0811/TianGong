@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -51,14 +52,14 @@ function createTempWorkspace() {
   const root = mkdtempSync(join(tmpdir(), 'tg-devsrv-'));
   const ws = join(root, 'workspace');
   const dataDir = join(root, 'data');
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(dataDir, { recursive: true });
   return { root, ws, dataDir };
 }
 
 function writeLaunchJson(ws, configurations) {
   writeFileSync(
-    join(ws, '.claude', 'launch.json'),
+    join(ws, '.tiangong', 'launch.json'),
     JSON.stringify({ version: '0.0.1', configurations }, null, 2) + '\n',
     'utf8'
   );
@@ -857,7 +858,7 @@ test('supervisor E2E: startServer 支持一次性临时 env 覆盖且不改写�
     assert.match(logs, /ENV_CHECK BASE=keep-me OVER=from-ephemeral TEMP=C:\/Temp\/e2e-run-1/);
 
     // 确认磁盘 launch.json 未被临时 env 污染
-    const savedRaw = readFileSync(join(ws, '.claude', 'launch.json'), 'utf8');
+    const savedRaw = readFileSync(join(ws, '.tiangong', 'launch.json'), 'utf8');
     assert.equal(savedRaw.includes('from-ephemeral'), false);
     assert.equal(savedRaw.includes('e2e-run-1'), false);
   } finally {

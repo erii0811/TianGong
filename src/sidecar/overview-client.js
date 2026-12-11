@@ -2371,7 +2371,7 @@
       const busy = Boolean(state.busyNames['detect:' + cand.name]);
       const importBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '添加');
       importBtn.type = 'button';
-      importBtn.title = '导入到 .claude/launch.json';
+      importBtn.title = '导入到 .tiangong/launch.json';
       importBtn.disabled = busy;
       importBtn.addEventListener('click', () => {
         void handleImportDetected(cand, false);
@@ -2804,7 +2804,7 @@
     const targetField = makeEl('div', 'tg-srv-field');
     targetField.appendChild(makeEl('label', 'tg-srv-label', '配置保存位置'));
     const targetSelect = makeEl('select', 'tg-srv-input');
-    const optShared = makeEl('option', '', '.claude/launch.json（项目共享，兼容 Claude Desktop）');
+    const optShared = makeEl('option', '', '.tiangong/launch.json（项目共享，随仓库提交）');
     optShared.value = 'launch.json';
     const optPriv = makeEl('option', '', '本机私密配置（不污染 Git 仓库）');
     optPriv.value = 'private';

@@ -3,6 +3,7 @@
  * 冻结 src/core/error-fingerprint.mjs 与 src/core/evolution-store.mjs 全部公开导出签名与并发/幂等/锁/裁剪/索引不变量
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -29,6 +30,7 @@ import {
   normalizeErrorText
 } from '../src/core/error-fingerprint.mjs';
 import {
+  EVOLUTION_DB_SCHEMA_VERSION,
   EVOLUTION_SCHEMA_VERSION,
   MAX_INDEX_GUIDANCE_CHARS,
   MAX_MEMORY_INDEX_BYTES,
@@ -329,11 +331,13 @@ test('error-fingerprint: 多行测试/构建日志剥离噪声并聚焦真实报
 // 2. 路径契约、DDL / WAL / PRAGMA、双连接并发 BEGIN IMMEDIATE 与 uid 幂等
 // =============================================================================
 
-test('evolution-store: 路径辅助函数、DDL 4 表 8 索引、PRAGMA 顺序与只读模式', () => {
+test('evolution-store: 路径辅助函数、DDL 核心表与索引、PRAGMA 顺序与只读模式', () => {
   const dataDir = makeTempDataDir('tg-evo-ddl-');
+  // 测试隔离下每个显式插件数据目录带一个嵌套天工目录；evolution.db 位于天工目录 db/ 下
+  const tgHome = join(dataDir, '.tiangong-home');
 
-  assert.equal(getEvolutionDbPath(dataDir), join(dataDir, 'db', 'evolution.db'));
-  assert.equal(getExclusiveLockPath(dataDir), join(dataDir, 'db', 'evolution.db.exclusive'));
+  assert.equal(getEvolutionDbPath(dataDir), join(tgHome, 'db', 'evolution.db'));
+  assert.equal(getExclusiveLockPath(dataDir), join(tgHome, 'db', 'evolution.db.exclusive'));
   assert.equal(getPendingOffsetPath(dataDir), join(dataDir, 'pending-signals.offset.json'));
   assert.equal(
     getMemoryIndexPath('ws-abc123', dataDir),
@@ -371,7 +375,12 @@ test('evolution-store: 路径辅助函数、DDL 4 表 8 索引、PRAGMA 顺序�
       'schema_meta',
       'friction_signals',
       'project_memories',
-      'evolution_inbox'
+      'evolution_inbox',
+      'memory_triggers',
+      'memory_events',
+      'memory_revisions',
+      'evolve_runs',
+      'evolve_decisions'
     ]) {
       assert.ok(tables.has(expectedTable), `缺少核心表：${expectedTable}`);
     }
@@ -390,7 +399,11 @@ test('evolution-store: 路径辅助函数、DDL 4 表 8 索引、PRAGMA 顺序�
       'idx_mem_ws',
       'idx_mem_stack',
       'uq_inbox_pending',
-      'idx_inbox_ws'
+      'idx_inbox_ws',
+      'uq_trigger',
+      'idx_trigger_kind',
+      'idx_mev_mem',
+      'idx_mrev_mem'
     ]) {
       assert.ok(indexes.has(expectedIndex), `缺少核心索引：${expectedIndex}`);
     }
@@ -398,7 +411,7 @@ test('evolution-store: 路径辅助函数、DDL 4 表 8 索引、PRAGMA 顺序�
     const versionRow = db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get();
-    assert.equal(String(versionRow?.value), String(EVOLUTION_SCHEMA_VERSION));
+    assert.equal(String(versionRow?.value), String(EVOLUTION_DB_SCHEMA_VERSION));
   } finally {
     db.close();
   }
@@ -410,7 +423,7 @@ test('evolution-store: 路径辅助函数、DDL 4 表 8 索引、PRAGMA 顺序�
     const row = roDb
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get();
-    assert.equal(String(row?.value), String(EVOLUTION_SCHEMA_VERSION));
+    assert.equal(String(row?.value), String(EVOLUTION_DB_SCHEMA_VERSION));
     assert.throws(() => {
       roDb.exec("INSERT INTO schema_meta (key, value) VALUES ('ro_test', '1')");
     }, '只读连接应禁止写入');
@@ -1048,9 +1061,8 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
     const insertMem = db.prepare(`
       INSERT INTO project_memories (
         scope, workspace_hash, stack_tag, source_type, category, title, guidance,
-        path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
-        source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
-      ) VALUES (?, ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '[]', '[]', '[]', '{}', 'active', ?, ?, ?, ?)
+        code_anchors_json, source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
+      ) VALUES (?, ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '{}', 'active', ?, ?, ?, ?)
     `);
 
     // 5 条最旧（未命中且最早创建）
@@ -1322,34 +1334,31 @@ test('rebuildMemoryIndex & readMemoryIndex: 作用域合并、排除非 active �
     const stmt = db.prepare(`
       INSERT INTO project_memories (
         scope, workspace_hash, stack_tag, source_type, category, title, guidance,
-        path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
-        source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
-      ) VALUES ('project_private', 'ws-budget', '', 'native', 'cmd_pattern', ?, ?, ?, ?, ?, '[]', '{}', 'active', ?, ?, ?, ?)
+        code_anchors_json, source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
+      ) VALUES ('project_private', 'ws-budget', '', 'native', 'cmd_pattern', ?, ?, '[]', '{}', 'active', ?, ?, ?, ?)
     `);
-    const bigGlobs = JSON.stringify(
-      Array.from({ length: 10 }, (_, j) => `packages/module-${j}/src/components/**/*.tsx`)
+    const trigStmt = db.prepare(
+      'INSERT INTO memory_triggers (memory_id, kind, value, evidence_json, created_ms) VALUES (?, ?, ?, ?, ?)'
     );
-    const bigErrors = JSON.stringify(
-      Array.from({ length: 10 }, (_, j) => `abcdef01234567${String(j).padStart(2, '0')}`)
-    );
-    const bigKeywords = JSON.stringify(
-      Array.from({ length: 10 }, (_, j) => `keyword-budget-entry-${j}`)
-    );
+    const bigGlobs = Array.from({ length: 10 }, (_, j) => `packages/module-${j}/src/components/**/*.tsx`);
+    const bigErrors = Array.from({ length: 10 }, (_, j) => `abcdef01234567${String(j).padStart(2, '0')}`);
+    const bigKeywords = Array.from({ length: 10 }, (_, j) => `keyword-budget-entry-${j}`);
     const heavyGuidance = '核心排障指引内容：' + '这是一段用于测试九十六千字节索引预算上限的中文文本。'.repeat(6);
 
     for (let i = 0; i < 220; i++) {
       const hitMs = now - (220 - i) * 1000;
-      stmt.run(
+      const res = stmt.run(
         `budget-memory-item-${String(i).padStart(3, '0')}`,
         heavyGuidance,
-        bigGlobs,
-        bigErrors,
-        bigKeywords,
         i + 1,
         hitMs,
         now - 10_000 + i,
         hitMs
       );
+      const memId = Number(res.lastInsertRowid);
+      for (const g of bigGlobs) trigStmt.run(memId, 'path', g, '{}', now);
+      for (const e of bigErrors) trigStmt.run(memId, 'fingerprint', e, '{}', now);
+      for (const k of bigKeywords) trigStmt.run(memId, 'keyword', k, '{}', now);
     }
     db.exec('COMMIT;');
   } finally {
@@ -1813,52 +1822,33 @@ test('rebuildMemoryIndex (Minor-1): 80 条高优小记忆 + 20 条低优大记�
     const stmt = db.prepare(`
       INSERT INTO project_memories (
         scope, workspace_hash, stack_tag, source_type, category, title, guidance,
-        path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
-        source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
-      ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, ?, ?, ?, '[]', '{}', 'active', ?, ?, ?, ?)
+        code_anchors_json, source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
+      ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '{}', 'active', ?, ?, ?, ?)
     `);
+    const trigStmt = db.prepare(
+      'INSERT INTO memory_triggers (memory_id, kind, value, evidence_json, created_ms) VALUES (?, ?, ?, ?, ?)'
+    );
+    const insertWithTriggers = (title, guidance, globs, errors, keywords, hits, hitMs) => {
+      const res = stmt.run(wsHash, title, guidance, hits, hitMs, hitMs, hitMs);
+      const memId = Number(res.lastInsertRowid);
+      for (const g of globs) trigStmt.run(memId, 'path', g, '{}', now);
+      for (const e of errors) trigStmt.run(memId, 'fingerprint', e, '{}', now);
+      for (const k of keywords) trigStmt.run(memId, 'keyword', k, '{}', now);
+    };
 
     // 80 条高优先级小记忆（last_hit_ms 较新）
     for (let i = 0; i < 80; i++) {
       const hitMs = now - i * 100;
-      stmt.run(
-        wsHash,
-        `high-small-${String(i).padStart(2, '0')}`,
-        `g-${i}`,
-        '["src/a.mjs"]',
-        '[]',
-        '["k1"]',
-        10,
-        hitMs,
-        hitMs,
-        hitMs
-      );
+      insertWithTriggers(`high-small-${String(i).padStart(2, '0')}`, `g-${i}`, ['src/a.mjs'], [], ['k1'], 10, hitMs);
     }
 
     // 20 条低优先级大记忆（last_hit_ms 较旧，每条约 6.5KB，总输入 > 120KB）
-    const bigGlobs = JSON.stringify(
-      Array.from({ length: 20 }, (_, j) => `packages/deep-service-${j}/` + 'segment-'.repeat(30) + '*.ts')
-    );
-    const bigErrors = JSON.stringify(
-      Array.from({ length: 10 }, (_, j) => `err-${j}-${'f'.repeat(48)}`)
-    );
-    const bigKeywords = JSON.stringify(
-      Array.from({ length: 10 }, (_, j) => `kw-${j}-${'k'.repeat(48)}`)
-    );
+    const bigGlobs = Array.from({ length: 20 }, (_, j) => `packages/deep-service-${j}/` + 'segment-'.repeat(30) + '*.ts');
+    const bigErrors = Array.from({ length: 10 }, (_, j) => `err-${j}-${'f'.repeat(48)}`);
+    const bigKeywords = Array.from({ length: 10 }, (_, j) => `kw-${j}-${'k'.repeat(48)}`);
     for (let i = 0; i < 20; i++) {
       const hitMs = now - 100_000 - i * 100;
-      stmt.run(
-        wsHash,
-        `low-large-${String(i).padStart(2, '0')}`,
-        '低优先级大条目正文摘要',
-        bigGlobs,
-        bigErrors,
-        bigKeywords,
-        1,
-        hitMs,
-        hitMs,
-        hitMs
-      );
+      insertWithTriggers(`low-large-${String(i).padStart(2, '0')}`, '低优先级大条目正文摘要', bigGlobs, bigErrors, bigKeywords, 1, hitMs);
     }
     db.exec('COMMIT;');
   } finally {

@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -120,8 +121,8 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   assert.equal(isSubstantiveCodePath('backend/tests/test_order.py'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\.gemini\\antigravity\\brain\\abc\\scratch\\probe.mjs'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\AppData\\Local\\Temp\\verify.mjs'), false);
-  assert.equal(isSubstantiveCodePath('.claude/execution-board.md'), false);
-  assert.equal(isSubstantiveCodePath('.claude/relay-state.json'), false);
+  assert.equal(isSubstantiveCodePath('.tiangong/execution-board.md'), false);
+  assert.equal(isSubstantiveCodePath('.tiangong/relay-state.json'), false);
 });
 
 test('classifyShellCommand: 准确区分日常非验证、纯构建/单测与真实入口实机运行', () => {

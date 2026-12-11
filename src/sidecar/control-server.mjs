@@ -226,8 +226,8 @@ export async function openConfigFile(workspaceRoot, source = 'launch.json', opti
   let targetPath = resolvedSource === 'private' ? privatePath : launchJsonPath;
   if (resolvedSource === 'launch.json') {
     try {
-      resolveSafeCwd(normRoot, '.claude');
-      targetPath = resolveSafeCwd(normRoot, '.claude/launch.json');
+      resolveSafeCwd(normRoot, '.tiangong');
+      targetPath = resolveSafeCwd(normRoot, '.tiangong/launch.json');
     } catch (err) {
       throw createCodedError(err?.message || '配置文件路径超出工作区边界。', 'INVALID_PATH', 400);
     }

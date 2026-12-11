@@ -3,6 +3,7 @@
  * 覆盖：scan 只读输出与零建库、import-proposals 退出码 0/1/2、重复导入去重、BOM/非法 JSON/锁冲突、list 与 status
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

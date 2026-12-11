@@ -2,13 +2,13 @@
  * 天工（TianGong）Swarm 全链路 5 段式施工蓝图确定性 CLI（打包至 dist/blueprint-cli.mjs）
  *
  * 子命令：
- * - init         读取蓝图 JSON（--file / --stdin）或参数，体检落盘 .claude/swarm-blueprint.json、渲染执行板并按需联动 /relay
+ * - init         读取蓝图 JSON（--file / --stdin）或参数，体检落盘 .tiangong/swarm-blueprint.json、渲染执行板并按需联动 /relay
  * - validate     对已有或待导入蓝图运行确定性代码体检（writeScopes 重叠 / DAG 环 / 5 段完整性）
  * - approve      解除 needs_confirmation 锁，解锁 swarm.add 派工
  * - advance      推进指定 Phase 的 freeze/build/review/verify/land 或单切片状态（完成 land 时自动联动 /relay）
  * - check-scope  对照 git 改动核查实际改动文件是否越出蓝图声明的 writeScopes
  * - status       查看蓝图当前状态、活跃 Phase 5 段进展与未闭环门禁
- * - render-board 按当前蓝图重新渲染 .claude/execution-board.md
+ * - render-board 按当前蓝图重新渲染 .tiangong/execution-board.md
  * - close        标记蓝图完结或放弃，并同步清理绑定与关联接力链
  */
 

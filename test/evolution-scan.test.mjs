@@ -5,6 +5,7 @@
  *       evidence 定点取证（命令失败上下文与反复编辑时间线）、一键提炼目标工作区轮转排序
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';

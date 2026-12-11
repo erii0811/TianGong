@@ -183,7 +183,7 @@ export function handlePreInvocation(payload, ctx) {
               `- 当前上下文体积：约 ${ctxK}K tokens`,
               `- 触发原因：${reasonSummary}`,
               `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
-              '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
+              '建议：开新会话并读取 .tiangong/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
             ].join('\n');
 
             appendEvent({
@@ -226,7 +226,7 @@ export function handlePreInvocation(payload, ctx) {
                 `- 当前上下文体积：约 ${ctxK}K tokens`,
                 `- 触发原因：${reasonSummary}`,
                 `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
-                '建议：尽快收口当前步骤，开新会话并读取 .claude/execution-board.md 续做。'
+                '建议：尽快收口当前步骤，开新会话并读取 .tiangong/execution-board.md 续做。'
               ].join('\n');
 
               earlyInjectSteps.push({

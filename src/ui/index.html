@@ -1255,7 +1255,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="require-blueprint-gate">使用 <code>/swarm</code> 默认启用 5 段全链路施工蓝图门禁</label>
-                              <span class="hint">派工前须完成只读摸底与实机环境核查并落盘通过体检的 <code>.claude/swarm-blueprint.json</code>（无歧义且环境就绪自动开干，有分叉或环境缺口停下确认；逃生口 <code>#skip-plan</code>）</span>
+                              <span class="hint">派工前须完成只读摸底与实机环境核查并落盘通过体检的 <code>.tiangong/swarm-blueprint.json</code>（无歧义且环境就绪自动开干，有分叉或环境缺口停下确认；逃生口 <code>#skip-plan</code>）</span>
                             </div>
                             <input id="require-blueprint-gate" name="swarmWorkflow.requireBlueprintGate" type="checkbox" switch>
                           </div>
@@ -1307,7 +1307,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="relay-enabled">启用长任务阶段自动接力护卫</label>
-                              <span class="hint">多阶段 Swarm 蓝图自动绑定 <code>.claude/relay-state.json</code>（亦支持手动 <code>/relay</code>）；触达红线时自动阻断老会话硬扛开下阶段并拉起全新干净会话，逃生口 <code>#skip-relay</code></span>
+                              <span class="hint">多阶段 Swarm 蓝图自动绑定 <code>.tiangong/relay-state.json</code>（亦支持手动 <code>/relay</code>）；触达红线时自动阻断老会话硬扛开下阶段并拉起全新干净会话，逃生口 <code>#skip-relay</code></span>
                             </div>
                             <input id="relay-enabled" name="sessionRelay.enabled" type="checkbox" switch>
                           </div>
@@ -1445,7 +1445,7 @@
                         <div class="field-row switch-row">
                           <div class="field-meta">
                             <label for="policy-allow-repo">允许仓库级策略文件放宽门禁</label>
-                            <span id="policy-allow-repo-hint" class="hint">支持读取工作区 .claude/tiangong.json（仅白名单键生效，核心安全防线不可被仓库覆盖）</span>
+                            <span id="policy-allow-repo-hint" class="hint">支持读取工作区 .tiangong/policy.json（仅白名单键生效，核心安全防线不可被仓库覆盖）</span>
                           </div>
                           <input id="policy-allow-repo" name="projectPolicy.allowRepoOverride" type="checkbox" switch aria-describedby="policy-allow-repo-hint">
                         </div>

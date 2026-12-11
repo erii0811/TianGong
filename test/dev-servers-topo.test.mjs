@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -21,7 +22,7 @@ function createTempWorkspace() {
   const root = mkdtempSync(join(tmpdir(), 'tg-topo-'));
   const ws = join(root, 'workspace');
   const dataDir = join(root, 'data');
-  mkdirSync(join(ws, '.claude'), { recursive: true });
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
   mkdirSync(dataDir, { recursive: true });
   return { root, ws, dataDir };
 }
@@ -33,7 +34,7 @@ function writeLaunchJson(ws, configurations, groups) {
     ...(groups !== undefined ? { groups } : {})
   };
   writeFileSync(
-    join(ws, '.claude', 'launch.json'),
+    join(ws, '.tiangong', 'launch.json'),
     JSON.stringify(doc, null, 2) + '\n',
     'utf8'
   );

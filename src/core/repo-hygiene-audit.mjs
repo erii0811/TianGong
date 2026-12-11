@@ -2,13 +2,14 @@
  * 天工（TianGong）确定性仓库卫生与防泄露静态扫描引擎
  * - 零第三方运行时依赖，全链路 Fail-Open
  * - 覆盖明文凭据、会话 URI、Unicode Bidi 伪装、JSON BOM、SKILL frontmatter、本机个人绝对路径、
- *   PowerShell 中文缺 BOM、规则体积上限、Markdown 死链及项目级 .claude/hygiene.json 定制规则
+ *   PowerShell 中文缺 BOM、规则体积上限、Markdown 死链及项目级 .tiangong/hygiene.json 定制规则
  */
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { sanitizeTerminalText, normalizePositiveInt } from './cli-contract.mjs';
+import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 import {
   matchGlob,
   matchPathGlob,
@@ -411,14 +412,15 @@ export function collectGitChangedFiles(workspaceRoot, { stagedOnly = false } = {
 }
 
 /**
- * 读取工作区可选项目级卫生配置 .claude/hygiene.json（不存在或损坏 Fail-Open 返回 null）
+ * 读取工作区可选项目级卫生配置 .tiangong/hygiene.json（不存在或损坏 Fail-Open 返回 null）
  * @param {string} workspaceRoot
  */
 export function loadProjectHygieneConfig(workspaceRoot) {
   try {
     if (!workspaceRoot || typeof workspaceRoot !== 'string') return null;
     const absRoot = resolve(workspaceRoot);
-    const cfgPath = join(absRoot, '.claude', 'hygiene.json');
+    ensureRepoTiangongMigrated(absRoot);
+    const cfgPath = getRepoTiangongPath(absRoot, 'hygiene');
     if (!existsSync(cfgPath)) return null;
     if (!isPathInsideWorkspace(absRoot, cfgPath)) return null;
     const st = statSync(cfgPath);
@@ -1240,7 +1242,7 @@ export function auditWorkspaceHygiene(files, opts = {}) {
         findings
       });
 
-      // (l) .claude/hygiene.json customRules 自定义规则扫描
+      // (l) .tiangong/hygiene.json customRules 自定义规则扫描
       if (compiledCustomRules.length > 0) {
         checkCustomRules({
           lines,

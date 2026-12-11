@@ -223,7 +223,7 @@
 
 | # | 中文术语 | 英文标准词 | 工程层级 | 一句话工程含义 | 量化阈值 / 实现原语 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 125 | 语义设计令牌 | Semantic Design Tokens | `[硬抓手]` | 用意图语义变量（`--bg-surface` / `--danger`）解耦原始色值，支撑多主题演进 | 禁止业务 CSS 硬编码散落 Hex 色值，所有颜色/间距/圆角通过 `.claude/design-system.md` 令牌映射 |
+| 125 | 语义设计令牌 | Semantic Design Tokens | `[硬抓手]` | 用意图语义变量（`--bg-surface` / `--danger`）解耦原始色值，支撑多主题演进 | 禁止业务 CSS 硬编码散落 Hex 色值，所有颜色/间距/圆角通过 `.tiangong/design-system.md` 令牌映射 |
 | 126 | 容器查询 | Container Queries | `[硬抓手]` | 组件按直接父容器宽度而非整屏视口自适应排布 | 卡片/侧栏组件设 `container-type: inline-size` 与 `@container (max-width: ...)` |
 | 127 | 无头组件 | Headless Components | `[硬抓手]` | 将键盘导航、焦点陷阱与 ARIA 状态机抽离为纯逻辑层，样式完全定制 | 复杂下拉/Tab/弹窗优先复用原生 `<dialog>`/`popover` 或无头原语，不被第三方重样式绑死 |
 | 128 | 峰终定律 | Peak-End Rule | `[认知与视觉标尺]` | 用户对整个使用流程的记忆主要由情绪峰值与结尾收尾时刻决定 | 优化首次加载成就感、核心任务完成瞬间反馈与报错收尾救场体验 |

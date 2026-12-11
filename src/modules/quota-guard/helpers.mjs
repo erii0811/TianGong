@@ -351,7 +351,7 @@ export function buildThirdPartyWindDownReason(targetModel) {
     '1. 停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
     '2. 向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，促其立刻落盘/整理已有成果并回报，同时核对后台工作流或非必要定时任务（manage_task）；',
     '3. 逐个核对有写权限的工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死分支保留并在交接板标注，闲置 browser 保持 idle）；',
-    '4. 仅由主会话统一汇总写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本接力提示词，并在结尾附上提醒：',
+    '4. 仅由主会话统一汇总写入 .tiangong/execution-board.md，向用户输出一份可直接复制给新会话的纯文本接力提示词，并在结尾附上提醒：',
     `「${NEW_SESSION_HANDOFF_REMINDER}」随后立即停止。`,
     '（如确需临时放行 3P 模型，请在用户消息中加入 #allow-3p。）'
   ].join('\n');
@@ -379,7 +379,7 @@ export function buildSwarmSoftFreezeMessage(arg1, arg2, arg3) {
 export function buildAutomationWindDownMessage({ reasons = [] } = {}) {
   return [
     `【天工低配额强收尾】（定时自动化会话）${reasons.join('，')}。`,
-    '严禁切往 3P 池或派生新的子代理/工作流；请本次定时运行仅汇总已收集的核心结果并简短输出后立即结束，无需创建 .claude/execution-board.md 或等待人工交互。'
+    '严禁切往 3P 池或派生新的子代理/工作流；请本次定时运行仅汇总已收集的核心结果并简短输出后立即结束，无需创建 .tiangong/execution-board.md 或等待人工交互。'
   ].join('\n');
 }
 
@@ -393,13 +393,13 @@ export function buildHardWindDownMessage({ isSwarm = false, hasActiveSubagents =
         '1) 立即停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
         '2) 由主会话向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，要求立即停新活、落盘/整理已有成果并回报，同时核对后台工作流与定时任务（manage_task）；',
         '3) 收回回报后逐个核对各工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死的保留分支并在交接板标注，严禁盲杀丢代码；闲置 browser 保持 idle）；',
-        '4) 仅由主会话统一汇总，将进展、基线 commit、保留分支、剩余清单与验收命令写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
+        '4) 仅由主会话统一汇总，将进展、基线 commit、保留分支、剩余清单与验收命令写入 .tiangong/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
         `5) 在回复结尾向用户附上如下提醒后立即停止：「${NEW_SESSION_HANDOFF_REMINDER}」`
       ].join(' ')
     : [
         '1) 立即收口当前最小原子改动并提交或暂存；',
         '2) 核对 git status；',
-        '3) 将进展、基线 commit、剩余清单与验收命令写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
+        '3) 将进展、基线 commit、剩余清单与验收命令写入 .tiangong/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
         `4) 在回复结尾向用户附上如下提醒后立即停止：「${NEW_SESSION_HANDOFF_REMINDER}」`
       ].join(' ');
   return [
@@ -442,7 +442,7 @@ export function buildChildBrakeMessage({
   return [
     `【天工${stageLabel}】（${roleLabel}）${reasons.join('，')}。`,
     actionLine,
-    '重要职责边界：严禁子会话自行写入 .claude/execution-board.md 或直接面向用户生成新会话提示词，所有全局汇总与交接统一由顶层主会话完成。'
+    '重要职责边界：严禁子会话自行写入 .tiangong/execution-board.md 或直接面向用户生成新会话提示词，所有全局汇总与交接统一由顶层主会话完成。'
   ].join('\n');
 }
 

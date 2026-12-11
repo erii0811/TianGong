@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -113,10 +114,10 @@ test('E3 放行用例: 工作区内子目录清理、临时目录、safe git、�
     const ctx = makeCtx(env);
     const payload = makePayload(env);
 
-    // 写入项目 .claude/hygiene.json 忽略 credentials.json 与 fixtures 目录
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    // 写入项目 .tiangong/hygiene.json 忽略 credentials.json 与 fixtures 目录
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(
-      join(env.workspaceRoot, '.claude', 'hygiene.json'),
+      join(env.workspaceRoot, '.tiangong', 'hygiene.json'),
       JSON.stringify({ ignorePaths: ['credentials.json', 'fixtures/'] }),
       'utf8'
     );
@@ -211,9 +212,9 @@ test('E3 拦截用例(deny): SEC 明文读凭据与工作区外不豁免', () =>
     const ctx = makeCtx(env);
     const payload = makePayload(env);
 
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(
-      join(env.workspaceRoot, '.claude', 'hygiene.json'),
+      join(env.workspaceRoot, '.tiangong', 'hygiene.json'),
       JSON.stringify({ ignorePaths: ['credentials.json'] }),
       'utf8'
     );

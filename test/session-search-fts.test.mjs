@@ -15,6 +15,7 @@
  * ⑪ 并发读与分批写入不报 SQLITE_BUSY
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

@@ -311,7 +311,7 @@ function collectWorkspaceRoots(payload) {
 
 export function findProjectDesignSystemPath(workspaceRoots) {
   const candidates = [
-    ['.claude', 'design-system.md'],
+    ['.tiangong', 'design-system.md'],
     ['DESIGN.md']
   ];
   for (const relParts of candidates) {

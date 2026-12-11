@@ -2,17 +2,17 @@
 
 本协议在启用「天工」插件时常驻生效。各角色的具体模型与思考强度不凭记忆硬编码，以本会话进入 `/swarm` 时天工按需注入的「天工实时配置表」为准。
 
-- **模式分工边界与日常代码审查**：日常单会话按任务复杂度单模型到底（强推理模型处理复杂规划/多轮交互，轻量模型处理边界清晰的中小任务），避免在多轮交互或大上下文会话中来回切换官方 Orchestrator；仅在全新轻上下文开局、单次规划后一竿子连续执行到底且不再回切时酌情使用官方 Orchestrator；多线并行或需物理隔离清零审改的工程改动使用 `/swarm`，主会话与所有子会话均按天工单模型分层配表执行，不叠双层 Orchestrator。非 `/swarm` 场景下，单点小改由主会话自核 `git diff` 与运行证据；单轮修改实质业务源码达到中大型改动阈值（默认 `≥ 3` 个实质文件或估算 `≥ 60` 行变动）时，在 `git commit` 或最终收尾前按 `review` 技能派出 1–3 名正交对抗只读子代理（`invoke_subagent`, `research`/`flash`）盲审 diff 并核对项目自检清单（`docs/review-checklist.md` 或 `.claude/review-checklist.md`），由主会话逐条核实修复后再提交/收尾（默认静默开启，逃生口 `#skip-review`）。
+- **模式分工边界与日常代码审查**：日常单会话按任务复杂度单模型到底（强推理模型处理复杂规划/多轮交互，轻量模型处理边界清晰的中小任务），避免在多轮交互或大上下文会话中来回切换官方 Orchestrator；仅在全新轻上下文开局、单次规划后一竿子连续执行到底且不再回切时酌情使用官方 Orchestrator；多线并行或需物理隔离清零审改的工程改动使用 `/swarm`，主会话与所有子会话均按天工单模型分层配表执行，不叠双层 Orchestrator。非 `/swarm` 场景下，单点小改由主会话自核 `git diff` 与运行证据；单轮修改实质业务源码达到中大型改动阈值（默认 `≥ 3` 个实质文件或估算 `≥ 60` 行变动）时，在 `git commit` 或最终收尾前按 `review` 技能派出 1–3 名正交对抗只读子代理（`invoke_subagent`, `research`/`flash`）盲审 diff 并核对项目自检清单（`docs/review-checklist.md` 或 `.tiangong/review-checklist.md`），由主会话逐条核实修复后再提交/收尾（默认静默开启，逃生口 `#skip-review`）。
 
 ## 1. Swarm 五段全链路蓝图与编排总纲
 
-发起 `/swarm`（且消息未包含 `#skip-plan`）时，先按天工按需注入的次级手册（`skills/swarm-playbook/SKILL.md`）与蓝图 CLI（`dist/blueprint-cli.mjs`）完成只读摸底、本机实机环境预核查，并落盘通过代码体检的 `.claude/swarm-blueprint.json`（自动同步渲染 `.claude/execution-board.md`），再按 5 段闭环推进：
+发起 `/swarm`（且消息未包含 `#skip-plan`）时，先按天工按需注入的次级手册（`skills/swarm-playbook/SKILL.md`）与蓝图 CLI（`dist/blueprint-cli.mjs`）完成只读摸底、本机实机环境预核查，并落盘通过代码体检的 `.tiangong/swarm-blueprint.json`（自动同步渲染 `.tiangong/execution-board.md`），再按 5 段闭环推进：
 
 1. **Freeze（Wave 0 共享冻结）**：先冻结跨模块接口契约、配置键与同波次被多模块直接 `import` 的共享文件并落盘基线；
 2. **Build（互斥并行实施）**：按文件所有权互斥分波次派出 L2 实施 worker（Windows 与依赖本地构建目录的仓库优先 `workspace: "inherit"`，不并发构建/测试、不触碰 Git 暂存区；确需独立副本时再选 `workspace: "share"`），看门狗 `monitor` 仅在多路并行实施波次期间按需启用并锁定轻量模型；
 3. **Review（物理隔离审改 LOOP）**：每波合流跑通构建/单测后先 `kill` 退役实施 worker，再派独立只读 Reviewer + Fixer 执行不设轮数上限的清零审改，达到 `0 Critical / 0 Major / 0 Minor` 再放行（大波次或经历 ≥2 轮修复后追加全新干净 L1 终审，详细 5 要素规格、测试反证与缓存经济学见次级手册；`#skip-review` 可跳过）；
 4. **Verify（实机流程与视觉验证）**：进入实机或 `browser` 验证前先 `kill` 退役 `monitor`，按蓝图预设真实入口与贴近真实数据走通主链路，涉及 UI 时先代码清零再做零对话解耦的视觉审查；
-5. **Land（阶段收口与自动接力）**：全量回归通过后整体退役该阶段全部成员并提交基线 commit（不跨阶段保活旧审查员）；若蓝图包含多个大 Phase，初始化时自动绑定 `.claude/relay-state.json`，阶段收口且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时不在老会话硬扛开启下一 Phase，改执行 `node "<插件目录>/dist/relay-cli.mjs" handoff` 拉起全新干净会话（临时合盖留本会话用 `/pause` + `/resume`）。
+5. **Land（阶段收口与自动接力）**：全量回归通过后整体退役该阶段全部成员并提交基线 commit（不跨阶段保活旧审查员）；若蓝图包含多个大 Phase，初始化时自动绑定 `.tiangong/relay-state.json`，阶段收口且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时不在老会话硬扛开启下一 Phase，改执行 `node "<插件目录>/dist/relay-cli.mjs" handoff` 拉起全新干净会话（临时合盖留本会话用 `/pause` + `/resume`）。
 
 - **蓝图确认双轨**：无需求/架构分叉、本机实机环境就绪且确定性体检全绿时，蓝图直接进入 `ready` 态**自动开干不停顿**；仅在发现需求歧义、重大架构分叉、真机实测环境缺口（需降级验证）或用户要求先审计划时停在 `needs_confirmation` 等待确认；纯只读调研类 `/swarm` 声明 `kind: "research"` 走精简蓝图，自动豁免 Wave 0 / 审改 / 实机段。
 - **防误唤醒与卡死清理**：仅在确需唤醒主协调者时才在公告板消息开头使用带 `@` 前缀点名，非点名语境正文改称「主协调者」或无 `@` 的「Coordinator」；更新 `.system_generated/swarm/plan.json` 时累加保留已退役成员、按 1–6 大阶段归组且不写入 `monitor` / `narrator`；遇卡死并已另起替代品的异常子代理及时调用 `manage_subagents(kill)` 清理。
@@ -25,14 +25,14 @@
 ## 3. Worker 生命周期与跨阶段接力
 
 - **热缓存跑完单任务、大阶段闭环即退役**：单个任务执行期间避免因上下文变长拦腰 `kill + add` 换新（防 20 倍冷启动重读）；单个大阶段审改（含大波次干净 L1 终审）与实机验证清零并提交基线后，整体 `kill` 退役本阶段全部 `Reviewer`、`Fixer` 与 `monitor`（不定时发心跳跨阶段保活）；遇挂起并已另起替代品的异常子代理及时调用 `manage_subagents(kill)` 清理。
-- **阶段边界自动换棒**：多 Phase 蓝图自动绑定 `.claude/relay-state.json`；阶段收口且触达换棒红线时不在老会话硬扛开启下一 Phase，执行 `node "<插件目录>/dist/relay-cli.mjs" handoff` 拉起全新干净会话（临时合盖留本会话用 `/pause` + `/resume`）。
+- **阶段边界自动换棒**：多 Phase 蓝图按第 1 节 Land 段的换棒红线与 `relay-cli handoff` 换棒，不在老会话硬扛开启下一 Phase。
 
 ## 4. 禁切 3P 池与低配额安全收尾顺序
 
 - **禁切 3P 池**：严禁擅自将 Coordinator 或任何 worker 切换到 Claude / GPT 等第三方池（除非用户消息显式包含 `#allow-3p`），防止无感知消耗外部付费池或破坏当前账号额度预算。
 - **主会话唯一汇总、子会话轻量刹车**：正式收尾与交接汇总由顶层主会话统一发起完成，子会话不抢写交接板或直接向用户输出开场白：
   - **低配额只收不发（软冻结线）**：停止新派工（不调 `swarm add` / `invoke_subagent` / `run_workflow`）与开启新大阶段，让在途成员收口当前最小原子步后回报；
-  - **低配额强收尾或 `/handoff`**：按 4 步顺序执行（详见 `skills/handoff/SKILL.md`）——① 停新派工；② 分发收口通知（`inherit` 只落盘不碰 Git 暂存区，`share`/`branch` 提交或暂存各自工作分支）；③ 核对 `git status` 与改动归属后再安全 `kill`（未合或卡死的 `share` 分支保留登记、闲置 `browser` 保持 `idle`）；④ 仅由主会话更新 `.claude/execution-board.md`，输出可直接复制给新会话的纯文本提示词及「建议开新会话而非回旧会话压缩」标准提醒后停手。
+  - **低配额强收尾或 `/handoff`**：按 4 步顺序执行（详见 `skills/handoff/SKILL.md`）——① 停新派工；② 分发收口通知（`inherit` 只落盘不碰 Git 暂存区，`share`/`branch` 提交或暂存各自工作分支）；③ 核对 `git status` 与改动归属后再安全 `kill`（未合或卡死的 `share` 分支保留登记、闲置 `browser` 保持 `idle`）；④ 仅由主会话更新 `.tiangong/execution-board.md`，输出可直接复制给新会话的纯文本提示词及「建议开新会话而非回旧会话压缩」标准提醒后停手。
 
 ## 5. 本地开发服务器协同约定
 
@@ -57,6 +57,16 @@
 
 ## 8. 主动演进、事中围栏与临时静默
 
-- **主动演进**：项目避坑记忆按需 `read_file` 对应来源，严禁整库灌入上下文；单次跳过 `#skip-memory`。
+- **主动演进**：送达的记忆只给编号与要点，全文用 `memory_get`（蜂群 worker 按补注里的路径 `read_file`），严禁整库灌入上下文；单次跳过 `#skip-memory`。
 - **事中围栏**：强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认；确需执行附 `#allow-danger` 单次放行。
 - **静默 1h**：暂停非安全类质量门禁，安全围栏与审计保持。
+
+## 9. 即时记忆协议
+
+记忆只经 `memory_*` 工具读写，不直接改记忆文件。
+
+- **何时记**：用户纠正或确认做法、说明自身情况或偏好、说「记一下」「以后都…」，或项目出现新决策、约束时，当轮 `memory_save`。
+- **怎么记**：先 `memory_search` 查重，已有就 `memory_update`；矛盾时用 `supersedes` 取代旧条；`feedback` 与 `project` 写清 `why` 与 `howToApply`；日期写绝对日期。本项目的事用 `scope: project`（传 `workspaceRoot`，当场生效）；跨项目偏好、本机环境事实、宿主工具写法（标 `hosts`）用 `global`，仓库坑用 `repo`，二者待用户批准；大段资料写进文档，记忆只留指针。
+- **使用即修订**：送达的记忆带 `#编号`，发现不对、过时或不适用当场 `memory_update` / `memory_forget` 并写明原因。
+- **不记**：仓库、Git 历史、规则里已有的，只与本次会话有关的，密钥与凭据。
+- **无 `memory_*` 工具时**（蜂群 worker）：把要记的内容与原因写进回报，由主会话代记。

@@ -1,0 +1,382 @@
+/**
+ * 天工（TianGong）记忆路由表（方案 §2.5）与即时记忆入参校验
+ * - 纯函数、零 I/O：即时记忆（MCP memory_*）、兜底补记与演进产出都按这张表决定写到哪里、怎么生效
+ * - 回放工具（「记一下」回放、兜底提案核对）直接复用 routeMemory / routeMemorySaveInput
+ */
+
+import {
+  MAX_MEMORY_BODY_CHARS,
+  MAX_MEMORY_DESCRIPTION_CHARS,
+  MAX_MEMORY_HOSTS,
+  MAX_MEMORY_HOW_CHARS,
+  MAX_MEMORY_REASON_CHARS,
+  MAX_MEMORY_SAVE_TITLE_CHARS,
+  MAX_MEMORY_TRIGGER_VALUE_CHARS,
+  MAX_MEMORY_TRIGGER_VALUES,
+  MAX_MEMORY_WHY_CHARS,
+  MEMORY_TYPES
+} from './evolution-contract.mjs';
+import { detectCredentialLabel } from './privacy-redact.mjs';
+
+const VALID_TYPES = new Set(MEMORY_TYPES);
+const HOST_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const ERROR_CATEGORY_NAME_RE = /^[a-z][a-z0-9_]{1,39}$/;
+const MIN_REASON_CHARS = 2;
+const RELATIVE_DATE_RE = /(?:今天|昨天|前天|明天|后天|今早|今晚|昨晚|刚才|刚刚|本周|这周|上周|下周|本月|这个月|上个月|下个月|今年|去年|明年|最近几天|近几天|\b(?:today|yesterday|tomorrow|last week|next week|this week)\b)/i;
+
+/**
+ * 路由类别（§2.5 路由表逐行）
+ * target：project_memory 项目记忆 | global_memory 全局记忆 | repo_shared 仓库共享经验 |
+ *         project_rule 项目规则修订提案 | project_doc_pointer 项目文档加项目记忆指针 | skill_draft 技能草案
+ * governance：immediate 当场生效（可撤销）| inbox 进收件箱审批
+ */
+export const MEMORY_ROUTES = Object.freeze({
+  project_decision: Object.freeze({
+    label: '本项目的决策、约束、进展、外部指针',
+    target: 'project_memory',
+    scope: 'project_private',
+    defaultType: 'project',
+    governance: 'immediate'
+  }),
+  project_feedback: Object.freeze({
+    label: '用户对本项目做法的纠正或确认',
+    target: 'project_memory',
+    scope: 'project_private',
+    defaultType: 'feedback',
+    governance: 'immediate'
+  }),
+  cross_project_preference: Object.freeze({
+    label: '跨项目的行为偏好与做法',
+    target: 'global_memory',
+    scope: 'global',
+    defaultType: 'feedback',
+    governance: 'inbox',
+    inboxKind: 'memory_global'
+  }),
+  host_tool_usage: Object.freeze({
+    label: '宿主专属的工具写法',
+    target: 'global_memory',
+    scope: 'global',
+    defaultType: 'lesson',
+    governance: 'inbox',
+    inboxKind: 'memory_global',
+    requiresHosts: true
+  }),
+  machine_fact: Object.freeze({
+    label: '本机环境事实',
+    target: 'global_memory',
+    scope: 'global',
+    defaultType: 'reference',
+    governance: 'inbox',
+    inboxKind: 'memory_global'
+  }),
+  repo_pitfall: Object.freeze({
+    label: '协作者都会踩的仓库坑',
+    target: 'repo_shared',
+    scope: 'project_shared',
+    defaultType: 'lesson',
+    governance: 'inbox',
+    inboxKind: 'memory_shared'
+  }),
+  project_rule_change: Object.freeze({
+    label: '项目规则需要修改',
+    target: 'project_rule',
+    scope: '',
+    defaultType: '',
+    governance: 'inbox',
+    inboxKind: 'rule_patch'
+  }),
+  project_material: Object.freeze({
+    label: '大段项目资料',
+    target: 'project_doc_pointer',
+    scope: 'project_private',
+    defaultType: 'reference',
+    governance: 'immediate',
+    note: '资料写进项目文档，项目记忆只留指向该文档的 reference 指针'
+  }),
+  reusable_workflow: Object.freeze({
+    label: '可复用流程',
+    target: 'skill_draft',
+    scope: '',
+    defaultType: '',
+    governance: 'inbox',
+    inboxKind: 'skill_draft'
+  })
+});
+
+export const MEMORY_ROUTE_KINDS = Object.freeze(Object.keys(MEMORY_ROUTES));
+
+/**
+ * 按路由类别返回去向（未知类别返回 null）
+ */
+export function routeMemory(kind) {
+  const route = MEMORY_ROUTES[String(kind || '')];
+  return route ? { kind: String(kind), ...route } : null;
+}
+
+/**
+ * 把 memory_save 的 scope 参数归一为 project / global / repo（未传时有工作区按 project，否则按 global）
+ */
+export function normalizeSaveScope(rawScope, { hasWorkspace = false } = {}) {
+  const s = String(rawScope ?? '').trim().toLowerCase();
+  if (s === 'project' || s === 'project_private') return 'project';
+  if (s === 'global') return 'global';
+  if (s === 'repo' || s === 'project_shared' || s === 'shared') return 'repo';
+  return hasWorkspace ? 'project' : 'global';
+}
+
+/**
+ * 由即时记忆入参推断路由类别：
+ * project + feedback -> 项目反馈；project 其余类型 -> 项目决策/约束；
+ * global + 标注宿主 -> 宿主工具写法；global + reference -> 本机环境事实；global 其余 -> 跨项目偏好；repo -> 仓库坑
+ */
+export function inferRouteKind({ type, scope, hosts = [], hasWorkspace = false } = {}) {
+  const normScope = normalizeSaveScope(scope, { hasWorkspace });
+  const t = String(type || '').trim().toLowerCase();
+  if (normScope === 'repo') return 'repo_pitfall';
+  if (normScope === 'project') return t === 'feedback' ? 'project_feedback' : 'project_decision';
+  if (Array.isArray(hosts) && hosts.some((h) => String(h || '').trim())) return 'host_tool_usage';
+  if (t === 'reference') return 'machine_fact';
+  return 'cross_project_preference';
+}
+
+/**
+ * 即时记忆入参的路由结论（memory_save 与回放共用）
+ */
+export function routeMemorySaveInput(input = {}) {
+  const hasWorkspace = Boolean(String(input.workspaceRoot || input.workspaceHash || '').trim());
+  const kind = inferRouteKind({
+    type: input.type ?? input.memoryType,
+    scope: input.scope,
+    hosts: input.hosts,
+    hasWorkspace
+  });
+  return routeMemory(kind);
+}
+
+function cleanText(value) {
+  return typeof value === 'string' ? value.replace(/\r\n?/g, '\n').trim() : '';
+}
+
+function charLength(text) {
+  return Array.from(String(text || '')).length;
+}
+
+function invalid(code, message, field = '') {
+  return { ok: false, code, message, ...(field ? { field } : {}) };
+}
+
+function validateStringList(raw, field, { maxItems = MAX_MEMORY_TRIGGER_VALUES, maxChars = MAX_MEMORY_TRIGGER_VALUE_CHARS, pattern = null } = {}) {
+  if (raw === undefined || raw === null) return { ok: true, value: [] };
+  if (!Array.isArray(raw)) return invalid('INVALID_PARAMS', `${field} 必须为字符串数组`, field);
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') return invalid('INVALID_PARAMS', `${field} 只能包含字符串`, field);
+    const v = item.trim();
+    if (!v) continue;
+    if (charLength(v) > maxChars) return invalid('TOO_LONG', `${field} 单项不能超过 ${maxChars} 字`, field);
+    if (pattern && !pattern.test(v)) return invalid('INVALID_PARAMS', `${field} 含非法取值：${v.slice(0, 40)}`, field);
+    const key = v.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v);
+  }
+  if (out.length > maxItems) return invalid('TOO_MANY', `${field} 最多 ${maxItems} 项`, field);
+  return { ok: true, value: out };
+}
+
+/**
+ * 校验触发器参数：{ errorCategories, commands, paths, keywords, behaviors }
+ */
+export function validateTriggerParams(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: [] };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', 'triggers 必须为对象', 'triggers');
+  const specs = [
+    ['errorCategories', 'error_category', { pattern: ERROR_CATEGORY_NAME_RE }],
+    ['commands', 'command', {}],
+    ['paths', 'path', {}],
+    ['keywords', 'keyword', {}],
+    ['behaviors', 'behavior', {}]
+  ];
+  const out = [];
+  for (const [field, kind, opts] of specs) {
+    const res = validateStringList(raw[field], `triggers.${field}`, opts);
+    if (!res.ok) return res;
+    for (const value of res.value) {
+      out.push({ kind, value: kind === 'error_category' ? value.toLowerCase() : value, evidence: { from: 'memory_save' } });
+    }
+  }
+  return { ok: true, value: out };
+}
+
+function scanSecrets(fields) {
+  for (const [name, value] of fields) {
+    const label = detectCredentialLabel(value);
+    if (label) return { field: name, label };
+  }
+  return null;
+}
+
+/**
+ * 校验 memory_save 入参：类型与长度上限、检测到密钥即拒绝、feedback 与 project 必须写清为什么与适用条件
+ * 返回 { ok: true, value, warnings } 或 { ok: false, code, message, field }
+ */
+export function validateMemorySaveInput(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', '参数必须为对象');
+  const type = cleanText(raw.type).toLowerCase();
+  if (!VALID_TYPES.has(type)) {
+    return invalid('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`, 'type');
+  }
+  const title = cleanText(raw.title).replace(/\s+/g, ' ');
+  if (!title) return invalid('MISSING_FIELD', 'title 不能为空', 'title');
+  if (charLength(title) > MAX_MEMORY_SAVE_TITLE_CHARS) {
+    return invalid('TOO_LONG', `title 不能超过 ${MAX_MEMORY_SAVE_TITLE_CHARS} 字`, 'title');
+  }
+  const body = cleanText(raw.body);
+  if (!body) return invalid('MISSING_FIELD', 'body 不能为空', 'body');
+  if (charLength(body) > MAX_MEMORY_BODY_CHARS) {
+    return invalid('TOO_LONG', `body 不能超过 ${MAX_MEMORY_BODY_CHARS} 字（大段资料请写进项目文档，记忆里只留指针）`, 'body');
+  }
+  const why = cleanText(raw.why);
+  if (charLength(why) > MAX_MEMORY_WHY_CHARS) return invalid('TOO_LONG', `why 不能超过 ${MAX_MEMORY_WHY_CHARS} 字`, 'why');
+  const howToApply = cleanText(raw.howToApply);
+  if (charLength(howToApply) > MAX_MEMORY_HOW_CHARS) {
+    return invalid('TOO_LONG', `howToApply 不能超过 ${MAX_MEMORY_HOW_CHARS} 字`, 'howToApply');
+  }
+  if (type === 'feedback' || type === 'project') {
+    if (charLength(why) < MIN_REASON_CHARS) {
+      return invalid('MISSING_WHY', `${type} 类记忆必须写清 why（为什么）`, 'why');
+    }
+    if (charLength(howToApply) < MIN_REASON_CHARS) {
+      return invalid('MISSING_HOW_TO_APPLY', `${type} 类记忆必须写清 howToApply（适用条件）`, 'howToApply');
+    }
+  }
+  const description = cleanText(raw.description).replace(/\s+/g, ' ');
+  if (charLength(description) > MAX_MEMORY_DESCRIPTION_CHARS) {
+    return invalid('TOO_LONG', `description 不能超过 ${MAX_MEMORY_DESCRIPTION_CHARS} 字`, 'description');
+  }
+  const hostsRes = validateStringList(raw.hosts, 'hosts', { maxItems: MAX_MEMORY_HOSTS, maxChars: 32, pattern: HOST_NAME_RE });
+  if (!hostsRes.ok) return hostsRes;
+  const triggersRes = validateTriggerParams(raw.triggers);
+  if (!triggersRes.ok) return triggersRes;
+
+  let supersedes = [];
+  if (raw.supersedes !== undefined && raw.supersedes !== null) {
+    if (!Array.isArray(raw.supersedes)) return invalid('INVALID_PARAMS', 'supersedes 必须为记忆编号数组', 'supersedes');
+    supersedes = [...new Set(raw.supersedes.map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))];
+    if (supersedes.length > 10) return invalid('TOO_MANY', 'supersedes 最多 10 项', 'supersedes');
+  }
+
+  const secret = scanSecrets([
+    ['title', title],
+    ['body', body],
+    ['why', why],
+    ['howToApply', howToApply],
+    ['description', description],
+    ...triggersRes.value.map((t) => [`triggers.${t.kind}`, t.value])
+  ]);
+  if (secret) {
+    return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
+  }
+
+  const warnings = [];
+  if ((type === 'project' || type === 'feedback') && [body, why, howToApply].some((t) => RELATIVE_DATE_RE.test(t))) {
+    warnings.push('内容里有相对日期（如「今天」「下周」），请改写成绝对日期后用 memory_update 修订');
+  }
+  const scope = normalizeSaveScope(raw.scope, { hasWorkspace: Boolean(cleanText(raw.workspaceRoot)) });
+  if (scope === 'global' && type === 'project') {
+    warnings.push('project 类记忆通常属于具体项目，确认是否应以 scope=project 记到项目记忆');
+  }
+
+  return {
+    ok: true,
+    value: {
+      type,
+      title,
+      body,
+      why,
+      howToApply,
+      description,
+      hosts: hostsRes.value.map((h) => h.toLowerCase()),
+      triggers: triggersRes.value,
+      supersedes,
+      scope,
+      workspaceRoot: cleanText(raw.workspaceRoot)
+    },
+    warnings
+  };
+}
+
+/**
+ * 校验 memory_update 的修订补丁（至少一项；与 memory_save 同样的长度、密钥与必填约束；reason 必填）
+ */
+export function validateMemoryPatch(raw = {}, { currentType = '' } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', '参数必须为对象');
+  const reason = cleanText(raw.reason);
+  if (charLength(reason) < MIN_REASON_CHARS) return invalid('MISSING_REASON', '修订必须写明原因 reason', 'reason');
+  if (charLength(reason) > MAX_MEMORY_REASON_CHARS) return invalid('TOO_LONG', `reason 不能超过 ${MAX_MEMORY_REASON_CHARS} 字`, 'reason');
+  const patch = {};
+  if (raw.type !== undefined) {
+    const t = cleanText(raw.type).toLowerCase();
+    if (!VALID_TYPES.has(t)) return invalid('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`, 'type');
+    patch.memoryType = t;
+  }
+  if (raw.title !== undefined) {
+    const title = cleanText(raw.title).replace(/\s+/g, ' ');
+    if (!title) return invalid('MISSING_FIELD', 'title 不能为空', 'title');
+    if (charLength(title) > MAX_MEMORY_SAVE_TITLE_CHARS) return invalid('TOO_LONG', `title 不能超过 ${MAX_MEMORY_SAVE_TITLE_CHARS} 字`, 'title');
+    patch.title = title;
+  }
+  if (raw.body !== undefined) {
+    const body = cleanText(raw.body);
+    if (!body) return invalid('MISSING_FIELD', 'body 不能为空', 'body');
+    if (charLength(body) > MAX_MEMORY_BODY_CHARS) return invalid('TOO_LONG', `body 不能超过 ${MAX_MEMORY_BODY_CHARS} 字`, 'body');
+    patch.body = body;
+  }
+  if (raw.why !== undefined) {
+    const why = cleanText(raw.why);
+    if (charLength(why) > MAX_MEMORY_WHY_CHARS) return invalid('TOO_LONG', `why 不能超过 ${MAX_MEMORY_WHY_CHARS} 字`, 'why');
+    patch.why = why;
+  }
+  if (raw.howToApply !== undefined) {
+    const how = cleanText(raw.howToApply);
+    if (charLength(how) > MAX_MEMORY_HOW_CHARS) return invalid('TOO_LONG', `howToApply 不能超过 ${MAX_MEMORY_HOW_CHARS} 字`, 'howToApply');
+    patch.howToApply = how;
+  }
+  if (raw.description !== undefined) {
+    const d = cleanText(raw.description).replace(/\s+/g, ' ');
+    if (charLength(d) > MAX_MEMORY_DESCRIPTION_CHARS) return invalid('TOO_LONG', `description 不能超过 ${MAX_MEMORY_DESCRIPTION_CHARS} 字`, 'description');
+    patch.description = d;
+  }
+  if (raw.hosts !== undefined) {
+    const hostsRes = validateStringList(raw.hosts, 'hosts', { maxItems: MAX_MEMORY_HOSTS, maxChars: 32, pattern: HOST_NAME_RE });
+    if (!hostsRes.ok) return hostsRes;
+    patch.hosts = hostsRes.value.map((h) => h.toLowerCase());
+  }
+  if (raw.triggers !== undefined) {
+    const trig = validateTriggerParams(raw.triggers);
+    if (!trig.ok) return trig;
+    patch.triggers = trig.value;
+  }
+  const changedKeys = Object.keys(patch);
+  if (changedKeys.length === 0) return invalid('EMPTY_PATCH', '至少提供一项要修订的字段');
+  const effectiveType = patch.memoryType || String(currentType || '');
+  if ((effectiveType === 'feedback' || effectiveType === 'project')) {
+    if (patch.why !== undefined && charLength(patch.why) < MIN_REASON_CHARS) {
+      return invalid('MISSING_WHY', `${effectiveType} 类记忆的 why 不能为空`, 'why');
+    }
+    if (patch.howToApply !== undefined && charLength(patch.howToApply) < MIN_REASON_CHARS) {
+      return invalid('MISSING_HOW_TO_APPLY', `${effectiveType} 类记忆的 howToApply 不能为空`, 'howToApply');
+    }
+  }
+  const secret = scanSecrets([
+    ...['title', 'body', 'why', 'howToApply', 'description'].filter((k) => patch[k] !== undefined).map((k) => [k, patch[k]]),
+    ['reason', reason],
+    ...(patch.triggers || []).map((t) => [`triggers.${t.kind}`, t.value])
+  ]);
+  if (secret) {
+    return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
+  }
+  return { ok: true, value: { patch, reason } };
+}

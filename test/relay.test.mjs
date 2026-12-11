@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -164,9 +165,9 @@ test('relay 客观水位评估：默认质量优先阈值（300K / 末项 380K /
     markRelayStageCompleted({ workspaceRoot: env.workspaceRoot, stageId: 'P1', baselineCommit: 'bbb2222', conversationId: convId, dataDir: env.dataDir, now: now + 400 });
     const convFinal = 'c-relay-final-check';
     env.addConv(convFinal);
-    const st = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
+    const st = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
     st.activeConversationId = convFinal;
-    writeFileSync(join(env.workspaceRoot, '.claude', 'relay-state.json'), JSON.stringify(st, null, 2), 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.tiangong', 'relay-state.json'), JSON.stringify(st, null, 2), 'utf8');
     bindRelayConversation(convFinal, env.workspaceRoot, { dataDir: env.dataDir, now: now + 500 });
 
     // 340K（高于 300K 但低于 380K 末项上限）且 0 压缩 -> 末项冲刺豁免，直接留在热缓存收官
@@ -376,7 +377,7 @@ test('executeRelayHandoff 确定性拉起全链路：安全门拦截、CreateCon
     assert.equal(apiCalls.length, callCountBefore, '幂等锁命中时严禁再次请求 CreateConversation');
 
     // 验证状态已移交新会话、且审计日志写入 relay_session_spawned
-    const updated = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
+    const updated = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
     assert.equal(updated.activeConversationId, 'c-relay-hop-2');
     assert.equal(updated.hopCount, 1);
     assert.equal(updated.stages.find((s) => s.id === 'P1').status, 'in_progress');
@@ -495,7 +496,7 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
     assert.equal(allowEscape.decision, 'allow');
 
     // buildRelayPrompt 在 swarm 模式下必须显式包含 native_swarm/SKILL.md 与 swarm_pane/SKILL.md 必读路径
-    const promptSwarm = buildRelayPrompt(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')), {
+    const promptSwarm = buildRelayPrompt(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')), {
       targetStage: { id: 'P1', title: '二段' },
       appDataDir: env.appDataDir
     });
@@ -527,8 +528,8 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
 
     // stopRelayChain 后彻底解除接力，后续不再触发
     stopRelayChain({ workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 600 });
-    assert.equal(existsSync(join(env.workspaceRoot, '.claude', 'relay-state.json')), true);
-    assert.equal(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')).enabled, false);
+    assert.equal(existsSync(join(env.workspaceRoot, '.tiangong', 'relay-state.json')), true);
+    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
     assert.deepEqual(
       dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 0, lastUserInput: '继续' }, { ...env, now: now + 700 }),
       {}
@@ -538,7 +539,7 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
   }
 });
 
-test('relay 实机回归：未跟踪 .claude/ 目录下的状态文件不得触发 DIRTY_WORKTREE（git status -uall）', async () => {
+test('relay 实机回归：未跟踪 .tiangong/ 目录下的状态文件不得触发 DIRTY_WORKTREE（git status -uall）', async () => {
   const { execFileSync } = await import('node:child_process');
   const env = createRelayFixtureEnv();
   try {
@@ -560,8 +561,8 @@ test('relay 实机回归：未跟踪 .claude/ 目录下的状态文件不得触�
       dataDir: env.dataDir,
       now: 1_765_003_000_000
     });
-    writeFileSync(join(env.workspaceRoot, '.claude', 'swarm-blueprint.json'), '{"ok":true}\n', 'utf8');
-    writeFileSync(join(env.workspaceRoot, '.claude', 'execution-board.md'), '# board\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.tiangong', 'swarm-blueprint.json'), '{"ok":true}\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.tiangong', 'execution-board.md'), '# board\n', 'utf8');
 
     const res = await executeRelayHandoff({
       workspaceRoot: env.workspaceRoot,
@@ -581,7 +582,7 @@ test('relay 实机回归：未跟踪 .claude/ 目录下的状态文件不得触�
       ...env,
       now: 1_765_003_001_000
     });
-    assert.equal(res.ok, true, `未跟踪 .claude/ 仅含状态文件时不得误报 DIRTY_WORKTREE，实际：${JSON.stringify(res)}`);
+    assert.equal(res.ok, true, `未跟踪 .tiangong/ 仅含状态文件时不得误报 DIRTY_WORKTREE，实际：${JSON.stringify(res)}`);
     assert.equal(res.conversationId, 'c-next-uall');
 
     // 若工作区额外出现真实未提交源码文件，则必须照常拦截 DIRTY_WORKTREE
@@ -679,8 +680,8 @@ test('relay v0.17 暗病回归: CLI 空 CONVERSATION_ID 自动回退 activeConve
 
     // 3) 多工作区场景：resolveRelayStatePath 优先当前会话已绑定路径，不误读 workspacePaths[0]
     const otherWs = join(env.root, 'other-ws');
-    mkdirSync(join(otherWs, '.claude'), { recursive: true });
-    writeFileSync(join(otherWs, '.claude', 'relay-state.json'), JSON.stringify({ version: 1, enabled: true, stages: [{ id: 'X', title: 'X' }] }), 'utf8');
+    mkdirSync(join(otherWs, '.tiangong'), { recursive: true });
+    writeFileSync(join(otherWs, '.tiangong', 'relay-state.json'), JSON.stringify({ version: 1, enabled: true, stages: [{ id: 'X', title: 'X' }] }), 'utf8');
     const resolvedPath = resolveRelayStatePath('c-relay-next-hop', {
       workspacePaths: [otherWs, env.workspaceRoot],
       dataDir: env.dataDir,
@@ -721,8 +722,8 @@ test('relay acceptanceCriteria: 旧状态向后兼容、initRelayState 透传与
   const now = 1_765_005_000_000;
   try {
     // 1) 旧格式 relay-state.json 缺 acceptanceCriteria -> sanitizeRelayState / readRelayState 向后兼容为 []
-    const legacyStatePath = join(env.workspaceRoot, '.claude', 'legacy-relay-state.json');
-    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    const legacyStatePath = join(env.workspaceRoot, '.tiangong', 'legacy-relay-state.json');
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
     writeFileSync(legacyStatePath, JSON.stringify({
       version: 1,
       enabled: true,

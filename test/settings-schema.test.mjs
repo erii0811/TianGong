@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -25,6 +26,7 @@ import {
   saveSettings
 } from '../src/core/settings.mjs';
 import {
+  EVOLUTION_DB_SCHEMA_VERSION,
   EVOLUTION_SCHEMA_VERSION,
   INBOX_STATUSES,
   INBOX_TARGET_KINDS,
@@ -38,7 +40,11 @@ import {
   MAX_STACK_TAG_LEN,
   MEMORY_SCOPES,
   MEMORY_SOURCE_TYPES,
+  MEMORY_HEALTH_STATES,
   MEMORY_STATUSES,
+  MEMORY_TIERS,
+  MEMORY_TRIGGER_KINDS,
+  MEMORY_TYPES,
   POLICY_HARD_DENIED_KEYS,
   POLICY_HARD_DENIED_PREFIXES,
   PROJECT_PROFILES,
@@ -111,6 +117,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
   assert.deepEqual(DEFAULT_SETTINGS.modules.quotaGuard.evolution, {
     enabled: true,
     frictionCollectionEnabled: true,
+    instantMemoryEnabled: true,
     memoryRecallEnabled: true,
     memoryRecallMaxChars: 350,
     memoryRecallMaxPerTurn: 2,
@@ -425,12 +432,19 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
 
 test('evolution-contract: 冻结契约常量完备且不可变', () => {
   assert.equal(EVOLUTION_SCHEMA_VERSION, 1);
+  assert.equal(EVOLUTION_DB_SCHEMA_VERSION, 2);
   assert.equal(Object.isFrozen(SIGNAL_TYPES), true);
-  assert.equal(SIGNAL_TYPES.length, 9);
+  assert.equal(SIGNAL_TYPES.length, 11);
+  assert.ok(SIGNAL_TYPES.includes('memory_intent') && SIGNAL_TYPES.includes('user_feedback'));
   assert.deepEqual(MEMORY_SCOPES, ['project_private', 'project_shared', 'stack', 'global']);
-  assert.deepEqual(MEMORY_SOURCE_TYPES, ['native', 'claude_bridge', 'checklist_bridge']);
+  assert.deepEqual(MEMORY_SOURCE_TYPES, ['native', 'external']);
   assert.deepEqual(MEMORY_STATUSES, ['active', 'stale', 'archived']);
-  assert.equal(INBOX_TARGET_KINDS.length, 9);
+  assert.deepEqual(MEMORY_TYPES, ['user', 'feedback', 'project', 'reference', 'lesson']);
+  assert.deepEqual(MEMORY_TIERS, ['T0', 'T1', 'T2', 'T3', 'T4']);
+  assert.deepEqual(MEMORY_TRIGGER_KINDS, ['error_category', 'fingerprint', 'command', 'path', 'keyword', 'behavior']);
+  assert.equal(Object.isFrozen(MEMORY_HEALTH_STATES), true);
+  assert.equal(INBOX_TARGET_KINDS.length, 10);
+  assert.ok(INBOX_TARGET_KINDS.includes('memory_update'));
   assert.deepEqual(INBOX_STATUSES, ['pending', 'approved', 'rejected']);
   assert.deepEqual(PROJECT_PROFILES, ['heavy_engineering', 'light_mode']);
   assert.equal(REPO_POLICY_ALLOWED_KEYS.length, 10);

@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { appendFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const MAX_SIGNAL_LINE_BYTES = 4096;
 const KNOWN_SIGNAL_KEYS = new Set([
@@ -244,7 +245,8 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
     const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now();
     const workspaceHash = String(signal.workspaceHash ?? '').trim();
     const conversationId = String(signal.conversationId ?? '').trim();
-    const target = String(signal.target ?? '');
+    const rawTarget = String(signal.target ?? '');
+    const target = redactCredentialText(rawTarget);
     const fingerprint = String(signal.fingerprint ?? '').trim();
 
     const extraPayload = {};
@@ -271,9 +273,10 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
         ? createHash('sha256').update(rawUid, 'utf8').digest('hex').slice(0, 24)
         : rawUid;
     } else {
-      uid = computeSignalUid({ ts, conversationId, signalType, target, fingerprint });
+      uid = computeSignalUid({ ts, conversationId, signalType, target: rawTarget, fingerprint });
     }
 
+    // 线索入库前统一脱敏（密钥、令牌、口令、连接串）
     const record = {
       uid,
       ts,
@@ -282,7 +285,7 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
       signalType,
       target,
       fingerprint,
-      payload
+      payload: redactCredentialsDeep(payload).value
     };
 
     const { line, truncated } = serializeBoundedSignalLine(record);

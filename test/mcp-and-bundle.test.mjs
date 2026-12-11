@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -114,7 +115,7 @@ function assertSafeClientBundle(name, bundleText) {
   assert.equal(/\p{Extended_Pictographic}/u.test(decodeJsUnicodeEscapes(bundleText)), false, `${name} 严禁包含转义 emoji`);
 }
 
-test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 dev_server_* 工具、无旧 MCP App 残留且前端构建合规', async () => {
+test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 dev_server_* 与 5 个 memory_* 工具、无旧 MCP App 残留且前端构建合规', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-'));
   try {
     const { results, stderr } = await runMcpSession(
@@ -133,16 +134,21 @@ test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 de
     assert.equal(nonWarningStderr, '');
     assert.equal(results[1].result.serverInfo.name, 'tiangong');
 
-    // 验证仅暴露 5 个 dev_server_* 模型协同工具，旧 open_tiangong / tg_* 与 dist/app.html 均已彻底清理
+    // 验证仅暴露 5 个 dev_server_* 与 5 个 memory_* 模型协同工具，旧 open_tiangong / tg_* 与 dist/app.html 均已彻底清理
     const tools = results[2].result.tools;
     const expectedModelTools = new Set([
       'dev_server_list',
       'dev_server_configure',
       'dev_server_start',
       'dev_server_stop',
-      'dev_server_logs'
+      'dev_server_logs',
+      'memory_save',
+      'memory_update',
+      'memory_forget',
+      'memory_get',
+      'memory_search'
     ]);
-    assert.equal(tools.length, 5);
+    assert.equal(tools.length, 10);
     assert.deepEqual(new Set(tools.map((t) => t.name)), expectedModelTools);
     assert.equal(existsSync('dist/app.html'), false, '不应再生成已废弃的 dist/app.html');
 
@@ -249,7 +255,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.equal(agentsMd.includes('@coordinator'), false, 'rules/AGENTS.md 正文不应拼出字面量 @coordinator 导致模板复述误唤醒');
   assert.match(agentsMd, /skills\/swarm-playbook\/SKILL\.md/);
   assert.match(agentsMd, /dist\/blueprint-cli\.mjs/);
-  assert.match(agentsMd, /\.claude\/swarm-blueprint\.json/);
+  assert.match(agentsMd, /\.tiangong\/swarm-blueprint\.json/);
   assert.match(agentsMd, /0 Critical \/ 0 Major \/ 0 Minor/);
   assert.match(agentsMd, /干净 L1 终审/);
   assert.match(agentsMd, /dev_server_start/);
@@ -456,9 +462,9 @@ test('MCP Server dev_server 门控、热更新联动与离线兜底行为', asyn
   const session = await connectInMemoryMcp({ dataDir, sidecarRequestFn: mockSidecarRequest });
   try {
     const listed = await session.client.listTools();
-    assert.equal(listed.tools.length, 5);
+    assert.equal(listed.tools.length, 10);
     assert.deepEqual(
-      new Set(listed.tools.map((t) => t.name)),
+      new Set(listed.tools.filter((t) => t.name.startsWith('dev_server_')).map((t) => t.name)),
       new Set(['dev_server_list', 'dev_server_configure', 'dev_server_start', 'dev_server_stop', 'dev_server_logs'])
     );
 
@@ -561,7 +567,7 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     if (req.method === 'POST' && req.url === '/servers/configure') {
       return sendJson(200, {
         saved: true,
-        targetPath: join(body.workspaceRoot, '.claude', 'launch.json'),
+        targetPath: join(body.workspaceRoot, '.tiangong', 'launch.json'),
         source: body.target || 'launch.json',
         config: body.config,
         servers: [body.config]

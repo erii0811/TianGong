@@ -4,6 +4,7 @@
  * - 覆盖：panel.exportDiagnostics 落盘与全量脱敏、控制面 POST /rpc 鉴权、W4 RPC 全链路闭环
  */
 
+import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -64,14 +65,14 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
   mkdirSync(appDataDir, { recursive: true });
   mkdirSync(claudeProjectsDir, { recursive: true });
   mkdirSync(join(wsDir, '.git'), { recursive: true });
-  mkdirSync(join(wsDir, '.claude'), { recursive: true });
+  mkdirSync(join(wsDir, '.tiangong'), { recursive: true });
   mkdirSync(join(wsDir, 'src'), { recursive: true });
 
   const gitHeadPath = join(wsDir, '.git', 'HEAD');
   writeFileSync(gitHeadPath, 'ref: refs/heads/main\n', 'utf8');
   writeFileSync(join(wsDir, 'src', 'app.mjs'), 'export const demo = 1;\n', 'utf8');
   writeFileSync(
-    join(wsDir, '.claude', 'tiangong.json'),
+    join(wsDir, '.tiangong', 'policy.json'),
     JSON.stringify({ version: 1, stackTags: ['node'] }, null, 2) + '\n',
     'utf8'
   );
@@ -292,8 +293,8 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     assert.equal(setProfRes.profile, 'light_mode');
     assert.equal(setProfRes.profileSource, 'private');
     assert.equal(setProfRes.hasPrivateOverlay, true);
-    // 严格校验未写入目标仓库 .claude/tiangong.json
-    const repoCfgAfterProfile = JSON.parse(readFileSync(join(wsDir, '.claude', 'tiangong.json'), 'utf8'));
+    // 严格校验未写入目标仓库 .tiangong/policy.json
+    const repoCfgAfterProfile = JSON.parse(readFileSync(join(wsDir, '.tiangong', 'policy.json'), 'utf8'));
     assert.equal(repoCfgAfterProfile.profile, undefined);
 
     const dismissRes = (await postRpc(port, token, 'policy.dismissLightModeSuggestion', {
@@ -366,8 +367,8 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     });
     assert.equal(needConfirm.status, 200);
     assert.equal(needConfirm.data.result.requiresConfirmation, true);
-    assert.equal(needConfirm.data.result.targetPath, 'docs/review-checklist.md');
-    assert.equal(existsSync(join(wsDir, 'docs', 'review-checklist.md')), false);
+    assert.equal(needConfirm.data.result.targetPath, '.tiangong/review-checklist.md');
+    assert.equal(existsSync(join(wsDir, '.tiangong', 'review-checklist.md')), false);
 
     const confirmedWrite = await postRpc(port, token, 'evolution.decideProposal', {
       proposalId: propRes.id,
@@ -377,10 +378,12 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     });
     assert.equal(confirmedWrite.status, 200);
     assert.equal(confirmedWrite.data.result.ok, true);
-    assert.equal(existsSync(join(wsDir, 'docs', 'review-checklist.md')), true);
+    assert.equal(existsSync(join(wsDir, '.tiangong', 'review-checklist.md')), true);
     assert.equal(listInboxProposals({ dataDir, status: 'approved' }).some((p) => p.id === propRes.id), true);
 
     // 9. evolution.runMiningNow / evolution.runBridgeNow 与 lastMiningAt / lastAnchorAuditAt 验证
+    // 审查清单不再同步为记忆；同步的是仓库共享经验 .tiangong/memory.json
+    writeFileSync(join(wsDir, '.tiangong', 'memory.json'), JSON.stringify({ version: 1, entries: [{ title: '诊断包仓库共享经验', guidance: '写库前检查独占锁', category: 'lesson' }] }), 'utf8');
     const bridgeNowRes = await postRpc(port, token, 'evolution.runBridgeNow', { workspaceRoot: wsDir });
     assert.equal(bridgeNowRes.status, 200);
     assert.equal(bridgeNowRes.data.result.ok, true);
@@ -585,15 +588,15 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
   mkdirSync(appDataDir, { recursive: true });
   mkdirSync(claudeProjectsDir, { recursive: true });
   mkdirSync(join(wsA, '.git'), { recursive: true });
-  mkdirSync(join(wsA, '.claude'), { recursive: true });
-  mkdirSync(join(wsB, '.claude'), { recursive: true });
+  mkdirSync(join(wsA, '.tiangong'), { recursive: true });
+  mkdirSync(join(wsB, '.tiangong'), { recursive: true });
   mkdirSync(join(wsStale, '.git'), { recursive: true });
   mkdirSync(join(dataDir, 'servers'), { recursive: true });
 
   writeFileSync(join(wsA, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
   writeFileSync(join(wsStale, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
   writeFileSync(
-    join(wsB, '.claude', 'tiangong.json'),
+    join(wsB, '.tiangong', 'policy.json'),
     JSON.stringify({ version: 1, stackTags: ['node'] }, null, 2) + '\n',
     'utf8'
   );
@@ -787,7 +790,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
       assert.equal(res.ok, false);
       assert.equal(res.requiresConfirmation, true);
       assert.equal(res.targetKind, 'checklist_item');
-      assert.equal(res.targetPath, 'docs/review-checklist.md');
+      assert.equal(res.targetPath, '.tiangong/review-checklist.md');
     }
     assert.equal(existsSync(join(wsA, 'docs', 'review-checklist.md')), false);
 
@@ -799,9 +802,9 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
       assert.equal(res.ok, false);
       assert.equal(res.requiresConfirmation, true);
       assert.equal(res.targetKind, 'hygiene_rule');
-      assert.equal(res.targetPath, '.claude/hygiene.json');
+      assert.equal(res.targetPath, '.tiangong/hygiene.json');
     }
-    assert.equal(existsSync(join(wsA, '.claude', 'hygiene.json')), false);
+    assert.equal(existsSync(join(wsA, '.tiangong', 'hygiene.json')), false);
 
     const downgradeRes = await handle.cdpBridge.dispatchRpc('evolution.decideProposal', {
       proposalId: propSharedMem.id,
@@ -810,7 +813,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     });
     assert.equal(downgradeRes.ok, true);
     assert.equal(downgradeRes.targetKind, 'memory_private');
-    assert.equal(existsSync(join(wsA, '.claude', 'tiangong-memory.json')), false);
+    assert.equal(existsSync(join(wsA, '.tiangong', 'memory.json')), false);
 
     const upgradeNeedConfirm = await handle.cdpBridge.dispatchRpc('evolution.decideProposal', {
       proposalId: propPrivateMem.id,
@@ -820,7 +823,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     assert.equal(upgradeNeedConfirm.ok, false);
     assert.equal(upgradeNeedConfirm.requiresConfirmation, true);
     assert.equal(upgradeNeedConfirm.targetKind, 'memory_shared');
-    assert.equal(upgradeNeedConfirm.targetPath, '.claude/tiangong-memory.json');
+    assert.equal(upgradeNeedConfirm.targetPath, '.tiangong/memory.json');
 
     // 2c. Major-4 + Major-3：在 wsA 审批 memory_stack(node) 提案后 wsB 索引应立即同步纳入；非记忆提案不返回 rebuiltWorkspaces
     const propStack = createInboxProposal(
@@ -886,7 +889,7 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
       workspaceRoot: wsA
     });
     assert.equal(needConfirmOverride.requiresConfirmation, true);
-    assert.equal(needConfirmOverride.targetPath, '.claude/tiangong-memory.json');
+    assert.equal(needConfirmOverride.targetPath, '.tiangong/memory.json');
 
     const confirmedOverride = await handle.cdpBridge.dispatchRpc('evolution.decideProposal', {
       proposalId: propGlobalOverride.id,
