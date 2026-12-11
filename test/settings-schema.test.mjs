@@ -107,8 +107,8 @@ test.after(() => {
 });
 
 test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () => {
-  assert.equal(SCHEMA_VERSION, 6);
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 6);
+  assert.equal(SCHEMA_VERSION, 7);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
 
   const cp = DEFAULT_SETTINGS.modules.quotaGuard.cacheProtection;
   assert.equal(cp.coldStartModelSwitchAction, 'terminate');
@@ -119,7 +119,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
     frictionCollectionEnabled: true,
     instantMemoryEnabled: true,
     memoryRecallEnabled: true,
-    memoryRecallMaxChars: 350,
+    memoryRecallMaxChars: 1200,
     memoryRecallMaxPerTurn: 2,
     miningIntervalHours: 6,
     inboxSoftCap: 100
@@ -164,12 +164,12 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(v4Doc, null, 2) + '\n', 'utf8');
 
   const loaded = loadSettings({ dataDir: dir });
-  assert.equal(loaded.schemaVersion, 6);
+  assert.equal(loaded.schemaVersion, 7);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartIdleMinutes, 45);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.largeCtxSwitchAction, 'force_ask');
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'terminate');
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartIdleAction, 'warn');
-  assert.equal(loaded.modules.quotaGuard.evolution.memoryRecallMaxChars, 350);
+  assert.equal(loaded.modules.quotaGuard.evolution.memoryRecallMaxChars, 1200);
   assert.equal(loaded.modules.quotaGuard.safetyFence.maxForceAskPerTurn, 1);
   assert.equal(loaded.modules.projectPolicy.defaultProfile, 'heavy_engineering');
   assert.equal(loaded.modules.insights.defaultOverviewRange, '7d');
@@ -188,7 +188,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
     }
   }, { dataDir: dir });
 
-  assert.equal(saved.schemaVersion, 6);
+  assert.equal(saved.schemaVersion, 7);
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'warn');
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartIdleAction, 'off');
   assert.equal(saved.modules.quotaGuard.evolution.memoryRecallMaxChars, 420);
@@ -244,7 +244,7 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
   assert.equal(low.modules.quotaGuard.evolution.enabled, true);
   assert.equal(low.modules.quotaGuard.evolution.frictionCollectionEnabled, true);
   assert.equal(low.modules.quotaGuard.evolution.memoryRecallEnabled, true);
-  assert.equal(low.modules.quotaGuard.evolution.memoryRecallMaxChars, 100);
+  assert.equal(low.modules.quotaGuard.evolution.memoryRecallMaxChars, 200);
   assert.equal(low.modules.quotaGuard.evolution.memoryRecallMaxPerTurn, 1);
   assert.equal(low.modules.quotaGuard.evolution.miningIntervalHours, 1);
   assert.equal(low.modules.quotaGuard.evolution.inboxSoftCap, 20);
@@ -279,7 +279,7 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
     }
   });
 
-  assert.equal(high.modules.quotaGuard.evolution.memoryRecallMaxChars, 500);
+  assert.equal(high.modules.quotaGuard.evolution.memoryRecallMaxChars, 3000);
   assert.equal(high.modules.quotaGuard.evolution.memoryRecallMaxPerTurn, 3);
   assert.equal(high.modules.quotaGuard.evolution.miningIntervalHours, 24);
   assert.equal(high.modules.quotaGuard.evolution.inboxSoftCap, 500);
@@ -308,7 +308,7 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
     }
   });
 
-  assert.equal(weirdNums.modules.quotaGuard.evolution.memoryRecallMaxChars, 350);
+  assert.equal(weirdNums.modules.quotaGuard.evolution.memoryRecallMaxChars, 1200);
   assert.equal(weirdNums.modules.quotaGuard.evolution.memoryRecallMaxPerTurn, 2);
   assert.equal(weirdNums.modules.quotaGuard.evolution.miningIntervalHours, 6);
   assert.equal(weirdNums.modules.quotaGuard.evolution.inboxSoftCap, 100);
@@ -338,8 +338,8 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
 });
 
 test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布尔回退与持久化保持', () => {
-  assert.equal(SCHEMA_VERSION, 6);
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 6);
+  assert.equal(SCHEMA_VERSION, 7);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
   assert.deepEqual(DEFAULT_SETTINGS.modules.insights.search, {
     enabled: true,
     indexClaudeHistory: false
@@ -363,7 +363,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(v5Doc, null, 2) + '\n', 'utf8');
 
   const loaded = loadSettings({ dataDir: dir });
-  assert.equal(loaded.schemaVersion, 6);
+  assert.equal(loaded.schemaVersion, 7);
   assert.equal(loaded.modules.insights.defaultOverviewRange, '30d');
   assert.equal(loaded.modules.insights.reminders.titleBadgeEnabled, false);
   assert.equal(loaded.modules.insights.reminders.cooldownSec, 90);
@@ -387,7 +387,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
         }
       }
     });
-    assert.equal(sanitized.schemaVersion, 6);
+    assert.equal(sanitized.schemaVersion, 7);
     assert.deepEqual(sanitized.modules.insights.search, {
       enabled: true,
       indexClaudeHistory: false
@@ -414,7 +414,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
       }
     }
   }, { dataDir: dir });
-  assert.equal(saved.schemaVersion, 6);
+  assert.equal(saved.schemaVersion, 7);
   assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
   assert.deepEqual(saved.modules.insights.search, {
     enabled: false,
@@ -422,7 +422,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
   });
 
   const reloaded = loadSettings({ dataDir: dir });
-  assert.equal(reloaded.schemaVersion, 6);
+  assert.equal(reloaded.schemaVersion, 7);
   assert.equal(reloaded.modules.insights.defaultOverviewRange, '30d');
   assert.deepEqual(reloaded.modules.insights.search, {
     enabled: false,
@@ -430,12 +430,31 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
   });
 });
 
+test('settings v7: 仍停留在旧默认 350 的 memoryRecallMaxChars 平滑迁移到 1200，显式改过的值保留', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-settings-v7-'));
+  try {
+    const v6Doc = (chars) => ({
+      schemaVersion: 6,
+      enabled: true,
+      modules: { quotaGuard: { enabled: true, evolution: { memoryRecallMaxChars: chars } } }
+    });
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify(v6Doc(350)), 'utf8');
+    assert.equal(loadSettings({ dataDir: dir }).modules.quotaGuard.evolution.memoryRecallMaxChars, 1200);
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify(v6Doc(420)), 'utf8');
+    assert.equal(loadSettings({ dataDir: dir }).modules.quotaGuard.evolution.memoryRecallMaxChars, 420);
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ ...v6Doc(350), schemaVersion: 7 }), 'utf8');
+    assert.equal(loadSettings({ dataDir: dir }).modules.quotaGuard.evolution.memoryRecallMaxChars, 350, 'v7 里显式设为 350 不再迁移');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('evolution-contract: 冻结契约常量完备且不可变', () => {
   assert.equal(EVOLUTION_SCHEMA_VERSION, 1);
   assert.equal(EVOLUTION_DB_SCHEMA_VERSION, 2);
   assert.equal(Object.isFrozen(SIGNAL_TYPES), true);
-  assert.equal(SIGNAL_TYPES.length, 11);
-  assert.ok(SIGNAL_TYPES.includes('memory_intent') && SIGNAL_TYPES.includes('user_feedback'));
+  assert.equal(SIGNAL_TYPES.length, 12);
+  assert.ok(SIGNAL_TYPES.includes('memory_intent') && SIGNAL_TYPES.includes('user_feedback') && SIGNAL_TYPES.includes('memory_delivery'));
   assert.deepEqual(MEMORY_SCOPES, ['project_private', 'project_shared', 'stack', 'global']);
   assert.deepEqual(MEMORY_SOURCE_TYPES, ['native', 'external']);
   assert.deepEqual(MEMORY_STATUSES, ['active', 'stale', 'archived']);

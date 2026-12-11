@@ -24,7 +24,8 @@ export const SIGNAL_TYPES = Object.freeze([
   'memory_hit',
   'user_correction',
   'memory_intent',
-  'user_feedback'
+  'user_feedback',
+  'memory_delivery'
 ]);
 
 /**
@@ -38,10 +39,17 @@ export const EVOLVE_SIGNAL_TYPES = Object.freeze([
 ]);
 
 /**
- * 一键语义提炼会话的标题前缀与首条提示词特征串（采集器据此排除提炼会话自身产生的摩擦）
+ * 一键语义提炼会话的标题前缀（仅用于会话标题展示；采集器按「天工演进」项目编号排除提炼会话）
  */
 export const EVOLVE_CONVERSATION_TITLE_PREFIX = '天工语义提炼：';
-export const EVOLVE_PROMPT_MARKER = '天工主动演进语义提炼';
+
+/**
+ * 「天工演进」专用工作区（§7.5）：AG 项目名、工作区规则文件名与本轮证据目录（均在天工目录下）
+ */
+export const EVOLVE_PROJECT_NAME = '天工演进';
+export const EVOLVE_RULES_FILENAME = 'tiangong-evolve.md';
+export const EVOLVE_RUNS_DIRNAME = 'evolve-runs';
+export const MAX_EVOLVE_RUN_DIRS = 20;
 
 export const MEMORY_SCOPES = Object.freeze([
   'project_private',
@@ -250,3 +258,62 @@ export const MAX_MEMORY_TRIGGER_VALUE_CHARS = 160;
 export const MAX_MEMORY_HOSTS = 4;
 export const MAX_MEMORY_REASON_CHARS = 300;
 export const MEMORY_REVIEW_DAYS = 90;
+
+/**
+ * 需要定期核实的记忆类型（§8.3「核实」）：新建或修订时写入复核日期
+ */
+export const MEMORY_REVIEW_TYPES = Object.freeze(['project', 'reference']);
+
+/**
+ * 计算复核日期：project、reference 类为当前时间加 MEMORY_REVIEW_DAYS 天，其余类型不设
+ */
+export function computeMemoryReviewDueMs(memoryType, nowMs = Date.now()) {
+  if (!MEMORY_REVIEW_TYPES.includes(String(memoryType || ''))) return null;
+  const base = Number(nowMs);
+  return (Number.isFinite(base) && base > 0 ? Math.trunc(base) : Date.now()) + MEMORY_REVIEW_DAYS * 24 * 3600 * 1000;
+}
+
+// =============================================================================
+// 送达（§6）：开局补注、子会话精简版、情境提醒与送达记账
+// =============================================================================
+
+/**
+ * 无工作区会话使用的全局送达索引键（插件数据目录 projects/_global/memory-index.json，只含全局记忆）
+ */
+export const GLOBAL_MEMORY_INDEX_KEY = '_global';
+
+/**
+ * 当前宿主标识（记忆 hosts 为空时对所有宿主送达；非空时只送达给列出的宿主）
+ */
+export const DELIVERY_HOST_ID = 'antigravity';
+
+/**
+ * 行为条件触发器的取值（§6.3）：answer_before_act 为「用户提问后还没回答就编辑文件或执行改动类命令」
+ */
+export const MEMORY_BEHAVIOR_CONDITIONS = Object.freeze(['answer_before_act']);
+
+/**
+ * 命令写法类报错类别：带这些类别触发器、且标注当前宿主的 lesson 视为宿主命令写法经验（子会话补注优先送达）
+ */
+export const COMMAND_WRITING_ERROR_CATEGORIES = Object.freeze(['pwsh_parser_error', 'inline_script_syntax', 'regex_parse_error']);
+
+/**
+ * 开局补注与子会话精简版预算（§6.1、§13 第 8 项）：估算公式见 memory-delivery-format.mjs 的 estimateInjectionTokens
+ */
+export const INJECTION_WRAPPER_TOKENS = 57;
+export const SESSION_START_TOKEN_BUDGET = 2000;
+export const SESSION_START_TOKEN_TARGET = 1800;
+export const SESSION_START_MAX_LINES = 30;
+export const SESSION_START_TITLE_CHARS = 20;
+export const SESSION_START_CONDITION_CHARS = 40;
+export const SUBSESSION_TOKEN_BUDGET = 800;
+export const SUBSESSION_TOKEN_TARGET = 700;
+export const SUBSESSION_MAX_LINES = 8;
+export const SUBSESSION_TITLE_CHARS = 24;
+export const SUBSESSION_CONDITION_CHARS = 60;
+export const SUBSESSION_MAX_COMMAND_LESSONS = 3;
+
+/**
+ * 送达索引里没有记忆文件的条目（仓库共享经验、外部记忆）随索引携带的正文上限，供情境提醒注入全文
+ */
+export const MAX_INDEX_BODY_CHARS = 1200;

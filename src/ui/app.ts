@@ -2316,7 +2316,7 @@ function renderSettings(settings: any) {
     const evoRecallEl = shadowRoot.getElementById('evo-recall-enabled') as HTMLInputElement | null;
     if (evoRecallEl) evoRecallEl.checked = evo.memoryRecallEnabled !== false;
     const evoCharsEl = shadowRoot.getElementById('evo-recall-max-chars') as HTMLInputElement | null;
-    if (evoCharsEl) evoCharsEl.value = String(evo.memoryRecallMaxChars ?? 350);
+    if (evoCharsEl) evoCharsEl.value = String(evo.memoryRecallMaxChars ?? 1200);
     const evoTurnEl = shadowRoot.getElementById('evo-recall-max-turn') as HTMLInputElement | null;
     if (evoTurnEl) evoTurnEl.value = String(evo.memoryRecallMaxPerTurn ?? 2);
     const evoHoursEl = shadowRoot.getElementById('evo-mining-hours') as HTMLInputElement | null;
@@ -2471,7 +2471,7 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 35],
       ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10],
       ['safety-fence-max-ask', qg.safetyFence?.maxForceAskPerTurn ?? 1],
-      ['evo-recall-max-chars', qg.evolution?.memoryRecallMaxChars ?? 350],
+      ['evo-recall-max-chars', qg.evolution?.memoryRecallMaxChars ?? 1200],
       ['evo-recall-max-turn', qg.evolution?.memoryRecallMaxPerTurn ?? 2],
       ['evo-mining-hours', qg.evolution?.miningIntervalHours ?? 6],
       ['evo-inbox-soft-cap', qg.evolution?.inboxSoftCap ?? 100]
@@ -2652,7 +2652,7 @@ function collectPatchFromForm() {
           enabled: checkedOr('evo-enabled', curQg?.evolution?.enabled !== false),
           frictionCollectionEnabled: checkedOr('evo-friction-enabled', curQg?.evolution?.frictionCollectionEnabled !== false),
           memoryRecallEnabled: checkedOr('evo-recall-enabled', curQg?.evolution?.memoryRecallEnabled !== false),
-          memoryRecallMaxChars: num('evo-recall-max-chars', curQg?.evolution?.memoryRecallMaxChars ?? 350),
+          memoryRecallMaxChars: num('evo-recall-max-chars', curQg?.evolution?.memoryRecallMaxChars ?? 1200),
           memoryRecallMaxPerTurn: num('evo-recall-max-turn', curQg?.evolution?.memoryRecallMaxPerTurn ?? 2),
           miningIntervalHours: num('evo-mining-hours', curQg?.evolution?.miningIntervalHours ?? 6),
           inboxSoftCap: num('evo-inbox-soft-cap', curQg?.evolution?.inboxSoftCap ?? 100)

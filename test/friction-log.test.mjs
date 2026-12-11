@@ -50,7 +50,9 @@ import {
   isSameCommandTarget
 } from '../src/core/friction-collector.mjs';
 import { computeErrorFingerprint } from '../src/core/error-fingerprint.mjs';
+import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 import { workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
+import { DatabaseSync } from 'node:sqlite';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tempDirs = [];
@@ -67,6 +69,22 @@ function writeTranscriptLines(appDataDir, convId, entries) {
   const body = entries.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
   writeFileSync(filePath, body, 'utf8');
   return filePath;
+}
+
+/**
+ * 写会话摘要库（只含采集器用到的列）并在天工目录 config.json 登记「天工演进」项目编号
+ */
+function writeEvolveProjectFixture(dataDir, appDataDir, rows, projectId = 'evolve-project-0001') {
+  const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+  db.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
+    conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '',
+    parent_conversation_id TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '', last_modified_time TEXT NOT NULL DEFAULT ''
+  )`);
+  const stmt = db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, project_id, parent_conversation_id) VALUES (?, ?, ?, ?)');
+  for (const r of rows) stmt.run(r.id, r.title || '', r.projectId || '', r.parent || '');
+  db.close();
+  updateTiangongConfig({ evolve: { projectId } }, resolveTiangongHomeForData(dataDir));
+  return projectId;
 }
 
 test.after(() => {
@@ -898,7 +916,7 @@ test('friction-collector: 钩子拦截与错配工具输出不计 cmd_fail，会
   assert.deepEqual(sigs, [], '会话产物反复编辑与钩子拦截均不应产生信号');
 });
 
-test('friction-collector: 一键提炼会话及其子代理的摩擦与门禁事件不回流为项目线索', () => {
+test('friction-collector: 「天工演进」项目里的提炼会话及其子代理的摩擦与门禁事件不回流为项目线索', () => {
   const dataDir = makeTempDir('tg-fc-evo-data-');
   const appDataDir = makeTempDir('tg-fc-evo-app-');
   const now = Date.parse('2026-12-11T09:00:00Z');
@@ -918,8 +936,13 @@ test('friction-collector: 一键提炼会话及其子代理的摩擦与门禁事
     }
   ];
 
+  // 按项目识别：提炼主会话属于「天工演进」项目，标题与提示词不再参与判断
+  writeEvolveProjectFixture(dataDir, appDataDir, [
+    { id: mainId, title: '天工语义提炼：Demo', projectId: 'evolve-project-0001' },
+    { id: normalId, title: '天工语义提炼：普通会话标题巧合', projectId: '' }
+  ]);
   writeTranscriptLines(appDataDir, mainId, [
-    { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '<USER_REQUEST>\n请对目标工作区执行一次天工主动演进语义提炼（/evolve）\n</USER_REQUEST>' },
+    { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' },
     ...failSteps(now - 50_000)
   ]);
   writeTranscriptLines(appDataDir, subId, [
@@ -1030,8 +1053,9 @@ test('friction-collector: 回填不被最近 20 个不可解析会话饿死；�
   // 2) 首条 SYSTEM_MESSAGE 超过 64KB 的提炼子代理 + mtime 在窗口外的提炼主会话（仅产生门禁事件）
   const mainId = 'ffffffff-1111-2222-3333-444444444444';
   const subId = 'ffffffff-5555-6666-7777-888888888888';
+  writeEvolveProjectFixture(dataDir, appDataDir, [{ id: mainId, title: 'x', projectId: 'evolve-project-0001' }]);
   const mainTranscript = writeTranscriptLines(appDataDir, mainId, [
-    { type: 'USER_INPUT', created_at: new Date(now - 3 * 24 * 3600_000).toISOString(), content: '请对目标工作区执行一次天工主动演进语义提炼（/evolve）' }
+    { type: 'USER_INPUT', created_at: new Date(now - 3 * 24 * 3600_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' }
   ]);
   utimesSync(mainTranscript, old, old);
   writeTranscriptLines(appDataDir, subId, [

@@ -23,6 +23,7 @@ import {
 } from './atomic-fs.mjs';
 import {
   getAntigravityRoot,
+  getSwarmChildren,
   readConversationSummaries
 } from './antigravity-db.mjs';
 import {
@@ -34,10 +35,8 @@ import {
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
 import {
-  EVOLVE_CONVERSATION_TITLE_PREFIX,
-  EVOLVE_PROMPT_MARKER
-} from './evolution-contract.mjs';
-import {
+  backfillDispatchBriefConversations,
+  backfillMemoryGetConversations,
   backfillSignalWorkspaces,
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
@@ -47,6 +46,7 @@ import {
   listRecordedWorkspaceMetas,
   mergePendingSignalsFile
 } from './evolution-store.mjs';
+import { getEvolveProjectId } from './evolve-workspace.mjs';
 import {
   computeSignalUid,
   resolvePluginDataDir
@@ -67,6 +67,7 @@ import {
   quoteForEvidence
 } from './memory-intent.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
+import { loadSettings } from './settings.mjs';
 
 export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
@@ -233,8 +234,21 @@ function extractAppliedEditPathsFromGeneric(content) {
   return out;
 }
 
+const MEMORY_GET_TOOL_RE = /(?:^|[_.-])memory_get$/i;
+
+function parseMemoryGetIds(args) {
+  const raw = unwrapJsonString(args?.ids ?? args?.Ids);
+  const list = Array.isArray(raw) ? raw : (args?.id !== undefined ? [args.id] : []);
+  const out = [];
+  for (const item of list) {
+    const n = Math.trunc(Number(unwrapJsonString(item)));
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n);
+  }
+  return out.slice(0, 10);
+}
+
 /**
- * 从单条 PLANNER_RESPONSE 中提取有序工具调用意图（命令与文件编辑）
+ * 从单条 PLANNER_RESPONSE 中提取有序工具调用意图（命令与文件编辑；memory_get 附带记忆编号供送达记账回填会话）
  */
 export function extractToolCallsFromEntry(entry) {
   if (!entry || typeof entry !== 'object') return [];
@@ -345,11 +359,20 @@ export function extractToolCallsFromEntry(entry) {
       continue;
     }
 
+    if (MEMORY_GET_TOOL_RE.test(rawName)) {
+      calls.push({ kind: 'other', toolName: rawName, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(args) });
+      continue;
+    }
+
     if (lower === 'call_mcp_tool') {
       const innerTool = unwrapText(args.ToolName ?? args.toolName);
       const innerArgs = parseToolArgs(args.Arguments ?? args.arguments);
       if (isMemoryWriteToolName(innerTool)) {
         calls.push({ kind: 'memory_save', toolName: innerTool, command: '', program: '', cwd, editPaths: [] });
+        continue;
+      }
+      if (MEMORY_GET_TOOL_RE.test(innerTool)) {
+        calls.push({ kind: 'other', toolName: innerTool, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(innerArgs) });
         continue;
       }
       const innerCwd = unwrapText(innerArgs.cwd ?? innerArgs.Cwd) || cwd;
@@ -737,6 +760,10 @@ export function extractTranscriptFrictionSignals(
       const open = sessionState.openIntent;
       if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
+        if (Array.isArray(call.memoryGetIds) && call.memoryGetIds.length > 0) {
+          // 不入线索库：只用于回填 MCP memory_get 送达事件的会话编号
+          signals.push({ signalType: 'memory_get_call', ts: entryTs, conversationId, workspaceHash, ids: call.memoryGetIds });
+        }
         if (open && call.editPaths.length > 0) {
           for (const p of call.editPaths) {
             const display = String(p || '').replace(/\\/g, '/');
@@ -1468,9 +1495,24 @@ function transcriptPathFor(brainDir, convId) {
   return join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+function summaryFor(ctx, cid) {
+  if (ctx.summaryById.has(cid)) return ctx.summaryById.get(cid);
+  let sum = null;
+  if (typeof ctx.loadSummary === 'function') {
+    try {
+      sum = ctx.loadSummary(cid) || null;
+    } catch {
+      sum = null;
+    }
+  }
+  ctx.summaryById.set(cid, sum);
+  return sum;
+}
+
 /**
- * 判断会话是否为一键语义提炼会话或其子代理（提炼过程自身的尝试不应回流为项目摩擦）
- * 识别依据：会话标题前缀、父会话链、首条用户输入特征串、子代理首条消息的 sender
+ * 判断会话是否为「天工演进」项目里的提炼与复审会话或其子会话（提炼过程自身的尝试不应回流为项目摩擦）
+ * 识别依据（§7.5）：会话所属 AG 项目等于天工目录 config.json 记录的「天工演进」项目编号；
+ * 子会话沿父会话链与子代理首条消息的 sender 追溯
  */
 function isEvolveConversation(convId, ctx, depth = 0) {
   const cid = String(convId || '').trim();
@@ -1481,8 +1523,8 @@ function isEvolveConversation(convId, ctx, depth = 0) {
   ctx.memo.set(cid, false);
 
   let result = false;
-  const sum = ctx.summaryById.get(cid);
-  if (sum && String(sum.title || '').startsWith(EVOLVE_CONVERSATION_TITLE_PREFIX)) {
+  const sum = summaryFor(ctx, cid);
+  if (ctx.evolveProjectId && sum && String(sum.projectId || '') === ctx.evolveProjectId) {
     result = true;
   } else if (sum?.parentConversationId && isEvolveConversation(sum.parentConversationId, ctx, depth + 1)) {
     result = true;
@@ -1490,9 +1532,7 @@ function isEvolveConversation(convId, ctx, depth = 0) {
     const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
     const firstType = String(first?.type || '').toUpperCase();
     const firstContent = typeof first?.content === 'string' ? first.content : '';
-    if (firstType === 'USER_INPUT' && firstContent.includes(EVOLVE_PROMPT_MARKER)) {
-      result = true;
-    } else if (firstType === 'SYSTEM_MESSAGE') {
+    if (firstType === 'SYSTEM_MESSAGE') {
       const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(firstContent);
       if (m && m[1] !== cid && isEvolveConversation(m[1], ctx, depth + 1)) {
         result = true;
@@ -1648,7 +1688,8 @@ export function collectFrictionSignalsOnce({
   skipIfLocked = true,
   mergePending = true,
   workspaceByConversation = null,
-  resolveStackTags = null
+  resolveStackTags = null,
+  instantMemoryEnabled = null
 } = {}) {
   const emptyCounts = {
     cmd_fail: 0,
@@ -1716,6 +1757,8 @@ export function collectFrictionSignalsOnce({
       state,
       memo: new Map(),
       summaryById: new Map(summaries.filter((s) => s?.conversationId).map((s) => [s.conversationId, s])),
+      loadSummary: (cid) => readConversationSummaries({ appDataDir, conversationIds: [cid] })[0] || null,
+      evolveProjectId: getEvolveProjectId({ dataDir }),
       brainDir: join(getAntigravityRoot(appDataDir), 'brain')
     };
 
@@ -1792,6 +1835,24 @@ export function collectFrictionSignalsOnce({
       return !isEvolveConversation(cid, evolveCtx);
     }));
 
+    // memory_get 调用不入线索库，只用于回填 MCP 送达事件的会话编号（§6.6）
+    const memoryGetCalls = [];
+    for (let i = collectedSignals.length - 1; i >= 0; i -= 1) {
+      if (collectedSignals[i]?.signalType === 'memory_get_call') {
+        memoryGetCalls.push(collectedSignals[i]);
+        collectedSignals.splice(i, 1);
+      }
+    }
+
+    let fallbackEnabled = instantMemoryEnabled;
+    if (fallbackEnabled === null || fallbackEnabled === undefined) {
+      try {
+        fallbackEnabled = loadSettings({ dataDir })?.modules?.quotaGuard?.evolution?.instantMemoryEnabled !== false;
+      } catch {
+        fallbackEnabled = true;
+      }
+    }
+
     let inserted = 0;
     if (collectedSignals.length > 0) {
       const insertRes = insertFrictionSignals(collectedSignals, {
@@ -1811,7 +1872,10 @@ export function collectFrictionSignalsOnce({
           baseResult.signalsByType[sig.signalType] += 1;
         }
       }
-      baseResult.fallbackProposals = createFallbackMemoryProposals(collectedSignals, { dataDir, skipIfLocked, now: nowMs });
+      // 自动记忆开关关闭时线索照常入库，但不生成兜底补记提案
+      baseResult.fallbackProposals = fallbackEnabled
+        ? createFallbackMemoryProposals(collectedSignals, { dataDir, skipIfLocked, now: nowMs })
+        : { created: 0, merged: 0, rejected: 0, disabled: true };
     }
 
     const feedback = consumeMemoryFeedbackSignals({
@@ -1822,6 +1886,38 @@ export function collectFrictionSignalsOnce({
     });
     if (feedback.skipped) {
       return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
+    }
+
+    // 送达记账回填：MCP memory_get 事件按 transcript 里的调用补会话编号；派工补注按父会话与 worker 名称补 worker 会话编号
+    let deliveryBackfill = { memoryGet: 0, dispatchBrief: 0 };
+    try {
+      const parentOf = new Map();
+      for (const call of memoryGetCalls) {
+        if (!parentOf.has(call.conversationId)) {
+          const sum = evolveCtx.summaryById.get(call.conversationId) || null;
+          parentOf.set(call.conversationId, String(sum?.parentConversationId || ''));
+        }
+      }
+      const getRes = backfillMemoryGetConversations(memoryGetCalls.map((c) => ({
+        conversationId: c.conversationId,
+        parentConversationId: parentOf.get(c.conversationId) || '',
+        isSubsession: Boolean(parentOf.get(c.conversationId)),
+        workspaceHash: c.workspaceHash || convWorkspaceMap.get(c.conversationId) || '',
+        ts: c.ts,
+        ids: c.ids
+      })), { dataDir, now: nowMs, skipIfLocked });
+      const briefRes = backfillDispatchBriefConversations({
+        dataDir,
+        now: nowMs,
+        skipIfLocked,
+        resolveChildren: (parentId) => getSwarmChildren(parentId, { appDataDir }).allWorkers
+          .slice()
+          .sort((a, b) => Number(a.modifiedMs || 0) - Number(b.modifiedMs || 0))
+          .map((w) => ({ conversationId: w.conversationId, agentName: w.agentName }))
+      });
+      deliveryBackfill = { memoryGet: Number(getRes.updated || 0), dispatchBrief: Number(briefRes.updated || 0) };
+    } catch {
+      // 回填失败不影响采集
     }
 
     let backfill = { updated: 0, changed: false };
@@ -1846,6 +1942,7 @@ export function collectFrictionSignalsOnce({
       fallbackProposals: baseResult.fallbackProposals || { created: 0, merged: 0 },
       mergedPending,
       feedback,
+      deliveryBackfill,
       backfilledWorkspaceSignals: backfill.updated
     };
   } catch {

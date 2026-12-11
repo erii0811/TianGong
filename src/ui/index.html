@@ -1388,8 +1388,8 @@
 
                           <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="evo-recall-enabled">启用按需长期记忆召回</label>
-                              <span id="evo-recall-enabled-hint" class="hint">仅当命中相关文件路径或报错签名时在 PreInvocation 注入短指引</span>
+                              <label for="evo-recall-enabled">启用记忆送达</label>
+                              <span id="evo-recall-enabled-hint" class="hint">新会话开局补注记忆索引（子代理与蜂群 worker 补注与任务相关的精简版），命中报错类别、命令、路径、关键词或行为条件时提醒全文</span>
                             </div>
                             <input id="evo-recall-enabled" name="evolution.memoryRecallEnabled" type="checkbox" switch aria-describedby="evo-recall-enabled-hint">
                           </div>
@@ -1397,14 +1397,14 @@
 
                         <div class="numeric-grid">
                           <div class="field-col">
-                            <label for="evo-recall-max-chars">单次记忆召回字符上限 (字符，100–500)</label>
-                            <input id="evo-recall-max-chars" name="evolution.memoryRecallMaxChars" type="number" min="100" max="500" step="1" inputmode="numeric" aria-describedby="evo-recall-max-chars-hint">
-                            <span id="evo-recall-max-chars-hint" class="hint">严控注入体积防前缀膨胀（默认 350 字符）</span>
+                            <label for="evo-recall-max-chars">情境提醒单条字符上限 (字符，200–3000)</label>
+                            <input id="evo-recall-max-chars" name="evolution.memoryRecallMaxChars" type="number" min="200" max="3000" step="1" inputmode="numeric" aria-describedby="evo-recall-max-chars-hint">
+                            <span id="evo-recall-max-chars-hint" class="hint">情境提醒注入记忆全文时正文的截断长度（默认 1200 字符）</span>
                           </div>
                           <div class="field-col">
-                            <label for="evo-recall-max-turn">每轮最多召回记忆条数 (条，1–3)</label>
+                            <label for="evo-recall-max-turn">每次最多提醒记忆条数 (条，1–3)</label>
                             <input id="evo-recall-max-turn" name="evolution.memoryRecallMaxPerTurn" type="number" min="1" max="3" step="1" inputmode="numeric" aria-describedby="evo-recall-max-turn-hint">
-                            <span id="evo-recall-max-turn-hint" class="hint">按关联度挑选最匹配的经验条目（默认 2 条）</span>
+                            <span id="evo-recall-max-turn-hint" class="hint">同一次模型调用前按命中强度挑选最相关的记忆（默认 2 条）</span>
                           </div>
                           <div class="field-col">
                             <label for="evo-mining-hours">自动挖掘周期 (小时，1–24)</label>

@@ -549,6 +549,52 @@ export function discoverLocalToolSources({ appDataDir, configRoot, workspaceRoot
   }
 }
 
+/**
+ * 列出宿主会常驻进系统提示的规则文件（只读、Fail-Open），供记忆送达判断「已常驻」：
+ * AG 用户级规则、已启用插件的 rules/*.md（含天工常驻规则）、工作区 AGENTS.md / GEMINI.md / .agents/AGENTS.md /
+ * .agents/rules/*.md / rules/*.md。返回 { configRoot, files: [{ path, text }] }，引用展开由调用方完成
+ */
+export function listResidentRuleSources({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
+  const files = [];
+  const seen = new Set();
+  let resolvedRoot = '';
+  try {
+    const { configRoot: root } = resolveScanRoots({ appDataDir, configRoot });
+    resolvedRoot = root;
+    const pushRule = (absPath, _display, kind, readRes) => {
+      if (kind !== 'rule' || !readRes) return;
+      const key = IS_WIN32 ? resolve(absPath).toLowerCase() : resolve(absPath);
+      if (seen.has(key)) return;
+      seen.add(key);
+      files.push({ path: resolve(absPath), text: readRes.buffer.toString('utf8') });
+    };
+    const globalAgentsPath = join(root, 'AGENTS.md');
+    pushRule(globalAgentsPath, '', 'rule', safeReadBoundedFile(globalAgentsPath));
+    const { configPlugins, disabledPluginsSet } = readPluginConfigState(root);
+    const pluginsRoot = join(root, 'plugins');
+    for (const entry of safeListDirEntries(pluginsRoot)) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const pluginDir = join(pluginsRoot, entry.name);
+      const manifest = resolvePluginManifest(pluginDir, entry.name);
+      if (!isPluginEnabled(entry.name, configPlugins, disabledPluginsSet, manifest ? manifest.meta : null)) continue;
+      collectMarkdownRulesFromDir(join(pluginDir, 'rules'), '', pushRule);
+    }
+    for (const rawWs of Array.isArray(workspaceRoots) ? workspaceRoots : []) {
+      const normWs = resolveLocalWorkspacePath(rawWs);
+      if (!normWs) continue;
+      for (const rel of ['AGENTS.md', 'GEMINI.md', join('.agents', 'AGENTS.md')]) {
+        const docPath = join(normWs, rel);
+        pushRule(docPath, '', 'rule', safeReadBoundedFile(docPath));
+      }
+      collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '', pushRule);
+      collectMarkdownRulesFromDir(join(normWs, 'rules'), '', pushRule);
+    }
+  } catch {
+    // Fail-Open：读不到规则时按「没有常驻内容」处理
+  }
+  return { configRoot: resolvedRoot, files };
+}
+
 function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
   const { configRoot: resolvedConfigRoot, includeUserAgentsSkills } = resolveScanRoots({
     appDataDir,

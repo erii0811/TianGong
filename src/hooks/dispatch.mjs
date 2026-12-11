@@ -92,7 +92,10 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
       dataDir,
       appDataDir: options.appDataDir,
       quotaSamplesPath: options.quotaSamplesPath,
-      now: options.now ?? Date.now()
+      now: options.now ?? Date.now(),
+      // 可注入的单调时钟与 AG 配置目录（单测与回放用；线上缺省为 performance.now 与 ~/.gemini/config）
+      ...(typeof options.perfNow === 'function' ? { perfNow: options.perfNow } : {}),
+      ...(options.agConfigRoot ? { agConfigRoot: options.agConfigRoot } : {})
     };
 
     const results = [];

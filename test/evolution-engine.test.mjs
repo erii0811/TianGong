@@ -36,7 +36,6 @@ import {
 import {
   applyInboxProposalDecision,
   auditMemoryAnchors,
-  buildSemanticEvolvePrompt,
   getRecentSemanticEvolveLaunchMs,
   formatDeterministicMiningSummary,
   resetSemanticEvolveLaunchState,
@@ -47,6 +46,9 @@ import {
 import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/repo-hygiene-audit.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
+import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
+import { getEvolveProjectId, getEvolveRulesPath } from '../src/core/evolve-workspace.mjs';
+import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
 
 const tempDirs = [];
 
@@ -1341,7 +1343,7 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
   assert.equal(failMsg, '演进挖掘失败（disk_io_error）');
 });
 
-test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {
+test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash 会话、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {
   const dataDir = makeTempDir('tg-sem-evo-data-');
   const wsDir = makeTempDir('tg-sem-evo-ws-');
   const now = Date.parse('2026-12-10T22:00:00Z');
@@ -1430,12 +1432,23 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
   assert.equal(lowQuotaRes.code, 'LOW_QUOTA');
   assert.equal(calledFetch, 0);
 
-  // 4) 正常拉起：先 ListConversations，未运行时调用 CreateConversation（固定 flash、带 SKILL.md 路径）
+  // 4) 正常拉起：先 ListConversations；首次创建「天工演进」项目（CreateProject）并写工作区规则，导出本轮证据，
+  //    再以 projectId 调用 CreateConversation（固定 flash，启动提示只保留本轮参数）
   const requests = [];
   let runningConvs = [];
+  const knownProjects = new Set();
   const mockFetch = async (url, init) => {
     const body = JSON.parse(String(init?.body || '{}'));
     requests.push({ url, headers: init?.headers || {}, body });
+    if (url.endsWith('/ReadProjects')) {
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      const projects = ids.filter((id) => knownProjects.has(id)).map((id) => ({ id, name: '天工演进' }));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ projects, notFoundIds: ids.filter((id) => !knownProjects.has(id)) }) };
+    }
+    if (url.endsWith('/CreateProject')) {
+      knownProjects.add(body.project.id);
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
     if (url.endsWith('/ListConversations')) {
       return {
         ok: true,
@@ -1460,9 +1473,10 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
     now,
     env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
     fetchImpl: mockFetch,
+    exportRound: exportEvolveRound,
     skipQuotaCheck: true
   });
-  assert.equal(launchRes.ok, true);
+  assert.equal(launchRes.ok, true, launchRes.summary);
   assert.equal(launchRes.alreadyRunning, false);
   assert.equal(launchRes.conversationId, 'conv-evolve-12345678');
   assert.equal(launchRes.model, 'flash');
@@ -1474,12 +1488,28 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
   assert.equal(createCall.headers['x-antigravity-csrf-token'], 'secret-csrf');
   assert.equal(createCall.body.model, 'flash');
   assert.ok(createCall.body.tags.includes('tiangong-evolve'));
+  const projectId = getEvolveProjectId({ dataDir });
+  assert.ok(projectId, '项目编号先写入天工目录 config.json');
+  assert.equal(createCall.body.projectId, projectId, '提炼会话归入「天工演进」项目');
+  assert.equal(launchRes.projectId, projectId);
+  const createProject = requests.find((r) => r.url.endsWith('.LanguageServerService/CreateProject'));
+  assert.ok(createProject, '首次提炼前用 CreateProject 创建项目');
+  assert.equal(createProject.headers['x-codeium-csrf-token'], 'secret-csrf');
+  assert.equal(createProject.body.project.id, projectId);
+  assert.equal(createProject.body.project.name, '天工演进');
+  assert.match(createProject.body.project.projectResources.resources[0].folderUri, /^file:\/\/\//);
+  assert.deepEqual(createProject.body.project.permissionGrants, { v2Migrated: true });
+  const rulesText = readFileSync(getEvolveRulesPath({ dataDir }), 'utf8');
+  assert.match(rulesText, /skills\/evolve\/SKILL\.md/);
+  assert.match(rulesText, /scan\.json/);
+  assert.ok(existsSync(join(launchRes.runDir, 'scan.json')), '本轮证据预先导出到天工目录');
+  assert.ok(existsSync(join(launchRes.runDir, 'evidence.json')));
+  assert.ok(launchRes.runDir.replace(/\\/g, '/').startsWith(resolveTiangongHomeForData(dataDir).replace(/\\/g, '/')));
   const promptText = createCall.body.prompt?.[0]?.text || '';
-  assert.match(promptText, /skills\/evolve\/SKILL\.md/);
-  assert.match(promptText, /dist\/evolution-cli\.mjs/);
-  assert.match(promptText, /天工主动演进语义提炼/);
-  assert.match(promptText, / evidence --workspace ".+" --since-days 7 --cluster "<聚类键>" --json/);
-  assert.match(promptText, /review\.command/);
+  assert.match(promptText, /tiangong-evolve\.md/);
+  assert.match(promptText, /dist\/evolution-cli\.mjs" import-proposals --workspace/);
+  assert.ok(promptText.includes(launchRes.runDir.replace(/\\/g, '/')), '启动提示给出本轮目录');
+  assert.equal(/ evidence --workspace| scan --workspace/.test(promptText), false, '启动提示不再要求会话自己运行 scan / evidence');
   assert.equal(createCall.body.title, '天工语义提炼：DemoRepo');
   assert.equal(getRecentSemanticEvolveLaunchMs(launchRes.workspaceHash), now, '拉起时间供目标工作区轮转使用');
   assert.equal(getRecentSemanticEvolveLaunchMs('ws-never-launched'), 0);
@@ -1517,9 +1547,40 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
   assert.equal(coolRes.code, 'RECENTLY_LAUNCHED');
   assert.equal(requests.filter((r) => r.url.endsWith('/CreateConversation')).length, prevCreateCount);
 
-  // buildSemanticEvolvePrompt 单独校验
-  const builtPrompt = buildSemanticEvolvePrompt({ workspaceRoot: wsDir, sinceDays: 14 });
-  assert.match(builtPrompt, /--since-days 14/);
+  // 6) 冷却期后再次提炼：按 config.json 的编号 ReadProjects 查重并复用，不再 CreateProject
+  resetSemanticEvolveLaunchState();
+  const createProjectCount = requests.filter((r) => r.url.endsWith('/CreateProject')).length;
+  const reuseRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    workspaceName: 'DemoRepo',
+    dataDir,
+    now: now + 120_000,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: mockFetch,
+    exportRound: exportEvolveRound,
+    skipQuotaCheck: true
+  });
+  assert.equal(reuseRes.ok, true, reuseRes.summary);
+  assert.equal(reuseRes.projectId, projectId);
+  assert.equal(requests.filter((r) => r.url.endsWith('/CreateProject')).length, createProjectCount, '已存在的项目复用');
+
+  // 7) 项目准备失败时不拉起会话（避免提炼会话落在项目之外污染采集）
+  resetSemanticEvolveLaunchState();
+  const failFetch = async (url, init) => {
+    if (url.endsWith('/ReadProjects')) return { ok: false, status: 500, text: async () => 'boom' };
+    return mockFetch(url, init);
+  };
+  const failRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    dataDir,
+    now: now + 240_000,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: failFetch,
+    exportRound: exportEvolveRound,
+    skipQuotaCheck: true
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.code, 'EVOLVE_PROJECT_UNAVAILABLE');
 });
 
 test('validateProposalInput & applyInboxProposalDecision: scopeReason 保留、4 类记忆跨范围切换与非记忆覆盖拦截', () => {

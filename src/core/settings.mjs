@@ -23,7 +23,7 @@ import {
 } from './insights-contract.mjs';
 import { PROJECT_PROFILES } from './evolution-contract.mjs';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -127,7 +127,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         frictionCollectionEnabled: true,
         instantMemoryEnabled: true,
         memoryRecallEnabled: true,
-        memoryRecallMaxChars: 350,
+        memoryRecallMaxChars: 1200,
         memoryRecallMaxPerTurn: 2,
         miningIntervalHours: 6,
         inboxSoftCap: 100
@@ -376,6 +376,15 @@ export function sanitizeSettings(raw, opts = {}) {
     ? dqg.sessionRelay.maxWorkers
     : sr.maxWorkers;
 
+  // v6 时代 memoryRecallMaxChars 是召回短指引的总长度（默认 350）；v7 起改为情境提醒注入全文时的正文截断长度，仍停留在旧默认值的平滑迁移到新默认值
+  const migratedRecallMaxCharsRaw = (
+    rawSchemaVersion !== null &&
+    rawSchemaVersion < 7 &&
+    Number(ev.memoryRecallMaxChars) === 350
+  )
+    ? dqg.evolution.memoryRecallMaxChars
+    : ev.memoryRecallMaxChars;
+
   const relayCtxThreshold = clampNumber(migratedRelayCtxRaw, dqg.sessionRelay.ctxThresholdTokens, 120000, 450000, true);
   const relayFinalCtx = Math.max(
     relayCtxThreshold,
@@ -509,7 +518,7 @@ export function sanitizeSettings(raw, opts = {}) {
           frictionCollectionEnabled: toBool(ev.frictionCollectionEnabled, dqg.evolution.frictionCollectionEnabled),
           instantMemoryEnabled: toBool(ev.instantMemoryEnabled, dqg.evolution.instantMemoryEnabled),
           memoryRecallEnabled: toBool(ev.memoryRecallEnabled, dqg.evolution.memoryRecallEnabled),
-          memoryRecallMaxChars: clampNumber(ev.memoryRecallMaxChars, dqg.evolution.memoryRecallMaxChars, 100, 500, true),
+          memoryRecallMaxChars: clampNumber(migratedRecallMaxCharsRaw, dqg.evolution.memoryRecallMaxChars, 200, 3000, true),
           memoryRecallMaxPerTurn: clampNumber(ev.memoryRecallMaxPerTurn, dqg.evolution.memoryRecallMaxPerTurn, 1, 3, true),
           miningIntervalHours: clampNumber(ev.miningIntervalHours, dqg.evolution.miningIntervalHours, 1, 24, true),
           inboxSoftCap: clampNumber(ev.inboxSoftCap, dqg.evolution.inboxSoftCap, 20, 500, true)

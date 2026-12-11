@@ -286,7 +286,7 @@ test('四层合并: 全局非默认保留、light_mode 画像差异、仓库白�
     assert.equal(fullMerged.sources['dailyReview.commitGateEnabled'], 'private');
     assert.equal(fullMerged.settings.modules.quotaGuard.evolution.memoryRecallEnabled, false);
     assert.equal(fullMerged.sources['evolution.memoryRecallEnabled'], 'private');
-    assert.equal(fullMerged.settings.modules.quotaGuard.evolution.memoryRecallMaxChars, 500);
+    assert.equal(fullMerged.settings.modules.quotaGuard.evolution.memoryRecallMaxChars, 3000);
     assert.equal(fullMerged.sources['evolution.memoryRecallMaxChars'], 'private');
     assert.equal(fullMerged.settings.modules.insights.reminders.titleBadgeEnabled, false);
     assert.equal(fullMerged.sources['reminders.titleBadgeEnabled'], 'private');
@@ -1051,7 +1051,7 @@ test('私有 overlay 类型与枚举消毒回归 (Major-2): 非法类型/枚举�
     assert.deepEqual(resInvalid.settings.modules.quotaGuard.modelRouting.readOnlySubagentTypes, ['research']);
     assert.equal(resInvalid.sources['modelRouting.readOnlySubagentTypes'], 'global');
 
-    assert.equal(resInvalid.settings.modules.quotaGuard.evolution.memoryRecallMaxChars, 500);
+    assert.equal(resInvalid.settings.modules.quotaGuard.evolution.memoryRecallMaxChars, 3000);
     assert.equal(resInvalid.sources['evolution.memoryRecallMaxChars'], 'private');
 
     // 2. 私有 overlay 显式将非默认全局枚举改回等于内置默认值的合法值 'cycle'，以及别名模型名

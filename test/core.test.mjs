@@ -681,6 +681,7 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
     assert.equal(readRoutingStats({ dataDir: dir }).lightweightRoutes, 0);
 
     // 6 路子进程并发写入压测（每路 10 次 = 60 次零丢计数）
+    // 只校验并发下不丢更新：机器负载过高导致的取锁超时（函数返回 null）由子进程重试，重试耗尽才以退出码 3 报错
     const startAt = Date.now() + 200;
     const workers = Array.from({ length: 6 }, (_, w) => new Promise((resolveDone, rejectDone) => {
       const fam = w % 2 === 0 ? 'hydrogen' : 'flash';
@@ -689,11 +690,15 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
         import { recordLightweightRoute } from './src/core/routing-stats.mjs';
         while (Date.now() < ${startAt}) {}
         for (let i = 0; i < 10; i++) {
-          recordLightweightRoute({ family: ${JSON.stringify(fam)}, tool: ${JSON.stringify(tool)}, count: 1, estimatedSavedUsd: 0.1 }, { dataDir: ${JSON.stringify(dir)} });
+          let res = null;
+          for (let attempt = 0; attempt < 40 && res === null; attempt++) {
+            res = recordLightweightRoute({ family: ${JSON.stringify(fam)}, tool: ${JSON.stringify(tool)}, count: 1, estimatedSavedUsd: 0.1 }, { dataDir: ${JSON.stringify(dir)} });
+          }
+          if (res === null) process.exit(3);
         }
       `], { stdio: 'ignore' });
       child.on('error', rejectDone);
-      child.on('close', (code) => (code === 0 ? resolveDone() : rejectDone(new Error(`worker exit ${code}`))));
+      child.on('close', (code) => (code === 0 ? resolveDone() : rejectDone(new Error(`worker exit ${code}${code === 3 ? '（取锁重试耗尽）' : ''}`))));
     }));
     await Promise.all(workers);
 
@@ -710,7 +715,7 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
 });
 
 test('settings: devServers 默认值补齐与数值边界消毒', () => {
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 6);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
   assert.deepEqual(DEFAULT_SETTINGS.modules.quotaGuard.dailyReview, {
     enabled: true,
     commitGateEnabled: true,
@@ -1379,7 +1384,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '7d', defaultTimelineGranularity: 'step' } }
       }, null, 2));
       const migrated = loadSettings({ dataDir: legacyDir });
-      assert.equal(migrated.schemaVersion, 6);
+      assert.equal(migrated.schemaVersion, 7);
       assert.equal(migrated.modules.insights.defaultOverviewRange, 'cycle');
       assert.equal(migrated.modules.insights.defaultTimelineGranularity, 'step');
 
@@ -1387,7 +1392,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
       const explicit7d = saveSettings({
         modules: { insights: { defaultOverviewRange: '7d' } }
       }, { dataDir: legacyDir });
-      assert.equal(explicit7d.schemaVersion, 6);
+      assert.equal(explicit7d.schemaVersion, 7);
       assert.equal(explicit7d.modules.insights.defaultOverviewRange, '7d');
       const reloaded = loadSettings({ dataDir: legacyDir });
       assert.equal(reloaded.modules.insights.defaultOverviewRange, '7d');
@@ -1398,7 +1403,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '30d' } }
       }, null, 2));
       const kept30d = loadSettings({ dataDir: legacyDir });
-      assert.equal(kept30d.schemaVersion, 6);
+      assert.equal(kept30d.schemaVersion, 7);
       assert.equal(kept30d.modules.insights.defaultOverviewRange, '30d');
 
       // v2 旧默认值（200K / 280K / 20 worker）升至 v3 时平滑迁移至 300K / 380K / 35 worker；自定义值保持不动
@@ -1415,7 +1420,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         }
       }, null, 2));
       const migV3 = loadSettings({ dataDir: legacyDir });
-      assert.equal(migV3.schemaVersion, 6);
+      assert.equal(migV3.schemaVersion, 7);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 300000);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 380000);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.maxWorkers, 35);
@@ -1450,7 +1455,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
           }
         }
       }, { dataDir: legacyDir });
-      assert.equal(backTo200.schemaVersion, 6);
+      assert.equal(backTo200.schemaVersion, 7);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 200000);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 280000);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.maxWorkers, 20);

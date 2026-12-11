@@ -1,0 +1,1059 @@
+/**
+ * 天工（TianGong）记忆送达引擎（Hook 侧）
+ * - 开局补注（§6.1）：主会话新会话首轮注入项目与全局记忆索引；invoke_subagent 子代理在自己首轮注入与派工任务相关的精简版；
+ *   蜂群 worker 不触发钩子，由父会话 PreToolUse 改写 swarm(add) 的 brief 附上精简版（每条附记忆文件路径）
+ * - 情境提醒（§6.3）：报错类别（执行后，读 transcript 上一步输出）、命令（执行前，同会话同一条首次拦截）、行为条件
+ *   （先回答再动手）、路径、任意一轮的关键词；非阻断提醒由 PreToolUse 记下、下一次 PreInvocation 注入；同会话同一条只提醒一次
+ * - 送达即记账（§6.6）：每次补注、提醒、拦截都追加 memory_delivery 待归并线索，由 Sidecar 归并写入证据账本
+ * - 硬边界：零第三方依赖，不引用演进数据库与 settings 模块；按宿主过滤（hosts）；已常驻规则里的内容不重复送达；
+ *   情境提醒每次调用有 8ms 预算，开局补注每个会话只算一次；全链路 Fail-Open，任何异常都不阻断宿主
+ */
+
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
+import { readFileSyncWithRetry } from '../../core/atomic-fs.mjs';
+import {
+  ERROR_SIGNAL_RE,
+  classifyErrorCategory,
+  computeErrorFingerprint,
+  isNoiseErrorCategory
+} from '../../core/error-fingerprint.mjs';
+import {
+  DELIVERY_HOST_ID,
+  EVOLUTION_SCHEMA_VERSION,
+  GLOBAL_MEMORY_INDEX_KEY,
+  MAX_MEMORY_INDEX_BYTES,
+  MAX_MEMORY_INDEX_ENTRIES,
+  MEMORY_TYPES
+} from '../../core/evolution-contract.mjs';
+import { appendPendingSignal, resolvePluginDataDir } from '../../core/friction-log.mjs';
+import { readMemoryFile } from '../../core/memory-files.mjs';
+import {
+  DISPATCH_BRIEF_MARKER,
+  REMINDER_HEADER,
+  buildBehaviorDenyReason,
+  buildCommandDenyReason,
+  hostAllows,
+  isLikelyMutatingCommand,
+  isQuestionMessage,
+  matchCommandPattern,
+  renderReminderBlock,
+  renderSessionStartIndex,
+  renderSubSessionIndex,
+  selectSubSessionEntries,
+  subagentCanRunCommands
+} from '../../core/memory-delivery-format.mjs';
+import { matchGlob, normalizeGlobSegments, normalizeSlashes } from '../../core/path-glob.mjs';
+import { collectResidentCorpus, findResidentMemoryIds } from '../../core/resident-rules.mjs';
+import { getStateKey, updateStateKey } from '../../core/state.mjs';
+import { normalizeWorkspaceRoot, workspaceHash } from '../../core/workspace-key.mjs';
+import { hasEscapeHatch } from './escape-hatch.mjs';
+import {
+  extractAppliedEditPathsFromGeneric,
+  readTranscriptTailEntries,
+  resolveTranscriptPath
+} from './live-verification-guard.mjs';
+import { extractMatchedPathsFromToolCall } from './on-demand-inject.mjs';
+
+const DEFAULT_REMINDER_BUDGET_MS = 8;
+const DEFAULT_REMINDER_MAX_CHARS = 1200;
+const DEFAULT_MAX_REMINDERS = 2;
+const MAX_TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+const MAX_INDEX_CACHE_ENTRIES = 256;
+const MAX_ERROR_LINES_PER_GENERIC = 64;
+const MAX_COLLECTED_TOOL_PATHS = 64;
+const MAX_STATE_IDS = 400;
+const MAX_PENDING_REMINDERS = 8;
+const MAX_SUBAGENT_BRIEFS = 16;
+const SUBAGENT_BRIEF_TTL_MS = 30 * 60 * 1000;
+const MAX_SUBAGENT_TASK_CHARS = 4000;
+const NEW_SESSION_MAX_INITIAL_STEPS = 3;
+const MIN_ANSWER_CHARS = 30;
+const BLOCKING_TYPES = new Set(['lesson', 'feedback', 'user']);
+const EDIT_TOOLS = new Set(['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
+const HEADER_PREFIX_RE = /^(?:Created At|Completed At):\s*[^\r\n]*\r?\n?/gim;
+const COMMAND_RESULT_HEAD_RE = /^Command exited with code (-?\d+)/i;
+const VALID_TYPES = new Set(MEMORY_TYPES);
+
+// 进程内 memory-index.json 读缓存（键为规范路径，值为 { stamp, value }）
+const memoryIndexCache = new Map();
+
+// =============================================================================
+// 送达索引读取（插件数据目录 projects/<工作区哈希或 _global>/memory-index.json）
+// =============================================================================
+
+function sanitizeWorkspaceSegment(wsHash) {
+  const raw = String(wsHash ?? '').trim();
+  if (!raw || raw === '.' || raw === '..' || raw.includes('..') || /[\\/:*?"<>|\x00]/.test(raw)) {
+    const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return cleaned || 'default';
+  }
+  return raw;
+}
+
+function normalizeStringList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList) {
+    const clean = String(item ?? '').trim();
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function parseEntryId(rawId) {
+  if (rawId === null || rawId === undefined) return '';
+  if (typeof rawId === 'number') return Number.isFinite(rawId) && rawId > 0 ? Math.trunc(rawId) : '';
+  const text = String(rawId).trim();
+  if (!text) return '';
+  const num = Number(text);
+  return Number.isInteger(num) && num > 0 && String(num) === text ? num : text;
+}
+
+function setMemoryIndexCacheEntry(filePath, entry) {
+  if (!memoryIndexCache.has(filePath) && memoryIndexCache.size >= MAX_INDEX_CACHE_ENTRIES) {
+    const oldestKey = memoryIndexCache.keys().next().value;
+    if (oldestKey !== undefined) memoryIndexCache.delete(oldestKey);
+  }
+  memoryIndexCache.set(filePath, entry);
+}
+
+function normalizeHookEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = parseEntryId(raw.id);
+  if (!id) return null;
+  const pathGlobs = normalizeStringList(raw.pathGlobs);
+  const errorHashes = normalizeStringList(raw.errorHashes).map((h) => h.toLowerCase());
+  const errorCategories = normalizeStringList(raw.errorCategories).map((c) => c.toLowerCase());
+  const commands = normalizeStringList(raw.commands);
+  const behaviors = normalizeStringList(raw.behaviors).map((b) => b.toLowerCase());
+  const keywords = normalizeStringList(raw.keywords);
+  const hasTriggers = [pathGlobs, errorHashes, errorCategories, commands, behaviors, keywords].some((a) => a.length > 0);
+  const memoryType = VALID_TYPES.has(String(raw.memoryType || '')) ? String(raw.memoryType) : 'lesson';
+  return {
+    id,
+    scope: String(raw.scope || ''),
+    stackTag: String(raw.stackTag || ''),
+    memoryType,
+    category: String(raw.category || ''),
+    // 旧版索引没有档位字段：带触发器的按情境提醒档处理，保持升级前的召回能力
+    tier: typeof raw.tier === 'string' && raw.tier ? raw.tier : (hasTriggers ? 'T2' : 'T1'),
+    pinned: Boolean(raw.pinned),
+    title: String(raw.title || ''),
+    description: String(raw.description || ''),
+    guidance: String(raw.guidance || ''),
+    bodyFull: String(raw.bodyFull || ''),
+    howToApply: String(raw.howToApply || ''),
+    hosts: normalizeStringList(raw.hosts),
+    filePath: String(raw.filePath || ''),
+    sourceRef: String(raw.sourceRef || ''),
+    sourceType: String(raw.sourceType || 'native'),
+    pathGlobs,
+    errorHashes,
+    errorCategories,
+    commands,
+    behaviors,
+    keywords,
+    lastHitMs: Number.isFinite(Number(raw.lastHitMs)) ? Number(raw.lastHitMs) : 0,
+    updatedMs: Number.isFinite(Number(raw.updatedMs)) ? Number(raw.updatedMs) : 0
+  };
+}
+
+function cloneMemoryIndex(index) {
+  if (!index || typeof index !== 'object') return null;
+  return {
+    schemaVersion: Number(index.schemaVersion || EVOLUTION_SCHEMA_VERSION),
+    generatedMs: Number(index.generatedMs || 0),
+    workspaceHash: String(index.workspaceHash || ''),
+    entries: Array.isArray(index.entries)
+      ? index.entries.map((e) => ({
+          ...e,
+          hosts: [...e.hosts],
+          pathGlobs: [...e.pathGlobs],
+          errorHashes: [...e.errorHashes],
+          errorCategories: [...e.errorCategories],
+          commands: [...e.commands],
+          behaviors: [...e.behaviors],
+          keywords: [...e.keywords]
+        }))
+      : []
+  };
+}
+
+/**
+ * 送达索引文件路径：${PLUGIN_DATA}/projects/<工作区哈希或 _global>/memory-index.json
+ */
+export function getMemoryIndexPathForHook(wsHash, opts = {}) {
+  const baseDir = resolvePluginDataDir(opts);
+  return join(baseDir, 'projects', sanitizeWorkspaceSegment(wsHash), 'memory-index.json');
+}
+
+/**
+ * 清空 Hook 侧送达索引进程内缓存（供单元测试隔离验证）
+ */
+export function clearMemoryIndexHookCache() {
+  memoryIndexCache.clear();
+}
+
+/**
+ * Hook 侧只读送达索引加载器：按 mtimeNs:size:ino 缓存；拒绝 UTF-8 BOM、超限、非法 JSON 或版本不符；缺失或损坏返回 null
+ */
+export function readMemoryIndexForHook(wsHash, opts = {}) {
+  try {
+    const cleanWs = String(wsHash ?? '').trim();
+    if (!cleanWs) return null;
+    const indexPath = getMemoryIndexPathForHook(cleanWs, opts);
+    let st;
+    try {
+      st = statSync(indexPath, { bigint: true });
+    } catch {
+      memoryIndexCache.delete(indexPath);
+      return null;
+    }
+    if (!st.isFile() || st.size <= 0n || st.size > BigInt(MAX_MEMORY_INDEX_BYTES * 2)) {
+      memoryIndexCache.delete(indexPath);
+      return null;
+    }
+    const stamp = `${st.mtimeNs}:${st.size}:${st.ino}`;
+    const cached = memoryIndexCache.get(indexPath);
+    if (cached && cached.stamp === stamp) return cloneMemoryIndex(cached.value);
+
+    let buf;
+    try {
+      buf = readFileSyncWithRetry(indexPath, { encoding: null });
+    } catch {
+      return null;
+    }
+    if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_MEMORY_INDEX_BYTES * 2) {
+      setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
+      return null;
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(buf.toString('utf8'));
+    } catch {
+      setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
+      return null;
+    }
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      Number(parsed.schemaVersion) !== EVOLUTION_SCHEMA_VERSION ||
+      !Array.isArray(parsed.entries)
+    ) {
+      setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
+      return null;
+    }
+    const entries = [];
+    for (const rawEntry of parsed.entries) {
+      if (entries.length >= MAX_MEMORY_INDEX_ENTRIES) break;
+      const entry = normalizeHookEntry(rawEntry);
+      if (entry) entries.push(entry);
+    }
+    const normalized = {
+      schemaVersion: EVOLUTION_SCHEMA_VERSION,
+      generatedMs: Number(parsed.generatedMs || 0),
+      workspaceHash: String(parsed.workspaceHash || ''),
+      entries
+    };
+    setMemoryIndexCacheEntry(indexPath, { stamp, value: normalized });
+    return cloneMemoryIndex(normalized);
+  } catch {
+    return null;
+  }
+}
+
+// =============================================================================
+// 会话与工作区
+// =============================================================================
+
+/**
+ * 解析送达范围：载荷带工作区时用该工作区的索引（项目 + 全局 + 技术栈），否则用全局索引（无工作区会话只送全局记忆）
+ */
+export function resolveDeliveryScope(payload) {
+  const wsPaths = Array.isArray(payload?.workspacePaths)
+    ? payload.workspacePaths.map((p) => String(p || '').trim()).filter(Boolean)
+    : [];
+  const explicit = String(payload?.workspaceRoot || '').trim();
+  const primary = wsPaths[0] || explicit;
+  const globalScope = { hasWorkspace: false, indexKey: GLOBAL_MEMORY_INDEX_KEY, wsHash: '', roots: [], workspaceRoots: [] };
+  if (!primary) return globalScope;
+  let wsHash = '';
+  try {
+    wsHash = workspaceHash(primary, { requireExists: false });
+  } catch {
+    wsHash = '';
+  }
+  if (!wsHash) return globalScope;
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (p) => {
+    const clean = String(p || '').trim();
+    if (!clean) return;
+    const key = clean.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(clean);
+  };
+  for (const raw of [primary, ...wsPaths.slice(1)]) {
+    try { addRoot(resolve(raw)); } catch { /* 忽略无效路径 */ }
+    try { addRoot(normalizeWorkspaceRoot(raw, { collapseWorktree: false, requireExists: false })); } catch { /* 忽略 */ }
+    try { addRoot(normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: false })); } catch { /* 忽略 */ }
+    if (roots.length >= 12) break;
+  }
+  return { hasWorkspace: true, indexKey: wsHash, wsHash, roots, workspaceRoots: [primary, ...wsPaths.slice(1)] };
+}
+
+/**
+ * 会话身份只看钩子载荷：rootConversationId 不等于自身即子会话（W0 实测子代理首轮会话库里还没有记录）；
+ * 载荷缺 rootConversationId 时退回会话层级查询
+ */
+export function resolveSessionIdentity(payload, getHierarchy = null) {
+  const conversationId = String(payload?.conversationId || '').trim();
+  const root = String(payload?.rootConversationId || '').trim();
+  if (root) return { conversationId, rootConversationId: root, isSubsession: root !== conversationId };
+  let isChild = false;
+  try {
+    isChild = Boolean(typeof getHierarchy === 'function' ? getHierarchy()?.self?.isChild : false);
+  } catch {
+    isChild = false;
+  }
+  return { conversationId, rootConversationId: isChild ? '' : conversationId, isSubsession: isChild };
+}
+
+function isDeliveryEnabled(ctx) {
+  const settings = ctx?.settings;
+  const qg = settings?.modules?.quotaGuard;
+  const evo = qg?.evolution;
+  return Boolean(settings?.enabled && qg?.enabled && evo?.enabled && evo?.memoryRecallEnabled);
+}
+
+function nowOf(ctx) {
+  const n = Number(ctx?.now);
+  return Number.isFinite(n) && n > 0 ? n : Date.now();
+}
+
+// =============================================================================
+// 会话内送达状态（state/<会话>.json 的 <会话>::memoryDelivery 键）
+// =============================================================================
+
+function deliveryStateKey(conversationId) {
+  return `${conversationId}::memoryDelivery`;
+}
+
+function normalizeDeliveryState(raw) {
+  const ids = (list) => (Array.isArray(list) ? list.map((v) => String(v)).filter(Boolean).slice(-MAX_STATE_IDS) : []);
+  return {
+    startAt: Number(raw?.startAt || 0),
+    startIds: ids(raw?.startIds),
+    residentIds: ids(raw?.residentIds),
+    reminded: ids(raw?.reminded),
+    behaviorReminded: ids(raw?.behaviorReminded),
+    pending: Array.isArray(raw?.pending) ? raw.pending.filter((p) => p && typeof p.text === 'string').slice(-MAX_PENDING_REMINDERS) : [],
+    root: String(raw?.root || '')
+  };
+}
+
+function readDeliveryState(conversationId, ctx) {
+  return normalizeDeliveryState(getStateKey(deliveryStateKey(conversationId), { dataDir: ctx?.dataDir, now: nowOf(ctx) }));
+}
+
+function patchDeliveryState(conversationId, ctx, mutate) {
+  let snapshot = null;
+  updateStateKey(deliveryStateKey(conversationId), (prev) => {
+    const next = normalizeDeliveryState(prev);
+    mutate(next);
+    snapshot = next;
+    return next;
+  }, { dataDir: ctx?.dataDir, now: nowOf(ctx) });
+  return snapshot;
+}
+
+function addIds(list, ids) {
+  const set = new Set(list);
+  for (const id of ids) set.add(String(id));
+  return Array.from(set).slice(-MAX_STATE_IDS);
+}
+
+function recordDelivery({ channel, ids, conversationId = '', parentConversationId = '', isSubsession = false, workspaceHash: wsHash = '', extra = {} }, ctx) {
+  try {
+    const cleanIds = (ids || []).map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+    if (cleanIds.length === 0) return;
+    appendPendingSignal({
+      type: 'memory_delivery',
+      signalType: 'memory_delivery',
+      conversationId,
+      workspaceHash: wsHash,
+      target: channel,
+      fingerprint: `${channel}:${extra.workerName || ''}:${cleanIds.join(',')}`,
+      payload: {
+        channel,
+        ids: cleanIds,
+        isSubsession: Boolean(isSubsession),
+        ...(parentConversationId ? { parentConversationId } : {}),
+        ...extra
+      },
+      ts: nowOf(ctx)
+    }, { dataDir: ctx?.dataDir });
+  } catch {
+    // 记账失败不影响送达
+  }
+}
+
+// =============================================================================
+// 可送达条目与常驻去重
+// =============================================================================
+
+function loadDeliverableEntries(scope, ctx) {
+  const index = readMemoryIndexForHook(scope.indexKey, { dataDir: ctx?.dataDir });
+  const entries = Array.isArray(index?.entries) ? index.entries : [];
+  return entries.filter((e) => e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
+}
+
+function computeResidency(entries, scope, ctx) {
+  if (entries.length === 0) return { resident: new Set(), indexResident: new Set() };
+  const corpus = collectResidentCorpus({
+    appDataDir: ctx?.appDataDir,
+    configRoot: ctx?.agConfigRoot,
+    workspaceRoots: scope.workspaceRoots
+  });
+  return findResidentMemoryIds(entries, corpus);
+}
+
+// =============================================================================
+// 子代理任务文本队列（父会话 PreToolUse 记下，子代理首轮 PreInvocation 取用）
+// =============================================================================
+
+function subagentQueueKey(rootId) {
+  return `${rootId}::subagentBriefs`;
+}
+
+function pushSubagentBrief(rootId, item, ctx) {
+  if (!rootId) return;
+  const now = nowOf(ctx);
+  updateStateKey(subagentQueueKey(rootId), (prev) => {
+    const items = (Array.isArray(prev?.items) ? prev.items : []).filter((i) => now - Number(i?.ts || 0) <= SUBAGENT_BRIEF_TTL_MS);
+    items.push(item);
+    return { items: items.slice(-MAX_SUBAGENT_BRIEFS) };
+  }, { dataDir: ctx?.dataDir, now });
+}
+
+function popSubagentBrief(rootId, ctx) {
+  if (!rootId) return null;
+  const now = nowOf(ctx);
+  let popped = null;
+  updateStateKey(subagentQueueKey(rootId), (prev) => {
+    const items = (Array.isArray(prev?.items) ? prev.items : []).filter((i) => now - Number(i?.ts || 0) <= SUBAGENT_BRIEF_TTL_MS);
+    if (items.length === 0) return prev ? { items: [] } : null;
+    popped = items.shift();
+    return { items };
+  }, { dataDir: ctx?.dataDir, now });
+  return popped;
+}
+
+// =============================================================================
+// 开局补注（主会话索引 / 子代理精简版）
+// =============================================================================
+
+/**
+ * 计算一次开局补注（纯计算 + 只读）：主会话为索引，子会话为与任务相关的精简版。返回 { rendered, residentIds }
+ */
+export function computeSessionStartDelivery({ entries, isSubsession = false, taskText = '', typeName = '', residency = null }) {
+  const res = residency || { resident: new Set(), indexResident: new Set() };
+  const visible = entries.filter((e) => !res.resident.has(e.id) && !res.indexResident.has(e.id));
+  const rendered = isSubsession
+    ? renderSubSessionIndex(selectSubSessionEntries(visible, { taskText, canRunCommands: subagentCanRunCommands(typeName) }))
+    : renderSessionStartIndex(visible);
+  return { rendered, residentIds: Array.from(res.resident).map(String) };
+}
+
+function evaluateSessionStart(payload, ctx, identity, scope) {
+  const invNum = Number(payload?.invocationNum);
+  if (!(invNum === 0)) return null;
+  const entries = loadDeliverableEntries(scope, ctx);
+  // 没有任何可送达的记忆时不写状态（下次首轮调用再看），避免为每个会话落盘
+  if (entries.length === 0) return null;
+  const initialSteps = Number(payload?.initialNumSteps);
+  // 只在新会话首轮注入：已在运行的会话（插件中途启用、状态过期）不改其上下文
+  if (Number.isFinite(initialSteps) && initialSteps > NEW_SESSION_MAX_INITIAL_STEPS) {
+    patchDeliveryState(identity.conversationId, ctx, (s) => {
+      if (!s.startAt) s.startAt = nowOf(ctx);
+      if (!s.root) s.root = identity.rootConversationId;
+    });
+    return null;
+  }
+  const residency = computeResidency(entries, scope, ctx);
+  let brief = null;
+  if (identity.isSubsession) brief = popSubagentBrief(identity.rootConversationId, ctx);
+  const { rendered, residentIds } = computeSessionStartDelivery({
+    entries,
+    isSubsession: identity.isSubsession,
+    taskText: String(brief?.taskText || ''),
+    typeName: String(brief?.typeName || ''),
+    residency
+  });
+  patchDeliveryState(identity.conversationId, ctx, (s) => {
+    s.startAt = nowOf(ctx);
+    s.root = identity.rootConversationId;
+    s.residentIds = residentIds;
+    s.startIds = rendered ? rendered.ids.map(String) : [];
+  });
+  if (!rendered) return null;
+  recordDelivery({
+    channel: 'session_start',
+    ids: rendered.ids,
+    conversationId: identity.conversationId,
+    parentConversationId: identity.isSubsession ? String(brief?.callerId || identity.rootConversationId || '') : '',
+    isSubsession: identity.isSubsession,
+    workspaceHash: scope.wsHash,
+    extra: { tokens: rendered.tokens, ...(rendered.mode ? { mode: rendered.mode } : {}) }
+  }, ctx);
+  return rendered.text;
+}
+
+// =============================================================================
+// 情境提醒：报错类别（执行后）、路径、关键词
+// =============================================================================
+
+function sliceCurrentTurnEntries(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') return entries.slice(i + 1);
+  }
+  return entries;
+}
+
+/**
+ * 上一步工具输出里的命令失败：取最后一次模型响应之后的工具结果，只看以「Command exited with code N（N≠0）」开头、
+ * 含错误特征的输出；按 classifyErrorCategory 归类并计算精确指纹
+ */
+export function collectLastStepCommandErrors(turnEntries) {
+  const out = [];
+  if (!Array.isArray(turnEntries) || turnEntries.length === 0) return out;
+  let lastPlanner = -1;
+  for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
+    if (String(turnEntries[i]?.type || '').toUpperCase() === 'PLANNER_RESPONSE') {
+      lastPlanner = i;
+      break;
+    }
+  }
+  for (const entry of turnEntries.slice(lastPlanner + 1)) {
+    if (String(entry?.type || '').toUpperCase() !== 'GENERIC' || typeof entry.content !== 'string') continue;
+    const body = entry.content.replace(HEADER_PREFIX_RE, '').trim();
+    const head = COMMAND_RESULT_HEAD_RE.exec(body);
+    if (!head || Number(head[1]) === 0) continue;
+    if (!ERROR_SIGNAL_RE.test(body)) continue;
+    const category = classifyErrorCategory(body);
+    const fingerprints = new Set();
+    const whole = computeErrorFingerprint(body);
+    if (whole) fingerprints.add(whole);
+    let scanned = 0;
+    for (const rawLine of body.split(/\r?\n/)) {
+      if (scanned >= MAX_ERROR_LINES_PER_GENERIC) break;
+      const line = rawLine.trim();
+      if (!line) continue;
+      scanned += 1;
+      if (!ERROR_SIGNAL_RE.test(line)) continue;
+      const fp = computeErrorFingerprint(line);
+      if (fp) fingerprints.add(fp);
+    }
+    out.push({ category, fingerprints });
+  }
+  return out;
+}
+
+function toWorkspaceRelativePath(rawPath, candidateRoots) {
+  const clean = String(rawPath || '').trim();
+  if (!clean || clean.includes('\0')) return '';
+  const looksAbs = isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean) || clean.startsWith('/');
+  if (!looksAbs) {
+    if (/^[A-Za-z]:/.test(clean) || clean.startsWith('\\')) return '';
+    const slashed = normalizeSlashes(clean);
+    if (!slashed) return '';
+    const normRel = posixPath.normalize(slashed).replace(/^\.\/+/, '').replace(/\/+$/, '');
+    if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) return '';
+    return normRel;
+  }
+  if (!Array.isArray(candidateRoots) || candidateRoots.length === 0) return '';
+  let absPath;
+  try {
+    absPath = resolve(clean);
+  } catch {
+    return '';
+  }
+  const tryRoots = (targetAbs) => {
+    for (const root of candidateRoots) {
+      const rel = relative(root, targetAbs).replace(/\\/g, '/');
+      if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)) {
+        return normalizeSlashes(rel).replace(/\/+$/, '');
+      }
+    }
+    return '';
+  };
+  const direct = tryRoots(absPath);
+  if (direct) return direct;
+  if (existsSync(absPath)) {
+    try {
+      return tryRoots(realpathSync(absPath));
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function collectTurnToolRelativePaths(turnEntries, candidateRoots) {
+  const out = [];
+  const seen = new Set();
+  let pendingTruncatedBatchEdits = 0;
+  const pushPath = (rawPath) => {
+    if (out.length >= MAX_COLLECTED_TOOL_PATHS) return;
+    const rel = toWorkspaceRelativePath(rawPath, candidateRoots);
+    if (!rel) return;
+    const key = rel.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(rel);
+  };
+  for (const entry of turnEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const typeUpper = String(entry.type || '').toUpperCase();
+    if (pendingTruncatedBatchEdits > 0 && typeUpper === 'GENERIC' && typeof entry.content === 'string' && entry.content.includes('Applied edits to ')) {
+      pendingTruncatedBatchEdits -= 1;
+      for (const p of extractAppliedEditPathsFromGeneric(entry.content)) pushPath(p);
+      continue;
+    }
+    if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+    for (const tc of entry.tool_calls) {
+      if (!tc || typeof tc !== 'object' || !tc.name) continue;
+      const res = extractMatchedPathsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input, () => true);
+      if (res.hasTruncatedBatchEdit) pendingTruncatedBatchEdits += 1;
+      for (const p of res.matched) pushPath(p);
+    }
+  }
+  return out;
+}
+
+function computeGlobSpecificityBonus(globPattern) {
+  const normPat = normalizeSlashes(globPattern).replace(/\/+$/, '');
+  if (!normPat) return 0;
+  let bonus = 0;
+  for (const seg of normalizeGlobSegments(normPat)) {
+    if (seg === '**') continue;
+    bonus += (seg.includes('*') || seg.includes('?')) ? 3 : 4;
+    if (bonus >= 20) return 20;
+  }
+  return bonus;
+}
+
+/**
+ * 关键词提醒（任意一轮用户消息）：记忆有 2 个以上关键词时至少命中 2 个；只有 1 个关键词时要求它至少 4 个字符且命中
+ */
+export function scoreKeywordHit(entry, userText) {
+  const lower = String(userText || '').toLowerCase();
+  if (!lower.trim()) return 0;
+  const unique = new Set(entry.keywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean));
+  if (unique.size === 0) return 0;
+  let hits = 0;
+  for (const kw of unique) if (lower.includes(kw)) hits += 1;
+  if (unique.size === 1) {
+    const only = Array.from(unique)[0];
+    return hits === 1 && Array.from(only).length >= 4 ? 15 : 0;
+  }
+  return hits >= 2 ? 10 + 5 * hits : 0;
+}
+
+function readFullMemoryText(entry) {
+  if (entry.filePath && entry.sourceType === 'native') {
+    const file = readMemoryFile(entry.filePath);
+    if (file && file.body) return { body: file.body, why: file.why, howToApply: file.howToApply || entry.howToApply };
+  }
+  return { body: entry.bodyFull || entry.guidance, why: '', howToApply: entry.howToApply };
+}
+
+function reminderSettings(ctx) {
+  const evo = ctx?.settings?.modules?.quotaGuard?.evolution;
+  const maxCharsRaw = Number(evo?.memoryRecallMaxChars);
+  const maxPerTurnRaw = Number(evo?.memoryRecallMaxPerTurn);
+  return {
+    maxChars: Number.isFinite(maxCharsRaw) && maxCharsRaw > 0 ? Math.floor(maxCharsRaw) : DEFAULT_REMINDER_MAX_CHARS,
+    maxPerTurn: Number.isFinite(maxPerTurnRaw) && maxPerTurnRaw > 0 ? Math.floor(maxPerTurnRaw) : DEFAULT_MAX_REMINDERS
+  };
+}
+
+function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
+  const nowPerf = typeof opts?.nowPerf === 'function' ? opts.nowPerf : () => performance.now();
+  const budgetRaw = Number(opts?.budgetMs);
+  const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
+  const t0 = nowPerf();
+  const overBudget = () => {
+    const elapsed = nowPerf() - t0;
+    return !Number.isFinite(elapsed) || elapsed > budgetMs;
+  };
+
+  const skip = new Set([...state.reminded, ...state.residentIds]);
+  const candidates = loadDeliverableEntries(scope, ctx).filter((e) => e.tier === 'T2' && !skip.has(String(e.id)));
+  if (candidates.length === 0 || overBudget()) return null;
+
+  const invNum = Number(payload?.invocationNum);
+  const scores = new Map();
+  const bump = (entry, score, trigger) => {
+    const key = String(entry.id);
+    const prev = scores.get(key);
+    if (!prev) {
+      scores.set(key, { entry, score, trigger });
+    } else {
+      prev.score += score;
+      if (!prev.trigger && trigger) prev.trigger = trigger;
+    }
+  };
+
+  if (Number.isFinite(invNum) && invNum >= 1) {
+    const needTranscript = candidates.some((e) => e.errorCategories.length > 0 || e.errorHashes.length > 0 || e.pathGlobs.length > 0);
+    if (needTranscript) {
+      const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
+      const turnEntries = transcriptPath ? sliceCurrentTurnEntries(readTranscriptTailEntries(transcriptPath, MAX_TRANSCRIPT_TAIL_BYTES)) : [];
+      if (overBudget()) return null;
+      if (turnEntries.length > 0) {
+        // 1. 报错类别（执行后提醒，100 分；精确指纹加 20 分；只有指纹的旧记忆按指纹命中 100 分）
+        const errors = collectLastStepCommandErrors(turnEntries);
+        for (const err of errors) {
+          const usableCategory = err.category && err.category !== 'other' && !isNoiseErrorCategory(err.category) ? err.category : '';
+          for (const entry of candidates) {
+            const categoryHit = usableCategory && entry.errorCategories.includes(usableCategory);
+            const fingerprintHit = entry.errorHashes.some((h) => err.fingerprints.has(h));
+            if (categoryHit) bump(entry, 100 + (fingerprintHit ? 20 : 0), { kind: 'error_category', value: usableCategory });
+            else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: '' });
+          }
+        }
+        // 2. 路径（60 分 + 按最细匹配 glob 段数加权，上限 20）
+        if (candidates.some((e) => e.pathGlobs.length > 0)) {
+          const relPaths = collectTurnToolRelativePaths(turnEntries, scope.roots);
+          if (relPaths.length > 0) {
+            for (const entry of candidates) {
+              let best = -1;
+              let bestGlob = '';
+              for (const glob of entry.pathGlobs) {
+                for (const relPath of relPaths) {
+                  if (matchGlob(glob, relPath)) {
+                    const bonus = computeGlobSpecificityBonus(glob);
+                    if (bonus > best) {
+                      best = bonus;
+                      bestGlob = glob;
+                    }
+                  }
+                }
+              }
+              if (best >= 0) bump(entry, 60 + best, { kind: 'path', value: bestGlob });
+            }
+          }
+        }
+      }
+    }
+  } else if (invNum === 0) {
+    // 3. 关键词：任意一轮用户消息都可触发
+    const userText = String(payload?.lastUserInput || '');
+    if (userText.trim()) {
+      for (const entry of candidates) {
+        const score = scoreKeywordHit(entry, userText);
+        if (score > 0) bump(entry, score, { kind: 'keyword', value: entry.keywords[0] || '' });
+      }
+    }
+  }
+
+  if (scores.size === 0 || overBudget()) return null;
+  const ranked = Array.from(scores.values()).sort((a, b) =>
+    (b.score - a.score) || ((b.entry.lastHitMs || 0) - (a.entry.lastHitMs || 0)) || (Number(b.entry.id) - Number(a.entry.id))
+  );
+  const { maxChars, maxPerTurn } = reminderSettings(ctx);
+  const picked = ranked.slice(0, maxPerTurn);
+  const blocks = picked.map((p) => renderReminderBlock(p.entry, readFullMemoryText(p.entry), { trigger: p.trigger, maxChars }));
+  if (overBudget()) return null;
+  return {
+    text: [REMINDER_HEADER, ...blocks].join('\n\n'),
+    ids: picked.map((p) => p.entry.id),
+    triggers: picked.map((p) => p.trigger)
+  };
+}
+
+/**
+ * PreInvocation 送达：新会话首轮开局补注 + PreToolUse 记下的非阻断提醒 + 情境提醒（报错类别、路径、关键词）
+ */
+export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
+  try {
+    if (!isDeliveryEnabled(ctx)) return {};
+    const identity = resolveSessionIdentity(payload, opts.getHierarchy);
+    if (!identity.conversationId) return {};
+    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return {};
+    const scope = resolveDeliveryScope(payload);
+    const texts = [];
+
+    let state = readDeliveryState(identity.conversationId, ctx);
+    if (!state.startAt) {
+      const startText = evaluateSessionStart(payload, ctx, identity, scope);
+      if (startText) texts.push(startText);
+      state = readDeliveryState(identity.conversationId, ctx);
+    }
+
+    if (state.pending.length > 0) {
+      let pending = [];
+      patchDeliveryState(identity.conversationId, ctx, (s) => {
+        pending = s.pending;
+        s.pending = [];
+      });
+      if (pending.length > 0) {
+        texts.push([REMINDER_HEADER, ...pending.map((p) => p.text)].join('\n\n'));
+        for (const p of pending) {
+          recordDelivery({
+            channel: 'context_reminder',
+            ids: p.ids || [],
+            conversationId: identity.conversationId,
+            parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
+            isSubsession: identity.isSubsession,
+            workspaceHash: scope.wsHash,
+            extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) }
+          }, ctx);
+        }
+      }
+    }
+
+    const ctxOpts = { ...opts, nowPerf: opts.nowPerf || ctx?.perfNow };
+    const reminder = evaluateContextReminders(payload, ctx, identity, scope, state, ctxOpts);
+    if (reminder) {
+      patchDeliveryState(identity.conversationId, ctx, (s) => {
+        s.reminded = addIds(s.reminded, reminder.ids);
+      });
+      texts.push(reminder.text);
+      reminder.ids.forEach((id, i) => {
+        recordDelivery({
+          channel: 'context_reminder',
+          ids: [id],
+          conversationId: identity.conversationId,
+          parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
+          isSubsession: identity.isSubsession,
+          workspaceHash: scope.wsHash,
+          extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {}
+        }, ctx);
+      });
+    }
+
+    if (texts.length === 0) return {};
+    return { injectSteps: texts.map((text) => ({ systemMessage: { systemMessage: text } })) };
+  } catch {
+    return {};
+  }
+}
+
+// =============================================================================
+// PreToolUse：派工补注、命令与行为条件提醒
+// =============================================================================
+
+function toolArgsOf(payload) {
+  const args = payload?.toolCall?.args;
+  return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+}
+
+function rewriteBriefText(brief, visible) {
+  if (typeof brief !== 'string' || !brief.trim() || brief.includes(DISPATCH_BRIEF_MARKER)) return null;
+  const selected = selectSubSessionEntries(visible, { taskText: brief, canRunCommands: true });
+  const rendered = renderSubSessionIndex(selected, { forWorker: true });
+  if (!rendered) return null;
+  return { brief: `${brief.trimEnd()}\n\n${rendered.text}`, ids: rendered.ids, tokens: rendered.tokens };
+}
+
+/**
+ * 蜂群派工补注（纯计算 + 只读）：返回要合并进 overwrite 的参数与每个 worker 的送达条目
+ */
+export function computeDispatchBriefRewrite(args, visible) {
+  const deliveries = [];
+  if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
+    let changed = false;
+    const tasks = args.tasks.map((task) => {
+      if (!task || typeof task !== 'object') return task;
+      const res = rewriteBriefText(task.brief, visible);
+      if (!res) return task;
+      changed = true;
+      deliveries.push({ workerName: String(task.name || ''), ids: res.ids, tokens: res.tokens });
+      return { ...task, brief: res.brief };
+    });
+    return changed ? { overwrite: { tasks }, deliveries } : null;
+  }
+  const res = rewriteBriefText(args?.brief, visible);
+  if (!res) return null;
+  deliveries.push({ workerName: String(args?.name || ''), ids: res.ids, tokens: res.tokens });
+  return { overwrite: { brief: res.brief }, deliveries };
+}
+
+function handleSwarmAddDelivery(payload, ctx, base, identity, scope) {
+  // 蜂群 worker（含看门狗等系统角色）都能执行命令，派工补注是它们唯一的送达机会，每次 swarm(add) 都补
+  const entries = loadDeliverableEntries(scope, ctx);
+  if (entries.length === 0) return base;
+  const residency = computeResidency(entries, scope, ctx);
+  const visible = entries.filter((e) => !residency.resident.has(e.id) && !residency.indexResident.has(e.id));
+  const rewrite = computeDispatchBriefRewrite(toolArgsOf(payload), visible);
+  if (!rewrite) return base;
+  for (const d of rewrite.deliveries) {
+    recordDelivery({
+      channel: 'dispatch_brief',
+      ids: d.ids,
+      conversationId: '',
+      parentConversationId: identity.conversationId,
+      isSubsession: true,
+      workspaceHash: scope.wsHash,
+      extra: { workerName: d.workerName, tokens: d.tokens }
+    }, ctx);
+  }
+  return {
+    ...base,
+    decision: 'allow',
+    overwrite: { ...(base?.overwrite && typeof base.overwrite === 'object' ? base.overwrite : {}), ...rewrite.overwrite }
+  };
+}
+
+function handleInvokeSubagentDelivery(payload, ctx, identity, scope) {
+  // 没有可送达的记忆时不记任务文本（子代理首轮也不会补注）
+  if (loadDeliverableEntries(scope, ctx).length === 0) return;
+  const args = toolArgsOf(payload);
+  const prompt = String(args.Prompt ?? args.prompt ?? '');
+  const typeName = String(args.TypeName ?? args.typeName ?? '').trim();
+  const callerState = readDeliveryState(identity.conversationId, ctx);
+  const rootId = identity.isSubsession
+    ? identity.rootConversationId
+    : (String(payload?.rootConversationId || '').trim() || callerState.root || identity.conversationId);
+  pushSubagentBrief(rootId, {
+    taskText: Array.from(prompt).slice(0, MAX_SUBAGENT_TASK_CHARS).join(''),
+    typeName,
+    callerId: identity.conversationId,
+    ts: nowOf(ctx)
+  }, ctx);
+}
+
+function transcriptAnsweredSinceLastUser(payload, ctx) {
+  const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
+  if (!transcriptPath) return true;
+  const turn = sliceCurrentTurnEntries(readTranscriptTailEntries(transcriptPath, MAX_TRANSCRIPT_TAIL_BYTES));
+  for (const entry of turn) {
+    if (String(entry?.type || '').toUpperCase() !== 'PLANNER_RESPONSE') continue;
+    const text = typeof entry.content === 'string' ? entry.content.replace(/\s+/g, '') : '';
+    if (Array.from(text).length >= MIN_ANSWER_CHARS) return true;
+  }
+  return false;
+}
+
+function evaluateBehaviorReminder(payload, ctx, base, identity, scope) {
+  if (!isQuestionMessage(String(payload?.lastUserInput || ''))) return base;
+  const state = readDeliveryState(identity.conversationId, ctx);
+  const skip = new Set([...state.behaviorReminded, ...state.residentIds]);
+  const hits = loadDeliverableEntries(scope, ctx)
+    .filter((e) => e.tier === 'T2' && e.behaviors.includes('answer_before_act') && !skip.has(String(e.id)));
+  if (hits.length === 0) return base;
+  if (transcriptAnsweredSinceLastUser(payload, ctx)) return base;
+  const { maxChars } = reminderSettings(ctx);
+  const picked = hits.slice(0, 2);
+  const reason = buildBehaviorDenyReason(picked.map((e) => renderReminderBlock(e, readFullMemoryText(e), {
+    trigger: { kind: 'behavior', value: 'answer_before_act' },
+    maxChars
+  })));
+  patchDeliveryState(identity.conversationId, ctx, (s) => {
+    s.behaviorReminded = addIds(s.behaviorReminded, picked.map((e) => e.id));
+  });
+  recordDelivery({
+    channel: 'context_reminder',
+    ids: picked.map((e) => e.id),
+    conversationId: identity.conversationId,
+    parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
+    isSubsession: identity.isSubsession,
+    workspaceHash: scope.wsHash,
+    extra: { mode: 'block', trigger: { kind: 'behavior', value: 'answer_before_act' } }
+  }, ctx);
+  return { decision: 'deny', reason };
+}
+
+function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent = false } = {}) {
+  const args = toolArgsOf(payload);
+  const command = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
+  if (!command.trim()) return base;
+  const state = readDeliveryState(identity.conversationId, ctx);
+  const skip = new Set([...state.reminded, ...state.residentIds]);
+  const matched = [];
+  for (const entry of loadDeliverableEntries(scope, ctx)) {
+    if (entry.tier !== 'T2' || entry.commands.length === 0 || skip.has(String(entry.id))) continue;
+    const pattern = entry.commands.find((p) => matchCommandPattern(p, command));
+    if (pattern) matched.push({ entry, pattern });
+  }
+  if (matched.length > 0) {
+    const { maxChars, maxPerTurn } = reminderSettings(ctx);
+    const blocking = silent ? [] : matched.filter((m) => BLOCKING_TYPES.has(m.entry.memoryType)).slice(0, maxPerTurn);
+    const nonBlocking = matched.filter((m) => !blocking.includes(m)).slice(0, maxPerTurn);
+    const render = (m) => renderReminderBlock(m.entry, readFullMemoryText(m.entry), { trigger: { kind: 'command', value: m.pattern }, maxChars });
+    const delivered = [...blocking, ...nonBlocking];
+    patchDeliveryState(identity.conversationId, ctx, (s) => {
+      s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));
+      for (const m of nonBlocking) {
+        s.pending.push({ text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern } });
+      }
+      s.pending = s.pending.slice(-MAX_PENDING_REMINDERS);
+    });
+    if (blocking.length > 0) {
+      for (const m of blocking) {
+        recordDelivery({
+          channel: 'context_reminder',
+          ids: [m.entry.id],
+          conversationId: identity.conversationId,
+          parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
+          isSubsession: identity.isSubsession,
+          workspaceHash: scope.wsHash,
+          extra: { mode: 'block', trigger: { kind: 'command', value: m.pattern } }
+        }, ctx);
+      }
+      return { decision: 'deny', reason: buildCommandDenyReason(blocking.map(render)) };
+    }
+  }
+  if (!silent && isLikelyMutatingCommand(command)) {
+    return evaluateBehaviorReminder(payload, ctx, base, identity, scope);
+  }
+  return base;
+}
+
+/**
+ * PreToolUse 送达（在额度守卫等门禁之后执行；已被拒绝或要求确认的调用原样返回）：
+ * - swarm(add)：改写 brief 附派工补注（合并已有的 overwrite）
+ * - invoke_subagent：记下任务文本，供子代理首轮补注精简版
+ * - run_command：命令提醒（lesson / feedback / user 首次拦截，其余记为下一次调用前的非阻断提醒），改动类命令再查行为条件
+ * - 编辑工具：行为条件「先回答再动手」
+ * silent 为 true（临时静默期）时不拦截，命令提醒全部改为非阻断
+ */
+export function applyMemoryDeliveryPreToolUse(payload, ctx, base = {}, { silent = false, getHierarchy = null } = {}) {
+  try {
+    const decision = String(base?.decision || '');
+    if (decision === 'deny' || decision === 'ask' || decision === 'force_ask') return base;
+    if (!isDeliveryEnabled(ctx)) return base;
+    const identity = resolveSessionIdentity(payload, getHierarchy);
+    if (!identity.conversationId) return base;
+    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return base;
+    const tool = String(payload?.toolCall?.name || '').trim().toLowerCase();
+    const args = toolArgsOf(payload);
+    const scope = resolveDeliveryScope(payload);
+    if (tool === 'swarm' && String(args.action || '').trim().toLowerCase() === 'add') {
+      return handleSwarmAddDelivery(payload, ctx, base, identity, scope);
+    }
+    if (tool === 'invoke_subagent') {
+      handleInvokeSubagentDelivery(payload, ctx, identity, scope);
+      return base;
+    }
+    if (tool === 'run_command') {
+      return evaluateCommandReminder(payload, ctx, base, identity, scope, { silent });
+    }
+    if (EDIT_TOOLS.has(tool) && !silent) {
+      return evaluateBehaviorReminder(payload, ctx, base, identity, scope);
+    }
+    return base;
+  } catch {
+    return base;
+  }
+}

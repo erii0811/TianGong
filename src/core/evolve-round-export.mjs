@@ -1,0 +1,102 @@
+/**
+ * 天工（TianGong）提炼本轮证据导出（方案 §7.5）
+ * - Sidecar 在拉起「天工演进」提炼会话前，把目标工作区本轮的 scan 结果与各主题 evidence 导出到
+ *   <天工目录>/evolve-runs/<时间>-<工作区哈希前 8 位>/（即「天工演进」项目自己的工作区内），提炼会话只读这个目录，
+ *   不依赖读取其他工作区的权限设置
+ * - 只保留最近 MAX_EVOLVE_RUN_DIRS 轮；UTF-8 无 BOM、原子写；全链路 Fail-Open
+ */
+
+import { readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { MAX_EVOLVE_RUN_DIRS } from './evolution-contract.mjs';
+import { collectClusterEvidence, scanWorkspaceEvolution } from './evolution-scan.mjs';
+import { getEvolveRunsRoot } from './evolve-workspace.mjs';
+
+const EVIDENCE_ITEMS_PER_CLUSTER = 4;
+const MAX_EVIDENCE_CLUSTERS = 80;
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function runDirName(nowMs, wsHash) {
+  const d = new Date(nowMs);
+  const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+  return `${stamp}-${String(wsHash || 'ws').slice(0, 8)}`;
+}
+
+function pruneOldRuns(root, keep) {
+  try {
+    const dirs = readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => {
+        const full = join(root, e.name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { full, name: e.name, mtimeMs };
+      })
+      .sort((a, b) => (b.name.localeCompare(a.name)) || (b.mtimeMs - a.mtimeMs));
+    for (const stale of dirs.slice(Math.max(1, keep))) {
+      rmSync(stale.full, { recursive: true, force: true });
+    }
+  } catch {
+    // 清理失败不影响本轮
+  }
+}
+
+/**
+ * 导出一轮提炼证据：返回 { ok, runDir, clusters, scanFile, evidenceFile }
+ * reviewCommandFor(scan) 由调用方给出完整的 mark-reviewed 命令（含 CLI 路径与数据目录）
+ */
+export function exportEvolveRound({
+  dataDir,
+  appDataDir,
+  tiangongHome,
+  workspaceRoot,
+  sinceDays = 7,
+  now = Date.now(),
+  reviewCommandFor = null
+} = {}) {
+  try {
+    const nowMs = Math.trunc(Number(now) || Date.now());
+    const scan = scanWorkspaceEvolution({ dataDir, workspaceRoot, sinceDays, now: nowMs });
+    const review = scan.review
+      ? { ...scan.review, command: typeof reviewCommandFor === 'function' ? reviewCommandFor(scan) : '' }
+      : null;
+    const root = getEvolveRunsRoot({ dataDir, tiangongHome });
+    const runDir = join(root, runDirName(nowMs, scan.workspaceHash));
+    const evidence = {};
+    const clusters = Array.isArray(scan.clusters) ? scan.clusters : [];
+    for (const cluster of clusters.slice(0, MAX_EVIDENCE_CLUSTERS)) {
+      const key = String(cluster?.key || '').trim();
+      if (!key) continue;
+      try {
+        const ev = collectClusterEvidence({
+          dataDir,
+          appDataDir,
+          workspaceRoot: scan.workspaceRoot,
+          clusterKey: key,
+          sinceDays: scan.sinceDays,
+          limit: EVIDENCE_ITEMS_PER_CLUSTER,
+          now: nowMs
+        });
+        evidence[key] = { found: Boolean(ev.found), items: Array.isArray(ev.items) ? ev.items : [] };
+      } catch (err) {
+        evidence[key] = { found: false, items: [], error: String(err?.message || err).slice(0, 200) };
+      }
+    }
+    const scanFile = join(runDir, 'scan.json');
+    const evidenceFile = join(runDir, 'evidence.json');
+    atomicWriteFileSync(scanFile, JSON.stringify({ ok: true, exportedAt: nowMs, ...scan, review }, null, 2) + '\n');
+    atomicWriteFileSync(evidenceFile, JSON.stringify({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidence }, null, 2) + '\n');
+    pruneOldRuns(root, MAX_EVOLVE_RUN_DIRS);
+    return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, review };
+  } catch (err) {
+    return { ok: false, runDir: '', clusters: 0, error: String(err?.message || err) };
+  }
+}

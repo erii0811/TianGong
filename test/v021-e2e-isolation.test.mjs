@@ -28,8 +28,8 @@ import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { isSilentActive } from '../src/modules/quota-guard/helpers.mjs';
 import {
   clearMemoryIndexHookCache,
-  evaluateMemoryRecall
-} from '../src/modules/quota-guard/memory-recall.mjs';
+  evaluateMemoryDeliveryPreInvocation
+} from '../src/modules/quota-guard/memory-delivery.mjs';
 import { startSidecar } from '../src/sidecar/main.mjs';
 
 const PLACEHOLDER_USERNAMES = new Set([
@@ -360,13 +360,14 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     assert.ok(indexedEntry.errorHashes.includes(errFp), '索引条目应包含对应报错指纹');
     assert.ok(indexedEntry.keywords.includes('dotnet') && indexedEntry.keywords.includes('msbuild'));
 
-    // 校验通道 F evaluateMemoryRecall：报错指纹直击、关键词首轮召回、同会话去重与 #skip-memory
+    // 校验记忆送达：报错指纹的情境提醒、任意一轮关键词提醒、同会话同一条只提醒一次与 #skip-memory
     const settings = cloneDefaults();
     const recallCtx = {
       settings,
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
-      now: Date.now()
+      now: Date.now(),
+      perfNow: () => 0
     };
 
     writeConvTranscript(env.appDataDir, 'conv-recall-err', [
@@ -374,7 +375,7 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
       { type: 'GENERIC', step_index: 2, content: `Command exited with code 1\n${errText}` }
     ]);
 
-    const errRecallRes = evaluateMemoryRecall(
+    const errRecallRes = evaluateMemoryDeliveryPreInvocation(
       {
         conversationId: 'conv-recall-err',
         workspaceRoot: env.wsDir,
@@ -384,13 +385,13 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
       },
       recallCtx
     );
-    assert.equal(errRecallRes.injectSteps?.length, 1, '带匹配报错指纹的会话应精准召回 1 条注入步骤');
+    assert.equal(errRecallRes.injectSteps?.length, 1, '上一步命令报错命中指纹时应注入 1 条提醒');
     const injectedMsg = errRecallRes.injectSteps[0].systemMessage.systemMessage;
-    assert.ok(injectedMsg.includes('【项目记忆】'), '召回文案应使用项目记忆前缀');
-    assert.ok(injectedMsg.includes(activeMem.title), '召回文案应包含命中记忆标题');
+    assert.ok(injectedMsg.includes('【天工记忆提醒】'), '提醒文案使用记忆提醒前缀');
+    assert.ok(injectedMsg.includes(activeMem.title), '提醒文案应包含命中记忆标题');
 
     // 同会话二次调用去重
-    const dupRecallRes = evaluateMemoryRecall(
+    const dupRecallRes = evaluateMemoryDeliveryPreInvocation(
       {
         conversationId: 'conv-recall-err',
         workspaceRoot: env.wsDir,
@@ -400,10 +401,10 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
       },
       recallCtx
     );
-    assert.deepEqual(dupRecallRes, {}, '同会话二次召回同一记忆应严格去重返回空');
+    assert.deepEqual(dupRecallRes, {}, '同会话同一条记忆只提醒一次');
 
     // 新会话关键词召回验证
-    const kwRecallRes = evaluateMemoryRecall(
+    const kwRecallRes = evaluateMemoryDeliveryPreInvocation(
       {
         conversationId: 'conv-recall-kw',
         workspaceRoot: env.wsDir,
@@ -413,11 +414,11 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
       },
       recallCtx
     );
-    assert.equal(kwRecallRes.injectSteps?.length, 1, '命中关键词的首轮会话应精准召回记忆');
-    assert.ok(kwRecallRes.injectSteps[0].systemMessage.systemMessage.includes(activeMem.title));
+    const kwTexts = (kwRecallRes.injectSteps || []).map((st) => st.systemMessage.systemMessage);
+    assert.ok(kwTexts.some((t) => t.startsWith('【天工记忆提醒】') && t.includes(activeMem.title)), '命中关键词的用户消息应提醒全文');
 
     // 附带 #skip-memory 时返回空
-    const skipRecallRes = evaluateMemoryRecall(
+    const skipRecallRes = evaluateMemoryDeliveryPreInvocation(
       {
         conversationId: 'conv-recall-skip',
         workspaceRoot: env.wsDir,
@@ -427,7 +428,7 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
       },
       recallCtx
     );
-    assert.deepEqual(skipRecallRes, {}, '附带 #skip-memory 时必须跳过召回并返回空');
+    assert.deepEqual(skipRecallRes, {}, '附带 #skip-memory 时跳过本轮补注与提醒');
 
     // 停机并确认不残留监听
     const runtimeFile = handle.runtimeFile;

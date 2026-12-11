@@ -1,5 +1,5 @@
 /**
- * Quota Guard - PreToolUse 处理器（覆盖规则 1 - 7 及 invoke_subagent 降档）
+ * Quota Guard - PreToolUse 处理器（覆盖规则 1 - 7 及 invoke_subagent 降档；放行后接记忆送达：派工补注、命令与行为条件提醒）
  * Phase 0 实测确认：
  * - swarm: toolCall.name === "swarm"，args 为小写键（action / name / model / brief）
  * - invoke_subagent: toolCall.name === "invoke_subagent"，args 为大驼峰键（TypeName / Role / Prompt / Model）
@@ -42,6 +42,7 @@ import {
   runWithSilentProbeDataDir,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
+import { applyMemoryDeliveryPreToolUse } from './memory-delivery.mjs';
 
 function resolveSwarmAddCount(args) {
   if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
@@ -535,11 +536,27 @@ function handleRunWorkflow(payload, args, ctx) {
   return {};
 }
 
+/**
+ * PreToolUse 总入口：先走额度守卫、安全围栏与各门禁，放行后再按记忆送达追加派工补注、命令与行为条件提醒
+ */
 export function handlePreToolUse(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
   const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
+  const base = handlePreToolUseGates(payload, effectiveCtx);
+  let silent = false;
+  try {
+    silent = isSilentActive(effectiveCtx.now, { dataDir: effectiveCtx.dataDir });
+  } catch {
+    silent = false;
+  }
+  return applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent });
+}
+
+function handlePreToolUseGates(payload, effectiveCtx) {
+  const { settings } = effectiveCtx;
+  const qg = settings?.modules?.quotaGuard;
 
   const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
   const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object'

@@ -43,7 +43,7 @@ import {
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 import { evaluateRelayPreInvocation } from './relay-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
-import { evaluateMemoryRecall } from './memory-recall.mjs';
+import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
@@ -484,7 +484,7 @@ export function handlePreInvocation(payload, ctx) {
     }
   }
 
-  // 非低配额收尾态：按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10（plan 漂移）+ 规则 11（阶段接力）+ 通道 F（项目记忆精准召回）
+  // 非低配额收尾态：按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10（plan 漂移）+ 规则 11（阶段接力）+ 记忆送达（开局补注与情境提醒）
   const injectSteps = [...earlyInjectSteps];
   if (!inQuotaWindDown) {
     if (isSilentActive(now, { dataDir })) {
@@ -526,9 +526,9 @@ export function handlePreInvocation(payload, ctx) {
       injectSteps.push(...relayResult.injectSteps);
     }
 
-    const recallResult = evaluateMemoryRecall(payload, effectiveCtx, { getHierarchy });
-    if (Array.isArray(recallResult?.injectSteps)) {
-      injectSteps.push(...recallResult.injectSteps);
+    const deliveryResult = evaluateMemoryDeliveryPreInvocation(payload, effectiveCtx, { getHierarchy });
+    if (Array.isArray(deliveryResult?.injectSteps)) {
+      injectSteps.push(...deliveryResult.injectSteps);
     }
   }
 

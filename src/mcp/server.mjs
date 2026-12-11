@@ -426,7 +426,7 @@ function registerMemoryTools(server, dataDir) {
     paths: z.array(z.string()).optional(),
     keywords: z.array(z.string()).optional(),
     behaviors: z.array(z.string()).optional()
-  }).optional();
+  }).optional().describe('情境提醒条件：errorCategories 报错类别（如 pwsh_parser_error）、commands 命令模式（按词连续匹配，* 代表任意一个词）、paths 路径 glob、keywords 关键词、behaviors 行为条件（answer_before_act：用户提问后还没回答就编辑或执行改动类命令）。修订时只替换传入的类别');
   const memoryTypeSchema = z.enum(MEMORY_TYPES);
 
   server.registerTool(

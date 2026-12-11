@@ -26,10 +26,12 @@ import {
   mergePendingSignalsFile,
   pruneEvolutionStore,
   readMemoryIndex,
+  rebuildAllMemoryIndexes,
   rebuildMemoryIndex,
   recordWorkspaceMeta,
   upsertProjectMemory
 } from '../core/evolution-store.mjs';
+import { GLOBAL_MEMORY_INDEX_KEY } from '../core/evolution-contract.mjs';
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
 import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
@@ -194,6 +196,7 @@ function createEvolutionMaintainer({
   let lastLedgerFingerprint = '0:0';
   let cachedLedgerRoots = [];
   let productMigrationDone = false;
+  let globalIndexReady = false;
   let lastProductMigration = null;
   let lastReconcile = null;
 
@@ -533,8 +536,23 @@ function createEvolutionMaintainer({
       try {
         lastProductMigration = runProductMigration({ dataDir, now });
         if (lastProductMigration?.ok) productMigrationDone = true;
+        if (lastProductMigration?.state === 'migrated') {
+          // 迁移会退役与转换记忆：立即重建全部送达索引（含无工作区会话用的全局索引），避免 Hook 读到旧条目
+          rebuildAllMemoryIndexes({ dataDir, now, resolveStackTags: (wsHash) => resolveWorkspaceStackTags(wsHash, safeGetSettings(), now) });
+          globalIndexReady = true;
+        }
       } catch (err) {
         lastProductMigration = { ok: false, error: String(err?.message || err) };
+      }
+    }
+
+    // 无工作区会话用的全局送达索引：本进程首次运行或文件缺失时重建（全局记忆变化时由写入方刷新）
+    if (!globalIndexReady || !readMemoryIndex(GLOBAL_MEMORY_INDEX_KEY, { dataDir })) {
+      try {
+        rebuildMemoryIndex(GLOBAL_MEMORY_INDEX_KEY, { dataDir, stackTags: [], now });
+        globalIndexReady = true;
+      } catch {
+        // 全局索引重建失败不影响后续维护
       }
     }
 
@@ -566,7 +584,8 @@ function createEvolutionMaintainer({
           now,
           skipIfLocked: true,
           mergePending: false,
-          resolveStackTags: resolveTags
+          resolveStackTags: resolveTags,
+          instantMemoryEnabled: settings?.modules?.quotaGuard?.evolution?.instantMemoryEnabled !== false
         });
         if (friction?.skipped && friction.reason === 'exclusive_lock') {
           return { ok: true, skipped: true, reason: 'exclusive_lock', merge, feedback, friction };
@@ -994,7 +1013,8 @@ function createEvolutionMaintainer({
           now,
           skipIfLocked: true,
           mergePending: false,
-          resolveStackTags: resolveTags
+          resolveStackTags: resolveTags,
+          instantMemoryEnabled: settings?.modules?.quotaGuard?.evolution?.instantMemoryEnabled !== false
         });
         if (friction?.skipped && friction.reason === 'exclusive_lock') {
           return { ok: true, skipped: true, reason: 'exclusive_lock', merge, feedback, friction };

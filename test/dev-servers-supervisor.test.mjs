@@ -37,6 +37,20 @@ function listenEphemeral(host = '127.0.0.1') {
   });
 }
 
+/**
+ * 在固定区段内占住一个端口：系统动态端口区段里的相邻端口可能被并行测试的出站连接临时占用，
+ * 自动顺延用例改用动态区段之外的端口，避免「探测空闲后、子进程监听前」被抢占导致偶发失败
+ */
+async function listenOutsideDynamicRange(basePort, host = '127.0.0.1') {
+  const port = await findFreePort(basePort, 100);
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen({ port, host, exclusive: true }, () => resolve({ server: srv, port }));
+  });
+}
+
 function closeServer(srv) {
   return new Promise((resolve) => {
     if (!srv) return resolve();
@@ -292,7 +306,7 @@ test('supervisor E2E: 启动就绪、幂等、restart 切换 PID 与增量日志
 
 test('supervisor E2E: autoPort 顺延与 autoPort=false 返回 PORT_IN_USE', async () => {
   const { root, ws, dataDir } = createTempWorkspace();
-  const holder = await listenEphemeral('127.0.0.1');
+  const holder = await listenOutsideDynamicRange(43500);
   const supervisor = createServerSupervisor({ dataDir });
 
   try {
@@ -593,7 +607,7 @@ test('回归: BatBadBut 防护、ComSpec/PATH 引号消毒、端口误改防护�
 
 test('回归: supervisor 运行中防 URL 劫持、autoPort 模板端口替换、PORT_IN_USE 事件、小写 port 与并发 restart 隔离', async () => {
   const { root, ws, dataDir } = createTempWorkspace();
-  const holder = await listenEphemeral('127.0.0.1');
+  const holder = await listenOutsideDynamicRange(43700);
   const events = [];
   const supervisor = createServerSupervisor({
     dataDir,

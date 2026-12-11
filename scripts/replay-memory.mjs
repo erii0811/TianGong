@@ -1,0 +1,144 @@
+/**
+ * 天工（TianGong）W1 验收③④回放命令（开发与验收工具，不随插件分发）
+ *
+ *   node scripts/replay-memory.mjs recurrence --snapshot <样本库> --samples <复发样本.json> --out <输出目录>
+ *        [--memory-id 25] [--app-data-dir <AG 根目录>] [--config-root <AG 配置目录>] [--work-dir <临时目录>]
+ *   node scripts/replay-memory.mjs intents --samples <「记一下」样本.json> --out <输出目录> [--app-data-dir <AG 根目录>]
+ *
+ * - recurrence：先把样本库复制到系统临时目录，按产品迁移处理后重建送达索引，再用线上同一套 Hook 函数回放；
+ *   样本库、AG 会话 transcript 与会话摘要库只读，所有写入都落在临时目录
+ * - 输出 JSON 明细与一份 Markdown 汇总；样本与输出只留在本机，不进提交
+ */
+
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+function parseFlags(argv) {
+  const [command, ...rest] = argv;
+  const flags = {};
+  for (let i = 0; i < rest.length; i += 1) {
+    const key = rest[i];
+    if (!key.startsWith('--')) continue;
+    const next = rest[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      flags[key.slice(2)] = true;
+    } else {
+      flags[key.slice(2)] = next;
+      i += 1;
+    }
+  }
+  return { command, flags };
+}
+
+function requireFlag(flags, name) {
+  const v = flags[name];
+  if (typeof v !== 'string' || !v.trim()) throw new Error(`缺少参数 --${name}`);
+  return resolve(v.trim());
+}
+
+function writeOutputs(outDir, base, result, markdown) {
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, `${base}.json`), JSON.stringify(result, null, 2) + '\n', 'utf8');
+  writeFileSync(join(outDir, `${base}.md`), markdown, 'utf8');
+}
+
+async function runRecurrence(flags) {
+  const snapshot = requireFlag(flags, 'snapshot');
+  const samplesPath = requireFlag(flags, 'samples');
+  const outDir = requireFlag(flags, 'out');
+  const appDataDir = typeof flags['app-data-dir'] === 'string' ? resolve(flags['app-data-dir']) : join(homedir(), '.gemini', 'antigravity');
+  const workDir = typeof flags['work-dir'] === 'string' ? resolve(flags['work-dir']) : mkdtempSync(join(tmpdir(), 'tg-replay-'));
+  const memoryId = Number(flags['memory-id'] || 25);
+
+  // 回放只写临时目录：天工目录与插件数据目录都指到工作目录
+  process.env.TIANGONG_HOME = join(workDir, 'tiangong-home');
+  delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+  const dataDir = join(workDir, 'plugin-data');
+  mkdirSync(join(dataDir, 'db'), { recursive: true });
+  copyFileSync(snapshot, join(dataDir, 'db', 'evolution.db'));
+
+  const { runProductMigration } = await import('../src/core/product-migration.mjs');
+  const { listProjectMemories, rebuildMemoryIndex } = await import('../src/core/evolution-store.mjs');
+  const { GLOBAL_MEMORY_INDEX_KEY } = await import('../src/core/evolution-contract.mjs');
+  const { loadSettings } = await import('../src/core/settings.mjs');
+  const { replayRecurrenceDelivery } = await import('./lib/memory-replay.mjs');
+
+  const sample = JSON.parse(readFileSync(samplesPath, 'utf8'));
+  const migration = runProductMigration({ dataDir });
+  if (!migration.ok) throw new Error(`产品迁移失败：${migration.error || migration.state}`);
+  const workspaces = new Set((sample.events || []).map((e) => e.workspaceHash).filter(Boolean));
+  for (const ws of workspaces) rebuildMemoryIndex(ws, { dataDir, stackTags: [] });
+  rebuildMemoryIndex(GLOBAL_MEMORY_INDEX_KEY, { dataDir, stackTags: [] });
+  const mem = listProjectMemories({ dataDir, ids: [memoryId] })[0] || null;
+
+  const ctx = {
+    settings: loadSettings({ dataDir }),
+    dataDir,
+    appDataDir,
+    ...(typeof flags['config-root'] === 'string' ? { agConfigRoot: resolve(flags['config-root']) } : {}),
+    scratchDir: join(workDir, 'scratch'),
+    now: Date.now()
+  };
+  const result = replayRecurrenceDelivery({ sample, memoryId, ctx });
+  result.memory = mem
+    ? { id: mem.id, tier: mem.tier, hosts: mem.hosts, scope: mem.scope, errorCategories: mem.errorCategories, fingerprints: mem.errorSignatures.length }
+    : null;
+  result.workDir = workDir;
+
+  const lines = [
+    `# 验收③ 回放：#${memoryId} 采纳后复发`,
+    '',
+    `- 复发事件 ${result.totalEvents} 次、会话 ${result.totalSessions} 个（主会话 ${result.mainSessions}、蜂群 worker ${result.workerSessions}）`,
+    `- 逐会话通过 ${result.passedSessions} / ${result.totalSessions}${result.allPassed ? '（全部通过）' : '（未全部通过）'}`,
+    `- 迁移后记忆：档位 ${mem?.tier || '?'}、宿主 ${(mem?.hosts || []).join(',') || '无'}、报错类别 ${(mem?.errorCategories || []).join(',') || '无'}`,
+    '',
+    '| 会话 | 类型 | 复发次数 | 判定依据 | 通过 |',
+    '| --- | --- | --- | --- | --- |'
+  ];
+  for (const s of result.sessions) {
+    const basis = s.kind === 'main'
+      ? `开局补注${s.sessionStartIncludes ? '含' : '不含'} #${memoryId}；报错提醒 ${s.reminders.filter((r) => r.fired).length}/${s.reminders.length} 次命中（同会话只提醒一次）`
+      : `父会话 swarm(add) ${s.parentSwarmAddsIncluding}/${s.parentSwarmAdds} 次改写含 #${memoryId}；本 worker 派工${s.ownDispatchFound ? '已找到' : '未找到'}`;
+    lines.push(`| ${s.conversationId.slice(0, 8)} | ${s.kind === 'main' ? '主会话' : 'worker'} | ${s.recurrences} | ${basis} | ${s.pass ? '是' : '否'} |`);
+  }
+  writeOutputs(outDir, 'w1b-replay-recurrence', result, `${lines.join('\n')}\n`);
+  return result;
+}
+
+async function runIntents(flags) {
+  const samplesPath = requireFlag(flags, 'samples');
+  const outDir = requireFlag(flags, 'out');
+  const appDataDir = typeof flags['app-data-dir'] === 'string' ? resolve(flags['app-data-dir']) : join(homedir(), '.gemini', 'antigravity');
+  const { replayMemoryIntents } = await import('./lib/memory-replay.mjs');
+  const sample = JSON.parse(readFileSync(samplesPath, 'utf8'));
+  const result = replayMemoryIntents({ sample, appDataDir, now: Date.now() + 24 * 3600 * 1000 });
+  const lines = [
+    '# 验收④ 回放：近 14 天「记一下」',
+    '',
+    `- 逐条通过 ${result.passed} / ${result.total}${result.allPassed ? '（全部通过）' : '（未全部通过）'}`,
+    '',
+    '| 会话 | 时间 | 识别 | 当轮记下 | 去向 | 通过 |',
+    '| --- | --- | --- | --- | --- | --- |'
+  ];
+  for (const r of result.results) {
+    lines.push(`| ${r.conversationId.slice(0, 8)} | ${r.at} | ${r.detected ? '是' : '否'} | ${r.saved ? '是' : '否'} | ${r.destination || '—'} | ${r.pass ? '是' : '否'} |`);
+  }
+  writeOutputs(outDir, 'w1b-replay-intents', result, `${lines.join('\n')}\n`);
+  return result;
+}
+
+const { command, flags } = parseFlags(process.argv.slice(2));
+try {
+  let res;
+  if (command === 'recurrence') res = await runRecurrence(flags);
+  else if (command === 'intents') res = await runIntents(flags);
+  else throw new Error('用法：replay-memory.mjs recurrence|intents --samples <样本> --out <输出目录> ...');
+  const passed = res.passedSessions ?? res.passed;
+  const total = res.totalSessions ?? res.total;
+  process.stdout.write(`${command}: ${passed}/${total} 通过${res.allPassed ? '' : '（未全部通过）'}\n`);
+  process.exitCode = res.allPassed ? 0 : 1;
+} catch (err) {
+  process.stderr.write(`${String(err?.message || err)}\n`);
+  process.exitCode = 2;
+}

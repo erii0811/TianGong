@@ -27,6 +27,7 @@ import {
   writeEvolutionMeta
 } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { HOST_SHELL_CATEGORY_RE } from './memory-delivery-format.mjs';
 import { applyMemoryForget, materializeMemoryFile, regenerateMemoryDirIndex } from './memory-service.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
@@ -36,9 +37,8 @@ export const PRODUCT_MIGRATION_KEY = 'product_migration';
 export const PRODUCT_MIGRATION_VERSION = '1';
 const MAX_WORKSPACE_META_BYTES = 16 * 1024;
 /**
- * 宿主专属的命令行写法类经验（v0.23.0 之前天工只运行在 Antigravity，存量此类经验都在 AG 上学到）
+ * 宿主专属的命令行写法类经验按分类名识别（v0.23.0 之前天工只运行在 Antigravity，存量此类经验都在 AG 上学到）
  */
-const HOST_SHELL_CATEGORY_RE = /(?:^|_)(?:powershell|pwsh|shell|cmd|bash)(?:_|$)/i;
 const LEGACY_HOST = 'antigravity';
 const RETIRED_SOURCE_TYPES = Object.freeze({
   checklist_bridge: '审查清单条目不再作为记忆（清单原文件不动）',
@@ -160,6 +160,7 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
       repoSharedUnavailable: 0,
       retiredChecklist: 0,
       deletedExternalCopies: 0,
+      tieredForReminders: 0,
       failed: 0
     },
     signatures: {},
@@ -189,6 +190,20 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
       continue;
     }
     if (m.sourceType !== 'native') continue;
+    if (m.status === 'active' && m.tier === 'T1' && m.triggers.length > 0) {
+      // 旧版按指纹、路径、关键词召回的经验：保留情境提醒能力（§4.2 带触发条件的经验为 T2）
+      const tiered = updateMemoryContent(m.id, { tier: 'T2' }, {
+        dataDir,
+        action: 'migrate',
+        actor: 'migration',
+        reason: '产品迁移：带触发条件的经验进入情境提醒档（T2）',
+        now: nowMs
+      });
+      if (tiered.ok) {
+        report.memories.tieredForReminders += 1;
+        report.items.push({ id: m.id, title: m.title, action: 'tier_t2' });
+      }
+    }
     if (m.scope === 'project_shared') {
       report.memories.repoShared += 1;
       const meta = readWorkspaceMeta(m.workspaceHash, { dataDir });

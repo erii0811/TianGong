@@ -771,15 +771,19 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
     assert.equal(noPlugin.status, 0);
     assert.deepEqual(JSON.parse(noPlugin.stdout.trim()), { decision: 'allow' });
 
-    // 验证 hooks.json PreToolUse 匹配器精确锚定覆盖 swarm、invoke_subagent、run_workflow 与 run_command
+    // 验证 hooks.json PreToolUse 匹配器精确锚定覆盖 swarm、invoke_subagent、run_workflow、run_command 与编辑工具（行为条件提醒）
     const matcherRe = new RegExp(hooksJson.tiangong.PreToolUse[0].matcher);
     assert.equal(matcherRe.test('swarm'), true);
     assert.equal(matcherRe.test('invoke_subagent'), true);
     assert.equal(matcherRe.test('run_workflow'), true);
     assert.equal(matcherRe.test('run_command'), true);
+    assert.equal(matcherRe.test('edit_file'), true);
+    assert.equal(matcherRe.test('write_file'), true);
+    assert.equal(matcherRe.test('read_file'), false, '读取类工具不挂钩子（调用量最大，且不涉及先回答再动手）');
     assert.equal(matcherRe.test('my_swarm_status'), false);
     assert.equal(matcherRe.test('run_workflow_helper'), false);
     assert.equal(matcherRe.test('run_command_extra'), false);
+    assert.equal(matcherRe.test('edit_file_batch'), false);
   } finally {
     rmSync(foreignCwd, { recursive: true, force: true });
   }

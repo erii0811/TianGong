@@ -14,6 +14,7 @@ import {
   MAX_MEMORY_TRIGGER_VALUE_CHARS,
   MAX_MEMORY_TRIGGER_VALUES,
   MAX_MEMORY_WHY_CHARS,
+  MEMORY_BEHAVIOR_CONDITIONS,
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { detectCredentialLabel } from './privacy-redact.mjs';
@@ -186,11 +187,15 @@ function validateStringList(raw, field, { maxItems = MAX_MEMORY_TRIGGER_VALUES, 
   return { ok: true, value: out };
 }
 
+const BEHAVIOR_CONDITION_SET = new Set(MEMORY_BEHAVIOR_CONDITIONS);
+
 /**
  * 校验触发器参数：{ errorCategories, commands, paths, keywords, behaviors }
+ * 返回 { ok, value: 触发器数组, kinds: 入参里出现过的类别（含空数组，表示清空该类）}；
+ * 修订时只替换 kinds 列出的类别，{} 视为不改（见 evolution-store 的 mergeTriggerUpdate）
  */
-export function validateTriggerParams(raw) {
-  if (raw === undefined || raw === null) return { ok: true, value: [] };
+export function validateTriggerParams(raw, { from = 'memory_save' } = {}) {
+  if (raw === undefined || raw === null) return { ok: true, value: [], kinds: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', 'triggers 必须为对象', 'triggers');
   const specs = [
     ['errorCategories', 'error_category', { pattern: ERROR_CATEGORY_NAME_RE }],
@@ -200,14 +205,24 @@ export function validateTriggerParams(raw) {
     ['behaviors', 'behavior', {}]
   ];
   const out = [];
+  const kinds = [];
   for (const [field, kind, opts] of specs) {
     const res = validateStringList(raw[field], `triggers.${field}`, opts);
     if (!res.ok) return res;
+    if (raw[field] !== undefined && raw[field] !== null) kinds.push(kind);
     for (const value of res.value) {
-      out.push({ kind, value: kind === 'error_category' ? value.toLowerCase() : value, evidence: { from: 'memory_save' } });
+      let clean = value;
+      if (kind === 'error_category') clean = value.toLowerCase();
+      if (kind === 'behavior') {
+        clean = value.toLowerCase();
+        if (!BEHAVIOR_CONDITION_SET.has(clean)) {
+          return invalid('INVALID_PARAMS', `triggers.behaviors 只支持：${MEMORY_BEHAVIOR_CONDITIONS.join('、')}`, 'triggers.behaviors');
+        }
+      }
+      out.push({ kind, value: clean, evidence: { from } });
     }
   }
-  return { ok: true, value: out };
+  return { ok: true, value: out, kinds };
 }
 
 function scanSecrets(fields) {
@@ -300,6 +315,7 @@ export function validateMemorySaveInput(raw = {}) {
       description,
       hosts: hostsRes.value.map((h) => h.toLowerCase()),
       triggers: triggersRes.value,
+      triggerKinds: triggersRes.kinds,
       supersedes,
       scope,
       workspaceRoot: cleanText(raw.workspaceRoot)
@@ -355,9 +371,13 @@ export function validateMemoryPatch(raw = {}, { currentType = '' } = {}) {
     patch.hosts = hostsRes.value.map((h) => h.toLowerCase());
   }
   if (raw.triggers !== undefined) {
-    const trig = validateTriggerParams(raw.triggers);
+    const trig = validateTriggerParams(raw.triggers, { from: 'memory_update' });
     if (!trig.ok) return trig;
-    patch.triggers = trig.value;
+    // 只替换入参里出现的类别；{} 视为不改，精确指纹等未出现的类别与原有证据都保留
+    if (trig.kinds.length > 0) {
+      patch.triggers = trig.value;
+      patch.triggerKinds = trig.kinds;
+    }
   }
   const changedKeys = Object.keys(patch);
   if (changedKeys.length === 0) return invalid('EMPTY_PATCH', '至少提供一项要修订的字段');

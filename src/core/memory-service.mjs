@@ -10,7 +10,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  MEMORY_TYPES
+  MEMORY_TYPES,
+  computeMemoryReviewDueMs
 } from './evolution-contract.mjs';
 import {
   applyMemoryPatchInTx,
@@ -26,6 +27,7 @@ import {
   readMemoryIndex,
   readMemorySnapshotInTx,
   readWorkspaceMeta,
+  rebuildAllMemoryIndexes,
   rebuildMemoryIndex,
   recordMemoryEvents,
   recordWorkspaceMeta,
@@ -245,6 +247,9 @@ function refreshAfterWrite({ scope, workspaceHash = '' }, ctx = {}) {
   try {
     if (workspaceHash && (scope === 'project_private' || scope === 'project_shared')) {
       rebuildMemoryIndex(workspaceHash, { dataDir: ctx.dataDir, stackTags: collectStackTagsFromIndex(workspaceHash, ctx.dataDir) });
+    } else if (scope === 'global' || scope === 'stack') {
+      // 全局与技术栈记忆出现在所有工作区的送达索引里（含无工作区会话用的全局索引）
+      rebuildAllMemoryIndexes({ dataDir: ctx.dataDir });
     }
   } catch {
     // 送达索引刷新 Fail-Open
@@ -346,6 +351,7 @@ export function saveMemory(input = {}, ctx = {}) {
       let memoryId;
       let action;
       let before = null;
+      const reviewDueMs = computeMemoryReviewDueMs(value.type, nowMs);
       if (existing) {
         memoryId = Number(existing.id);
         action = 'update';
@@ -357,7 +363,9 @@ export function saveMemory(input = {}, ctx = {}) {
           memoryType: value.type,
           hosts: value.hosts,
           status: 'active',
-          ...(value.triggers.length > 0 ? { triggers: value.triggers } : {})
+          ...(reviewDueMs ? { reviewDueMs } : {}),
+          // 同名修订只替换入参里出现的触发器类别，保留精确指纹与原有证据
+          ...(value.triggerKinds.length > 0 ? { triggers: value.triggers, triggerKinds: value.triggerKinds } : {})
         }, { now: nowMs });
         before = applied.before;
       } else {
@@ -376,6 +384,7 @@ export function saveMemory(input = {}, ctx = {}) {
           hosts: value.hosts,
           triggers: value.triggers,
           tier: value.triggers.length > 0 ? 'T2' : 'T1',
+          ...(reviewDueMs ? { reviewDueMs } : {}),
           governance: 'auto',
           sourceEvidence: {
             source: String(ctx.source || 'memory_save'),
@@ -504,6 +513,19 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
 /**
  * 按补丁修订一条记忆并写修订历史（事务内：补丁 -> 重写文件 -> 修订记录 -> 账本），供即时修订与审批落地共用
  */
+const REVIEW_CONTENT_KEYS = Object.freeze(['title', 'body', 'why', 'howToApply', 'description', 'memoryType']);
+
+/**
+ * 修订 project、reference 类记忆的内容时刷新复核日期（补丁已显式给出复核日期时以补丁为准，如回滚恢复快照）
+ */
+function withReviewDue(db, memoryId, patch, nowMs) {
+  if (!patch || patch.reviewDueMs !== undefined) return patch;
+  if (!REVIEW_CONTENT_KEYS.some((k) => patch[k] !== undefined)) return patch;
+  const type = patch.memoryType || readMemorySnapshotInTx(db, memoryId)?.memoryType;
+  const due = computeMemoryReviewDueMs(type, nowMs);
+  return due ? { ...patch, reviewDueMs: due } : patch;
+}
+
 export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model', source = '', conversationId = '' } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
@@ -511,7 +533,7 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
   let wsHash = '';
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
   const outcome = withEvolutionWriteTransaction((db) => {
-    const applied = applyMemoryPatchInTx(db, memoryId, effectivePatch, { now: nowMs });
+    const applied = applyMemoryPatchInTx(db, memoryId, withReviewDue(db, memoryId, effectivePatch, nowMs), { now: nowMs });
     if (!applied) return { ok: false, code: 'NOT_FOUND' };
     scope = applied.after.scope;
     wsHash = applied.after.workspaceHash;
@@ -1001,6 +1023,7 @@ export function reconcileMemoryFiles(ctx = {}) {
           hosts: parsed.hosts,
           filePath: file,
           contentHash: parsed.contentHash,
+          ...(computeMemoryReviewDueMs(memoryType, nowMs) ? { reviewDueMs: computeMemoryReviewDueMs(memoryType, nowMs) } : {}),
           governance: 'approved'
         }, { now: nowMs });
         const after = readMemorySnapshotInTx(db, id);
@@ -1059,7 +1082,7 @@ function applyFileEdit(m, parsed, ctx) {
   };
   const nowMs = nowOf(ctx.now);
   const outcome = withEvolutionWriteTransaction((db) => {
-    const applied = applyMemoryPatchInTx(db, m.id, patch, { now: nowMs });
+    const applied = applyMemoryPatchInTx(db, m.id, withReviewDue(db, m.id, patch, nowMs), { now: nowMs });
     if (!applied) return { ok: false };
     insertMemoryRevisionInTx(db, {
       memoryId: m.id, action: 'update', actor: 'file', reason: '记忆文件被手工修改', before: applied.before, after: applied.after, evidence: {}, now: nowMs

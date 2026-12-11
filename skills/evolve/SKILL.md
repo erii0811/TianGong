@@ -17,6 +17,8 @@ description: 对最近高摩擦会话做证据提炼，生成待审批演进提�
 
 `<PLUGIN_ROOT>` 优先使用当前插件目录，兜底 `~/.gemini/config/plugins/tiangong`。
 
+**在「天工演进」工作区里运行时**（面板一键提炼拉起的会话）：天工已把本轮证据导出到启动提示给出的「本轮目录」。第 1 步改为读取其中的 `scan.json`（字段与下面 scan 的输出相同，`review.command` 已填好），子代理取证改为读取 `evidence.json` 里对应聚类键的条目，不再运行 scan / evidence 命令；第 3 步把提案写到本轮目录的 `proposals.json`，再执行启动提示里的导入命令。其余步骤不变。
+
 1. **扫描主题聚类（只读）**
 
    ```powershell

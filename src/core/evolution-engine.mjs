@@ -21,7 +21,7 @@ import { appendEvent } from './events.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
   EVOLVE_CONVERSATION_TITLE_PREFIX,
-  EVOLVE_PROMPT_MARKER,
+  GLOBAL_MEMORY_INDEX_KEY,
   INBOX_TARGET_KINDS,
   MAX_ANCHOR_SNIPPET_CHARS,
   MAX_FULL_GUIDANCE_CHARS,
@@ -36,7 +36,8 @@ import {
   MAX_PROPOSAL_RATIONALE_CHARS,
   MAX_SKILL_DRAFT_BYTES,
   MAX_STACK_TAG_LEN,
-  MEMORY_TYPES
+  MEMORY_TYPES,
+  computeMemoryReviewDueMs
 } from './evolution-contract.mjs';
 import {
   checkExclusiveLockSkip,
@@ -45,6 +46,7 @@ import {
   getEvolutionDbPath,
   isExclusiveLockActive,
   listProjectMemories,
+  mergeTriggerUpdate,
   openEvolutionDb,
   readMemoryIndex,
   readWorkspaceMeta,
@@ -58,6 +60,7 @@ import {
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
+import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import { applyMemoryForget, applyMemoryPatch, materializeMemoryFile } from './memory-service.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
@@ -407,6 +410,8 @@ function rebuildAffectedWorkspaceIndexes({
   const targets = new Set();
   if (wsHash) targets.add(wsHash);
   if (includeAllIndexed) {
+    // 全局记忆变化同时刷新无工作区会话用的全局送达索引
+    targets.add(GLOBAL_MEMORY_INDEX_KEY);
     const projectsDir = join(resolvePluginDataDir(dataDir), 'projects');
     if (existsSync(projectsDir)) {
       try {
@@ -422,9 +427,11 @@ function rebuildAffectedWorkspaceIndexes({
   }
   const rebuilt = [];
   for (const targetWs of targets) {
-    const tags = Array.isArray(stackTags) && targetWs === wsHash
-      ? stackTags
-      : inferStackTagsForWorkspace(targetWs, targetWs === wsHash ? workspaceRoot : '', { dataDir, now });
+    const tags = targetWs === GLOBAL_MEMORY_INDEX_KEY
+      ? []
+      : (Array.isArray(stackTags) && targetWs === wsHash
+          ? stackTags
+          : inferStackTagsForWorkspace(targetWs, targetWs === wsHash ? workspaceRoot : '', { dataDir, now }));
     rebuildMemoryIndex(targetWs, { dataDir, stackTags: tags, now });
     rebuilt.push(targetWs);
   }
@@ -641,7 +648,17 @@ function validateMemoryUpdatePatch(rawPatch) {
     out.triggers = rawPatch.triggers
       .filter((t) => isPlainObject(t) && typeof t.kind === 'string' && typeof t.value === 'string')
       .slice(0, 50)
-      .map((t) => ({ kind: t.kind, value: t.value.slice(0, 160) }));
+      .map((t) => ({
+        kind: t.kind,
+        value: t.value.slice(0, 160),
+        ...(isPlainObject(t.evidence) ? { evidence: { from: String(t.evidence.from || '').slice(0, 40) } } : {})
+      }));
+    // 只替换列出的触发器类别（缺省为整体替换）；精确指纹等未列出的类别在落地时保留
+    if (Array.isArray(rawPatch.triggerKinds)) {
+      out.triggerKinds = rawPatch.triggerKinds
+        .map((k) => String(k || '').trim())
+        .filter((k) => ['error_category', 'command', 'path', 'keyword', 'behavior'].includes(k));
+    }
   }
   if (Object.keys(out).length === 0) return { ok: false, reason: 'memory_update.patch 至少包含一项修订' };
   return { ok: true, value: out };
@@ -2531,10 +2548,12 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
 /**
  * 把提案草案里的即时记忆扩展字段转成 upsertProjectMemory 入参（类型缺省按 category 推断，未知按 lesson）
  */
-function buildMemoryExtrasForUpsert(vd) {
+function buildMemoryExtrasForUpsert(vd, nowMs = Date.now()) {
   const memoryType = vd.memoryType || (MEMORY_TYPES.includes(String(vd.category || '')) ? String(vd.category) : 'lesson');
+  const reviewDueMs = computeMemoryReviewDueMs(memoryType, nowMs);
   return {
     memoryType,
+    ...(reviewDueMs ? { reviewDueMs } : {}),
     ...(vd.description ? { description: vd.description } : {}),
     ...(vd.why ? { why: vd.why } : {}),
     ...(vd.howToApply ? { howToApply: vd.howToApply } : {}),
@@ -2600,7 +2619,11 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
       return { ok: false, skipped: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
     }
     const patch = vd.patch || {};
-    const triggers = Array.isArray(patch.triggers) ? patch.triggers : null;
+    // 与库内修订同一语义：只替换列出的类别，保留精确指纹与原有取值
+    const triggers = Array.isArray(patch.triggers)
+      ? mergeTriggerUpdate(mem.triggers, patch.triggers, Array.isArray(patch.triggerKinds) ? patch.triggerKinds : null)
+          .map((t) => ({ kind: t.kind, value: t.value }))
+      : null;
     const entry = {
       matchTitle: mem.title,
       category: mem.category,
@@ -2616,7 +2639,7 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
         triggers,
         pathGlobs: triggers.filter((t) => t.kind === 'path').map((t) => t.value),
         keywords: triggers.filter((t) => t.kind === 'keyword').map((t) => t.value),
-        errorSignatures: []
+        errorSignatures: triggers.filter((t) => t.kind === 'fingerprint').map((t) => t.value)
       } : {})
     };
     fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, remove: vd.action === 'forget' });
@@ -2795,7 +2818,7 @@ export function applyInboxProposalDecision({
         stackTag: scope === 'stack' ? (vd.stackTag || '') : '',
         sourceType: 'native',
         category: vd.category,
-        ...buildMemoryExtrasForUpsert(vd),
+        ...buildMemoryExtrasForUpsert(vd, nowMs),
         title: vd.title,
         guidance: vd.guidance,
         pathGlobs: vd.pathGlobs,
@@ -2885,7 +2908,7 @@ export function applyInboxProposalDecision({
     }
 
     const vd = validation.value.draftPayload;
-    const extras = buildMemoryExtrasForUpsert(vd);
+    const extras = buildMemoryExtrasForUpsert(vd, nowMs);
     const mirrorEntry = {
       category: vd.category,
       title: vd.title,
@@ -3220,43 +3243,6 @@ export function resolvePluginRootForEvolve(env = process.env) {
   return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong').replace(/\\/g, '/');
 }
 
-/**
- * 组装确定性语义提炼首条 Prompt（显式指引先 read_file 协议文档，不依赖斜杠展开）
- */
-export function buildSemanticEvolvePrompt({
-  workspaceRoot,
-  skillPath = '',
-  cliPath = '',
-  sinceDays = 7
-} = {}) {
-  const normWs = String(workspaceRoot || '').trim().replace(/\\/g, '/');
-  const pluginRoot = resolvePluginRootForEvolve();
-  const resolvedSkill = String(skillPath || '').trim().replace(/\\/g, '/') || `${pluginRoot}/skills/evolve/SKILL.md`;
-  const resolvedCli = String(cliPath || '').trim().replace(/\\/g, '/') || `${pluginRoot}/dist/evolution-cli.mjs`;
-  const safeDays = Number.isFinite(Number(sinceDays)) && Number(sinceDays) > 0 ? Math.trunc(Number(sinceDays)) : 7;
-
-  return [
-    `请对目标工作区执行一次${EVOLVE_PROMPT_MARKER}（/evolve），仅将提炼出的高置信提案写入天工演进收件箱，严禁直接修改任何源码、规则、技能或仓库文件。`,
-    '',
-    '【必读协议（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）】',
-    `- ${resolvedSkill}`,
-    '',
-    '【本次提炼参数】',
-    `- 目标工作区路径：${normWs}`,
-    `- 扫描命令：node "${resolvedCli}" scan --workspace "${normWs}" --since-days ${safeDays} --json`,
-    `- 取证命令：node "${resolvedCli}" evidence --workspace "${normWs}" --since-days ${safeDays} --cluster "<聚类键>" --json`,
-    `- 导入命令：node "${resolvedCli}" import-proposals --workspace "${normWs}" --file "<系统临时JSON路径>" --json`,
-    '- 审阅标记命令：scan 输出中 review.command 字段给出的完整命令（原样执行，不要改参数）',
-    '',
-    '【执行纪律】',
-    '- 按协议五步执行：scan 读取主题聚类与已覆盖清单 -> 按主题分组派 1 至 3 个只读子代理（TypeName: "research", Model: "flash"）并行核实 -> 汇总提案写入 UTF-8 无 BOM 临时 JSON 并 import-proposals -> 执行 review.command 标记本轮已审阅线索 -> 汇报。',
-    '- scan 已给出命令、报错样本、涉及会话与已修复示例；子代理只用取证命令与 transcript 定点核实，不要自行查库、阅读天工源码或用内联 node -e 写脚本。',
-    '- 每个聚类都要给出处置结论（采纳为提案 / 并入其他提案 / 剔除并说明理由）；所有达标主题全部提炼，不设条数上限，也不硬凑。',
-    '- 剔除一次性网络抖动、环境故障、开发迭代中的正常测试失败与低置信猜测；与 coverage 已覆盖清单重复的主题不再提炼。',
-    '- 完成后列出新增提案标题与类型，并附聚类处置统计（采纳/并入/剔除数量），无需等待人工确认。'
-  ].join('\n');
-}
-
 function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
@@ -3341,7 +3327,9 @@ export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
 /**
  * 通过本机 Antigravity ConversationService 拉起隔离轻量（flash）语义提炼会话
  * - 三重护栏：独占锁检查 + 同工作区运行态防并发 + 非 BYOK 低配额保护
- * - 环境未注入 LS 凭据或非环回地址时诚实降级提示手动 /evolve
+ * - 会话归入「天工演进」专用工作区（§7.5）：首次自动创建 AG 项目并写工作区规则（提炼协议），
+ *   本轮证据由 exportRound 预先导出到天工目录下的本轮目录，启动提示只保留本轮参数
+ * - 环境未注入 LS 凭据或非环回地址、项目或证据准备失败时诚实降级提示手动 /evolve
  */
 export async function triggerSemanticEvolveSession({
   workspaceRoot = '',
@@ -3356,7 +3344,9 @@ export async function triggerSemanticEvolveSession({
   csrfToken,
   fetchImpl = globalThis.fetch,
   now = Date.now(),
-  skipQuotaCheck = false
+  skipQuotaCheck = false,
+  tiangongHome = '',
+  exportRound = null
 } = {}) {
   const nowMs = normalizeNowMs(now);
   const resolvedDataDir = resolvePluginDataDir(dataDir);
@@ -3553,19 +3543,70 @@ export async function triggerSemanticEvolveSession({
       }
     }
 
-    // 2) 组装确定性 Prompt 并调用 CreateConversation（固定轻量模型 flash，绝不走贵模型/3P 池）
+    // 2) 确保「天工演进」专用工作区（AG 项目 + 工作区规则里的提炼协议），提炼会话归入该项目
     const pluginRoot = resolvePluginRootForEvolve(env);
-    const promptText = buildSemanticEvolvePrompt({
-      workspaceRoot: absRoot,
+    const cliPath = `${pluginRoot}/dist/evolution-cli.mjs`;
+    const project = await ensureEvolveProject({
+      dataDir: resolvedDataDir,
+      tiangongHome,
+      origin,
+      csrfToken: token,
+      fetchImpl,
       skillPath: `${pluginRoot}/skills/evolve/SKILL.md`,
-      cliPath: `${pluginRoot}/dist/evolution-cli.mjs`,
-      sinceDays
+      now: nowMs
+    });
+    if (!project.ok) {
+      return {
+        ok: false,
+        skipped: false,
+        code: 'EVOLVE_PROJECT_UNAVAILABLE',
+        workspaceRoot: absRoot,
+        workspaceHash: wsHash,
+        workspaceName: wsLabel,
+        summary: `未能准备「天工演进」工作区（${project.message || project.code}），请在对话窗口中手动输入 /evolve。`
+      };
+    }
+
+    // 3) 预先把本轮证据导出到天工目录下的本轮目录（提炼会话只读这个目录，不依赖读取其他工作区）
+    const dataDirArg = resolvedDataDir.replace(/\\/g, '/');
+    const round = typeof exportRound === 'function'
+      ? exportRound({
+          dataDir: resolvedDataDir,
+          appDataDir,
+          tiangongHome,
+          workspaceRoot: absRoot,
+          sinceDays,
+          now: nowMs,
+          reviewCommandFor: (scan) => `node "${cliPath}" mark-reviewed --workspace "${scan.workspaceRoot}" --until-id ${scan.review.untilId} --cutoff-ts ${scan.review.cutoffTs} --data-dir "${dataDirArg}" --json`
+        })
+      : { ok: false, error: '缺少本轮证据导出器' };
+    if (!round?.ok) {
+      return {
+        ok: false,
+        skipped: false,
+        code: 'EVOLVE_EXPORT_FAILED',
+        workspaceRoot: absRoot,
+        workspaceHash: wsHash,
+        workspaceName: wsLabel,
+        summary: `导出本轮提炼证据失败（${round?.error || '未知原因'}），请在对话窗口中手动输入 /evolve。`
+      };
+    }
+
+    // 4) 启动提示只保留本轮参数，调用 CreateConversation（固定轻量模型 flash，绝不走贵模型/3P 池）
+    const promptText = buildEvolveRoundPrompt({
+      workspaceRoot: absRoot,
+      runDir: round.runDir,
+      cliPath,
+      dataDir: dataDirArg,
+      sinceDays,
+      rulesPath: getEvolveRulesPath({ dataDir: resolvedDataDir, tiangongHome })
     });
     const createBody = {
       title: `${EVOLVE_CONVERSATION_TITLE_PREFIX}${wsLabel}`,
       model: 'flash',
       tags: [EVOLVE_CONVERSATION_TAG, wsTag],
-      prompt: [{ text: promptText }]
+      prompt: [{ text: promptText }],
+      projectId: project.projectId
     };
 
     const createRes = await callLocalConversationService(
@@ -3620,6 +3661,8 @@ export async function triggerSemanticEvolveSession({
       alreadyRunning: false,
       code: 'LAUNCHED',
       conversationId: newConvId,
+      projectId: project.projectId,
+      runDir: round.runDir,
       workspaceRoot: absRoot,
       workspaceHash: wsHash,
       workspaceName: wsLabel,

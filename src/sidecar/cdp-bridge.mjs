@@ -35,6 +35,7 @@ import {
   triggerSemanticEvolveSession
 } from '../core/evolution-engine.mjs';
 import { orderSemanticEvolveCandidates } from '../core/evolution-scan.mjs';
+import { exportEvolveRound } from '../core/evolve-round-export.mjs';
 import {
   checkExclusiveLockSkip,
   getEvolutionSummary,
@@ -255,9 +256,9 @@ const POLICY_KEY_LABELS = Object.freeze({
   'evolution.enabled': '启用主动演进与跨端记忆',
   'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
   'evolution.instantMemoryEnabled': '启用即时记忆（memory_* 工具与兜底补记）',
-  'evolution.memoryRecallEnabled': '启用对话前记忆召回注入',
-  'evolution.memoryRecallMaxChars': '单条记忆召回最大字符数',
-  'evolution.memoryRecallMaxPerTurn': '每轮记忆召回最大条数',
+  'evolution.memoryRecallEnabled': '启用记忆送达（开局补注与情境提醒）',
+  'evolution.memoryRecallMaxChars': '情境提醒单条最大字符数',
+  'evolution.memoryRecallMaxPerTurn': '每次最多提醒记忆条数',
   'evolution.miningIntervalHours': '确定性挖掘周期（小时）',
   'evolution.inboxSoftCap': '演进收件箱待审批软上限',
   'safetyFence.enabled': '启用事中安全围栏',
@@ -3082,6 +3083,7 @@ export function createCdpBridge(options = {}) {
           settings: getSettings(),
           env: options.env || process.env,
           fetchImpl: options.fetchImpl || globalThis.fetch,
+          exportRound: exportEvolveRound,
           now
         });
         return {

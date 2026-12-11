@@ -157,7 +157,7 @@ test('memory_save 项目记忆：当场写文件、MEMORY.md、workspace.json、
     why: '用户多次说先回答我的问题',
     howToApply: '用户最后一条消息是提问时',
     workspaceRoot: env.ws,
-    triggers: { behaviors: ['question_then_edit'] }
+    triggers: { behaviors: ['answer_before_act'] }
   }, ctx);
   assert.equal(r1.ok, true);
   assert.equal(r1.governance, 'immediate');
