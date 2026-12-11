@@ -1,6 +1,7 @@
 /**
  * 天工（TianGong）迁移状态记录（~/.tiangong/state/migration.json）
- * - 记录 evolution.db 迁移、产品迁移（§2.6）与各仓库 .claude/ -> .tiangong/ 文件迁移的结果，供面板展示
+ * - 记录 evolution.db 迁移、产品迁移（§2.6）、数据归位（旧库与旧草案移入备份等）与各仓库 .claude/ -> .tiangong/ 文件迁移的结果，
+ *   供面板「迁移与导入」视图展示
  * - 任意进程（Sidecar / CLI / MCP / Hook）均可写入：跨进程文件锁 + 原子落盘，UTF-8 无 BOM，全链路 Fail-Open
  */
 
@@ -22,8 +23,10 @@ export function getMigrationStatusPath(tiangongHome) {
   return join(resolveTiangongHome(tiangongHome), 'state', 'migration.json');
 }
 
+const SECTIONS = Object.freeze(['evolutionDb', 'product', 'relocation']);
+
 function emptyStatus() {
-  return { version: MIGRATION_STATUS_VERSION, evolutionDb: null, product: null, repos: {} };
+  return { version: MIGRATION_STATUS_VERSION, evolutionDb: null, product: null, relocation: null, repos: {} };
 }
 
 /**
@@ -43,6 +46,7 @@ export function readMigrationStatus(tiangongHome) {
       version: MIGRATION_STATUS_VERSION,
       evolutionDb: isPlainObject(parsed.evolutionDb) ? parsed.evolutionDb : null,
       product: isPlainObject(parsed.product) ? parsed.product : null,
+      relocation: isPlainObject(parsed.relocation) ? parsed.relocation : null,
       repos: isPlainObject(parsed.repos) ? parsed.repos : {}
     };
   } catch {
@@ -88,10 +92,10 @@ export function updateMigrationStatus(mutate, tiangongHome) {
 }
 
 /**
- * 写入某一节（evolutionDb / product）的完整结果
+ * 写入某一节（evolutionDb / product / relocation）的完整结果
  */
 export function setMigrationSection(section, value, tiangongHome) {
-  if (section !== 'evolutionDb' && section !== 'product') return null;
+  if (!SECTIONS.includes(section)) return null;
   return updateMigrationStatus((status) => {
     status[section] = isPlainObject(value) ? value : null;
     return status;
@@ -112,7 +116,7 @@ export function setRepoMigrationStatus(workspaceHash, value, tiangongHome) {
 }
 
 /**
- * 面板确认已读某仓库的迁移提示（视图在 W1c）
+ * 面板确认已读某仓库的迁移提示（「迁移与导入」视图）
  */
 export function acknowledgeRepoMigration(workspaceHash, tiangongHome, { now = Date.now() } = {}) {
   const key = String(workspaceHash || '').trim();

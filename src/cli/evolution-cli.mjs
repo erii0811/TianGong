@@ -55,6 +55,7 @@ import {
   syncSkillLibrary
 } from '../core/skill-library.mjs';
 import { getProductMigrationStatus, runProductMigration } from '../core/product-migration.mjs';
+import { relocateTiangongData } from '../core/data-relocation.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
 import { loadSettings } from '../core/settings.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
@@ -233,6 +234,7 @@ function emitUsage(writeOut) {
     '  status            [--data-dir <dir>] [--json]',
     '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
     '  migration-status  [--data-dir <dir>] [--json]                  查看迁移结果',
+    '  relocate          [--data-dir <dir>] [--json]                  数据归位：旧库与旧技能草案移入天工目录备份（migrate 已包含）',
     '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库与记忆文件中的凭据（有命中时退出码 2）',
     '  redact-secrets    [--data-dir <dir>] [--json]                  清洗存量库中的凭据（独占锁）',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
@@ -554,8 +556,15 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
 
     if (command === 'migrate') {
       const res = runProductMigration({ dataDir, now: nowMs, force: Boolean(flags.force) });
-      emitJson(writeOut, { ...res, ok: res.ok !== false });
+      const relocation = res.ok !== false ? relocateTiangongData({ dataDir, now: nowMs }) : null;
+      emitJson(writeOut, { ...res, ok: res.ok !== false, relocation });
       return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'relocate') {
+      const res = relocateTiangongData({ dataDir, now: nowMs });
+      emitJson(writeOut, res);
+      return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
 
     if (command === 'migration-status') {

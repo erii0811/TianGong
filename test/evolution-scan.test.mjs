@@ -35,6 +35,7 @@ import {
   upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
 import { workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
+import { getReviewTicketDir } from '../src/core/evolution-scan.mjs';
 
 const tempDirs = [];
 const DAY_MS = 24 * 3600 * 1000;
@@ -354,7 +355,8 @@ test('mark-reviewed: 审阅票据精确标记实际呈现线索，审阅期间�
 
   const scan = scanWorkspaceEvolution({ dataDir, workspaceRoot: wsRoot, now });
   assert.equal(scan.totals.presentedSignals, 1);
-  const ticketDir = join(dataDir, 'evolve-review');
+  const ticketDir = getReviewTicketDir(dataDir);
+  assert.ok(ticketDir.replace(/\\/g, '/').includes('/.tiangong-home/state/evolve-review'), '审阅票据与 evolution.db 同在天工目录');
   assert.equal(readdirSync(ticketDir).length, 1, 'scan 应写入本轮审阅票据');
 
   // 审阅期间 Sidecar 把历史空工作区线索回填到当前工作区（id 仍 <= untilId）

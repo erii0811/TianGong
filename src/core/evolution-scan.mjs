@@ -30,6 +30,7 @@ import {
   isAgentScratchPath
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
@@ -56,7 +57,9 @@ const EVIDENCE_AFTER_STEPS = 6;
 const EVIDENCE_TIMELINE_MAX = 14;
 const MAX_TRANSCRIPT_READ_BYTES = 24 * 1024 * 1024;
 const UPDATE_CHUNK_SIZE = 400;
+// 审阅票据记录 evolution.db 线索编号，与库同在天工目录：<天工目录>/state/evolve-review/
 const REVIEW_TICKET_DIR = 'evolve-review';
+export const LEGACY_REVIEW_TICKET_DIR = REVIEW_TICKET_DIR;
 const REVIEW_TICKET_TTL_MS = 3 * DAY_MS;
 const MAX_REVIEW_TICKET_BYTES = 4 * 1024 * 1024;
 const MAX_BUSY_RETRIES = 6;
@@ -461,13 +464,20 @@ function emptyTotals() {
 // 3. scan：主题扫描（只读数据库，写入本轮审阅票据）
 // =============================================================================
 
+/**
+ * 审阅票据目录：<天工目录>/state/evolve-review
+ */
+export function getReviewTicketDir(dataDir) {
+  return join(resolveTiangongHomeForData(dataDir), 'state', REVIEW_TICKET_DIR);
+}
+
 function getReviewTicketPath(dataDir, wsHash, untilId, cutoffTs) {
-  return join(dataDir, REVIEW_TICKET_DIR, `${wsHash}-${untilId}-${cutoffTs}.json`);
+  return join(getReviewTicketDir(dataDir), `${wsHash}-${untilId}-${cutoffTs}.json`);
 }
 
 function pruneReviewTickets(dataDir, nowMs) {
   try {
-    const dir = join(dataDir, REVIEW_TICKET_DIR);
+    const dir = getReviewTicketDir(dataDir);
     if (!existsSync(dir)) return;
     for (const name of readdirSync(dir)) {
       if (!name.endsWith('.json')) continue;

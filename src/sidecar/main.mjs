@@ -45,6 +45,7 @@ import {
 } from '../core/external-sources.mjs';
 import { reconcileMemoryFiles } from '../core/memory-service.mjs';
 import { runProductMigration } from '../core/product-migration.mjs';
+import { relocateTiangongData } from '../core/data-relocation.mjs';
 import { ensureRepoTiangongMigrated } from '../core/repo-tiangong.mjs';
 import { evaluateLightModeSuggestion, resolveEffectivePolicy } from '../core/project-policy.mjs';
 import { migrateLegacyQuotaStoreIfNeeded } from '../core/quota-store.mjs';
@@ -206,6 +207,10 @@ function createEvolutionMaintainer({
   let productMigrationDone = false;
   let globalIndexReady = false;
   let lastProductMigration = null;
+  // 数据归位（旧库与旧草案移入天工目录备份）：完成前每 10 分钟最多重试一次（文件被占用等情况）
+  let relocationDone = false;
+  let lastRelocationAttemptAt = 0;
+  let lastRelocation = null;
   let lastReconcile = null;
   // 外部来源：每个来源最近一次同步结果与低频检测时间（进程内，Sidecar 启动时检测一次，之后每天一次）
   const lastExternalSyncById = new Map();
@@ -556,6 +561,16 @@ function createEvolutionMaintainer({
         }
       } catch (err) {
         lastProductMigration = { ok: false, error: String(err?.message || err) };
+      }
+    }
+
+    if (productMigrationDone && !relocationDone && (lastRelocationAttemptAt === 0 || Math.abs(now - lastRelocationAttemptAt) >= 10 * 60 * 1000)) {
+      lastRelocationAttemptAt = now;
+      try {
+        lastRelocation = relocateTiangongData({ dataDir, now });
+        if (lastRelocation?.done) relocationDone = true;
+      } catch (err) {
+        lastRelocation = { ok: false, done: false, error: String(err?.message || err) };
       }
     }
 
@@ -1386,6 +1401,9 @@ function createEvolutionMaintainer({
       lightModeSuggestionsCount: lightModeSuggestions.size,
       productMigration: lastProductMigration
         ? { ok: lastProductMigration.ok !== false, state: lastProductMigration.state || '' }
+        : null,
+      relocation: lastRelocation
+        ? { done: Boolean(lastRelocation.done), evolutionDb: lastRelocation.report?.evolutionDb?.state || '' }
         : null,
       memoryReconcile: lastReconcile,
       externalImports: Object.fromEntries(lastExternalSyncById.entries()),

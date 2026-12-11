@@ -179,7 +179,7 @@ test('项目记忆目录：名称-哈希8位、非法字符清洗、按 workspac
 
 test('迁移状态：分节写入、仓库条目、确认已读与 BOM/损坏回退', () => {
   const home = makeTempDir('tg-mig-status-');
-  assert.deepEqual(readMigrationStatus(home), { version: 1, evolutionDb: null, product: null, repos: {} });
+  assert.deepEqual(readMigrationStatus(home), { version: 1, evolutionDb: null, product: null, relocation: null, repos: {} });
   setMigrationSection('product', { status: 'done', at: 1 }, home);
   setRepoMigrationStatus('wshash01', { workspaceRoot: '/r', at: 2, moved: [{ from: '.claude/a', to: '.tiangong/a' }] }, home);
   acknowledgeRepoMigration('wshash01', home, { now: 3 });

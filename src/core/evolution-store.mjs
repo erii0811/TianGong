@@ -1069,6 +1069,8 @@ function initEvolutionSchema(db) {
         ? upgradeMemoriesToV2(db, nowMs)
         : (db.exec(EVOLUTION_V2_TABLES_DDL), null);
       ensureMemoryUniqueIndex(db);
+      // v3 新增来源状态列：升级前已导入的外部记忆按正常送达处理，由下一轮导入按来源文件重新判定
+      db.exec("UPDATE project_memories SET external_state = 'active' WHERE source_type = 'external' AND external_state = ''");
       const ftsReady = ensureMemoriesFts(db);
       if (ftsReady && report && report.memories > 0) {
         rebuildMemoriesFtsInTx(db);
