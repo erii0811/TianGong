@@ -212,6 +212,16 @@ export function probeExternalSource(sourceId, adapterOpts = {}) {
 }
 
 /**
+ * 是否需要做低频检测：用户开启过导入（已导入过）后又关闭的，视为明确不要该来源，不再检测（关闭后停止读取，也不再提示）
+ */
+export function shouldDetectExternalSource(sourceId, opts = {}) {
+  getAdapter(sourceId);
+  const ctxOpts = { tiangongHome: homeOf(opts), dataDir: opts.dataDir };
+  if (readExternalSourceConfig(sourceId, ctxOpts).enabled) return false;
+  return !readExternalImportState(sourceId, ctxOpts).hasImported;
+}
+
+/**
  * 低频检测（Sidecar 启动时与每天一次）：目录不存在时只有一次存在性检查；存在时只列目录与文件名统计有记忆的项目数，
  * 不读文件内容。目录不存在且从未记录过状态时不写任何文件
  */
@@ -669,7 +679,7 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
   const cfg = readExternalSourceConfig(sourceId, ctxOpts);
   const probe = adapter.probe(opts.adapterOpts || {});
   let state = readExternalImportState(sourceId, ctxOpts);
-  if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false) {
+  if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false && !cfg.enabled && !state.hasImported) {
     detectExternalSource(sourceId, { ...ctxOpts, adapterOpts: opts.adapterOpts, now: nowMs });
     state = readExternalImportState(sourceId, ctxOpts);
   }
@@ -737,7 +747,7 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
     links: cfg.links,
     readFailure: failures.length > 0 ? failures : null,
     hint: {
-      show: !cfg.enabled && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
+      show: !cfg.enabled && !state.hasImported && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
       projects: projectsWithMemory
     }
   };

@@ -41,6 +41,7 @@ import {
   EXTERNAL_DETECT_INTERVAL_MS,
   EXTERNAL_SOURCE_IDS,
   detectExternalSource,
+  shouldDetectExternalSource,
   syncExternalSource
 } from '../core/external-sources.mjs';
 import { reconcileMemoryFiles } from '../core/memory-service.mjs';
@@ -944,7 +945,7 @@ function createEvolutionMaintainer({
       }
       const imported = Number(res?.counts?.imported || 0) + Number(res?.counts?.updated || 0) + Number(res?.counts?.stateChanges || 0);
       out.changed += imported;
-      if (res?.skipped && (res.reason === 'disabled' || res.reason === 'missing')) {
+      if (res?.skipped && (res.reason === 'disabled' || res.reason === 'missing') && shouldDetectExternalSource(id, { dataDir })) {
         const lastDetect = lastExternalDetectAtById.get(id) || 0;
         if (forceDetect || lastDetect === 0 || Math.abs(now - lastDetect) >= EXTERNAL_DETECT_INTERVAL_MS) {
           lastExternalDetectAtById.set(id, now);
