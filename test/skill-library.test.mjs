@@ -405,7 +405,7 @@ test('常驻规则接入：确认后在 AG 用户级规则末尾追加一行引�
   // 撤销：只删这一行
   const off = requestResidentRuleChange('disconnect', { ...o, mode: 'now' });
   assert.equal(off.applied, true);
-  assert.equal(readFileSync(rulesPath, 'utf8'), '@[全局约定](./notes/x.md)\r\n\r\n# 我的规则\r\n\r\n- 全程中文\r\n');
+  assert.equal(readFileSync(rulesPath, 'utf8'), '@[全局约定](./notes/x.md)\r\n\r\n# 我的规则\r\n\r\n- 全程中文', '接入时补的结尾换行撤销时一并去掉，与原文件一致');
 
   // 手工加的引用（绝对路径、file:// 写法）也识别为已接入；夹在文字里的引用不删
   const abs = st0.globalPath.replace(/\\/g, '/');

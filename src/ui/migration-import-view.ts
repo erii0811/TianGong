@@ -57,6 +57,8 @@ interface MigrationStatus {
 interface RulesStatus {
   rulesFilePath: string;
   rulesFileExists: boolean;
+  rulesFileEncoding?: string;
+  encodingSupported?: boolean;
   globalPath: string;
   globalExists: boolean;
   referenceLine: string;
@@ -245,7 +247,14 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     pill.id = 'evo-mi-rules-state';
     sec.appendChild(pill);
     kv(sec, '宿主规则文件', `${rules.rulesFilePath}${rules.rulesFileExists ? '' : '（尚不存在，接入时创建）'}`, 'rulesFile');
+    if (rules.rulesFileExists && rules.rulesFileEncoding) kv(sec, '文件编码', rules.rulesFileEncoding, 'rulesEncoding');
     kv(sec, '引用行', rules.referenceLine, 'referenceLine');
+    const encodingBlocked = rules.encodingSupported === false;
+    if (encodingBlocked) {
+      const warn = createEl('p', 'hint', '规则文件的编码无法识别（支持 UTF-8、UTF-16、GBK），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行。');
+      warn.id = 'evo-mi-rules-encoding';
+      sec.appendChild(warn);
+    }
     kv(sec, '天工常驻规则', `${rules.globalPath}${rules.globalExists ? '' : '（尚不存在，接入时创建）'}`, 'globalFile');
     if (rules.pending) {
       const p = createEl('p', 'evo-sk-pending', `排队中：${rules.pending.action === 'connect' ? '接入' : '撤销'}（${formatDateTime(rules.pending.requestedAt)} 提交，等待没有运行中的会话且缓存过期后写入）`);
@@ -253,12 +262,13 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       sec.appendChild(p);
     }
     const actions = createEl('div', 'evo-item-actions');
-    if (!rules.connected) {
+    // 编码无法识别时不提供接入与撤销，只给上面的手工说明
+    if (!encodingBlocked && !rules.connected) {
       const btn = createButton('接入天工常驻规则', 'btn btn-sm btn-accent', 'btn-evo-rules-connect');
       btn.disabled = working;
       btn.addEventListener('click', () => { void changeRules('connect'); });
       actions.appendChild(btn);
-    } else if (!rules.inlineOnly) {
+    } else if (!encodingBlocked && !rules.inlineOnly) {
       const btn = createButton('撤销接入', 'btn btn-sm btn-ghost', 'btn-evo-rules-disconnect');
       btn.disabled = working;
       btn.addEventListener('click', () => { void changeRules('disconnect'); });
