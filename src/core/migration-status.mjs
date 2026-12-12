@@ -73,6 +73,7 @@ export function updateMigrationStatus(mutate, tiangongHome) {
     const p = getMigrationStatusPath(tiangongHome);
     return withFileLockSync(`${p}.lock`, () => {
       const current = readMigrationStatus(tiangongHome);
+      const before = JSON.stringify(sanitize(current));
       const next = typeof mutate === 'function' ? (mutate(current) || current) : current;
       const repos = isPlainObject(next.repos) ? next.repos : {};
       const repoKeys = Object.keys(repos);
@@ -83,6 +84,8 @@ export function updateMigrationStatus(mutate, tiangongHome) {
           .forEach((k) => { delete repos[k]; });
       }
       const payload = sanitize({ ...next, version: MIGRATION_STATUS_VERSION, repos });
+      // 内容没变就不重写（钩子等高频调用方不反复落盘）
+      if (existsSync(p) && JSON.stringify(payload) === before) return payload;
       atomicWriteFileSync(p, `${JSON.stringify(payload, null, 2)}\n`);
       return payload;
     }, { timeoutMs: 3000, staleMs: 30000 });
@@ -111,6 +114,69 @@ export function setRepoMigrationStatus(workspaceHash, value, tiangongHome) {
   return updateMigrationStatus((status) => {
     status.repos = isPlainObject(status.repos) ? status.repos : {};
     status.repos[key] = isPlainObject(value) ? value : {};
+    return status;
+  }, tiangongHome);
+}
+
+function itemKeys(list, field = 'from') {
+  return new Set((Array.isArray(list) ? list : []).map((x) => String(isPlainObject(x) ? x[field] : x)));
+}
+
+function unionBy(prevList, nextList, field = 'from') {
+  const out = Array.isArray(prevList) ? [...prevList] : [];
+  const seen = itemKeys(out, field);
+  for (const item of Array.isArray(nextList) ? nextList : []) {
+    const key = String(isPlainObject(item) ? item[field] : item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function sameKeySet(a, b, field = 'from') {
+  const ka = itemKeys(a, field);
+  const kb = itemKeys(b, field);
+  return ka.size === kb.size && [...ka].every((k) => kb.has(k));
+}
+
+/**
+ * 合并写入单个仓库的文件迁移结果：已移动、已去重与写入排除的记录累积（重复运行只处理剩余文件，不能把首次的记录冲掉），
+ * needsCommit 一旦为真保持为真；冲突与跳过以本次为准。本次没有新的移动、去重，冲突与跳过也没有新增时保留「已读」；
+ * 什么都没变时不改记录（不刷新时间、不落盘）
+ */
+export function mergeRepoMigrationStatus(workspaceHash, value, tiangongHome) {
+  const key = String(workspaceHash || '').trim();
+  if (!key || FORBIDDEN_KEYS.has(key) || !isPlainObject(value)) return null;
+  return updateMigrationStatus((status) => {
+    status.repos = isPlainObject(status.repos) ? status.repos : {};
+    const prev = isPlainObject(status.repos[key]) ? status.repos[key] : null;
+    if (!prev) {
+      status.repos[key] = value;
+      return status;
+    }
+    const newMoved = (value.moved || []).filter((m) => !itemKeys(prev.moved).has(String(m.from)));
+    const newDedup = (value.deduplicated || []).filter((m) => !itemKeys(prev.deduplicated).has(String(m.from)));
+    const newConflicts = (value.conflicts || []).filter((m) => !itemKeys(prev.conflicts).has(String(m.from)));
+    const newSkipped = (value.skipped || []).filter((m) => !itemKeys(prev.skipped).has(String(m.from)));
+    const newExcluded = (value.excluded || []).filter((x) => !itemKeys(prev.excluded, '').has(String(x)));
+    const unchanged = newMoved.length === 0 && newDedup.length === 0 && newExcluded.length === 0 &&
+      sameKeySet(prev.conflicts, value.conflicts) && sameKeySet(prev.skipped, value.skipped) &&
+      String(prev.state || '') === String(value.state || '') && !value.error === !prev.error;
+    if (unchanged) return status;
+    const hasNews = newMoved.length > 0 || newDedup.length > 0 || newConflicts.length > 0 || newSkipped.length > 0;
+    const merged = {
+      ...prev,
+      ...value,
+      moved: unionBy(prev.moved, value.moved),
+      deduplicated: unionBy(prev.deduplicated, value.deduplicated),
+      excluded: unionBy(prev.excluded, value.excluded, ''),
+      needsCommit: Boolean(prev.needsCommit) || Boolean(value.needsCommit)
+    };
+    if (hasNews) delete merged.acknowledgedAt;
+    else if (prev.acknowledgedAt) merged.acknowledgedAt = prev.acknowledgedAt;
+    if (!value.error) delete merged.error;
+    status.repos[key] = merged;
     return status;
   }, tiangongHome);
 }

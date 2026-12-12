@@ -12,7 +12,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { withFileLockSync } from './atomic-fs.mjs';
-import { getLegacyEvolutionDbPath, getHomeEvolutionDbPath } from './evolution-db-location.mjs';
+import { getLegacyEvolutionDbPath, getHomeEvolutionDbPath, resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
   backfillErrorCategoriesFromSignals,
   checkExclusiveLockSkip,
@@ -135,6 +135,11 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   const legacyDbPath = getLegacyEvolutionDbPath(dataDir);
   const hadLegacyDb = existsSync(legacyDbPath);
   const dbPath = getEvolutionDbPath(dataDir);
+  if (resolveEvolutionDbLocation(dataDir).state === 'legacy_fallback') {
+    // 旧库还没迁进天工目录（迁移失败、冷却中）：不在旧库原地升级库结构、退役记忆，等新库就位后再执行
+    setMigrationSection('product', { status: 'pending', at: nowMs, reason: 'evolution.db 尚未迁入天工目录，迁入后自动执行' }, tiangongHome);
+    return { ok: false, state: 'deferred', reason: 'legacy_fallback' };
+  }
   if (!force && existsSync(dbPath) && readEvolutionMeta(PRODUCT_MIGRATION_KEY, { dataDir }) === PRODUCT_MIGRATION_VERSION) {
     return { ok: true, state: 'already' };
   }

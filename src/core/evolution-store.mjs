@@ -1152,7 +1152,16 @@ function openReadOnlyConnection(dbPath) {
  * 注意：调用方必须在 finally 中执行 db.close()
  */
 export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
-  const dbPath = getEvolutionDbPath(dataDir);
+  const location = resolveEvolutionDbLocation(dataDir);
+  if (location.state === 'legacy_fallback') {
+    // 旧库还没迁进天工目录（迁移失败、冷却中）：本版本不读写旧库，也不在原地把旧库升级到新库结构
+    // （否则仍在运行的旧版进程会读到被改过的库），等新库就位后再读写；待归并线索留在队列里不丢
+    if (readOnly) return null;
+    const err = new Error('evolution.db 尚未迁入天工目录，暂不写库');
+    err.code = 'EVOLUTION_DB_DEFERRED';
+    throw err;
+  }
+  const dbPath = location.path;
   if (readOnly) {
     if (!existsSync(dbPath)) return null;
     let db = openReadOnlyConnection(dbPath);

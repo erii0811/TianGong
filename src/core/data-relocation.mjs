@@ -16,8 +16,13 @@ import {
   getHomeEvolutionDbPath,
   getLegacyEvolutionDbPath,
   getLegacyMigrationMarkerPath,
-  resolveEvolutionDbLocation
+  readDbFileSequences,
+  readLegacyMigrationMarker,
+  repairLegacyMigrationMarker,
+  resolveEvolutionDbLocation,
+  sequencesCover
 } from './evolution-db-location.mjs';
+import { insertFrictionSignals } from './evolution-store.mjs';
 import { getReviewTicketDir, LEGACY_REVIEW_TICKET_DIR } from './evolution-scan.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
@@ -88,38 +93,124 @@ function quickCheckOk(dbPath) {
 }
 
 /**
+ * 把旧库的 WAL 合并进主库并截断（归位前调用：之后只有主库一个有效文件，移走时数据不会拆在两处）
+ */
+function checkpointLegacyDb(legacyPath) {
+  let db = null;
+  try {
+    db = new DatabaseSync(legacyPath);
+    db.exec('PRAGMA busy_timeout = 2000;');
+    const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    return { ok: Number(row?.busy ?? 0) === 0 };
+  } catch (err) {
+    return { ok: false, error: String(err?.code || err?.message || err) };
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 迁移后旧版进程（如更新时因开发服务在跑而没停的旧 Sidecar）又写进旧库的线索，按 uid 并入新库（已在新库里的忽略）
+ */
+function mergeLegacySignals(legacyPath, dataDir) {
+  let db = null;
+  let rows = [];
+  try {
+    db = new DatabaseSync(legacyPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000;');
+    rows = db.prepare('SELECT uid, ts, workspace_hash, conversation_id, signal_type, target, fingerprint, payload_json, processed FROM friction_signals').all();
+  } catch {
+    rows = [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+  if (rows.length === 0) return { ok: true, inserted: 0 };
+  const res = insertFrictionSignals(rows, { dataDir, skipIfLocked: false });
+  return { ok: res.ok !== false, inserted: Number(res.inserted || 0) };
+}
+
+/**
+ * 迁移标记记下了迁移时旧库各自增表的序号：旧库现在的序号更大，说明迁移后旧版进程又写过（线索之外的表）
+ */
+function divergedLegacyTables(legacyPath, marker) {
+  if (!marker?.sequences || typeof marker.sequences !== 'object') return [];
+  const now = readDbFileSequences(legacyPath) || {};
+  return Object.entries(now)
+    .filter(([name, seq]) => name !== 'friction_signals' && Number(seq || 0) > Number(marker.sequences[name] ?? 0))
+    .map(([name]) => name);
+}
+
+/**
  * 旧 evolution.db 移入备份：返回 { state, files?, backupDir?, error? }
- * state：moved | nothing（没有旧库）| not_migrated（还没迁移或迁移失败、仍在用旧库）| unverified（新库缺失或完整性检查未通过）|
- *        locked（旧库被 CLI 独占）| busy（文件被占用，稍后重试）| failed
+ * state：moved | nothing（没有旧库）| not_migrated（还没迁移或迁移失败、仍在用旧库）| unverified（新库缺失、完整性检查未通过，
+ *        或新库不是迁移得到的库）| diverged（迁移后旧库的线索之外的表又被写过）| locked（旧库被 CLI 独占）|
+ *        busy（文件被占用，稍后重试）| failed
+ * - 标记缺失但新库已在位时，先核对新库覆盖旧库再补写标记（改名就位后标记写入失败的情形）
+ * - 新库各自增表的序号不小于标记里迁移时的序号，才确认新库就是迁移得到的库（新库被删后新建的空库不会让旧库被移走）
+ * - 移走前把旧库的 WAL 合并进主库，迁移后旧版进程写进旧库的线索按 uid 并入新库
  */
 export function backupLegacyEvolutionDb({ dataDir, now } = {}) {
   const nowMs = nowOf(now);
   const legacyPath = getLegacyEvolutionDbPath({ dataDir });
   const homePath = getHomeEvolutionDbPath({ dataDir });
   const markerPath = getLegacyMigrationMarkerPath({ dataDir });
-  const present = DB_SIDE_SUFFIXES.filter((suf) => existsSync(`${legacyPath}${suf}`));
+  let present = DB_SIDE_SUFFIXES.filter((suf) => existsSync(`${legacyPath}${suf}`));
   if (present.length === 0) return { state: 'nothing' };
   if (legacyPath === homePath) return { state: 'nothing' };
-  if (!existsSync(markerPath)) return { state: 'not_migrated' };
+  let marker = readLegacyMigrationMarker({ dataDir });
+  if (!marker) {
+    if (!present.includes('')) return { state: 'not_migrated' };
+    const repaired = repairLegacyMigrationMarker({ dataDir }, { now: nowMs });
+    if (repaired.state !== 'repaired') {
+      return { state: 'not_migrated', ...(repaired.state === 'not_covered' ? { reason: 'home_db_not_covering_legacy' } : {}) };
+    }
+    marker = readLegacyMigrationMarker({ dataDir }) || {};
+  }
   const location = resolveEvolutionDbLocation({ dataDir }, { migrate: false, now: nowMs });
   if (location.state !== 'home' || !existsSync(homePath) || !quickCheckOk(homePath)) return { state: 'unverified' };
   if (legacyExclusiveLockActive(legacyPath)) return { state: 'locked' };
+  if (marker.sequences && typeof marker.sequences === 'object' && !sequencesCover(readDbFileSequences(homePath), marker.sequences)) {
+    return { state: 'unverified', reason: 'home_db_not_migrated_copy' };
+  }
+  if (!present.includes('')) {
+    // 主库已经移走、只剩 -wal / -shm：归位前做过合并，这些是空的残留，直接删掉，不再拆到另一个备份目录
+    const removed = [];
+    for (const suf of present) {
+      try {
+        unlinkSync(`${legacyPath}${suf}`);
+        removed.push(`evolution.db${suf}`);
+      } catch {
+        // 下次重试
+      }
+    }
+    return { state: removed.length === present.length ? 'nothing' : 'busy', removedLeftovers: removed };
+  }
+  const ckpt = checkpointLegacyDb(legacyPath);
+  if (!ckpt.ok) return { state: 'busy', error: ckpt.error || 'wal_checkpoint_busy' };
+  const merged = mergeLegacySignals(legacyPath, dataDir);
+  if (!merged.ok) return { state: 'busy', error: 'merge_signals_failed' };
+  const diverged = divergedLegacyTables(legacyPath, marker);
+  if (diverged.length > 0) return { state: 'diverged', tables: diverged, mergedSignals: merged.inserted };
+  present = DB_SIDE_SUFFIXES.filter((suf) => existsSync(`${legacyPath}${suf}`));
   const home = resolveTiangongHomeForData(dataDir);
   const backupDir = join(getTiangongBackupsDir(home), stampOf(nowMs), 'plugin-data', 'db');
   const moved = [];
   try {
-    // 先移主库：被占用时这里就失败，-wal / -shm 保持原样，下次整体重试
-    for (const suf of present.includes('') ? ['', ...present.filter((x) => x)] : present) {
-      const src = `${legacyPath}${suf}`;
-      moveFile(src, join(backupDir, `evolution.db${suf}`));
-      moved.push(`evolution.db${suf}`);
-    }
+    // 先移主库：被占用时这里就失败，下次整体重试；主库移走后 -wal / -shm 只是合并后的空残留，移不走就删掉
+    moveFile(legacyPath, join(backupDir, 'evolution.db'));
+    moved.push('evolution.db');
   } catch (err) {
     const code = String(err?.code || '');
-    if (moved.length === 0 && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
-      return { state: 'busy', error: code };
-    }
+    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') return { state: 'busy', error: code };
     return { state: 'failed', files: moved, backupDir, error: String(err?.message || err) };
+  }
+  for (const suf of present.filter((x) => x)) {
+    try {
+      moveFile(`${legacyPath}${suf}`, join(backupDir, `evolution.db${suf}`));
+      moved.push(`evolution.db${suf}`);
+    } catch {
+      try { unlinkSync(`${legacyPath}${suf}`); } catch { /* 下次归位时清理 */ }
+    }
   }
   // 备份只保留清洗后的副本：旧库里还没清洗过的凭据原文（迁移只清洗新库）在备份里同样清洗，
   // secure_delete + VACUUM 后改回单文件，原文不留在空闲页与日志里
@@ -245,7 +336,7 @@ export function relocateTiangongData({ dataDir, now } = {}) {
     report.reviewTickets = { error: String(err?.message || err) };
   }
   const dbState = report.evolutionDb?.state;
-  const pending = ['busy', 'locked', 'failed', 'unverified', 'not_migrated'].includes(dbState) ||
+  const pending = ['busy', 'locked', 'failed', 'unverified', 'not_migrated', 'diverged'].includes(dbState) ||
     Number(report.skillDrafts?.failed || 0) > 0 ||
     existsSync(draftsDir);
   const changed = dbState === 'moved' ||
