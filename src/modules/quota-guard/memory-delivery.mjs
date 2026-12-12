@@ -690,7 +690,7 @@ function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
   const nowPerf = typeof opts?.nowPerf === 'function' ? opts.nowPerf : () => performance.now();
   const budgetRaw = Number(opts?.budgetMs);
   const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
-  const t0 = nowPerf();
+  const t0 = Number.isFinite(Number(opts?.startedAt)) ? Number(opts.startedAt) : nowPerf();
   const overBudget = () => {
     const elapsed = nowPerf() - t0;
     return !Number.isFinite(elapsed) || elapsed > budgetMs;
@@ -792,12 +792,16 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
     if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return {};
     const scope = resolveDeliveryScope(payload);
     const texts = [];
+    // 提醒预算覆盖每次调用都会走的整段（读会话状态、送出待注入提醒、算情境提醒）；开局补注每个会话只有一次，不计入
+    const nowPerf = typeof opts.nowPerf === 'function' ? opts.nowPerf : (typeof ctx?.perfNow === 'function' ? ctx.perfNow : () => performance.now());
+    let callStartedAt = nowPerf();
 
     let state = readDeliveryState(identity.conversationId, ctx);
     if (!state.startAt) {
       const startText = evaluateSessionStart(payload, ctx, identity, scope);
       if (startText) texts.push(startText);
       state = readDeliveryState(identity.conversationId, ctx);
+      callStartedAt = nowPerf();
     }
 
     if (state.pending.length > 0) {
@@ -822,7 +826,7 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
       }
     }
 
-    const ctxOpts = { ...opts, nowPerf: opts.nowPerf || ctx?.perfNow };
+    const ctxOpts = { ...opts, nowPerf, startedAt: callStartedAt };
     const reminder = evaluateContextReminders(payload, ctx, identity, scope, state, ctxOpts);
     if (reminder) {
       patchDeliveryState(identity.conversationId, ctx, (s) => {

@@ -26,16 +26,14 @@ import {
   isExclusiveLockActive,
   listInboxProposals,
   recordWorkspaceMeta,
-  redactEvolutionSecrets,
-  scanEvolutionSecrets,
   withExclusiveLock
 } from '../core/evolution-store.mjs';
 import {
   convertExternalMemory,
   markMemoryDuplicate,
-  reconcileMemoryFiles,
-  scanMemoryFileSecrets
+  reconcileMemoryFiles
 } from '../core/memory-service.mjs';
+import { redactAllSecrets, scanAllSecrets } from '../core/secret-maintenance.mjs';
 import {
   EXTERNAL_SOURCE_IDS,
   getExternalSourceStatus,
@@ -235,8 +233,8 @@ function emitUsage(writeOut) {
     '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
     '  migration-status  [--data-dir <dir>] [--json]                  查看迁移结果',
     '  relocate          [--data-dir <dir>] [--json]                  数据归位：旧库与旧技能草案移入天工目录备份（migrate 已包含）',
-    '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库与记忆文件中的凭据（有命中时退出码 2）',
-    '  redact-secrets    [--data-dir <dir>] [--json]                  清洗存量库中的凭据（独占锁）',
+    '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库（含字节级残留）、记忆文件、备份与宿主缓存中的凭据（有命中时退出码 2）',
+    '  redact-secrets    [--data-dir <dir>] [--json]                  清洗上述全部位置的凭据并重建索引（独占锁）',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
     '  import-status     [--source claude] [--data-dir <dir>] [--json]  外部来源导入状态（已导入、已跳过、未关联、读取失败）',
     '  import-enable     [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  开启导入并立即同步一轮',
@@ -573,22 +571,15 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     }
 
     if (command === 'scan-secrets') {
-      const dbScan = scanEvolutionSecrets({ dataDir });
-      const fileScan = scanMemoryFileSecrets({ dataDir });
-      const total = Number(dbScan.total || 0) + Number(fileScan.total || 0);
-      emitJson(writeOut, {
-        ok: true,
-        clean: total === 0,
-        total,
-        database: dbScan,
-        memoryFiles: fileScan
-      });
-      return total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
+      // 严格只读：不迁移旧库、不升级库结构；范围含数据库（含字节级残留）、记忆文件、备份与宿主缓存
+      const res = scanAllSecrets({ dataDir });
+      emitJson(writeOut, res);
+      return res.total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
     }
 
     if (command === 'redact-secrets') {
       const res = withExclusiveLock(
-        () => redactEvolutionSecrets({ dataDir, skipIfLocked: false, now: nowMs }),
+        () => redactAllSecrets({ dataDir, skipIfLocked: false, now: nowMs }),
         { dataDir, now: nowMs }
       );
       emitJson(writeOut, { ...res, ok: res.ok !== false });

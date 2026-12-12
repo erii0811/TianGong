@@ -54,7 +54,8 @@ import {
   listProjectMemoryDirs,
   resolveTiangongHomeForData
 } from './tiangong-home.mjs';
-import { findCredentials } from './privacy-redact.mjs';
+import { detectCredentialLabel, findCredentials, redactCredentials } from './privacy-redact.mjs';
+import { redactTextFile } from './secret-scan.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
@@ -651,6 +652,8 @@ export function forgetMemory(input = {}, ctx = {}) {
     const mem = loaded.mem;
     const reason = String(input.reason ?? '').trim();
     if (Array.from(reason).length < 2) return fail('MISSING_REASON', '删除必须写明原因 reason');
+    const secretLabel = detectCredentialLabel(reason);
+    if (secretLabel) return fail('SECRET_DETECTED', `检测到疑似${secretLabel}（字段 reason），记忆相关入参不得包含任何密钥与凭据`, { field: 'reason' });
     if (mem.scope !== 'project_private') {
       return proposeMemoryChange(mem, { action: 'forget', reason }, ctx);
     }
@@ -702,9 +705,10 @@ export function getMemories(input = {}, ctx = {}) {
       if (m.filePath && m.sourceType === 'native') {
         const file = readMemoryFile(m.filePath);
         if (file && file.body) {
-          body = file.body;
-          why = file.why || why;
-          howToApply = file.howToApply || howToApply;
+          // 记忆文件可能被手工写进凭据：返回给模型前同样脱敏
+          body = redactCredentials(file.body).text;
+          why = file.why ? redactCredentials(file.why).text : why;
+          howToApply = file.howToApply ? redactCredentials(file.howToApply).text : howToApply;
         }
       }
       items.push({
@@ -749,6 +753,8 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     const query = String(input.query ?? '').trim();
     if (!query) return fail('INVALID_PARAMS', 'query 不能为空');
     if (Array.from(query).length > 200) return fail('TOO_LONG', 'query 不能超过 200 字');
+    const secretLabel = detectCredentialLabel(query);
+    if (secretLabel) return fail('SECRET_DETECTED', `检测到疑似${secretLabel}（字段 query），记忆相关入参不得包含任何密钥与凭据`, { field: 'query' });
     let wsHash = '';
     if (input.workspaceRoot) {
       const ws = resolveWorkspace(input.workspaceRoot);
@@ -1099,6 +1105,8 @@ export function reconcileMemoryFiles(ctx = {}) {
     const memRoot = dirname(getGlobalMemoryDir({ tiangongHome }));
     if (!existsSync(memRoot)) return { ok: true, ...stats };
     const nowMs = nowOf(ctx.now);
+    // 手工写进记忆文件的凭据先清洗：对账按清洗后的内容回写索引
+    stats.redactedFiles = redactMemoryFileSecrets(ctx).files;
     const rows = listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
       .filter((m) => m.filePath && m.scope !== 'project_shared');
     const referenced = new Map(rows.map((m) => [pathKey(m.filePath), m]));
@@ -1261,6 +1269,65 @@ function applyFileEdit(m, parsed, ctx) {
   return Boolean(outcome.value?.ok);
 }
 
+
+/**
+ * 清洗天工记忆目录里的凭据（全局与各项目目录的 .md / .json，按文本替换，其余内容不变）：
+ * 与索引同步的记忆文件同时更新索引里的内容哈希；文件曾被手工修改（哈希本就对不上）的保持原哈希，由对账按清洗后的内容回写索引。
+ * 返回 { files, redacted, items: [{ file, count }] }
+ */
+export function redactMemoryFileSecrets(ctx = {}) {
+  const out = { files: 0, redacted: 0, items: [] };
+  try {
+    const tiangongHome = homeOf(ctx);
+    const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
+    const rowsByPath = new Map(
+      listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
+        .filter((m) => m.filePath)
+        .map((m) => [pathKey(m.filePath), m])
+    );
+    const hashUpdates = [];
+    for (const dir of dirs) {
+      let names = [];
+      try {
+        names = readdirSync(dir).filter((n) => /\.(?:md|json)$/i.test(n));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const file = join(dir, name);
+        let before = '';
+        try {
+          before = readFileSync(file, 'utf8');
+        } catch {
+          continue;
+        }
+        if (findCredentials(before).length === 0) continue;
+        const res = redactTextFile(file);
+        if (!res.changed) continue;
+        out.files += 1;
+        out.redacted += res.count;
+        out.items.push({ file, count: res.count });
+        const row = rowsByPath.get(pathKey(file));
+        if (row && row.contentHash === computeMemoryContentHash(before)) {
+          try {
+            hashUpdates.push({ id: row.id, hash: computeMemoryContentHash(readFileSync(file, 'utf8')) });
+          } catch {
+            // 读不到新内容时保留原哈希，由对账处理
+          }
+        }
+      }
+    }
+    if (hashUpdates.length > 0) {
+      withEvolutionWriteTransaction((db) => {
+        const stmt = db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ?');
+        for (const u of hashUpdates) stmt.run(u.hash, u.id);
+      }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowOf(ctx.now) });
+    }
+  } catch {
+    // Fail-Open
+  }
+  return out;
+}
 
 /**
  * 只读扫描天工记忆目录（全局与各项目目录的 .md / workspace.json）中的凭据：只报文件与类别，不回显原文

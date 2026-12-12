@@ -24,6 +24,7 @@ import {
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { parseMemoryFile } from './memory-files.mjs';
+import { findCredentials } from './privacy-redact.mjs';
 
 export const CLAUDE_SOURCE_ID = 'claude';
 export const CLAUDE_CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR';
@@ -379,6 +380,8 @@ export function extractBacktickTriggers(text, maxKeywords = MAX_CLAUDE_KEYWORDS,
   while ((m = re.exec(clean)) !== null) {
     const snippet = m[1].trim();
     if (!snippet) continue;
+    // 含凭据的片段不作为触发器（正文入库时另行脱敏）
+    if (findCredentials(snippet).length > 0) continue;
     if (looksLikePathOrGlob(snippet)) {
       const norm = snippet.replace(/\\/g, '/').replace(/^\.\/+/, '');
       const key = norm.toLowerCase();

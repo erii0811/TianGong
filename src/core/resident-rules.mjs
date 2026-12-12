@@ -21,6 +21,9 @@ const REFERENCE_RE = /@\[[^\]\r\n]*\]\(([^)\r\n]+)\)/g;
 const MAX_REFERENCE_DEPTH = 2;
 const MAX_REFERENCED_FILES = 24;
 const MAX_REFERENCED_FILE_BYTES = 512 * 1024;
+// 被引用文件合计最多读 2 MB：引用很多大文件时（最坏 24 × 512 KB）也把开局补注与派工补注的耗时压在常数级；
+// 超出部分按「没有常驻内容」处理（宁可重复送达也不漏送）
+export const MAX_REFERENCED_TOTAL_BYTES = 2 * 1024 * 1024;
 const MIN_BODY_SIGNATURE_CHARS = 12;
 const BODY_SIGNATURE_CHARS = 60;
 const MIN_TITLE_SIGNATURE_CHARS = 6;
@@ -66,14 +69,14 @@ export function resolveRuleReference(rawTarget, baseDir) {
   }
 }
 
-function readBoundedText(filePath) {
+function readBoundedText(filePath, maxBytes = MAX_REFERENCED_FILE_BYTES) {
   let fd = null;
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return null;
     fd = openSync(filePath, 'r');
     const st = fstatSync(fd);
-    const len = Math.min(Number(st.size || 0), MAX_REFERENCED_FILE_BYTES);
+    const len = Math.min(Number(st.size || 0), MAX_REFERENCED_FILE_BYTES, Math.max(0, maxBytes));
     const buf = Buffer.allocUnsafe(len);
     let offset = 0;
     while (offset < len) {
@@ -92,11 +95,13 @@ function readBoundedText(filePath) {
 }
 
 /**
- * 汇总常驻规则正文（含引用展开），返回 { paths: Set<规范路径>, normalized: 归一化正文, fileCount }
+ * 汇总常驻规则正文（含引用展开），返回 { paths: Set<规范路径>, normalized: 归一化正文, fileCount, referencedBytes }
+ * 被引用文件合计最多读 MAX_REFERENCED_TOTAL_BYTES（maxReferencedBytes 可覆盖，供单测）
  */
-export function collectResidentCorpus({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
+export function collectResidentCorpus({ appDataDir, configRoot, workspaceRoots = [], maxReferencedBytes = MAX_REFERENCED_TOTAL_BYTES } = {}) {
   const paths = new Set();
   const texts = [];
+  let referencedBytes = 0;
   try {
     const { files } = listResidentRuleSources({ appDataDir, configRoot, workspaceRoots });
     const queue = files.map((f) => ({ path: f.path, text: f.text, depth: 0 }));
@@ -109,20 +114,21 @@ export function collectResidentCorpus({ appDataDir, configRoot, workspaceRoots =
       texts.push(item.text);
       if (item.depth >= MAX_REFERENCE_DEPTH) continue;
       for (const m of item.text.matchAll(REFERENCE_RE)) {
-        if (referenced >= MAX_REFERENCED_FILES) break;
+        if (referenced >= MAX_REFERENCED_FILES || referencedBytes >= maxReferencedBytes) break;
         const target = resolveRuleReference(m[1], dirname(item.path));
         const targetKey = residentPathKey(target);
         if (!targetKey || paths.has(targetKey)) continue;
-        const text = readBoundedText(target);
+        const text = readBoundedText(target, maxReferencedBytes - referencedBytes);
         if (text === null) continue;
         referenced += 1;
+        referencedBytes += Buffer.byteLength(text, 'utf8');
         queue.push({ path: target, text, depth: item.depth + 1 });
       }
     }
   } catch {
     // Fail-Open
   }
-  return { paths, normalized: normalizeResidentText(texts.join('\n')), fileCount: paths.size };
+  return { paths, normalized: normalizeResidentText(texts.join('\n')), fileCount: paths.size, referencedBytes };
 }
 
 /**

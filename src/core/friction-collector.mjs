@@ -568,16 +568,27 @@ function createEmptySessionState(convId) {
   };
 }
 
-function sanitizeSessionState(raw, convId) {
+/**
+ * 读入并规整单个会话的采集状态（旧版本写下的命令原文、报错摘要与上下文摘要在这里统一脱敏）
+ */
+export function sanitizeSessionState(raw, convId) {
   const base = createEmptySessionState(convId);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
   base.offset = Number.isFinite(Number(raw.offset)) && Number(raw.offset) >= 0 ? Math.trunc(Number(raw.offset)) : 0;
   base.lastMtimeMs = Number.isFinite(Number(raw.lastMtimeMs)) && Number(raw.lastMtimeMs) >= 0 ? Math.trunc(Number(raw.lastMtimeMs)) : 0;
   base.lastSeenMs = Number.isFinite(Number(raw.lastSeenMs)) && Number(raw.lastSeenMs) >= 0 ? Math.trunc(Number(raw.lastSeenMs)) : 0;
   base.workspaceHash = typeof raw.workspaceHash === 'string' ? raw.workspaceHash.trim() : '';
-  base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? raw.pendingToolCalls.slice(-MAX_PENDING_TOOL_CALLS) : [];
-  base.lastCommand = raw.lastCommand && typeof raw.lastCommand === 'object' ? raw.lastCommand : null;
-  base.recentFailedCmds = Array.isArray(raw.recentFailedCmds) ? raw.recentFailedCmds.slice(-MAX_RECENT_FAILED_CMDS) : [];
+  // 旧版本写下的命令原文与报错摘要可能未脱敏：读入时统一脱敏，下次落盘即清掉残留
+  const scrubCommandItem = (item) => (item && typeof item === 'object' && !Array.isArray(item)
+    ? {
+        ...item,
+        ...(typeof item.command === 'string' ? { command: redactCredentialText(item.command) } : {}),
+        ...(typeof item.errorSummary === 'string' ? { errorSummary: redactCredentialText(item.errorSummary) } : {})
+      }
+    : item);
+  base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? raw.pendingToolCalls.slice(-MAX_PENDING_TOOL_CALLS).map(scrubCommandItem) : [];
+  base.lastCommand = raw.lastCommand && typeof raw.lastCommand === 'object' ? scrubCommandItem(raw.lastCommand) : null;
+  base.recentFailedCmds = Array.isArray(raw.recentFailedCmds) ? raw.recentFailedCmds.slice(-MAX_RECENT_FAILED_CMDS).map(scrubCommandItem) : [];
   if (raw.editCounts && typeof raw.editCounts === 'object' && !Array.isArray(raw.editCounts)) {
     for (const [k, v] of Object.entries(raw.editCounts).slice(0, MAX_EDIT_TRACKED_FILES)) {
       const cnt = Number(v);
@@ -593,16 +604,16 @@ function sanitizeSessionState(raw, convId) {
   base.evolveExcluded = raw.evolveExcluded === true;
   base.userTurns = Number.isFinite(Number(raw.userTurns)) && Number(raw.userTurns) > 0 ? Math.trunc(Number(raw.userTurns)) : 0;
   base.lastAssistantSummary = typeof raw.lastAssistantSummary === 'string'
-    ? raw.lastAssistantSummary.slice(0, MAX_CONTEXT_SUMMARY_CHARS)
+    ? redactCredentialText(raw.lastAssistantSummary).slice(0, MAX_CONTEXT_SUMMARY_CHARS)
     : '';
   base.openIntent = raw.openIntent && typeof raw.openIntent === 'object' && !Array.isArray(raw.openIntent)
     ? {
         ts: Number(raw.openIntent.ts) || 0,
         lastActivityTs: Number(raw.openIntent.lastActivityTs) || 0,
-        quote: String(raw.openIntent.quote || ''),
+        quote: redactCredentialText(String(raw.openIntent.quote || '')),
         intent: String(raw.openIntent.intent || ''),
         corrections: Array.isArray(raw.openIntent.corrections) ? raw.openIntent.corrections.map(String).slice(0, 9) : [],
-        contextSummary: String(raw.openIntent.contextSummary || '').slice(0, MAX_CONTEXT_SUMMARY_CHARS),
+        contextSummary: redactCredentialText(String(raw.openIntent.contextSummary || '')).slice(0, MAX_CONTEXT_SUMMARY_CHARS),
         writes: Array.isArray(raw.openIntent.writes) ? raw.openIntent.writes.map(String).slice(0, MAX_INTENT_WRITES) : [],
         memorySaveCalls: Number(raw.openIntent.memorySaveCalls) || 0,
         memorySaveOk: raw.openIntent.memorySaveOk === true,
@@ -871,11 +882,14 @@ export function extractTranscriptFrictionSignals(
       if (outcome.kind === 'fail') {
         const cmdTarget = matchedCall.command.slice(0, 240);
         const rawForFingerprint = outcome.multilineText || outcome.cleanText;
+        // 指纹沿用报错原文（不可逆哈希，与历史指纹保持一致）；入线索与采集状态的报错文本先脱敏，再截断与归一化，
+        // 避免截断后的令牌残片、转小写后的前缀类密钥漏检
         const fingerprint = computeErrorFingerprint(rawForFingerprint);
         if (!fingerprint) continue;
-        const normalizedErr = normalizeErrorText(rawForFingerprint);
-        const focusedSummary = extractErrorFocusText(rawForFingerprint).replace(/\s+/g, ' ').trim();
-        const errorSummary = (focusedSummary || outcome.cleanText).slice(0, 300);
+        const safeErrorText = redactCredentialText(rawForFingerprint);
+        const normalizedErr = normalizeErrorText(safeErrorText);
+        const focusedSummary = extractErrorFocusText(safeErrorText).replace(/\s+/g, ' ').trim();
+        const errorSummary = (focusedSummary || redactCredentialText(outcome.cleanText)).slice(0, 300);
 
         signals.push({
           uid: computeSignalUid({

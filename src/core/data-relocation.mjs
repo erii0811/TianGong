@@ -22,6 +22,7 @@ import { getReviewTicketDir, LEGACY_REVIEW_TICKET_DIR } from './evolution-scan.m
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { getRepoMemorySyncStatePath } from './repo-memory-sync.mjs';
+import { redactDatabaseFile } from './secret-scan.mjs';
 import { migrateLegacySkillDrafts } from './skill-library.mjs';
 import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
 
@@ -120,18 +121,28 @@ export function backupLegacyEvolutionDb({ dataDir, now } = {}) {
     }
     return { state: 'failed', files: moved, backupDir, error: String(err?.message || err) };
   }
+  // 备份只保留清洗后的副本：旧库里还没清洗过的凭据原文（迁移只清洗新库）在备份里同样清洗，
+  // secure_delete + VACUUM 后改回单文件，原文不留在空闲页与日志里
+  let redaction = { ok: true, redacted: 0 };
+  try {
+    const res = redactDatabaseFile(join(backupDir, 'evolution.db'));
+    redaction = { ok: res.ok !== false, redacted: Number(res.redacted || 0), vacuumed: Boolean(res.vacuumed), ...(res.error ? { error: res.error } : {}) };
+  } catch (err) {
+    redaction = { ok: false, redacted: 0, error: String(err?.message || err) };
+  }
   try {
     const marker = readJsonSafe(markerPath) || {};
     atomicWriteFileSync(markerPath, `${JSON.stringify({
       ...marker,
       backedUpAt: new Date(nowMs).toISOString(),
       backedUpTo: backupDir,
-      backedUpFiles: moved
+      backedUpFiles: moved,
+      backupRedacted: redaction.ok
     }, null, 2)}\n`);
   } catch {
     // 标记补记失败不影响结果
   }
-  return { state: 'moved', files: moved, backupDir };
+  return { state: 'moved', files: moved, backupDir, redaction };
 }
 
 /**

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { redactCredentials } from './privacy-redact.mjs';
 import {
   getGlobalMemoryDir,
   getTiangongMemoryDir,
@@ -268,6 +269,17 @@ export function isInsideMemoryDir(filePath, tiangongHome) {
 }
 
 /**
+ * 记忆的文本字段（标题、摘要、正文、为什么、适用条件）统一脱敏后的副本
+ */
+export function redactMemoryTextFields(mem = {}) {
+  const out = { ...mem };
+  for (const key of ['title', 'description', 'body', 'guidance', 'why', 'howToApply']) {
+    if (typeof out[key] === 'string' && out[key]) out[key] = redactCredentials(out[key]).text;
+  }
+  return out;
+}
+
+/**
  * 写入（或改写）一条记忆文件：已有 filePath 且在记忆目录内时原地改写，否则按「编号-标题片段.md」新建
  * 返回 { ok, filePath, contentHash, dir }
  */
@@ -291,7 +303,8 @@ export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspa
       target = join(dir, `${idPart}${slugifyMemoryTitle(mem?.title)}.md`);
     }
     mkdirSync(dir, { recursive: true });
-    const text = serializeMemoryFile(mem);
+    // 写文件前统一脱敏（入库已脱敏；这里兜住旧库原文、手工或外部来源带进来的凭据）
+    const text = serializeMemoryFile(redactMemoryTextFields(mem));
     atomicWriteFileSync(target, text);
     return { ok: true, filePath: target, contentHash: computeMemoryContentHash(text), dir };
   } catch (err) {
@@ -353,8 +366,8 @@ export function renderMemoryIndex(entries, { heading = '记忆索引' } = {}) {
   }
   for (const e of list) {
     const rel = basename(String(e.filePath));
-    const title = truncateChars(e.title, INDEX_LINE_TITLE_CHARS);
-    const how = truncateChars(e.howToApply || e.description || '', INDEX_LINE_HOW_CHARS);
+    const title = truncateChars(redactCredentials(String(e.title ?? '')).text, INDEX_LINE_TITLE_CHARS);
+    const how = truncateChars(redactCredentials(String(e.howToApply || e.description || '')).text, INDEX_LINE_HOW_CHARS);
     const typeTag = String(e.memoryType || 'lesson');
     lines.push(`- [#${e.id} [${typeTag}] ${title}](${rel.replace(/ /g, '%20')})${how ? ` — ${how}` : ''}`);
   }

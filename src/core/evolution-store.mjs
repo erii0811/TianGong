@@ -66,7 +66,14 @@ import {
   getPendingSignalsPath,
   resolvePluginDataDir
 } from './friction-log.mjs';
-import { redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
+import { findCredentials, redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
+import {
+  compactDatabase,
+  optimizeFtsTable,
+  redactDatabaseSecrets,
+  scanDatabaseFile,
+  scanFileBytes
+} from './secret-scan.mjs';
 import { getRepoTiangongPath } from './repo-tiangong.mjs';
 import {
   findProjectMemoryDir,
@@ -983,17 +990,21 @@ function upgradeMemoriesToV2(db, nowMs) {
     for (const row of rows) {
       report.memories += 1;
       const memId = Number(row.id);
+      // 含凭据的旧触发器（关键词、路径或报错原文）不搬迁：与新写入一样，凭据片段不作为触发器
       for (const glob of safeParseJsonArray(row.path_globs_json)) {
         const v = clampTriggerValue(glob);
-        if (v) insTrig.run(memId, 'path', v, JSON.stringify({ from: 'legacy_path_globs' }), nowMs);
+        if (v && findCredentials(String(glob)).length === 0) insTrig.run(memId, 'path', v, JSON.stringify({ from: 'legacy_path_globs' }), nowMs);
       }
       for (const kw of safeParseJsonArray(row.keywords_json)) {
         const v = clampTriggerValue(kw);
-        if (v) insTrig.run(memId, 'keyword', v, JSON.stringify({ from: 'legacy_keywords' }), nowMs);
+        if (v && findCredentials(String(kw)).length === 0) insTrig.run(memId, 'keyword', v, JSON.stringify({ from: 'legacy_keywords' }), nowMs);
       }
       for (const sig of safeParseJsonArray(row.error_signatures_json)) {
+        const sigHasSecret = findCredentials(String(sig)).length > 0;
         for (const trig of splitErrorSignatureTriggers(sig, {})) {
           if (!trig.value) continue;
+          // 报错原文含凭据时只保留由它归出的报错类别，原文不移入关键词
+          if (sigHasSecret && trig.kind === 'keyword') continue;
           insTrig.run(memId, trig.kind, trig.value, JSON.stringify(trig.evidence), nowMs);
           if (trig.kind === 'fingerprint') report.fingerprints += 1;
           else if (trig.kind === 'keyword') report.signaturesToKeywords += 1;
@@ -1634,6 +1645,8 @@ export function normalizeTriggerInputs(input = {}) {
     if (!VALID_TRIGGER_KINDS.has(kind)) return;
     let value = clampTriggerValue(rawValue);
     if (!value) return;
+    // 能被脱敏规则命中的片段（含凭据的关键词、命令或报错原文）不作为触发器
+    if (findCredentials(String(rawValue ?? '')).length > 0) return;
     if (kind === 'fingerprint' || kind === 'error_category') value = value.toLowerCase();
     if (kind === 'path') value = value.replace(/\\/g, '/');
     const key = `${kind}\u0000${kind === 'keyword' || kind === 'command' ? value.toLowerCase() : value}`;
@@ -1905,7 +1918,7 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
  */
 export function normalizeMemoryWrite(memory) {
   if (!memory || typeof memory !== 'object' || Array.isArray(memory)) return null;
-  const title = String(memory.title ?? '').trim();
+  const title = redactCredentials(String(memory.title ?? '').trim()).text.trim();
   if (!title) return null;
   const has = (camel, snake) => memory[camel] !== undefined || Boolean(snake && memory[snake] !== undefined);
   const rawScope = String(memory.scope ?? 'project_private').trim();
@@ -2144,7 +2157,8 @@ export function createInboxProposal(
       return { skipped: false, rejected: true, reason: 'invalid_proposal' };
     }
 
-    const title = String(proposal.title ?? '').trim();
+    // 提案标题与证据、草案一样入库前脱敏（去重键按脱敏后的标题计算）
+    const title = redactCredentials(String(proposal.title ?? '').trim()).text.trim();
     const rawTargetKind = String(proposal.targetKind ?? proposal.target_kind ?? '').trim();
     const targetKind = VALID_INBOX_TARGETS.has(rawTargetKind) ? rawTargetKind : '';
     if (!title || !targetKind) {
@@ -4008,7 +4022,7 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
         workspace_hash = ?, external_state = 'active', content_hash = ?, source_evidence_json = ?, updated_ms = ?
     WHERE id = ?
   `).run(
-    safeTruncateChars(String(rec.title || '').trim(), 200) || before.title,
+    safeTruncateChars(redactCredentials(String(rec.title || '').trim()).text.trim(), 200) || before.title,
     redactCredentials(String(rec.body || '')).text,
     redactCredentials(String(rec.description || '')).text.trim(),
     redactCredentials(String(rec.why || '')).text.trim(),
@@ -4263,150 +4277,86 @@ export function writeEvolutionMeta(key, value, { dataDir, skipIfLocked = true, n
 // 9. 存量脱敏扫描与清洗（§10；扫描只报位置与类别，不回显凭据原文）
 // =============================================================================
 
-const SECRET_SCAN_COLUMNS = Object.freeze([
-  { table: 'friction_signals', text: ['target'], json: ['payload_json'] },
-  { table: 'evolution_inbox', text: ['title', 'rationale'], json: ['evidence_json', 'draft_payload_json'] },
-  { table: 'project_memories', text: ['title', 'guidance', 'description', 'why', 'how_to_apply'], json: ['source_evidence_json'] },
-  { table: 'memory_triggers', text: ['value'], json: ['evidence_json'] },
-  { table: 'memory_events', text: [], json: ['detail_json'] },
-  { table: 'memory_revisions', text: ['reason'], json: ['before_json', 'after_json', 'evidence_json'] },
-  { table: 'evolve_runs', text: [], json: ['summary_json'] },
-  { table: 'evolve_decisions', text: ['reason'], json: ['evidence_json'] }
-]);
-
-function countSecretsInValue(raw, isJson) {
-  const text = String(raw ?? '');
-  if (!text) return 0;
-  if (!isJson) return redactCredentials(text).count;
-  try {
-    return redactCredentialsDeep(JSON.parse(text)).count;
-  } catch {
-    return redactCredentials(text).count;
-  }
-}
-
 /**
- * 只读扫描 evolution.db 存量凭据：返回 { total, byTable: { 表.列: 数量 }, findings: [{ table, column, id, labels }] }
+ * 只读扫描 evolution.db 存量凭据：逐表逐文本列（JSON 文本展开）扫描，只报位置与类别。
+ * 严格只读：按当前位置打开（不触发旧库迁移、不升级库结构）；residue 为 true 时另按字节扫描库文件与 -wal，发现空闲页里的残留。
+ * 返回 { dbExists, total, byTable: { 表.列: 数量 }, findings: [{ table, column, id, count, labels }], residue? }
  */
-export function scanEvolutionSecrets({ dataDir, maxFindings = 200 } = {}) {
+export function scanEvolutionSecrets({ dataDir, maxFindings = 200, residue = false } = {}) {
   const result = { dbExists: false, total: 0, byTable: {}, findings: [] };
-  let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
-    if (!db) return result;
+    const dbPath = resolveEvolutionDbLocation(dataDir, { migrate: false }).path;
+    if (!dbPath || !existsSync(dbPath)) return result;
     result.dbExists = true;
-    for (const spec of SECRET_SCAN_COLUMNS) {
-      if (!tableExists(db, spec.table)) continue;
-      const cols = [...spec.text.map((c) => [c, false]), ...spec.json.map((c) => [c, true])];
-      const rows = db.prepare(`SELECT id, ${cols.map(([c]) => c).join(', ')} FROM ${spec.table}`).all();
-      for (const row of rows) {
-        for (const [col, isJson] of cols) {
-          const n = countSecretsInValue(row[col], isJson);
-          if (n <= 0) continue;
-          const key = `${spec.table}.${col}`;
-          result.byTable[key] = (result.byTable[key] || 0) + n;
-          result.total += n;
-          if (result.findings.length < maxFindings) {
-            const labels = isJson
-              ? (() => {
-                  try {
-                    return findCredentialLabelsDeep(JSON.parse(String(row[col])));
-                  } catch {
-                    return redactCredentials(String(row[col])).labels;
-                  }
-                })()
-              : redactCredentials(String(row[col])).labels;
-            result.findings.push({ table: spec.table, column: col, id: Number(row.id), count: n, labels });
-          }
-        }
+    const scan = scanDatabaseFile(dbPath, { maxFindings });
+    if (!scan.ok) return { ...result, error: scan.error };
+    result.total = scan.total;
+    result.byTable = scan.byTable;
+    result.findings = scan.findings.map((f) => ({ table: f.table, column: f.column, id: f.rowid, count: f.count, labels: f.labels }));
+    if (residue) {
+      const labels = new Set();
+      let count = 0;
+      for (const p of [dbPath, `${dbPath}-wal`]) {
+        if (!existsSync(p)) continue;
+        const res = scanFileBytes(p);
+        count += res.count;
+        for (const l of res.labels) labels.add(l);
       }
+      result.residue = { count, labels: [...labels] };
     }
     return result;
   } catch (err) {
     return { ...result, error: String(err?.message || err) };
-  } finally {
-    try { db?.close(); } catch { /* noop */ }
   }
 }
 
-function findCredentialLabelsDeep(value) {
-  const labels = new Set();
-  const walk = (node, depth) => {
-    if (depth > 12) return;
-    if (typeof node === 'string') {
-      for (const l of redactCredentials(node).labels) labels.add(l);
-    } else if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
-    } else if (node && typeof node === 'object') {
-      for (const v of Object.values(node)) walk(v, depth + 1);
-    }
-  };
-  walk(value, 0);
-  return [...labels];
-}
-
 /**
- * 清洗 evolution.db 存量凭据（单事务；仅改写含凭据的单元格，记忆行同步刷新检索）：返回 { redacted, byTable }
+ * 清洗 evolution.db 存量凭据（§10）：secure_delete 下单事务逐单元格清洗（含凭据的触发器整行删除，标题撞唯一键加编号后缀），
+ * 被改动的记忆重建全文检索行；之后整理检索段、VACUUM 并截断 WAL，原文不留在空闲页与日志里。
+ * 单行失败不影响其余行，ok 为 false 表示仍有行没清洗（调用方据此不写完成标记、下次重试）。
+ * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemories, vacuumed }
  */
-export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Date.now(), compact = true } = {}) {
+  let db = null;
   try {
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { ok: false, skipped: true, reason: 'exclusive_lock', redacted: 0, byTable: {} };
     }
     if (!existsSync(getEvolutionDbPath(dataDir))) return { ok: true, redacted: 0, byTable: {} };
-    const outcome = runWriteTransaction(dataDir, (db) => {
-      let redacted = 0;
-      const byTable = {};
-      const touchedMemories = new Set();
-      for (const spec of SECRET_SCAN_COLUMNS) {
-        if (!tableExists(db, spec.table)) continue;
-        const cols = [...spec.text.map((c) => [c, false]), ...spec.json.map((c) => [c, true])];
-        const rows = db.prepare(`SELECT id, ${cols.map(([c]) => c).join(', ')} FROM ${spec.table}`).all();
-        for (const row of rows) {
-          const sets = [];
-          const params = [];
-          for (const [col, isJson] of cols) {
-            const raw = row[col];
-            if (raw === null || raw === undefined || raw === '') continue;
-            let next = String(raw);
-            let n = 0;
-            if (isJson) {
-              try {
-                const res = redactCredentialsDeep(JSON.parse(String(raw)));
-                n = res.count;
-                if (n > 0) next = JSON.stringify(res.value);
-              } catch {
-                const res = redactCredentials(String(raw));
-                n = res.count;
-                next = res.text;
-              }
-            } else {
-              const res = redactCredentials(String(raw));
-              n = res.count;
-              next = res.text;
-            }
-            if (n <= 0) continue;
-            sets.push(`${col} = ?`);
-            params.push(next);
-            const key = `${spec.table}.${col}`;
-            byTable[key] = (byTable[key] || 0) + n;
-            redacted += n;
-          }
-          if (sets.length === 0) continue;
-          db.prepare(`UPDATE ${spec.table} SET ${sets.join(', ')} WHERE id = ?`).run(...params, row.id);
-          if (spec.table === 'project_memories') touchedMemories.add(Number(row.id));
-          if (spec.table === 'memory_triggers') {
-            const owner = db.prepare('SELECT memory_id FROM memory_triggers WHERE id = ?').get(row.id);
-            if (owner) touchedMemories.add(Number(owner.memory_id));
-          }
-        }
+    db = openEvolutionDb({ dataDir });
+    db.exec('PRAGMA secure_delete = ON;');
+    const outcome = runWithBusyRetry(() => {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const res = redactDatabaseSecrets(db);
+        for (const id of res.touchedMemoryIds) refreshMemoryFtsInTx(db, id);
+        db.exec('COMMIT;');
+        return res;
+      } catch (err) {
+        try { db.exec('ROLLBACK;'); } catch { /* noop */ }
+        throw err;
       }
-      for (const id of touchedMemories) refreshMemoryFtsInTx(db, id);
-      return { redacted, byTable, touchedMemories: [...touchedMemories] };
     });
-    return { ok: true, ...outcome };
+    let compacted = { vacuumed: false, checkpointed: false };
+    if (compact && (outcome.redacted > 0 || outcome.droppedTriggers > 0)) {
+      if (tableExists(db, 'memories_fts')) optimizeFtsTable(db, 'memories_fts');
+      compacted = compactDatabase(db);
+    }
+    return {
+      ok: outcome.failed.length === 0,
+      redacted: outcome.redacted,
+      byTable: outcome.byTable,
+      droppedTriggers: outcome.droppedTriggers,
+      renamedTitles: outcome.renamedTitles,
+      failed: outcome.failed,
+      touchedMemories: outcome.touchedMemoryIds,
+      vacuumed: compacted.vacuumed,
+      ...(compacted.error ? { compactError: compacted.error } : {})
+    };
   } catch (err) {
     return { ok: false, redacted: 0, byTable: {}, error: String(err?.message || err) };
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
   }
 }
 

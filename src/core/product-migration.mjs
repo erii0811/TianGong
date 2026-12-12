@@ -21,6 +21,7 @@ import {
   openEvolutionDb,
   readEvolutionMeta,
   readWorkspaceMeta,
+  rebuildAllMemoryIndexes,
   recordWorkspaceMeta,
   redactEvolutionSecrets,
   updateMemoryContent,
@@ -28,7 +29,7 @@ import {
 } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { HOST_SHELL_CATEGORY_RE } from './memory-delivery-format.mjs';
-import { applyMemoryForget, materializeMemoryFile, regenerateMemoryDirIndex } from './memory-service.mjs';
+import { applyMemoryForget, materializeMemoryFile, redactMemoryFileSecrets, regenerateMemoryDirIndex } from './memory-service.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 import { ensureTiangongHome, resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -174,6 +175,26 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
     report.signatures = {};
   }
 
+  // 存量凭据先清洗，再把旧经验写成记忆文件：旧库里的凭据原文不能落进记忆文件与送达索引。
+  // 清洗没完成（独占锁、单行失败）时不写完成标记，下次重试
+  const redaction = redactEvolutionSecrets({ dataDir, now: nowMs });
+  report.redaction = {
+    ok: redaction.ok !== false,
+    redacted: Number(redaction.redacted || 0),
+    byTable: redaction.byTable || {},
+    droppedTriggers: Number(redaction.droppedTriggers || 0),
+    renamedTitles: Number(redaction.renamedTitles || 0),
+    failed: Array.isArray(redaction.failed) ? redaction.failed.length : 0,
+    vacuumed: Boolean(redaction.vacuumed),
+    ...(redaction.error || redaction.reason ? { error: String(redaction.error || redaction.reason) } : {})
+  };
+  if (redaction.ok === false) {
+    report.status = 'failed';
+    report.error = `存量凭据清洗未完成：${report.redaction.error || `${report.redaction.failed} 行清洗失败`}`;
+    setMigrationSection('product', report, tiangongHome);
+    return { ok: false, state: 'redaction_failed', report };
+  }
+
   const rows = listProjectMemories({ dataDir });
   for (const m of rows) {
     const retireReason = RETIRED_SOURCE_TYPES[m.sourceType];
@@ -253,8 +274,9 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   report.errorCategoriesFromSignals = Number(categories.added || 0);
   report.errorCategoriesByMemory = categories.byMemory || {};
 
-  const redaction = redactEvolutionSecrets({ dataDir, now: nowMs });
-  report.redaction = { redacted: Number(redaction.redacted || 0), byTable: redaction.byTable || {} };
+  // 此前写出的记忆文件（旧版本迁移、手工写入）里的凭据一并清洗
+  const fileRedaction = redactMemoryFileSecrets({ dataDir, tiangongHome, now: nowMs });
+  report.memoryFileRedaction = { files: fileRedaction.files, redacted: fileRedaction.redacted };
 
   try {
     regenerateMemoryDirIndex({ scope: 'global' }, { dataDir, tiangongHome });
@@ -265,8 +287,19 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   } catch {
     // 目录索引重写失败不影响迁移结论
   }
+  try {
+    // 送达索引按清洗、退役与转换后的内容重建（Sidecar 未运行、由 MCP 或命令行执行迁移时同样生效）
+    rebuildAllMemoryIndexes({ dataDir, now: nowMs });
+  } catch {
+    // 送达索引重建失败不影响迁移结论（Sidecar 维护循环会再重建）
+  }
 
-  writeEvolutionMeta(PRODUCT_MIGRATION_KEY, PRODUCT_MIGRATION_VERSION, { dataDir, now: nowMs });
+  if (!writeEvolutionMeta(PRODUCT_MIGRATION_KEY, PRODUCT_MIGRATION_VERSION, { dataDir, now: nowMs })) {
+    report.status = 'failed';
+    report.error = '完成标记写入失败，下次重试';
+    setMigrationSection('product', report, tiangongHome);
+    return { ok: false, state: 'failed', report };
+  }
   report.status = report.memories.failed > 0 ? 'partial' : 'done';
   setMigrationSection('product', report, tiangongHome);
   return { ok: true, state: 'migrated', report };
