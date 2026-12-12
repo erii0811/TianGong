@@ -1,7 +1,8 @@
 /**
  * 天工（TianGong）仓库共享经验同步：<仓库>/.tiangong/memory.json（随 Git 共享的天工记忆）-> 统一索引
  * - 内容层是仓库文件，evolution.db 只做送达与检索索引；增量判断按文件修改时间、大小与条目聚合哈希
- * - 增量状态落在宿主插件数据目录 projects/<工作区哈希>/repo-memory-sync.json（宿主侧缓存，原子写、无 BOM）
+ * - 增量状态落在宿主插件数据目录 projects/<工作区哈希>/repo-memory-sync.json（宿主侧缓存，原子写、无 BOM）；升级时由数据归位从
+ *   0.22.3 的桥接水位转写而来的状态带 verifyIndex，第一次同步只补库里缺的与改过的条目，不把已有条目整体重写一遍
  * - 严格拒绝 BOM、非法 JSON、结构不符与超限文件；只读源文件，不改写仓库
  * - 外部工具的记忆（如 Claude）不在这里处理，见 external-sources.mjs
  * - 零第三方运行时依赖，全链路 Fail-Open
@@ -177,10 +178,34 @@ function readSyncState(statePath) {
     const mtimeMs = Number(parsed.mtimeMs);
     const size = Number(parsed.size);
     const hash = typeof parsed.hash === 'string' ? parsed.hash : '';
-    return Number.isFinite(mtimeMs) && Number.isFinite(size) && hash ? { mtimeMs, size, hash } : null;
+    return Number.isFinite(mtimeMs) && Number.isFinite(size) && hash ? { mtimeMs, size, hash, verifyIndex: parsed.verifyIndex === true } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * 库里已有的本工作区仓库共享经验（天工记忆，不含外部导入）：标题 -> { guidance, category }；读不到返回 null
+ */
+async function listIndexedRepoEntries(wsHash, dataDir, listMemories) {
+  try {
+    let list = typeof listMemories === 'function' ? listMemories : null;
+    if (!list) list = (await import('./evolution-store.mjs')).listProjectMemories;
+    const rows = await list({ dataDir, workspaceHash: wsHash, scope: 'project_shared' });
+    if (!Array.isArray(rows)) return null;
+    const out = new Map();
+    for (const m of rows) {
+      if (m.externalRef) continue;
+      out.set(String(m.title || ''), { guidance: String(m.guidance || ''), category: String(m.category || '') });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeForCompare(text) {
+  return String(text || '').trim().replace(/\s+/g, ' ');
 }
 
 function isRealFileInsideRoot(root, filePath) {
@@ -196,11 +221,13 @@ function isRealFileInsideRoot(root, filePath) {
 }
 
 /**
- * 增量同步一个工作区的仓库共享经验：文件未变时零读取；条目聚合哈希未变时只刷新元数据；遇 CLI 独占锁或写失败不推进状态
+ * 增量同步一个工作区的仓库共享经验：文件未变时零读取；条目聚合哈希未变时只刷新元数据；遇 CLI 独占锁或写失败不推进状态。
+ * 由旧版桥接水位转写来的水位（verifyIndex）第一次使用时核对一次索引：文件内容与水位一致时只补库里缺的条目，已有条目不改写
+ * （不刷新更新时间），核对后去掉标记
  */
 export async function syncRepoSharedMemories(
   workspaceRoot,
-  { dataDir, upsertMemory, rebuildIndex, stackTags = [], now = Date.now(), skipIfLocked = true } = {}
+  { dataDir, upsertMemory, rebuildIndex, listMemories, stackTags = [], now = Date.now(), skipIfLocked = true } = {}
 ) {
   const result = {
     ok: true,
@@ -247,7 +274,7 @@ export async function syncRepoSharedMemories(
     if (st.size > MAX_REPO_MEMORY_FILE_BYTES) result.errors.push(`${REPO_REL.memory} 超过 256KB 上限，已忽略`);
     return result;
   }
-  if (prevState && prevState.mtimeMs === st.mtimeMs && prevState.size === st.size) return result;
+  if (prevState && prevState.mtimeMs === st.mtimeMs && prevState.size === st.size && !prevState.verifyIndex) return result;
 
   let rawBuf;
   try {
@@ -261,13 +288,13 @@ export async function syncRepoSharedMemories(
     result.errors.push(`${REPO_REL.memory} 解析被拒绝 (${parsed.reason})`);
     return result;
   }
-  const memories = parsed.entries.map((entry) => ({
+  const allMemories = parsed.entries.map((entry) => ({
     workspaceHash: wsHash,
     ...entry,
     governance: 'approved',
     sourceEvidence: { sourceFile: REPO_REL.memory, bridge: 'repo_memory_json' }
   }));
-  const fileHash = computeAggregateEntriesHash(memories);
+  const fileHash = computeAggregateEntriesHash(allMemories);
   const writeState = () => {
     try {
       atomicWriteFileSync(statePath, `${JSON.stringify({ mtimeMs: st.mtimeMs, size: st.size, hash: fileHash }, null, 2)}\n`);
@@ -275,8 +302,27 @@ export async function syncRepoSharedMemories(
       result.errors.push(`写入同步状态失败：${err?.message || String(err)}`);
     }
   };
-  if (memories.length === 0) return result;
-  if (prevState && prevState.hash === fileHash) {
+  if (allMemories.length === 0) {
+    if (prevState?.verifyIndex && statePath) writeState();
+    return result;
+  }
+  let memories = allMemories;
+  if (prevState?.verifyIndex) {
+    // 转写来的水位第一次使用：库里已有且正文、分类与文件一致的条目不改写（不刷新更新时间），只写缺的与改过的（如旧库被重置过）
+    const indexed = await listIndexedRepoEntries(wsHash, dataDir, listMemories);
+    if (!indexed) {
+      result.errors.push('读取已有仓库共享经验失败，下次重试');
+      return result;
+    }
+    memories = allMemories.filter((m) => {
+      const row = indexed.get(m.title);
+      return !row || normalizeForCompare(row.guidance) !== normalizeForCompare(m.guidance) || String(row.category) !== String(m.category);
+    });
+    if (memories.length === 0) {
+      if (statePath) writeState();
+      return result;
+    }
+  } else if (prevState && prevState.hash === fileHash) {
     if (statePath) writeState();
     return result;
   }

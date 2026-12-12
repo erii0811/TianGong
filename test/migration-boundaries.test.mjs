@@ -3,7 +3,8 @@
  * - 仓库文件迁移：遗留冲突时不再每次重跑迁移、迁移记录合并累积并保留「已读」；中途某个文件失败时已移走的原被忽略文件立即写入排除
  * - evolution.db：标记在而新库缺失时重新迁移（不悄悄改用空库）；新库不是迁移得到的库时不归位；改名后标记写入失败时归位补写标记；
  *   迁移失败退回旧库时不在原地升级旧库、不执行产品迁移
- * - 未证实项核查：迁移中途崩溃的临时副本被清理；归位前合并旧库 WAL；迁移后旧版进程写进旧库的线索并入新库
+ * - 未证实项核查：迁移中途崩溃的临时副本被清理；归位前合并旧库 WAL；迁移后旧版进程写进旧库的线索并入新库；归位后旧版进程
+ *   重建的旧库里线索之外的行记 diverged
  * - 全部为合成数据，使用独立临时目录
  */
 
@@ -47,7 +48,7 @@ test.after(() => {
 const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
 const simulated = (code) => Object.assign(new Error(`${code}: simulated`), { code });
 
-function seedLegacyDb(dataDir, { memories = 3, signals = 2 } = {}) {
+function seedLegacyDb(dataDir, { memories = 3, signals = 2, inbox = 1 } = {}) {
   const p = getLegacyEvolutionDbPath({ dataDir });
   mkdirSync(join(p, '..'), { recursive: true });
   const db = new DatabaseSync(p);
@@ -72,7 +73,9 @@ function seedLegacyDb(dataDir, { memories = 3, signals = 2 } = {}) {
   for (let i = 1; i <= memories; i += 1) insMem.run(`经验 ${i}`, `第 ${i} 条经验正文`);
   const insSig = db.prepare("INSERT INTO friction_signals (uid, ts, signal_type, target) VALUES (?, ?, 'cmd_fail', 'npm test')");
   for (let i = 1; i <= signals; i += 1) insSig.run(`legacy-${i}`, i);
-  db.exec("INSERT INTO evolution_inbox (created_ms, target_kind, title, rationale, draft_payload_json, dedupe_key) VALUES (1, 'memory_global', '提案', '理由', '{}', 'k1')");
+  for (let i = 1; i <= inbox; i += 1) {
+    db.prepare("INSERT INTO evolution_inbox (created_ms, target_kind, title, rationale, draft_payload_json, dedupe_key) VALUES (1, 'memory_global', ?, '理由', '{}', ?)").run(`提案 ${i}`, `k${i}`);
+  }
   db.close();
   return p;
 }
@@ -204,7 +207,7 @@ test('迁移标记在而天工目录里没有新库、旧库还在：重新迁�
   assert.ok(existsSync(legacy), '唯一含数据的旧库留在原地');
 });
 
-test('改名就位后迁移标记写入失败：数据归位核对新库覆盖旧库后补写标记，再把旧库移入备份', () => {
+test('改名就位后迁移标记写入失败：数据归位按新库记下的迁移来源补写标记，再把旧库移入备份', () => {
   resetEvolutionDbLocationCache();
   const dataDir = join(makeTempDir('tg-mig-marker-'), 'plugin-data');
   seedLegacyDb(dataDir);
@@ -258,7 +261,7 @@ test('迁移失败退回旧库时：不在原地把旧库升级到新库结构�
   assert.equal(listProjectMemories({ dataDir }).length, 5);
 });
 
-test('未证实项核查：迁移中途崩溃留下的临时副本被清理；归位前合并旧库 WAL；迁移后旧版进程写进旧库的线索并入新库，其他表有新增时不归位', () => {
+test('未证实项核查：迁移中途崩溃留下的临时副本被清理；归位前合并旧库 WAL；迁移后旧版进程写进旧库的线索并入新库；归位后旧版进程重建的旧库里线索之外的任何行都按新增处理，记 diverged 不归位', () => {
   resetEvolutionDbLocationCache();
   const dataDir = join(makeTempDir('tg-mig-residue-'), 'plugin-data');
   const legacy = seedLegacyDb(dataDir, { signals: 2 });
@@ -286,23 +289,31 @@ test('未证实项核查：迁移中途崩溃留下的临时副本被清理；�
   assert.equal(countRows(backupDb, 'friction_signals'), 4, '备份是合并 WAL 后的完整副本');
   assert.deepEqual(readdirSync(join(legacy, '..')).filter((n) => n.startsWith('evolution.db')), ['evolution.db.migrated.json'], '插件数据目录只剩迁移标记');
 
-  // 归位后旧版进程又写：旧库被新建出来，线索并入新库后再移入备份；线索之外的表迁移后有新增时不归位
+  // 归位后旧版进程又写：旧库被新建出来（没有迁移时写下的身份记号，序号从 1 开始，不能拿迁移时的序号比较）。
+  // 线索照常并入新库；线索之外的表有任何行都按迁移后新增处理，记 diverged、旧库留在原地等人工处理
   const recreated = seedLegacyDb(dataDir, { memories: 0, signals: 1 });
   const db = new DatabaseSync(recreated);
   db.exec("UPDATE friction_signals SET uid = 'recreated-1';");
   db.close();
   const again = relocateTiangongData({ dataDir, now: Date.now() + 60_000 });
-  assert.equal(again.report.evolutionDb.state, 'moved', JSON.stringify(again.report.evolutionDb));
-  assert.equal(countRows(homeDb, 'friction_signals'), 5);
+  assert.equal(again.report.evolutionDb.state, 'diverged', JSON.stringify(again.report.evolutionDb));
+  assert.equal(again.report.evolutionDb.reason, 'legacy_recreated');
+  assert.deepEqual(again.report.evolutionDb.tables, ['evolution_inbox']);
+  assert.deepEqual(again.report.evolutionDb.rows, { evolution_inbox: 1 });
+  assert.equal(countRows(homeDb, 'friction_signals'), 5, '重建旧库里的线索照样并入新库');
+  assert.ok(existsSync(recreated), '重建旧库里的提案没有并入新库，旧库留在原地');
+  assert.equal(readMigrationStatus(resolveTiangongHomeForData(dataDir)).relocation.evolutionDb.state, 'diverged');
 
-  const diverging = seedLegacyDb(dataDir, { memories: 0, signals: 0 });
-  const d2 = new DatabaseSync(diverging);
-  for (let i = 0; i < 5; i += 1) d2.exec(`INSERT INTO evolution_inbox (created_ms, target_kind, title, rationale, draft_payload_json, dedupe_key) VALUES (1, 'memory_global', 't${i}', 'r', '{}', 'k-extra-${i}')`);
-  d2.close();
+  // 人工处理（移走这个库）之后，旧版进程又重建了一个只写了线索的库：线索并入后移入备份
+  for (const s of ['', '-wal', '-shm', '-journal']) rmSync(`${recreated}${s}`, { force: true });
+  const signalsOnly = seedLegacyDb(dataDir, { memories: 0, signals: 1, inbox: 0 });
+  const d1 = new DatabaseSync(signalsOnly);
+  d1.exec("UPDATE friction_signals SET uid = 'recreated-2';");
+  d1.close();
   const third = relocateTiangongData({ dataDir, now: Date.now() + 120_000 });
-  assert.equal(third.report.evolutionDb.state, 'diverged');
-  assert.deepEqual(third.report.evolutionDb.tables, ['evolution_inbox']);
-  assert.ok(existsSync(diverging), '有其他表新增时旧库留在原地，等人工处理');
+  assert.equal(third.report.evolutionDb.state, 'moved', JSON.stringify(third.report.evolutionDb));
+  assert.equal(countRows(homeDb, 'friction_signals'), 6);
+  assert.equal(existsSync(signalsOnly), false);
 });
 
 test('未证实项核查：归位时主库已移走而 -wal 移不走也删不掉，下一轮只删这个残留，不拆到另一个时间戳的备份目录', () => {

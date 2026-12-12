@@ -137,9 +137,17 @@ test('旧技能草案迁进技能库、旧桥接水位转写为仓库共享经�
   writeFileSync(join(drafts, 'global-weekly-report.md'), '---\nname: weekly-report\ndescription: 周报\n---\n步骤\n');
   const wsHash = '0123456789abcdef';
   mkdirSync(join(dataDir, 'projects', wsHash), { recursive: true });
+  // 0.22.3 的桥接水位以仓库共享记忆镜像 .claude/tiangong-memory.json 的真实路径为键（正斜杠、盘符小写），另有 Claude 桥接与审查清单条目
   writeFileSync(join(dataDir, 'projects', wsHash, 'bridge-state.json'), JSON.stringify({
-    'd:/repo/.tiangong/memory.json': { mtimeMs: 1, size: 2, hash: 'abc' },
-    'c:/x/claude/memory/a.md': { mtimeMs: 3, size: 4, hash: 'def' }
+    'c:/Users/someone/Repo/.claude/tiangong-memory.json': { mtimeMs: 1, size: 2, hash: 'abc' },
+    'c:/Users/someone/Repo/.claude/review-checklist.md': { mtimeMs: 5, size: 6, hash: 'ghi' },
+    'c:/Users/someone/.claude/projects/c--Users-someone-Repo/memory/a.md': { mtimeMs: 3, size: 4, hash: 'def' }
+  }));
+  // 另一个工作区：POSIX 路径形式的键
+  const wsHash2 = 'fedcba9876543210';
+  mkdirSync(join(dataDir, 'projects', wsHash2), { recursive: true });
+  writeFileSync(join(dataDir, 'projects', wsHash2, 'bridge-state.json'), JSON.stringify({
+    '/home/someone/repo/.claude/tiangong-memory.json': { mtimeMs: 7.5, size: 8, hash: 'jkl' }
   }));
   mkdirSync(join(dataDir, 'evolve-review'), { recursive: true });
   writeFileSync(join(dataDir, 'evolve-review', `${wsHash}-5-100.json`), '{}\n');
@@ -149,8 +157,11 @@ test('旧技能草案迁进技能库、旧桥接水位转写为仓库共享经�
   assert.ok(existsSync(join(getSkillLibraryDir({ dataDir }), 'weekly-report', 'SKILL.md')));
   assert.equal(existsSync(drafts), false);
   assert.ok(existsSync(join(res.report.skillDrafts.backup, 'global-weekly-report.md')));
-  assert.equal(res.report.bridgeStates.converted, 1);
-  assert.deepEqual(JSON.parse(readFileSync(getRepoMemorySyncStatePath(wsHash, dataDir), 'utf8')), { mtimeMs: 1, size: 2, hash: 'abc' });
+  assert.equal(res.report.bridgeStates.converted, 2);
+  assert.equal(res.report.bridgeStates.removed, 2);
+  // 转写后的水位带「核对索引」标记：同步第一次见到它时只补库里缺的条目，不把已有条目重写一遍
+  assert.deepEqual(JSON.parse(readFileSync(getRepoMemorySyncStatePath(wsHash, dataDir), 'utf8')), { mtimeMs: 1, size: 2, hash: 'abc', verifyIndex: true });
+  assert.deepEqual(JSON.parse(readFileSync(getRepoMemorySyncStatePath(wsHash2, dataDir), 'utf8')), { mtimeMs: 7.5, size: 8, hash: 'jkl', verifyIndex: true });
   assert.equal(existsSync(join(dataDir, 'projects', wsHash, 'bridge-state.json')), false);
   assert.equal(res.report.reviewTickets.moved, 1);
   assert.ok(existsSync(join(getReviewTicketDir(dataDir), `${wsHash}-5-100.json`)));

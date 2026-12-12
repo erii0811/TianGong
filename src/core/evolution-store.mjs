@@ -4399,8 +4399,10 @@ export function scanEvolutionSecrets({ dataDir, maxFindings = 200, residue = fal
 /**
  * 清洗 evolution.db 存量凭据（§10）：secure_delete 下单事务逐单元格清洗（含凭据的触发器整行删除，标题撞唯一键加编号后缀），
  * 被改动的记忆重建全文检索行；之后整理检索段、VACUUM 并截断 WAL，原文不留在空闲页与日志里。
+ * 整理的条件：有单元格被改写、有触发器被删，或清洗前按字节扫描库文件与 -wal 有命中（凭据原文只剩在已删除行的空闲页里，
+ * 逻辑上一处都改写不到时同样整理）。
  * 单行失败不影响其余行，ok 为 false 表示仍有行没清洗（调用方据此不写完成标记、下次重试）。
- * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemories, vacuumed }
+ * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemories, vacuumed, residueBefore }
  */
 export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Date.now(), compact = true } = {}) {
   let db = null;
@@ -4408,7 +4410,11 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { ok: false, skipped: true, reason: 'exclusive_lock', redacted: 0, byTable: {} };
     }
-    if (!existsSync(getEvolutionDbPath(dataDir))) return { ok: true, redacted: 0, byTable: {} };
+    const dbPath = getEvolutionDbPath(dataDir);
+    if (!existsSync(dbPath)) return { ok: true, redacted: 0, byTable: {} };
+    const residueBefore = compact
+      ? [dbPath, `${dbPath}-wal`].reduce((n, p) => n + (existsSync(p) ? scanFileBytes(p).count : 0), 0)
+      : 0;
     db = openEvolutionDb({ dataDir });
     db.exec('PRAGMA secure_delete = ON;');
     const outcome = runWithBusyRetry(() => {
@@ -4424,12 +4430,12 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
       }
     });
     let compacted = { vacuumed: false, checkpointed: false };
-    if (compact && (outcome.redacted > 0 || outcome.droppedTriggers > 0)) {
+    if (compact && (outcome.redacted > 0 || outcome.droppedTriggers > 0 || residueBefore > 0)) {
       if (tableExists(db, 'memories_fts')) optimizeFtsTable(db, 'memories_fts');
       compacted = compactDatabase(db);
     }
     return {
-      ok: outcome.failed.length === 0,
+      ok: outcome.failed.length === 0 && (residueBefore === 0 || compacted.vacuumed),
       redacted: outcome.redacted,
       byTable: outcome.byTable,
       droppedTriggers: outcome.droppedTriggers,
@@ -4437,6 +4443,7 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
       failed: outcome.failed,
       touchedMemories: outcome.touchedMemoryIds,
       vacuumed: compacted.vacuumed,
+      residueBefore,
       ...(compacted.error ? { compactError: compacted.error } : {})
     };
   } catch (err) {

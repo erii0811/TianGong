@@ -79,9 +79,23 @@ const RELOCATION_DB_LABELS: Record<string, string> = {
   nothing: '插件数据目录里没有旧库',
   not_migrated: '旧库尚未迁移（仍在使用旧位置）',
   unverified: '新库校验未通过，旧库保留',
+  diverged: '旧库里有迁移后新增的内容，未归位，需要你处理',
   locked: '旧库被命令行独占，稍后重试',
   busy: '旧库被占用，稍后重试',
   failed: '移动失败'
+};
+
+// 旧库里线索之外的表（diverged 提示用）
+const LEGACY_TABLE_LABELS: Record<string, string> = {
+  evolution_inbox: '收件箱提案',
+  project_memories: '记忆'
+};
+
+// evolution.db 迁移状态
+const EVOLUTION_DB_STATUS_LABELS: Record<string, string> = {
+  migrated: '已迁入天工目录',
+  remigrated: '已从旧库重新迁入天工目录',
+  home_db_missing: '天工目录里的库不存在，已新建空库'
 };
 
 const UNLINKED_LABELS: Record<string, string> = {
@@ -326,11 +340,27 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       if (product.error) sec.appendChild(createEl('p', 'evo-error-text', String(product.error)));
     }
     const db = migration?.evolutionDb || null;
-    if (db) kv(sec, '演进数据库', db.status === 'migrated' ? `已迁入天工目录（${formatDateTime(Number(db.at || 0))}）` : `迁移失败：${String(db.error || '')}`, 'evolutionDb');
+    if (db) {
+      const dbStatus = String(db.status || '');
+      const dbLabel = EVOLUTION_DB_STATUS_LABELS[dbStatus];
+      kv(sec, '演进数据库', dbLabel ? `${dbLabel}（${formatDateTime(Number(db.at || 0))}）` : `迁移失败：${String(db.error || '')}`, 'evolutionDb');
+      if (dbStatus === 'home_db_missing' && db.backupDir) kv(sec, '此前的数据', String(db.backupDir), 'evolutionDbBackup');
+    }
     const reloc = migration?.relocation || null;
     if (reloc) {
-      const dbState = String(((reloc.evolutionDb || {}) as Record<string, unknown>).state || '');
+      const evo = (reloc.evolutionDb || {}) as Record<string, unknown>;
+      const dbState = String(evo.state || '');
       kv(sec, '数据归位', `${reloc.status === 'done' ? '已完成' : '待完成'} · 旧库：${RELOCATION_DB_LABELS[dbState] || dbState || '-'}`, 'relocation');
+      if (dbState === 'diverged') {
+        const rows = (evo.rows || {}) as Record<string, number>;
+        const parts = Object.keys(rows).map((t) => `${LEGACY_TABLE_LABELS[t] || t} ${Number(rows[t]) || 0} 条`);
+        const origin = evo.reason === 'legacy_recreated'
+          ? '旧库移走之后，旧版本进程又在原位置建了一个新库并写入内容'
+          : '迁移之后，旧版本进程又往旧库里写了内容';
+        const note = createEl('p', 'hint', `${origin}：其中${parts.join('、') || '线索之外的内容'}没有并入新库（线索已并入）。旧库留在原处未动：${String(evo.legacyPath || '')}。需要保留的内容请在记忆台手动补录；确认不再需要后，关闭旧版本进程并删除或移走这个文件，下一轮会自动完成归位。`);
+        note.setAttribute('data-mi-field', 'relocationDiverged');
+        sec.appendChild(note);
+      }
       const drafts = (reloc.skillDrafts || null) as Record<string, number> | null;
       if (drafts) kv(sec, '旧版技能草案', `迁进技能库 ${drafts.migrated || 0}${drafts.failed ? ` · 失败 ${drafts.failed}` : ''}`, 'skillDrafts');
     }

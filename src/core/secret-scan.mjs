@@ -3,7 +3,8 @@
  * - 数据库：逐表逐文本列扫描与清洗（JSON 文本按逐个字符串 + 键名语境判断，与入库脱敏同一口径）；扫描以只读连接进行，不迁移、不升级库结构
  * - 清洗只改写含凭据的单元格：含凭据的触发器整行删除（凭据片段不作为触发器；单独看不出、连同所属记忆的标题与正文才认得出的同样删除）；
  *   记忆标题脱敏后撞唯一键时加编号后缀
- * - 清洗连接开启 secure_delete，清洗后整理全文检索段并 VACUUM、截断 WAL，避免原文留在空闲页或日志里
+ * - 清洗连接开启 secure_delete，清洗后整理全文检索段并 VACUUM、截断 WAL，避免原文留在空闲页或日志里；备份等库文件一律整理，
+ *   在用的库在改写了单元格或字节级扫描有命中时整理
  * - 字节级扫描：直接按字节扫描数据库文件（含 -wal），发现逻辑清洗后仍残留在空闲页里的原文
  * - 文件：文本文件（记忆、备份里的技能与草案、宿主侧缓存）按文本扫描与清洗；只报位置、条数与类别，不回显凭据原文
  * - 零第三方依赖、全链路 Fail-Open
@@ -334,8 +335,9 @@ export function optimizeFtsTable(db, table = FTS_TABLE) {
 }
 
 /**
- * 清洗一个库文件（备份副本等，没有其他进程在用）：secure_delete 下逐单元格清洗，重建记忆全文检索，VACUUM 后改回单文件日志模式。
- * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, vacuumed }
+ * 清洗一个库文件（备份副本等，没有其他进程在用）：secure_delete 下逐单元格清洗，重建记忆全文检索；之后不论改写了多少单元格，
+ * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
+ * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, vacuumed }（整理失败时 ok 为 false）
  */
 export function redactDatabaseFile(dbPath) {
   let db = null;
@@ -358,17 +360,19 @@ export function redactDatabaseFile(dbPath) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
       throw err;
     }
-    let compact = { vacuumed: false, checkpointed: false };
-    if (res.redacted > 0) {
-      optimizeFtsTable(db);
-      compact = compactDatabase(db);
-    }
+    optimizeFtsTable(db);
+    const compact = compactDatabase(db);
     try {
       db.exec('PRAGMA journal_mode = DELETE;');
     } catch {
       // 日志模式切换失败不影响清洗结论
     }
-    return { ok: res.failed.length === 0, ...res, vacuumed: compact.vacuumed };
+    return {
+      ok: res.failed.length === 0 && compact.vacuumed,
+      ...res,
+      vacuumed: compact.vacuumed,
+      ...(compact.error ? { error: `整理失败：${compact.error}` } : {})
+    };
   } catch (err) {
     return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], error: String(err?.message || err) };
   } finally {
@@ -630,7 +634,8 @@ export function scanDirectorySecrets(root, { maxFiles = MAX_WALK_FILES } = {}) {
 }
 
 /**
- * 清洗一个目录：库主文件按库清洗（secure_delete + VACUUM，改回单文件），文本文件按文本清洗。
+ * 清洗一个目录：库主文件（逻辑扫描或连同 -wal / -journal 的字节级扫描有命中时，含只剩空闲页残留的）按库清洗并整理
+ * （secure_delete + VACUUM，改回单文件），文本文件按文本清洗。
  * 返回 { ok, databases: [{ file, redacted, ok }], textFiles: [{ file, count }], redacted }
  */
 export function redactDirectorySecrets(root, { maxFiles = MAX_WALK_FILES } = {}) {
@@ -638,7 +643,8 @@ export function redactDirectorySecrets(root, { maxFiles = MAX_WALK_FILES } = {})
   for (const file of walkFiles(root, { maxFiles })) {
     const kind = fileKind(file);
     if (kind === 'database' && DB_MAIN_FILE_RE.test(file)) {
-      const before = scanFileBytes(file).count + (existsSync(`${file}-wal`) ? scanFileBytes(`${file}-wal`).count : 0);
+      const before = scanFileBytes(file).count +
+        ['-wal', '-journal'].reduce((n, suf) => n + (existsSync(`${file}${suf}`) ? scanFileBytes(`${file}${suf}`).count : 0), 0);
       const logical = scanDatabaseFile(file);
       if (before <= 0 && Number(logical.total || 0) <= 0) continue;
       const res = redactDatabaseFile(file);

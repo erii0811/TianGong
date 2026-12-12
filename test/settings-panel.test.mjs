@@ -5567,3 +5567,65 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提示新增了什么、旧库在哪、怎么处理；重新迁移的库不显示为迁移失败', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-diverged-'));
+  const now = Date.now();
+  const legacyPath = 'C:/Users/someone/AppData/plugin_data/tiangong/db/evolution.db';
+  try {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.23.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.23.0' },
+            catalog: { models: [], effortLabels: {}, researchSubagentModels: [] }
+          };
+        }
+        if (method === 'migration.getStatus') {
+          return {
+            ok: true,
+            evolutionDb: { status: 'remigrated', at: now, reason: 'home_db_missing' },
+            product: null,
+            relocation: {
+              status: 'pending',
+              evolutionDb: { state: 'diverged', reason: 'legacy_recreated', tables: ['evolution_inbox', 'project_memories'], rows: { evolution_inbox: 2, project_memories: 1 }, legacyPath }
+            },
+            repos: []
+          };
+        }
+        if (method === 'external.getStatus') return { ok: true, sources: [] };
+        if (method === 'external.listProjectRuleHints') return { ok: true, items: [] };
+        if (method === 'rules.getStatus') {
+          return { ok: true, rulesFilePath: 'C:/ag/AGENTS.md', rulesFileExists: true, globalPath: 'C:/tg/rules/global.md', globalExists: false, referenceLine: '@[天工常驻规则](~/.tiangong/rules/global.md)', connected: false, inlineOnly: false, pending: null, lastAction: null, cacheNote: '' };
+        }
+        return {};
+      }
+    });
+    const sr = session.shadowRoot;
+    try {
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-subtab-migration'));
+      sr.getElementById('evo-subtab-migration').click();
+      await waitFor(() => sr.getElementById('evo-panel-migration')?.querySelector('[data-mi-field="relocationDiverged"]'));
+      const panelEl = sr.getElementById('evo-panel-migration');
+      assert.match(panelEl.querySelector('[data-mi-field="relocation"]').textContent, /待完成 · 旧库：旧库里有迁移后新增的内容，未归位，需要你处理/);
+      const note = panelEl.querySelector('[data-mi-field="relocationDiverged"]').textContent;
+      assert.match(note, /旧版本进程又在原位置建了一个新库/);
+      assert.match(note, /收件箱提案 2 条、记忆 1 条没有并入新库/);
+      assert.ok(note.includes(legacyPath), '提示旧库所在位置');
+      assert.match(note, /删除或移走这个文件/);
+      assert.match(panelEl.querySelector('[data-mi-field="evolutionDb"]').textContent, /^已从旧库重新迁入天工目录/);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

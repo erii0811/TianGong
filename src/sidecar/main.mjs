@@ -46,7 +46,7 @@ import {
 } from '../core/external-sources.mjs';
 import { reconcileMemoryFiles } from '../core/memory-service.mjs';
 import { runProductMigration } from '../core/product-migration.mjs';
-import { relocateTiangongData } from '../core/data-relocation.mjs';
+import { hasLegacyDataToRelocate, relocateTiangongData } from '../core/data-relocation.mjs';
 import { ensureRepoTiangongMigrated } from '../core/repo-tiangong.mjs';
 import { evaluateLightModeSuggestion, resolveEffectivePolicy } from '../core/project-policy.mjs';
 import { migrateLegacyQuotaStoreIfNeeded } from '../core/quota-store.mjs';
@@ -565,13 +565,18 @@ function createEvolutionMaintainer({
       }
     }
 
-    if (productMigrationDone && !relocationDone && (lastRelocationAttemptAt === 0 || Math.abs(now - lastRelocationAttemptAt) >= 10 * 60 * 1000)) {
+    if (productMigrationDone && (lastRelocationAttemptAt === 0 || Math.abs(now - lastRelocationAttemptAt) >= 10 * 60 * 1000)) {
       lastRelocationAttemptAt = now;
-      try {
-        lastRelocation = relocateTiangongData({ dataDir, now });
-        if (lastRelocation?.done) relocationDone = true;
-      } catch (err) {
-        lastRelocation = { ok: false, done: false, error: String(err?.message || err) };
+      // 归位完成后仍每 10 分钟查一次旧位置（几次文件存在性检查）：更新时没停的旧版进程在旧位置重建旧库时再归位，
+      // 有迁移后新增的内容记 diverged 由面板提示
+      if (!relocationDone || hasLegacyDataToRelocate({ dataDir })) {
+        try {
+          lastRelocation = relocateTiangongData({ dataDir, now });
+          relocationDone = Boolean(lastRelocation?.done);
+        } catch (err) {
+          lastRelocation = { ok: false, done: false, error: String(err?.message || err) };
+          relocationDone = false;
+        }
       }
     }
 
