@@ -35,6 +35,7 @@ import {
   listProjectMemories,
   readMemoryIndex,
   recordWorkspaceMeta,
+  scanEvolutionSecrets,
   searchMemories
 } from '../src/core/evolution-store.mjs';
 import {
@@ -343,6 +344,23 @@ test('开启导入：只读导入、带 Claude 来源、进送达索引与检索
   const status = getExternalSourceStatus('claude', opts);
   assert.equal(status.counts.imported, 2);
   assert.ok(status.lastSyncAt > 0);
+});
+
+test('导入入库前脱敏：Claude 记忆正文反引号里的令牌不进正文、不抽成触发器，修订历史与存量扫描都为 0', () => {
+  const env = setupEnv('tg-ext-secret-');
+  const token = ['ghp_', 'Q7w3E9r1T5y2U8i4O6p0A1s3D5f7G9h2J4k6'].join('');
+  writeMemories(env.memDir, {
+    'reference_repo.md': memoryMd({ name: '内网仓库访问', type: 'reference', body: `用 \`${token}\` 访问内网仓库，构建用 \`npm run build\`。` })
+  });
+  const opts = { dataDir: env.dataDir, adapterOpts: { claudeConfigDir: env.claudeDir }, workspaceRoots: [env.ws] };
+  setExternalSourceEnabled('claude', true, opts);
+  assert.equal(syncExternalSource('claude', opts).counts.imported, 1);
+  const row = externalRows(env.dataDir)[0];
+  assert.equal(row.guidance.includes(token), false, '正文脱敏');
+  assert.equal(JSON.stringify(row.triggers).includes('ghp_'), false, '令牌不作为触发器');
+  assert.ok(row.keywords.includes('npm run build'), '其余反引号片段照常抽取');
+  assert.equal(JSON.stringify(listMemoryRevisions(row.id, { dataDir: env.dataDir })).includes('ghp_'), false, '修订历史不含原文');
+  assert.equal(scanEvolutionSecrets({ dataDir: env.dataDir }).total, 0);
 });
 
 test('每轮限制读取文件数，超出的留到下一轮；超出大小、编码不对、格式错误的文件进「已跳过」并写明原因', () => {

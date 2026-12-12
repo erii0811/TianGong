@@ -190,3 +190,30 @@ test('先回答再动手（经真实钩子）：提问后只读排查放行、�
   const ask = dispatchHookEvent('PreToolUse', { ...base('conv-q-edit', '这个按钮为什么不显示？'), transcriptPath, toolCall: { name: 'edit_file', args: { TargetFile: 'a.ts' } } }, env.opts(now));
   assert.equal(ask.decision, 'deny');
 });
+
+test('会话状态写不进去时：开局补注不注入（记不住「已补注」就不补，避免每轮重复注入），子代理任务文本记不下也不报错，钩子照常放行', () => {
+  const env = setup();
+  const now = Date.parse('2026-12-12T09:00:00Z');
+  const cid = 'conv-start-dir';
+  mkdirSync(getStatePath(env.dataDir, `${cid}::memoryDelivery`), { recursive: true });
+  const start = { conversationId: cid, rootConversationId: cid, workspacePaths: [env.ws], invocationNum: 0, initialNumSteps: 0, lastUserInput: '开始' };
+  for (let i = 0; i < 2; i += 1) {
+    const res = dispatchHookEvent('PreInvocation', start, env.opts(now + i));
+    assert.equal((res.injectSteps || []).length, 0, `第 ${i + 1} 次：状态写不进时不注入`);
+  }
+  // 对照：状态可写的会话照常注入一次
+  const ok = dispatchHookEvent('PreInvocation', { ...start, conversationId: 'conv-start-ok', rootConversationId: 'conv-start-ok' }, env.opts(now));
+  assert.equal((ok.injectSteps || []).length, 1);
+
+  // 子代理任务文本队列的位置被占成目录：invoke_subagent 照常放行
+  const parent = 'conv-parent-dir';
+  mkdirSync(getStatePath(env.dataDir, `${parent}::subagentBriefs`), { recursive: true });
+  mkdirSync(getStatePath(env.dataDir, `${parent}::memoryDelivery`), { recursive: true });
+  const tu = dispatchHookEvent('PreToolUse', {
+    conversationId: parent, rootConversationId: parent, workspacePaths: [env.ws], lastUserInput: '派个子代理',
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '执行 node -e 脚本核对' } }
+  }, env.opts(now));
+  assert.equal(tu.decision, 'allow');
+  const child = dispatchHookEvent('PreInvocation', { conversationId: 'conv-child-dir', rootConversationId: parent, workspacePaths: [env.ws], invocationNum: 0, initialNumSteps: 0, lastUserInput: '' }, env.opts(now + 10));
+  assert.ok(Array.isArray(child.injectSteps) || Object.keys(child).length === 0, '子代理首轮不报错');
+});

@@ -868,34 +868,60 @@ function toolArgsOf(payload) {
   return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
 }
 
-function rewriteBriefText(brief, visible) {
+function rewriteBriefText(brief, visible, taskText = brief) {
   if (typeof brief !== 'string' || !brief.trim() || brief.includes(DISPATCH_BRIEF_MARKER)) return null;
-  const selected = selectSubSessionEntries(visible, { taskText: brief, canRunCommands: true });
+  const selected = selectSubSessionEntries(visible, { taskText, canRunCommands: true });
   const rendered = renderSubSessionIndex(selected, { forWorker: true });
   if (!rendered) return null;
   return { brief: `${brief.trimEnd()}\n\n${rendered.text}`, ids: rendered.ids, tokens: rendered.tokens };
 }
 
 /**
+ * 共用顶层 brief 的批量派工对应的 worker 名：任务对象带 name 的用它；否则多于一个时按 `<name>-<序号>` 编号
+ */
+function batchWorkerNames(baseName, tasks, count) {
+  const base = String(baseName || '').trim();
+  if (count <= 1) {
+    const only = tasks[0] && typeof tasks[0] === 'object' ? String(tasks[0].name || '').trim() : '';
+    return [only || base];
+  }
+  return Array.from({ length: Math.min(50, count) }, (_, i) => {
+    const own = tasks[i] && typeof tasks[i] === 'object' ? String(tasks[i].name || '').trim() : '';
+    return own || (base ? `${base}-${i + 1}` : '');
+  });
+}
+
+/**
  * 蜂群派工补注（纯计算 + 只读）：返回要合并进 overwrite 的参数与每个 worker 的送达条目
+ * - tasks 里的任务对象各带 brief：逐个改写各自的 brief
+ * - 其余批量形态（tasks 为分片文本、任务对象不带 brief、n 个分片）共用顶层 brief：改写顶层 brief 一次，
+ *   按分片文本一起选条，送达按每个 worker 记账
  */
 export function computeDispatchBriefRewrite(args, visible) {
   const deliveries = [];
-  if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
+  const tasks = Array.isArray(args?.tasks) ? args.tasks : [];
+  if (tasks.some((task) => task && typeof task === 'object' && typeof task.brief === 'string' && task.brief.trim())) {
     let changed = false;
-    const tasks = args.tasks.map((task) => {
+    const names = batchWorkerNames(args?.name, tasks, tasks.length);
+    const rewritten = tasks.map((task, i) => {
       if (!task || typeof task !== 'object') return task;
       const res = rewriteBriefText(task.brief, visible);
       if (!res) return task;
       changed = true;
-      deliveries.push({ workerName: String(task.name || ''), ids: res.ids, tokens: res.tokens });
+      deliveries.push({ workerName: names[i] || '', ids: res.ids, tokens: res.tokens });
       return { ...task, brief: res.brief };
     });
-    return changed ? { overwrite: { tasks }, deliveries } : null;
+    return changed ? { overwrite: { tasks: rewritten }, deliveries } : null;
   }
-  const res = rewriteBriefText(args?.brief, visible);
+  const shards = tasks.map((t) => (typeof t === 'string' ? t : '')).filter((t) => t.trim());
+  const brief = args?.brief;
+  const res = rewriteBriefText(brief, visible, shards.length > 0 ? `${brief}\n${shards.join('\n')}` : brief);
   if (!res) return null;
-  deliveries.push({ workerName: String(args?.name || ''), ids: res.ids, tokens: res.tokens });
+  const n = Number(args?.n);
+  const count = tasks.length > 0 ? tasks.length : (Number.isFinite(n) && n > 1 ? Math.floor(n) : 1);
+  for (const workerName of batchWorkerNames(args?.name, tasks, count)) {
+    deliveries.push({ workerName, ids: res.ids, tokens: res.tokens });
+  }
   return { overwrite: { brief: res.brief }, deliveries };
 }
 

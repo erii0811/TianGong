@@ -469,14 +469,25 @@ test('派工补注: 改写 swarm(add) 的 brief 附精简版与记忆文件路�
   assert.match(rewritten, /#27 \[lesson\] .+（文件：d:\/repo\/\.tiangong\/memory\.json）/);
   assert.ok(estimateInjectionTokens(rewritten.slice(brief.length)) <= SUBSESSION_TOKEN_BUDGET);
 
-  // 规则 7 自动补填模型的改写与 brief 改写合并
+  // 规则 7 自动补填模型的改写与 brief 改写合并（默认设置下规则 7 是拒绝，这里显式开启按角色名补填）
+  saveSettings({ modules: { quotaGuard: { modelRouting: { requireExplicitSwarmModel: true, autoFillModelByRoleName: true } } } }, { dataDir: env.dataDir });
   const autofill = dispatchHookEvent('PreToolUse', {
+    ...base,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer-2', brief: '修复 node -e 内联脚本的引号问题' } }
+  }, env.opts(now));
+  assert.equal(autofill.decision, 'allow');
+  assert.ok(autofill.overwrite?.model, '规则 7 按角色名补填了模型');
+  assert.ok(String(autofill.overwrite?.brief || '').startsWith('修复 node -e 内联脚本的引号问题'));
+  assert.ok(autofill.overwrite.brief.includes(DISPATCH_BRIEF_MARKER), '模型补填与派工补注同时生效');
+  assert.match(autofill.overwrite.reason ?? autofill.reason ?? '', /规则 7/);
+  // 角色名推断不出模型时规则 7 仍拒绝，派工补注不改写被拒的调用
+  const denied = dispatchHookEvent('PreToolUse', {
     ...base,
     toolCall: { name: 'swarm', args: { action: 'add', name: 'researcher-2', brief: '调研一下 node -e 的替代写法' } }
   }, env.opts(now));
-  if (autofill.decision === 'allow' && autofill.overwrite?.model) {
-    assert.ok(autofill.overwrite.brief.includes(DISPATCH_BRIEF_MARKER), '模型补填与派工补注同时生效');
-  }
+  assert.equal(denied.decision, 'deny');
+  assert.equal(denied.overwrite, undefined);
+  saveSettings({ modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: false } } } }, { dataDir: env.dataDir });
 
   // 已带补注的 brief 不重复追加；看门狗等系统角色同样能执行命令，也补宿主命令写法经验
   const dup = dispatchHookEvent('PreToolUse', {
@@ -495,6 +506,69 @@ test('派工补注: 改写 swarm(add) 的 brief 附精简版与记忆文件路�
   assert.equal(sig.payload.parentConversationId, 'conv-coord');
   assert.equal(sig.payload.workerName, 'fixer-1');
   assert.deepEqual(sig.payload.ids.sort(), [25, 27]);
+});
+
+test('派工补注: swarm(add) 的 tasks 批量形态逐个改写 brief、各自记账；已带补注或没有 brief 的任务原样保留；分片文本共用顶层 brief 时改写顶层 brief、按编号逐个记账', () => {
+  const env = createFixture();
+  const now = Date.parse('2026-12-12T04:30:00Z');
+  env.writeIndex([
+    memoryEntry(25, { scope: 'global', hosts: ['antigravity'], title: 'Windows PowerShell 下避免内联含引号的 node -e 命令', errorCategories: ['pwsh_parser_error', 'inline_script_syntax'] }),
+    memoryEntry(27, { scope: 'project_shared', title: '时间敏感单测禁止硬编码过时时间戳', keywords: ['单测', '时间戳'], sourceRef: 'd:/repo/.tiangong/memory.json' })
+  ]);
+  const base = { conversationId: 'conv-batch', rootConversationId: 'conv-batch', workspacePaths: [env.workspaceRoot], lastUserInput: '批量开工 #skip-plan' };
+  const already = `已改写过的任务\n\n${DISPATCH_BRIEF_MARKER}旧补注`;
+  const tasks = [
+    { name: 'fixer-a', brief: '修复单测里硬编码的时间戳' },
+    { name: 'fixer-b', brief: '把 node -e 内联脚本改成临时文件' },
+    { name: 'fixer-c', brief: already },
+    { name: 'fixer-d' }
+  ];
+  const res = dispatchHookEvent('PreToolUse', { ...base, toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer', model: 'gemini-4-hydrogen-high', tasks } } }, env.opts(now));
+  assert.equal(res.decision, 'allow');
+  const out = res.overwrite?.tasks;
+  assert.ok(Array.isArray(out) && out.length === 4, '改写整个 tasks 数组');
+  assert.equal(res.overwrite.brief, undefined, '任务各带 brief 时不改写顶层 brief');
+  assert.ok(out[0].brief.startsWith('修复单测里硬编码的时间戳') && out[0].brief.includes(DISPATCH_BRIEF_MARKER));
+  assert.match(out[0].brief, /#27 /);
+  assert.ok(out[1].brief.startsWith('把 node -e 内联脚本改成临时文件') && out[1].brief.includes(DISPATCH_BRIEF_MARKER));
+  assert.equal(out[2].brief, already, '已带补注的不重复追加');
+  assert.deepEqual(out[3], tasks[3], '没有 brief 的任务原样保留');
+  const sigs = env.signals().filter((s) => s.signalType === 'memory_delivery' && s.target === 'dispatch_brief' && s.payload.parentConversationId === 'conv-batch');
+  assert.deepEqual(sigs.map((s) => s.payload.workerName).sort(), ['fixer-a', 'fixer-b'], '逐个 worker 记账');
+
+  // 分片文本：各 worker 共用顶层 brief，改写顶层 brief 一次（分片文本参与选条），按 <name>-<序号> 逐个记账
+  const shardBase = { ...base, conversationId: 'conv-shard', rootConversationId: 'conv-shard' };
+  const shard = dispatchHookEvent('PreToolUse', {
+    ...shardBase,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'slice', model: 'gemini-4-hydrogen-high', brief: '按分片修复', tasks: ['修复单测里硬编码的时间戳', '整理文档'] } }
+  }, env.opts(now));
+  assert.equal(shard.decision, 'allow');
+  assert.ok(String(shard.overwrite?.brief || '').startsWith('按分片修复'));
+  assert.match(shard.overwrite.brief, /#27 /, '分片文本参与相关性选条');
+  assert.equal(shard.overwrite.tasks, undefined, '分片文本不改写');
+  const shardSigs = env.signals().filter((s) => s.target === 'dispatch_brief' && s.payload.parentConversationId === 'conv-shard');
+  assert.deepEqual(shardSigs.map((s) => s.payload.workerName).sort(), ['slice-1', 'slice-2']);
+  // n 个分片同样按编号记账
+  const nRes = dispatchHookEvent('PreToolUse', {
+    ...base, conversationId: 'conv-n', rootConversationId: 'conv-n',
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'probe', model: 'gemini-4-hydrogen-high', brief: '核对 node -e 写法', n: 3 } }
+  }, env.opts(now));
+  assert.ok(String(nRes.overwrite?.brief || '').includes(DISPATCH_BRIEF_MARKER));
+  assert.deepEqual(env.signals().filter((s) => s.target === 'dispatch_brief' && s.payload.parentConversationId === 'conv-n').map((s) => s.payload.workerName).sort(), ['probe-1', 'probe-2', 'probe-3']);
+});
+
+test('派工补注: 送达记账写不进（待归并队列被占用）时仍照常改写 brief，钩子不报错', () => {
+  const env = createFixture();
+  const now = Date.parse('2026-12-12T04:40:00Z');
+  env.writeIndex([memoryEntry(25, { scope: 'global', hosts: ['antigravity'], title: '内联脚本写法', keywords: ['node -e'] })]);
+  // 待归并队列的位置被目录占住：追加写必然失败
+  mkdirSync(getPendingSignalsPath(env.dataDir), { recursive: true });
+  const res = dispatchHookEvent('PreToolUse', {
+    conversationId: 'conv-q', rootConversationId: 'conv-q', workspacePaths: [env.workspaceRoot], lastUserInput: '开工 #skip-plan',
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer-q', model: 'gemini-4-hydrogen-high', brief: '处理 node -e 的写法' } }
+  }, env.opts(now));
+  assert.equal(res.decision, 'allow');
+  assert.ok(String(res.overwrite?.brief || '').includes(DISPATCH_BRIEF_MARKER), '记账失败不影响补注');
 });
 
 // =============================================================================
