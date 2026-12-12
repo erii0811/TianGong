@@ -404,11 +404,14 @@ export function matchCommandPattern(pattern, command) {
   return false;
 }
 
-const QUESTION_END_RE = /(?:[?？]|[吗呢么嘛](?:[。.!！~～]*)?)\s*$/u;
+const QUESTION_END_RE = /(?:[?？]|[吗呢么](?:[。.!！~～]*)?)\s*$/u;
 const ACTION_REQUEST_RE = /(?:帮我|帮忙|麻烦|请你?|给我|能不能|可不可以|可以|能否|要不要)[^？?]{0,24}?(?:改|修|加|删|换|写|实现|做|跑|执行|提交|重构|优化|处理|调整|弄|搞|生成|创建|更新|安装|部署|发布|合并|迁移|整理|补)/u;
+// 以「好吗、可以吗、吧、嘛」等结尾的是请求或催促（改一下好吗？就按这个方案做吧？你直接改嘛），不是提问；
+// 「是吧、对吧、了吧」是求证式提问，仍按提问处理
+const REQUEST_ENDING_RE = /(?:好吗|好不好|好么|可以吗|可以么|可不可以|(?<![是对了的没])吧|嘛)[？?。.!！~～\s]*$/u;
 
 /**
- * 用户消息是否为提问（行为条件 answer_before_act）：以问号或疑问语气词结尾，且不是「帮我改一下吗」这类请求
+ * 用户消息是否为提问（行为条件 answer_before_act）：以问号或疑问语气词结尾，且不是「帮我改一下吗」「改一下好吗？」这类请求
  */
 export function isQuestionMessage(text) {
   const clean = String(text ?? '')
@@ -417,26 +420,220 @@ export function isQuestionMessage(text) {
     .replace(/\s+/g, ' ')
     .trim();
   if (!clean) return false;
+  if (REQUEST_ENDING_RE.test(clean)) return false;
   if (!QUESTION_END_RE.test(clean)) return false;
   return !ACTION_REQUEST_RE.test(clean);
 }
 
-const MUTATING_COMMAND_RES = [
-  /\bgit\s+(?:-c\s+\S+\s+|-C\s+\S+\s+)*(?:commit|push|add|reset|checkout|switch|merge|rebase|cherry-pick|stash|tag|rm|mv|restore|clean|apply|am|revert|pull)\b/i,
-  /(?:^|[\s;&|(])(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|mkdir|md|touch|ren|rename)(?=\s|$)/i,
-  /\b(?:Remove|Move|Copy|New|Set|Rename|Clear|Add)-(?:Item|ItemProperty|Content|ChildItem|Location)\b/i,
-  /\bOut-File\b|\bSet-Content\b|\bAdd-Content\b/i,
-  /\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|remove|rm|uninstall|update|up|upgrade|publish|version|link|ci)\b/i,
-  /\b(?:pip|pip3|uv)\s+(?:install|uninstall)\b|\bdotnet\s+(?:add|new|publish|remove)\b|\bcargo\s+(?:add|install|publish|remove)\b/i,
-  /\b(?:sed|perl)\s+(?:-\w*i|-i)\b/i,
-  /(?:^|[^2&>])>{1,2}\s*(?!\$?null\b|nul\b|&)[^\s|&]/i
-];
+/**
+ * 把引号里的内容替换成同长度的占位（引号里的 =>、->、>、;、rename 等不再被当成重定向、语句分隔或命令词）
+ */
+function maskQuotedSpans(command) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    // PowerShell here-string（@' … '@、@" … "@）：整段是字符串，里面的引号不参与配对
+    if (!quote && ch === '@' && (command[i + 1] === "'" || command[i + 1] === '"') && /^\r?\n/.test(command.slice(i + 2, i + 4))) {
+      const q = command[i + 1];
+      const closeRe = new RegExp(`\\n${q}@`, 'g');
+      closeRe.lastIndex = i + 2;
+      const close = closeRe.exec(command);
+      const end = close ? close.index + close[0].length : command.length;
+      out += `@${q}${'_'.repeat(Math.max(0, end - i - (close ? 5 : 2)))}${close ? `\n${q}@` : ''}`;
+      i = end - 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+        out += ch;
+      } else if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        out += '__';
+        i += 1;
+      } else {
+        out += '_';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    out += ch;
+  }
+  return out;
+}
 
 /**
- * 命令是否像是改动类操作（改文件、改 Git 状态、装依赖等）；只读排查命令（rg、git log、ls）不算
+ * 按空白切词，引号包住的整段算一个词（去掉引号）
  */
-export function isLikelyMutatingCommand(command) {
+function tokenizeShellWords(text) {
+  const tokens = [];
+  let cur = '';
+  let quote = '';
+  let started = false;
+  for (const ch of String(text ?? '')) {
+    if (quote) {
+      if (ch === quote) quote = '';
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur || started) tokens.push(cur);
+      cur = '';
+      started = false;
+      continue;
+    }
+    cur += ch;
+    started = true;
+  }
+  if (cur || started) tokens.push(cur);
+  return tokens;
+}
+
+const COMMAND_PREFIX_WORDS = new Set(['sudo', '&', '.', 'call', 'time', 'nohup', 'env', 'exec', 'command', 'builtin', 'start', 'invoke-expression', 'iex']);
+const FILE_MUTATING_WORDS = new Set([
+  'rm', 'del', 'erase', 'rmdir', 'rd', 'mv', 'move', 'cp', 'copy', 'xcopy', 'robocopy', 'mkdir', 'md', 'touch', 'ren', 'rename',
+  'ln', 'chmod', 'chown', 'truncate', 'unlink', 'shred', 'ni', 'ri', 'rni', 'mi', 'cpi', 'sc', 'ac', 'clc',
+  'remove-item', 'move-item', 'copy-item', 'new-item', 'set-item', 'rename-item', 'clear-item', 'set-itemproperty',
+  'new-itemproperty', 'remove-itemproperty', 'rename-itemproperty', 'clear-content', 'set-content', 'add-content', 'out-file',
+  'export-csv', 'export-clixml', 'expand-archive', 'compress-archive'
+]);
+const PACKAGE_MUTATING = Object.freeze({
+  npm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'up', 'upgrade', 'publish', 'version', 'link', 'unlink', 'ci', 'dedupe', 'prune'],
+  pnpm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'publish', 'link', 'unlink', 'prune'],
+  yarn: ['', 'install', 'add', 'remove', 'upgrade', 'up', 'publish', 'version', 'link', 'unlink'],
+  bun: ['install', 'i', 'add', 'remove', 'rm', 'update', 'upgrade', 'publish', 'link', 'unlink'],
+  pip: ['install', 'uninstall'],
+  pip3: ['install', 'uninstall'],
+  uv: ['add', 'remove', 'sync', 'pip'],
+  poetry: ['add', 'remove', 'install', 'update', 'lock'],
+  pipenv: ['install', 'uninstall', 'update', 'lock'],
+  dotnet: ['add', 'new', 'publish', 'remove'],
+  cargo: ['add', 'install', 'publish', 'remove', 'update'],
+  go: ['get', 'install'],
+  winget: ['install', 'uninstall', 'upgrade'],
+  choco: ['install', 'uninstall', 'upgrade'],
+  scoop: ['install', 'uninstall', 'update'],
+  brew: ['install', 'uninstall', 'upgrade'],
+  apt: ['install', 'remove', 'purge', 'upgrade'],
+  'apt-get': ['install', 'remove', 'purge', 'upgrade']
+});
+const GIT_MUTATING_SUBCOMMANDS = new Set([
+  'commit', 'push', 'add', 'reset', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'rm', 'mv', 'restore', 'clean', 'apply',
+  'am', 'revert', 'pull', 'init', 'clone', 'gc', 'prune', 'notes'
+]);
+const GIT_VALUE_OPTIONS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+const OUTPUT_FILE_FLAGS = new Set(['-outfile', '--outfile', '--out-file', '--output-file', '--out', '--outdir', '--out-dir', '-outputpath']);
+
+function commandWordOf(token) {
+  const base = String(token || '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop().toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/, '');
+}
+
+function isGitMutating(args) {
+  let i = 0;
+  while (i < args.length) {
+    const tok = args[i];
+    if (GIT_VALUE_OPTIONS.has(tok)) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  const sub = String(args[i] || '').toLowerCase();
+  const rest = args.slice(i + 1);
+  const flags = rest.filter((t) => t.startsWith('-'));
+  const positional = rest.filter((t) => !t.startsWith('-'));
+  if (GIT_MUTATING_SUBCOMMANDS.has(sub)) return true;
+  if (sub === 'stash') return !['list', 'show'].includes(String(positional[0] || '').toLowerCase());
+  if (sub === 'tag') {
+    if (flags.some((f) => /^(?:-d|-a|-s|-f|-m|-F|-u|--delete|--annotate|--sign|--force|--message|--file)$/.test(f))) return true;
+    if (flags.some((f) => /^(?:-l|--list|-n\d*|--contains|--no-contains|--points-at|--merged|--no-merged|--sort|--format)/.test(f))) return false;
+    return positional.length > 0;
+  }
+  if (sub === 'branch') {
+    if (flags.some((f) => /^(?:-d|-D|-m|-M|-c|-C|-f|-u|--delete|--move|--copy|--force|--set-upstream-to|--unset-upstream|--edit-description|--track)/.test(f))) return true;
+    if (flags.some((f) => /^(?:-l|--list|-a|--all|-r|--remotes|-v|-vv|--show-current|--contains|--no-contains|--merged|--no-merged|--sort|--format|--points-at)/.test(f))) return false;
+    return positional.length > 0;
+  }
+  if (sub === 'remote') return ['add', 'remove', 'rm', 'rename', 'set-url', 'set-head', 'prune'].includes(String(positional[0] || '').toLowerCase());
+  if (sub === 'submodule') return ['add', 'update', 'deinit', 'sync', 'init', 'set-url', 'set-branch'].includes(String(positional[0] || '').toLowerCase());
+  if (sub === 'worktree') return ['add', 'remove', 'move', 'prune', 'repair', 'lock', 'unlock'].includes(String(positional[0] || '').toLowerCase());
+  if (sub === 'config') {
+    if (flags.some((f) => /^(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)$/.test(f))) return true;
+    if (flags.some((f) => /^(?:--get|--get-all|--get-regexp|--list|-l)$/.test(f))) return false;
+    return positional.length >= 2;
+  }
+  return false;
+}
+
+/**
+ * 判断单条命令（已去掉语句分隔符）是否为改动类操作；masked 为引号内容替换成占位后的同长度文本
+ */
+function isSegmentMutating(original, masked, depth) {
+  const tokens = tokenizeShellWords(original);
+  let i = 0;
+  while (i < tokens.length && (COMMAND_PREFIX_WORDS.has(tokens[i].toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i += 1;
+  if (i >= tokens.length) return false;
+  const word = commandWordOf(tokens[i]);
+  const args = tokens.slice(i + 1);
+  const lowerArgs = args.map((a) => a.toLowerCase());
+
+  // 包了一层的 Shell：取出脚本文本再判断一次
+  if (depth < 2 && ['powershell', 'pwsh', 'bash', 'sh', 'zsh', 'cmd'].includes(word)) {
+    const flagIdx = lowerArgs.findIndex((a) => ['-c', '-command', '/c', '/k', '-lc', '-ic'].includes(a));
+    if (flagIdx >= 0) {
+      const script = args.slice(flagIdx + 1).join(' ');
+      if (script && isLikelyMutatingCommandInternal(script, depth + 1)) return true;
+    }
+  }
+  if (FILE_MUTATING_WORDS.has(word)) return true;
+  if (word === 'git') return isGitMutating(args);
+  const pkg = PACKAGE_MUTATING[word];
+  if (pkg) {
+    const sub = String(lowerArgs.find((a) => !a.startsWith('-')) || '');
+    if (pkg.includes(sub)) return true;
+  }
+  if ((word === 'sed' || word === 'perl') && lowerArgs.some((a) => /^-[a-z]*i/.test(a) || a === '--in-place' || a.startsWith('--in-place='))) return true;
+  if (word === 'curl' || word === 'wget') {
+    // -o / --output 后面是空设备（NUL、/dev/null）时不写文件
+    const outIdx = args.findIndex((a) => /^(?:-o|-O|--output|--remote-name|--output-document)$/.test(a) || /^-[A-Za-z]*[oO]$/.test(a));
+    if (outIdx >= 0 && !/^(?:nul|\$null|\/dev\/null)$/i.test(String(args[outIdx + 1] || ''))) return true;
+  }
+  if (lowerArgs.some((a) => OUTPUT_FILE_FLAGS.has(a.split('=')[0]))) return true;
+  if (word === 'tee-object' || word === 'tee') return args.some((a) => !a.startsWith('-'));
+  // 重定向写文件（> / >>；2> 与 >&、到空设备的不算）
+  return /(?:^|[^2&>=\-])>{1,2}\s*(?!&|\$?null\b|nul\b|\/dev\/null\b)[^\s|&]/i.test(masked);
+}
+
+function isLikelyMutatingCommandInternal(command, depth) {
   const text = String(command ?? '');
   if (!text.trim()) return false;
-  return MUTATING_COMMAND_RES.some((re) => re.test(text));
+  const masked = maskQuotedSpans(text);
+  const re = /\r?\n|;|&&|\|\||\||(?<![<>])&(?!&|>)/g;
+  let start = 0;
+  let m;
+  const segments = [];
+  while ((m = re.exec(masked)) !== null) {
+    segments.push([start, m.index]);
+    start = m.index + m[0].length;
+  }
+  segments.push([start, masked.length]);
+  return segments.some(([a, b]) => b > a && isSegmentMutating(text.slice(a, b), masked.slice(a, b), depth));
+}
+
+/**
+ * 命令是否像是改动类操作（Git 写操作、删改移动文件、装依赖、重定向或输出参数写文件等）；只读排查命令不算：
+ * 引号里的内容不参与判断，命令词只认每条命令开头（管道、分号后的新命令同样），git 按子命令区分只读形式
+ */
+export function isLikelyMutatingCommand(command) {
+  return isLikelyMutatingCommandInternal(command, 0);
 }

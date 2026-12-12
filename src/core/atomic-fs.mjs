@@ -13,6 +13,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs';
@@ -20,6 +21,8 @@ import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+// 空锁的宽限期：取锁进程创建锁文件后立即写入内容，超过这个时间仍为空即视为崩溃残留
+export const EMPTY_LOCK_GRACE_MS = 2000;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 export function sleepSyncMs(ms) {
@@ -112,10 +115,21 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
       if (err?.code === 'EEXIST') {
         try {
           const raw = readFileSync(lockPath, 'utf8');
-          const parsed = raw ? JSON.parse(raw) : null;
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch {
+            parsed = null;
+          }
           const at = Number(parsed?.at || 0);
           const pid = Number(parsed?.pid || 0);
-          const isStale = (at > 0 && Date.now() - at > staleMs) || (pid > 0 && !isPidAlive(pid));
+          let isStale = (at > 0 && Date.now() - at > staleMs) || (pid > 0 && !isPidAlive(pid));
+          if (!isStale && !(at > 0) && !(pid > 0)) {
+            // 空锁或内容残缺的锁（进程在「创建锁」与「写入锁内容」之间崩溃留下）：写入只需几毫秒，
+            // 按修改时间超过宽限期（不超过 staleMs）即视为过期，避免永远取不到锁
+            const mtimeMs = Number(statSync(lockPath).mtimeMs || 0);
+            isStale = mtimeMs > 0 && Date.now() - mtimeMs > Math.min(staleMs, EMPTY_LOCK_GRACE_MS);
+          }
           if (isStale) {
             try { unlinkSync(lockPath); } catch { /* noop */ }
             continue;

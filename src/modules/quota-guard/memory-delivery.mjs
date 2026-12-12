@@ -363,15 +363,20 @@ function readDeliveryState(conversationId, ctx) {
   return normalizeDeliveryState(getStateKey(deliveryStateKey(conversationId), { dataDir: ctx?.dataDir, now: nowOf(ctx) }));
 }
 
+/**
+ * 在锁内改写会话送达状态：写入成功返回改写后的状态，写不进去（取锁超时、磁盘错误等）返回 null。
+ * 「同会话只送一次 / 只拦一次」都靠这份状态：写不进去时调用方一律放弃本次送达或拦截（Fail-Open），
+ * 不能拦截后又记不住，否则首次拦截会退化成每次都拦
+ */
 function patchDeliveryState(conversationId, ctx, mutate) {
   let snapshot = null;
-  updateStateKey(deliveryStateKey(conversationId), (prev) => {
+  const written = updateStateKey(deliveryStateKey(conversationId), (prev) => {
     const next = normalizeDeliveryState(prev);
     mutate(next);
     snapshot = next;
     return next;
   }, { dataDir: ctx?.dataDir, now: nowOf(ctx) });
-  return snapshot;
+  return written ? snapshot : null;
 }
 
 function addIds(list, ids) {
@@ -497,13 +502,14 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
     typeName: String(brief?.typeName || ''),
     residency
   });
-  patchDeliveryState(identity.conversationId, ctx, (s) => {
+  const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
     s.startAt = nowOf(ctx);
     s.root = identity.rootConversationId;
     s.residentIds = residentIds;
     s.startIds = rendered ? rendered.ids.map(String) : [];
   });
-  if (!rendered) return null;
+  // 记不住「已补注」时不补：否则每次调用都会重复注入开局索引
+  if (!rendered || !saved) return null;
   recordDelivery({
     channel: 'session_start',
     ids: rendered.ids,
@@ -806,11 +812,11 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
 
     if (state.pending.length > 0) {
       let pending = [];
-      patchDeliveryState(identity.conversationId, ctx, (s) => {
+      const flushed = patchDeliveryState(identity.conversationId, ctx, (s) => {
         pending = s.pending;
         s.pending = [];
       });
-      if (pending.length > 0) {
+      if (flushed && pending.length > 0) {
         texts.push([REMINDER_HEADER, ...pending.map((p) => p.text)].join('\n\n'));
         for (const p of pending) {
           recordDelivery({
@@ -828,10 +834,10 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
 
     const ctxOpts = { ...opts, nowPerf, startedAt: callStartedAt };
     const reminder = evaluateContextReminders(payload, ctx, identity, scope, state, ctxOpts);
-    if (reminder) {
-      patchDeliveryState(identity.conversationId, ctx, (s) => {
-        s.reminded = addIds(s.reminded, reminder.ids);
-      });
+    // 记不住「已提醒」时不提醒：同会话同一条只提醒一次
+    if (reminder && patchDeliveryState(identity.conversationId, ctx, (s) => {
+      s.reminded = addIds(s.reminded, reminder.ids);
+    })) {
       texts.push(reminder.text);
       reminder.ids.forEach((id, i) => {
         recordDelivery({
@@ -963,9 +969,11 @@ function evaluateBehaviorReminder(payload, ctx, base, identity, scope) {
     trigger: { kind: 'behavior', value: 'answer_before_act' },
     maxChars
   })));
-  patchDeliveryState(identity.conversationId, ctx, (s) => {
+  const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
     s.behaviorReminded = addIds(s.behaviorReminded, picked.map((e) => e.id));
   });
+  // 记不住「已拦过」时放行：拦截理由写着「回答后再调用即可」，记不住就会每次都拦
+  if (!saved) return base;
   recordDelivery({
     channel: 'context_reminder',
     ids: picked.map((e) => e.id),
@@ -996,13 +1004,15 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const nonBlocking = matched.filter((m) => !blocking.includes(m)).slice(0, maxPerTurn);
     const render = (m) => renderReminderBlock(m.entry, readFullMemoryText(m.entry), { trigger: { kind: 'command', value: m.pattern }, maxChars });
     const delivered = [...blocking, ...nonBlocking];
-    patchDeliveryState(identity.conversationId, ctx, (s) => {
+    const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
       s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));
       for (const m of nonBlocking) {
         s.pending.push({ text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern } });
       }
       s.pending = s.pending.slice(-MAX_PENDING_REMINDERS);
     });
+    // 会话状态写不进去：首次拦截记不住，降级为直接放行（拦截理由承诺「重发即放行」），也不再查行为条件
+    if (!saved) return base;
     if (blocking.length > 0) {
       for (const m of blocking) {
         recordDelivery({
