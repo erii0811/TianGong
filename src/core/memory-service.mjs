@@ -8,6 +8,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   MEMORY_TYPES,
@@ -21,9 +22,11 @@ import {
   insertMemoryEventInTx,
   insertMemoryRevisionInTx,
   insertMemoryRowInTx,
+  listMemoryFileHistory,
   listProjectMemories,
-  markMemoryRevisionRolledBack,
+  markRevisionRolledBackInTx,
   openEvolutionDb,
+  restoreSnapshotExtrasInTx,
   readMemoryIndex,
   readMemorySnapshotInTx,
   readWorkspaceMeta,
@@ -64,6 +67,8 @@ const RELATED_SIMILARITY = 0.35;
 const MAX_SIMILAR_REPORTED = 5;
 const MAX_GET_IDS = 10;
 const MAX_SEARCH_RESULTS = 20;
+// 修订历史里表示「记忆已删除」的动作（删除、迁移退役）
+const DELETION_ACTIONS = new Set(['forget', 'retire']);
 
 function nowOf(now) {
   const n = Number(now);
@@ -446,7 +451,7 @@ export function saveMemory(input = {}, ctx = {}) {
 
     if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
     const res = outcome.value;
-    for (const p of filesToDelete) deleteMemoryFile(p, { tiangongHome });
+    for (const p of filesToDelete) removeMemoryFileOrQueue(p, { tiangongHome, now: nowMs });
     refreshAfterWrite({ scope: 'project_private', workspaceHash: wsHash }, ctx);
     return {
       ok: true,
@@ -527,13 +532,18 @@ function withReviewDue(db, memoryId, patch, nowMs) {
   return due ? { ...patch, reviewDueMs: due } : patch;
 }
 
-export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model', source = '', conversationId = '' } = {}, ctx = {}) {
+export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
   let scope = '';
   let wsHash = '';
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
   const outcome = withEvolutionWriteTransaction((db) => {
+    if (rollbackOf) {
+      // 先确认记忆还在再标记：返回失败时事务照常提交，标记不能先于「找不到」落库
+      if (!readMemorySnapshotInTx(db, memoryId)) return { ok: false, code: 'NOT_FOUND' };
+      if (!markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
+    }
     const applied = applyMemoryPatchInTx(db, memoryId, withReviewDue(db, memoryId, effectivePatch, nowMs), { now: nowMs });
     if (!applied) return { ok: false, code: 'NOT_FOUND' };
     scope = applied.after.scope;
@@ -564,7 +574,7 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
   const res = outcome.value;
   if (!res.ok) return fail(res.code || 'UPDATE_FAILED', '修订失败');
   if (res.before?.filePath && (!res.after?.filePath || resolve(res.before.filePath) !== resolve(res.after.filePath))) {
-    deleteMemoryFile(res.before.filePath, { tiangongHome });
+    removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs });
   }
   refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
   return { ok: true, revisionId: res.revisionId, filePath: res.filePath };
@@ -573,12 +583,13 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
 /**
  * 删除一条记忆（事务内：快照 -> 删行 -> 修订记录；提交后删文件并刷新索引），供即时删除与审批落地共用
  */
-export function applyMemoryForget(memoryId, { reason = '', actor = 'model', source = '', conversationId = '', action = 'forget' } = {}, ctx = {}) {
+export function applyMemoryForget(memoryId, { reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
   const outcome = withEvolutionWriteTransaction((db) => {
     const before = readMemorySnapshotInTx(db, memoryId);
     if (!before) return { ok: false, code: 'NOT_FOUND' };
+    if (rollbackOf && !markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
     deleteMemoryRowInTx(db, memoryId);
     const revisionId = insertMemoryRevisionInTx(db, {
       memoryId,
@@ -603,9 +614,118 @@ export function applyMemoryForget(memoryId, { reason = '', actor = 'model', sour
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
   if (!res.ok) return fail(res.code || 'FORGET_FAILED', '删除失败');
-  if (res.before.filePath) deleteMemoryFile(res.before.filePath, { tiangongHome });
+  // 文件被占用删不掉时记入待删清单，由对账重试；对账也不会把它当成手工新增的记忆复活
+  if (res.before.filePath) removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs });
   refreshAfterWrite({ scope: res.before.scope, workspaceHash: res.before.workspaceHash }, ctx);
   return { ok: true, revisionId: res.revisionId, before: res.before };
+}
+
+// =============================================================================
+// 删不掉的记忆文件：待删清单（<天工目录>/state/pending-memory-file-deletes.json），对账时重试
+// =============================================================================
+
+const PENDING_DELETES_FILE = 'pending-memory-file-deletes.json';
+const MAX_PENDING_DELETES = 500;
+
+function pendingDeletesPath(tiangongHome) {
+  return join(tiangongHome, 'state', PENDING_DELETES_FILE);
+}
+
+function readPendingDeletes(tiangongHome) {
+  try {
+    const p = pendingDeletesPath(tiangongHome);
+    if (!existsSync(p)) return [];
+    const parsed = JSON.parse(readFileSync(p, 'utf8'));
+    return Array.isArray(parsed?.items) ? parsed.items.filter((x) => x && typeof x.path === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingDeletes(tiangongHome, items) {
+  try {
+    const p = pendingDeletesPath(tiangongHome);
+    if (items.length === 0) {
+      if (existsSync(p)) atomicWriteFileSync(p, '{"items":[]}\n');
+      return;
+    }
+    atomicWriteFileSync(p, `${JSON.stringify({ items: items.slice(-MAX_PENDING_DELETES) }, null, 2)}\n`);
+  } catch {
+    // 待删清单写不进时由对账按修订历史识别并补删
+  }
+}
+
+/**
+ * 删除记忆文件；删不掉（被编辑器或杀毒软件占用等）时记入待删清单（连同当时的内容哈希），返回 { ok, queued }
+ */
+export function removeMemoryFileOrQueue(filePath, { memoryId = 0, tiangongHome, now = Date.now() } = {}) {
+  const res = deleteMemoryFile(filePath, { tiangongHome });
+  if (res.ok || res.reason !== 'delete_failed') return { ok: res.ok, queued: false };
+  try {
+    const contentHash = readMemoryFile(filePath)?.contentHash || '';
+    withFileLockSync(`${pendingDeletesPath(tiangongHome)}.lock`, () => {
+      const items = readPendingDeletes(tiangongHome).filter((x) => pathKey(x.path) !== pathKey(filePath));
+      items.push({ path: filePath, memoryId: Math.trunc(Number(memoryId)) || 0, contentHash, at: nowOf(now) });
+      writePendingDeletes(tiangongHome, items);
+    }, { timeoutMs: 1000, staleMs: 10000 });
+  } catch {
+    // 记不进清单时由对账按修订历史识别
+  }
+  return { ok: false, queued: true };
+}
+
+/**
+ * 重试待删清单里的记忆文件：删掉的移出清单。以下情况只移出清单、不删：路径又被在用的记忆引用（如撤销删除按原编号
+ * 恢复后写回同一路径）；文件内容与记入清单时不同（删除后用户又改过，交给对账按手工新增处理）。
+ * 返回 { retried, deleted, remaining, released }
+ */
+export function retryPendingMemoryFileDeletes(ctx = {}, { referencedKeys = new Set() } = {}) {
+  const tiangongHome = homeOf(ctx);
+  const out = { retried: 0, deleted: 0, remaining: 0, released: 0 };
+  try {
+    withFileLockSync(`${pendingDeletesPath(tiangongHome)}.lock`, () => {
+      const items = readPendingDeletes(tiangongHome);
+      if (items.length === 0) return;
+      const keep = [];
+      for (const item of items) {
+        const current = item.contentHash && existsSync(item.path) ? readMemoryFile(item.path) : null;
+        if (referencedKeys.has(pathKey(item.path)) || (current && current.contentHash !== item.contentHash)) {
+          out.released += 1;
+          continue;
+        }
+        out.retried += 1;
+        const res = deleteMemoryFile(item.path, { tiangongHome });
+        if (res.ok) {
+          if (res.deleted) out.deleted += 1;
+        } else if (res.reason === 'delete_failed') {
+          keep.push(item);
+        }
+      }
+      out.remaining = keep.length;
+      writePendingDeletes(tiangongHome, keep);
+    }, { timeoutMs: 1000, staleMs: 10000 });
+  } catch {
+    // 下次对账再试
+  }
+  return out;
+}
+
+function pendingDeleteKeys(tiangongHome) {
+  return new Set(readPendingDeletes(tiangongHome).map((x) => pathKey(x.path)));
+}
+
+/**
+ * 没被引用的记忆文件是不是天工删除、归档或改路径时没删掉的旧文件：路径与内容哈希都和修订快照里天工写过的一致
+ * （用户改过内容的不算），且该编号已不再使用这个路径——已删除（不含「文件被手工删除」触发的删除：那时文件已不在，
+ * 再出现的是用户放回来的）、已归档，或已改用别的路径
+ */
+function isLeftoverMemoryFile(file, parsed, history) {
+  if (!history || !parsed?.id) return false;
+  const key = pathKey(file);
+  if (!history.files.some((f) => pathKey(f.filePath) === key && f.contentHash && f.contentHash === parsed.contentHash)) return false;
+  if (!history.exists) return DELETION_ACTIONS.has(history.latestAction) && history.latestActor !== 'file';
+  if (history.status === 'archived') return true;
+  return Boolean(history.filePath) && pathKey(history.filePath) !== key;
 }
 
 /**
@@ -850,12 +970,15 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     const tiangongHome = homeOf(ctx);
     let res;
     if (!rev.before) {
-      res = applyMemoryForget(rev.memoryId, { reason, actor, source: 'rollback' }, ctx);
+      res = applyMemoryForget(rev.memoryId, { reason, actor, source: 'rollback', rollbackOf: rev.id }, ctx);
     } else if (!rev.after) {
       const snap = rev.before;
       const meta = snap.workspaceHash ? readWorkspaceMeta(snap.workspaceHash, { dataDir: ctx.dataDir }) : null;
       const outcome = withEvolutionWriteTransaction((db) => {
         if (readMemorySnapshotInTx(db, snap.id)) return { ok: false, code: 'CONFLICT' };
+        if (!markRevisionRolledBackInTx(db, rev.id, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
+        // 按原编号恢复，快照里的创建时间、治理方式、命中、健康、置信度、来源证据等原样写回
+        // （旧版本的快照没有这些字段时：治理方式按经审批入库处理，其余取默认值）
         insertMemoryRowInTx(db, {
           scope: snap.scope,
           workspaceHash: snap.workspaceHash,
@@ -874,8 +997,16 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
           tier: snap.tier,
           pinned: snap.pinned,
           reviewDueMs: snap.reviewDueMs,
-          governance: 'auto'
+          governance: snap.governance || 'approved',
+          ...(Number(snap.createdMs) > 0 ? { createdMs: snap.createdMs } : {}),
+          ...(snap.hitCount !== undefined ? { hitCount: snap.hitCount } : {}),
+          ...(snap.lastHitMs !== undefined && snap.lastHitMs !== null ? { lastHitMs: snap.lastHitMs } : {}),
+          ...(snap.health ? { health: snap.health } : {}),
+          ...(snap.confidence !== undefined ? { confidence: snap.confidence } : {}),
+          ...(snap.sourceEvidence ? { sourceEvidence: snap.sourceEvidence } : {}),
+          ...(Array.isArray(snap.codeAnchors) ? { codeAnchors: snap.codeAnchors } : {})
         }, { now: nowMs, restoreId: snap.id });
+        restoreSnapshotExtrasInTx(db, snap);
         const after = snap.status === 'archived'
           ? readMemorySnapshotInTx(db, snap.id)
           : persistMemoryFileInTx(db, snap.id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '' });
@@ -906,10 +1037,10 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         triggers: b.triggers,
         reviewDueMs: b.reviewDueMs,
         duplicateOf: b.duplicateOf || null
-      }, { reason, actor, source: 'rollback' }, ctx);
+      }, { reason, actor, source: 'rollback', rollbackOf: rev.id }, ctx);
     }
-    if (!res.ok) return res;
-    markMemoryRevisionRolledBack(rev.id, { dataDir: ctx.dataDir, now: nowMs });
+    // 「已撤销」标记与恢复写入在同一个事务里：中途失败不会留下「已恢复却没标记」的修订，也挡住重复撤销
+    if (!res.ok) return res.code === 'ALREADY_ROLLED_BACK' ? fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`) : res;
     return { ok: true, memoryId: rev.memoryId, revisionId: res.revisionId || null };
   } catch (err) {
     return fail('INTERNAL_ERROR', `撤销修订失败：${String(err?.message || err)}`);
@@ -1099,7 +1230,7 @@ function listMemoryMdFiles(dir) {
  * 手工新增 -> 建索引行；按文件头编号匹配的改名 -> 更新路径。返回统计
  */
 export function reconcileMemoryFiles(ctx = {}) {
-  const stats = { scanned: 0, updated: 0, removed: 0, added: 0, relinked: 0, archivedDetached: 0, skipped: 0 };
+  const stats = { scanned: 0, updated: 0, removed: 0, added: 0, relinked: 0, archivedDetached: 0, skipped: 0, retriedDeletes: 0, purgedLeftovers: 0 };
   try {
     const tiangongHome = homeOf(ctx);
     const memRoot = dirname(getGlobalMemoryDir({ tiangongHome }));
@@ -1110,6 +1241,9 @@ export function reconcileMemoryFiles(ctx = {}) {
     const rows = listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
       .filter((m) => m.filePath && m.scope !== 'project_shared');
     const referenced = new Map(rows.map((m) => [pathKey(m.filePath), m]));
+    // 删除时没删掉的文件先重试（路径已被在用的记忆重新引用的只移出清单）
+    stats.retriedDeletes = retryPendingMemoryFileDeletes(ctx, { referencedKeys: new Set(referenced.keys()) }).deleted;
+    const queuedDeletes = pendingDeleteKeys(tiangongHome);
     const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
     const unreferenced = [];
     for (const dir of dirs) {
@@ -1170,7 +1304,17 @@ export function reconcileMemoryFiles(ctx = {}) {
       if (applyFileEdit(m, parsed, ctx)) stats.updated += 1;
     }
 
+    const orphanIds = [...parsedUnref.values()].map((p) => p.id).filter((id) => Number.isInteger(id) && id > 0);
+    const fileHistory = orphanIds.length > 0 ? listMemoryFileHistory(orphanIds, { dataDir: ctx.dataDir }) : new Map();
     for (const [file, parsed] of parsedUnref.entries()) {
+      // 删除时没删掉的文件（重试后仍在待删清单里，或按修订历史认出是天工写过、该编号已不再使用的版本）：补删，
+      // 不当成手工新增的记忆以新编号复活
+      if (queuedDeletes.has(pathKey(file)) || isLeftoverMemoryFile(file, parsed, fileHistory.get(parsed.id))) {
+        const purged = removeMemoryFileOrQueue(file, { memoryId: parsed.id || 0, tiangongHome, now: nowMs });
+        if (purged.ok) stats.purgedLeftovers += 1;
+        else stats.skipped += 1;
+        continue;
+      }
       if (!parsed.title || !parsed.body) {
         stats.skipped += 1;
         continue;

@@ -3352,8 +3352,87 @@ function snapshotMemoryRow(row, triggers) {
     filePath: String(row.file_path || ''),
     contentHash: String(row.content_hash || ''),
     reviewDueMs: row.review_due_ms !== null && row.review_due_ms !== undefined ? Number(row.review_due_ms) : null,
-    duplicateOf: parseDuplicateOf(row.duplicate_of_json)
+    duplicateOf: parseDuplicateOf(row.duplicate_of_json),
+    // 撤销删除按原编号恢复时原样写回的字段（经审批入库的记忆恢复后不能变成「当场自动记下」，命中与健康记录也不能清零）
+    createdMs: Number(row.created_ms || 0),
+    governance: String(row.governance || ''),
+    hitCount: Number(row.hit_count || 0),
+    lastHitMs: row.last_hit_ms !== null && row.last_hit_ms !== undefined ? Number(row.last_hit_ms) : null,
+    health: String(row.health || ''),
+    confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : null,
+    rankScore: Number(row.rank_score || 0),
+    sourceEvidence: safeParseJsonObject(row.source_evidence_json),
+    codeAnchors: safeParseJsonArray(row.code_anchors_json)
   };
+}
+
+/**
+ * 在事务内把快照里新建行时没有覆盖的字段（排序分、与外部来源重复标注）写回（撤销删除按原编号恢复时使用）
+ */
+export function restoreSnapshotExtrasInTx(db, snap) {
+  const id = Math.trunc(Number(snap?.id));
+  if (!Number.isInteger(id) || id <= 0) return;
+  const dup = normalizeDuplicateOf(snap?.duplicateOf);
+  db.prepare('UPDATE project_memories SET rank_score = ?, duplicate_of_json = ? WHERE id = ?')
+    .run(Number(snap?.rankScore || 0), dup ? JSON.stringify(dup) : '', id);
+  refreshMemoryFtsInTx(db, id);
+}
+
+/**
+ * 在事务内把一条修订标为已撤销（只在还没撤销过时生效）：返回是否标记成功，与恢复写入同事务，避免重复撤销与「恢复了却没标记」
+ */
+export function markRevisionRolledBackInTx(db, revisionId, now = Date.now()) {
+  return Number(
+    db.prepare('UPDATE memory_revisions SET rolled_back_ms = ? WHERE id = ? AND rolled_back_ms IS NULL')
+      .run(normalizeNowMs(now), Math.trunc(Number(revisionId)))?.changes || 0
+  ) > 0;
+}
+
+/**
+ * 若干记忆编号的文件来历（只读 Fail-Open，供对账识别删除、归档或改路径时没删掉的旧文件）：
+ * 返回 Map<编号, { exists, status, filePath, latestAction, latestActor, files: [{ filePath, contentHash }] }>，
+ * files 为修订快照里天工写过的文件路径与内容哈希；没有记录的编号不出现在结果里
+ */
+export function listMemoryFileHistory(ids, { dataDir } = {}) {
+  const out = new Map();
+  const clean = [...new Set((Array.isArray(ids) ? ids : []).map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))];
+  if (clean.length === 0) return out;
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return out;
+    const entry = (id) => {
+      if (!out.has(id)) out.set(id, { exists: false, status: '', filePath: '', latestAction: '', latestActor: '', files: [] });
+      return out.get(id);
+    };
+    for (let i = 0; i < clean.length; i += 400) {
+      const chunk = clean.slice(i, i + 400);
+      const marks = chunk.map(() => '?').join(', ');
+      for (const r of db.prepare(`SELECT id, status, file_path FROM project_memories WHERE id IN (${marks})`).all(...chunk)) {
+        const e = entry(Number(r.id));
+        e.exists = true;
+        e.status = String(r.status || '');
+        e.filePath = String(r.file_path || '');
+      }
+      for (const r of db.prepare(
+        `SELECT memory_id, action, actor, before_json, after_json FROM memory_revisions WHERE memory_id IN (${marks}) ORDER BY id`
+      ).all(...chunk)) {
+        const e = entry(Number(r.memory_id));
+        e.latestAction = String(r.action || '');
+        e.latestActor = String(r.actor || '');
+        for (const raw of [r.before_json, r.after_json]) {
+          const snap = safeParseJson(raw, null);
+          const filePath = String(snap?.filePath || '');
+          if (filePath) e.files.push({ filePath, contentHash: String(snap?.contentHash || '') });
+        }
+      }
+    }
+  } catch {
+    // Fail-Open：读不到按「没有来历」处理（不补删）
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+  return out;
 }
 
 function readSnapshotInTx(db, memoryId) {
@@ -3892,22 +3971,6 @@ export function updateMemoryContent(memoryId, patch = {}, {
       return { ok: false, reason: 'duplicate_title' };
     }
     return { ok: false, reason: 'db_error', error: msg };
-  }
-}
-
-/**
- * 标记某条修订已被回滚（供回滚操作在恢复内容后调用）
- */
-export function markMemoryRevisionRolledBack(revisionId, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
-  try {
-    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) return { updated: 0, skipped: true };
-    const updated = runWriteTransaction(dataDir, (db) => Number(
-      db.prepare('UPDATE memory_revisions SET rolled_back_ms = ? WHERE id = ? AND rolled_back_ms IS NULL')
-        .run(normalizeNowMs(now), Math.trunc(Number(revisionId)))?.changes || 0
-    ));
-    return { updated };
-  } catch {
-    return { updated: 0 };
   }
 }
 
