@@ -2,11 +2,13 @@
  * 天工（TianGong）W1 验收③④回放命令（开发与验收工具，不随插件分发）
  *
  *   node scripts/replay-memory.mjs recurrence --snapshot <样本库> --samples <复发样本.json> --out <输出目录>
- *        [--memory-id 25] [--app-data-dir <AG 根目录>] [--config-root <AG 配置目录>] [--work-dir <临时目录>]
- *   node scripts/replay-memory.mjs intents --samples <「记一下」样本.json> --out <输出目录> [--app-data-dir <AG 根目录>]
+ *        [--memory-id 25] [--adopted-ms <采纳时间毫秒，缺省取样本 memory.createdMs>] [--app-data-dir <AG 根目录>]
+ *        [--config-root <AG 配置目录>] [--work-dir <临时目录>]
+ *   node scripts/replay-memory.mjs intents --samples <「记一下」样本.json> --out <输出目录> [--app-data-dir <AG 根目录>] [--work-dir <临时目录>]
  *
  * - recurrence：先把样本库复制到系统临时目录，按产品迁移处理后重建送达索引，再用线上同一套 Hook 函数回放；
  *   样本库、AG 会话 transcript 与会话摘要库只读，所有写入都落在临时目录
+ * - intents：没记下的样本经线上兜底补记函数写进临时目录里的收件箱，按入库结果判定
  * - 输出 JSON 明细与一份 Markdown 汇总；样本与输出只留在本机，不进提交
  */
 
@@ -80,7 +82,12 @@ async function runRecurrence(flags) {
     scratchDir: join(workDir, 'scratch'),
     now: Date.now()
   };
-  const result = replayRecurrenceDelivery({ sample, memoryId, ctx });
+  const result = replayRecurrenceDelivery({
+    sample,
+    memoryId,
+    ctx,
+    ...(flags['adopted-ms'] !== undefined ? { adoptedMs: Number(flags['adopted-ms']) } : {})
+  });
   result.memory = mem
     ? { id: mem.id, tier: mem.tier, hosts: mem.hosts, scope: mem.scope, errorCategories: mem.errorCategories, fingerprints: mem.errorSignatures.length }
     : null;
@@ -90,6 +97,7 @@ async function runRecurrence(flags) {
     `# 验收③ 回放：#${memoryId} 采纳后复发`,
     '',
     `- 复发事件 ${result.totalEvents} 次、会话 ${result.totalSessions} 个（主会话 ${result.mainSessions}、蜂群 worker ${result.workerSessions}）`,
+    `- 采纳时间 ${result.adoptedMs ? new Date(result.adoptedMs).toISOString() : '未知（主会话只按出错前的情境提醒判定）'}`,
     `- 逐会话通过 ${result.passedSessions} / ${result.totalSessions}${result.allPassed ? '（全部通过）' : '（未全部通过）'}`,
     `- 迁移后记忆：档位 ${mem?.tier || '?'}、宿主 ${(mem?.hosts || []).join(',') || '无'}、报错类别 ${(mem?.errorCategories || []).join(',') || '无'}`,
     '',
@@ -97,9 +105,15 @@ async function runRecurrence(flags) {
     '| --- | --- | --- | --- | --- |'
   ];
   for (const s of result.sessions) {
-    const basis = s.kind === 'main'
-      ? `开局补注${s.sessionStartIncludes ? '含' : '不含'} #${memoryId}；报错提醒 ${s.reminders.filter((r) => r.fired).length}/${s.reminders.length} 次命中（同会话只提醒一次）`
-      : `父会话 swarm(add) ${s.parentSwarmAddsIncluding}/${s.parentSwarmAdds} 次改写含 #${memoryId}；本 worker 派工${s.ownDispatchFound ? '已找到' : '未找到'}`;
+    let basis;
+    if (s.kind === 'main') {
+      const reminderText = `报错提醒 ${s.reminders.filter((r) => r.fired).length}/${s.reminders.length} 次命中（定位 ${s.reminders.filter((r) => r.located).length} 次，同会话只提醒一次）`;
+      basis = s.startedAfterAdoption
+        ? `会话开始晚于采纳；开局补注${s.sessionStartIncludes ? '含' : '不含'} #${memoryId}；${reminderText}`
+        : `会话开始早于采纳或时间未知，只按出错前的情境提醒判定；${reminderText}`;
+    } else {
+      basis = `父会话采纳后 swarm(add) ${s.parentSwarmAddsIncluding}/${s.parentSwarmAdds} 次改写含 #${memoryId}；本 worker 派工${s.ownDispatchBeforeRecurrence ? '早于首次复发' : (s.ownDispatchFound ? '晚于首次复发' : '未找到')}`;
+    }
     lines.push(`| ${s.conversationId.slice(0, 8)} | ${s.kind === 'main' ? '主会话' : 'worker'} | ${s.recurrences} | ${basis} | ${s.pass ? '是' : '否'} |`);
   }
   writeOutputs(outDir, 'w1b-replay-recurrence', result, `${lines.join('\n')}\n`);
@@ -110,19 +124,27 @@ async function runIntents(flags) {
   const samplesPath = requireFlag(flags, 'samples');
   const outDir = requireFlag(flags, 'out');
   const appDataDir = typeof flags['app-data-dir'] === 'string' ? resolve(flags['app-data-dir']) : join(homedir(), '.gemini', 'antigravity');
+  const workDir = typeof flags['work-dir'] === 'string' ? resolve(flags['work-dir']) : mkdtempSync(join(tmpdir(), 'tg-replay-intents-'));
+  // 兜底提案写进临时目录里的收件箱：天工目录与插件数据目录都指到工作目录
+  process.env.TIANGONG_HOME = join(workDir, 'tiangong-home');
+  delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+  const dataDir = join(workDir, 'plugin-data');
+  mkdirSync(dataDir, { recursive: true });
   const { replayMemoryIntents } = await import('./lib/memory-replay.mjs');
   const sample = JSON.parse(readFileSync(samplesPath, 'utf8'));
-  const result = replayMemoryIntents({ sample, appDataDir, now: Date.now() + 24 * 3600 * 1000 });
+  const result = replayMemoryIntents({ sample, appDataDir, dataDir, now: Date.now() + 24 * 3600 * 1000 });
+  result.workDir = workDir;
   const lines = [
     '# 验收④ 回放：近 14 天「记一下」',
     '',
     `- 逐条通过 ${result.passed} / ${result.total}${result.allPassed ? '（全部通过）' : '（未全部通过）'}`,
     '',
-    '| 会话 | 时间 | 识别 | 当轮记下 | 去向 | 通过 |',
-    '| --- | --- | --- | --- | --- | --- |'
+    '| 会话 | 时间 | 识别 | 当轮记下 | 入库 | 去向 | 通过 |',
+    '| --- | --- | --- | --- | --- | --- | --- |'
   ];
+  const inboxText = { created: '新建', merged: '合并', rejected: '拒收' };
   for (const r of result.results) {
-    lines.push(`| ${r.conversationId.slice(0, 8)} | ${r.at} | ${r.detected ? '是' : '否'} | ${r.saved ? '是' : '否'} | ${r.destination || '—'} | ${r.pass ? '是' : '否'} |`);
+    lines.push(`| ${r.conversationId.slice(0, 8)} | ${r.at} | ${r.detected ? '是' : '否'} | ${r.saved ? '是' : '否'} | ${inboxText[r.inbox] || '—'} | ${r.destination || '—'} | ${r.pass ? '是' : '否'} |`);
   }
   writeOutputs(outDir, 'w1b-replay-intents', result, `${lines.join('\n')}\n`);
   return result;

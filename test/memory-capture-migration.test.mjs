@@ -160,6 +160,41 @@ test('记忆意图与纠正识别：触发词、长任务说明不计、纠正�
   assert.equal(buildIntentProposal({ quote: '记一下全局偏好', ts: 2 }).targetKind, 'memory_global');
 });
 
+test('兜底补记按 §2.5 的内容路由：本轮写入全在工作区之外（如个人环境笔记）出全局提案，全局里本机事实为 reference、做法为 feedback；有一处写在工作区内仍为项目记忆', () => {
+  const root = 'D:/work/demo-app';
+  const base = { conversationId: 'c-route', workspaceHash: 'w-route', ts: 10, contextSummary: '本机 Valkey 服务端口改为 6380' };
+  const machine = buildIntentProposal({ ...base, quote: '这是个真实用处，你记一下', workspaceRoot: root, writes: ['C:/Users/someone/notes/本机环境.md'] });
+  assert.equal(machine.targetKind, 'memory_global', '写进个人笔记的本机环境事实出全局提案');
+  assert.equal(machine.draftPayload.memoryType, 'reference');
+  assert.equal(machine.workspaceHash, 'w-route', '保留来源工作区，审批时仍可改回项目记忆');
+  assert.equal(machine.evidence.route, 'machine_fact');
+  const pref = buildIntentProposal({ ...base, quote: '记一下，以后都先跑测试再提交', workspaceRoot: root, writes: ['C:/Users/someone/.config/agent/AGENTS.md'] });
+  assert.equal(pref.targetKind, 'memory_global');
+  assert.equal(pref.draftPayload.memoryType, 'feedback');
+  assert.equal(pref.evidence.route, 'cross_project_preference');
+  // 有一处写在工作区内（含相对路径）：按项目资料留指针，仍为项目记忆
+  const mixed = buildIntentProposal({ ...base, quote: '记一下', workspaceRoot: root, writes: ['C:/Users/someone/notes/a.md', 'd:\\work\\demo-app\\docs\\deploy.md'] });
+  assert.equal(mixed.targetKind, 'memory_private');
+  assert.equal(buildIntentProposal({ ...base, quote: '记一下', workspaceRoot: root, writes: ['docs/deploy.md'] }).targetKind, 'memory_private');
+  // 智能体的临时目录不算写入；没有写入或不知道工作区根目录时维持原判（项目记忆）
+  assert.equal(buildIntentProposal({ ...base, quote: '记一下', workspaceRoot: root, writes: ['C:/Users/someone/.gemini/antigravity/brain/x/scratch.md'] }).targetKind, 'memory_private');
+  assert.equal(buildIntentProposal({ ...base, quote: '记一下', workspaceRoot: root, writes: [] }).targetKind, 'memory_private');
+  assert.equal(buildIntentProposal({ ...base, quote: '记一下', writes: ['C:/Users/someone/notes/a.md'] }).targetKind, 'memory_private');
+  // 前缀相同的兄弟目录不算工作区内
+  assert.equal(buildIntentProposal({ ...base, quote: '记一下', workspaceRoot: root, writes: ['D:/work/demo-app-old/readme.md'] }).targetKind, 'memory_global');
+  // 没有工作区的会话：全局提案按内容定类型，不再写成 project
+  assert.equal(buildIntentProposal({ quote: '记一下这台机器的代理端口', ts: 3 }).draftPayload.memoryType, 'reference');
+
+  // 经兜底补记入库：采集器解析出的会话工作区根目录参与路由，提案能被收件箱接收
+  const dataDir = makeTempDir('tg-fallback-route-');
+  const sig = { signalType: 'memory_intent', conversationId: 'c-route', workspaceHash: 'w-route', ts: 20, target: '记一下', payload: { quote: '这是个真实用处，你记一下', saved: false, writes: ['C:/Users/someone/notes/本机环境.md'], contextSummary: '本机 Valkey 服务端口改为 6380' } };
+  const res = createFallbackMemoryProposals([sig], { dataDir, now: Date.now(), resolveWorkspaceRoot: () => root });
+  assert.equal(res.created, 1);
+  const created = listInboxProposals({ dataDir, status: 'pending' })[0];
+  assert.equal(created.targetKind, 'memory_global');
+  assert.equal(created.draftPayload.memoryType, 'reference');
+});
+
 function entry(type, extra = {}) {
   return { type, created_at: '2026-12-10T08:00:00Z', ...extra };
 }

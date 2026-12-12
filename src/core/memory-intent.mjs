@@ -97,9 +97,52 @@ export function stripIntentWords(text) {
 }
 
 /**
- * 生成兜底补记提案（显式记忆意图）：项目内默认提项目记忆，否则提全局记忆；附脱敏原话、上一条回复摘要与本轮写入的文件
+ * 智能体自己的临时与草稿位置（会话目录、系统临时目录）：不算「本轮把内容写到了哪里」
  */
-export function buildIntentProposal({ conversationId = '', workspaceHash = '', ts = 0, quote = '', contextSummary = '', writes = [] }) {
+function isScratchWritePath(p) {
+  const s = String(p || '').replace(/\\/g, '/').toLowerCase();
+  return s.includes('/.gemini/antigravity/brain/') || s.includes('/.system_generated/') || s.includes('/appdata/local/temp/') || s.startsWith('/tmp/');
+}
+
+function canonicalPathKey(p) {
+  const s = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[a-z]:\//i.test(s) ? s.toLowerCase() : s;
+}
+
+function isAbsolutePathText(p) {
+  return /^(?:[A-Za-z]:[\\/]|[\\/])/.test(String(p || '').trim());
+}
+
+/**
+ * 本轮写入落点：inside（有一处在工作区内，含相对路径）/ outside（全在工作区之外）/ unknown（没有写入或不知道工作区根目录）
+ */
+export function classifyIntentWrites(writes, workspaceRoot = '') {
+  const list = (Array.isArray(writes) ? writes : []).map((w) => String(w || '').trim()).filter((w) => w && !isScratchWritePath(w));
+  const root = canonicalPathKey(workspaceRoot);
+  if (list.length === 0 || !root) return 'unknown';
+  for (const w of list) {
+    if (!isAbsolutePathText(w)) return 'inside';
+    const key = canonicalPathKey(w);
+    if (key === root || key.startsWith(`${root}/`)) return 'inside';
+  }
+  return 'outside';
+}
+
+/**
+ * 全局记忆的类型（§2.5）：本机环境事实（机器、路径、端口、服务、凭据位置之类）为 reference，其余做法与偏好为 feedback
+ */
+const MACHINE_FACT_RE = /本机|这台机器|电脑|环境|路径|目录|端口|服务器|服务|代理|安装|版本|盘符|配置文件|地址|账号|驱动/;
+/** 做法与偏好的语气（与修复前判 feedback 的口径一致） */
+const PRACTICE_RE = /以后|下次|避免|别再|不要再|注意/;
+
+/**
+ * 生成兜底补记提案（显式记忆意图），按 §2.5 的内容路由：
+ * - 本轮模型把相关内容全写到了工作区之外（如个人环境笔记、宿主用户级规则），说明是跨项目或本机的内容，出全局提案：
+ *   本机环境事实为 reference，做法与偏好为 feedback；来源工作区仍记在提案上，审批时可改回项目记忆
+ * - 有一处写在工作区内、没有写入或不知道工作区根目录时：项目内提项目记忆（大段资料留文档、记忆留指针），否则提全局记忆
+ * 附脱敏原话、上一条回复摘要与本轮写入的文件
+ */
+export function buildIntentProposal({ conversationId = '', workspaceHash = '', workspaceRoot = '', ts = 0, quote = '', contextSummary = '', writes = [] }) {
   const body = stripIntentWords(quote);
   const writeList = (Array.isArray(writes) ? writes : []).slice(0, 8);
   const subject = Array.from(body).length >= 6 ? body : (contextSummary || body || quote);
@@ -108,17 +151,35 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', t
     lines.push(`本轮模型把相关内容写进了：${writeList.join('、')}（大段资料留在文档，记忆里保留指向文档的指针）`);
   }
   const titleSeed = Array.from(subject.replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
-  const memoryType = /以后|下次|避免|别再|不要再|注意/.test(quote) ? 'feedback' : 'project';
+  const writesAt = classifyIntentWrites(writes, workspaceRoot);
+  const global = !workspaceHash || writesAt === 'outside';
+  const practice = PRACTICE_RE.test(quote);
+  let route;
+  let memoryType;
+  if (!global) {
+    route = practice ? 'project_feedback' : 'project_decision';
+    memoryType = practice ? 'feedback' : 'project';
+  } else if (!practice && MACHINE_FACT_RE.test(`${subject}\n${writeList.join('\n')}`)) {
+    route = 'machine_fact';
+    memoryType = 'reference';
+  } else {
+    route = 'cross_project_preference';
+    memoryType = practice ? 'feedback' : 'user';
+  }
   return {
-    targetKind: workspaceHash ? 'memory_private' : 'memory_global',
+    targetKind: global ? 'memory_global' : 'memory_private',
     workspaceHash,
     title: `待补记：${titleSeed || '用户要求记下的内容'}`,
-    rationale: '用户明确要求记下，但本轮没有调用 memory_save；请核对内容后批准或修改',
+    rationale: global && workspaceHash
+      ? '用户明确要求记下，本轮没有调用 memory_save；相关内容写在了工作区之外，按跨项目或本机内容提为全局记忆（需要时可改为项目记忆）'
+      : '用户明确要求记下，但本轮没有调用 memory_save；请核对内容后批准或修改',
     evidence: {
       source: 'memory_intent_fallback',
       conversationId,
       at: ts,
       quote,
+      route,
+      ...(writesAt !== 'unknown' ? { writesAt } : {}),
       ...(contextSummary ? { contextSummary } : {}),
       writes: writeList
     },
@@ -128,7 +189,7 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', t
       category: memoryType,
       memoryType,
       why: `用户原话：${quote}`,
-      howToApply: workspaceHash ? '在本项目里做相关工作时' : '跨项目做相关工作时'
+      howToApply: global ? '跨项目做相关工作时' : '在本项目里做相关工作时'
     },
     dedupeKey: `memory_intent:${conversationId}:${ts}`
   };

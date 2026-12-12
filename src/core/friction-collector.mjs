@@ -1381,6 +1381,29 @@ function pruneCollectorSessions(sessions, nowMs) {
   return out;
 }
 
+/**
+ * 会话所在工作区根目录（与 buildConversationWorkspaceMap 同一来源：会话摘要库记录的工作区，子会话沿父会话链查找）；
+ * expectedHash 非空时只接受哈希一致的路径
+ */
+function resolveSummaryWorkspaceRoot(conversationId, summaryById, expectedHash = '') {
+  let cid = String(conversationId || '');
+  for (let depth = 0; cid && depth <= 4; depth += 1) {
+    const sum = summaryById?.get?.(cid);
+    if (!sum) return '';
+    for (const ws of Array.isArray(sum.workspaces) ? sum.workspaces : []) {
+      const p = String(ws?.path || '').trim();
+      if (!p) continue;
+      try {
+        if (!expectedHash || computeWorkspaceHash(p, { requireExists: false }) === expectedHash) return p;
+      } catch {
+        // 忽略无法归一化的路径
+      }
+    }
+    cid = String(sum.parentConversationId || '');
+  }
+  return '';
+}
+
 function buildConversationWorkspaceMap(convIds, { appDataDir, workspaceByConversation, summaries = null } = {}) {
   const map = new Map();
   if (workspaceByConversation) {
@@ -1658,9 +1681,10 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
 }
 
 /**
- * 兜底补记（§5.2）：本轮没调 memory_save 的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案
+ * 兜底补记（§5.2）：本轮没调 memory_save 的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案。
+ * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录：记忆意图按本轮写入落在工作区内外决定去向（§2.5）
  */
-export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now(), resolveWorkspaceRoot = null } = {}) {
   const out = { created: 0, merged: 0, rejected: 0 };
   for (const sig of Array.isArray(signals) ? signals : []) {
     const type = String(sig?.signalType || '');
@@ -1674,8 +1698,16 @@ export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked =
       quote: String(payload.quote || ''),
       contextSummary: String(payload.contextSummary || '')
     };
+    let workspaceRoot = '';
+    if (type === 'memory_intent' && typeof resolveWorkspaceRoot === 'function') {
+      try {
+        workspaceRoot = String(resolveWorkspaceRoot(sig) || '');
+      } catch {
+        workspaceRoot = '';
+      }
+    }
     const proposal = type === 'memory_intent'
-      ? buildIntentProposal({ ...base, writes: Array.isArray(payload.writes) ? payload.writes : [] })
+      ? buildIntentProposal({ ...base, workspaceRoot, writes: Array.isArray(payload.writes) ? payload.writes : [] })
       : buildCorrectionProposal({ ...base, category: String(payload.category || sig.target || '') });
     const res = createInboxProposal(proposal, { dataDir, skipIfLocked, now });
     if (res?.deduplicated) out.merged += 1;
@@ -1888,7 +1920,12 @@ export function collectFrictionSignalsOnce({
       }
       // 自动记忆开关关闭时线索照常入库，但不生成兜底补记提案
       baseResult.fallbackProposals = fallbackEnabled
-        ? createFallbackMemoryProposals(collectedSignals, { dataDir, skipIfLocked, now: nowMs })
+        ? createFallbackMemoryProposals(collectedSignals, {
+          dataDir,
+          skipIfLocked,
+          now: nowMs,
+          resolveWorkspaceRoot: (sig) => resolveSummaryWorkspaceRoot(sig?.conversationId, evolveCtx.summaryById, String(sig?.workspaceHash || ''))
+        })
         : { created: 0, merged: 0, rejected: 0, disabled: true };
     }
 
