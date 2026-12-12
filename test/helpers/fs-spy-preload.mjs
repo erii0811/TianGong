@@ -1,14 +1,18 @@
 /**
- * 测试辅助：子进程预载（node --import），在任何业务模块加载之前挂上文件系统与子进程拦截，进程退出时把记录写到
- * TG_SPY_OUT.<pid>.json
+ * 测试辅助：子进程预载（node --import），在任何业务模块加载之前挂上文件系统与子进程拦截，记录写到
+ * TG_SPY_OUT.<pid>-<启动时刻>-<随机后缀>.json
+ * - 文件名带启动时刻与随机后缀：Windows 上进程号很快复用，全量并行时同一用例里两个进程撞号不会互相覆盖记录
+ * - 预载完成时先落一次记录，之后每 500 ms 与进程退出时更新（先写临时文件再改名，读取方不会读到写了一半的记录）
  * - TG_SPY_WATCH：JSON 数组，受监视的目录前缀（记录函数名、路径、外部计时的耗时）
  * - TG_SPY_ALLOW_WRITE：JSON 数组，允许写入的目录前缀；之外的写入全部记录（不阻止）
+ * - TG_SPY_FAKE_PID：只供本辅助自身的回归测试模拟进程号复用（文件名里的进程号用它）
  * - 子进程（spawn / exec / fork 等）全部记录命令与参数
  * 只用于端到端测试断言「对某目录零创建、零读取」「没有临时目录外的写入」「没有拉起外部程序」
  */
 
 import fs from 'node:fs';
 import cp from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { resolve } from 'node:path';
 import { isWriteCall, spyFsPaths } from './fs-spy.mjs';
@@ -17,7 +21,10 @@ import { isWriteCall, spyFsPaths } from './fs-spy.mjs';
 const rawOpenSync = fs.openSync;
 const rawWriteSync = fs.writeSync;
 const rawCloseSync = fs.closeSync;
+const rawRenameSync = fs.renameSync;
 const OUT = process.env.TG_SPY_OUT || '';
+const FAKE_PID = /^\d+$/.test(process.env.TG_SPY_FAKE_PID || '') ? process.env.TG_SPY_FAKE_PID : '';
+const RECORD_PATH = OUT ? `${OUT}.${FAKE_PID || process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.json` : '';
 const parseList = (raw) => {
   try {
     const v = JSON.parse(raw || '[]');
@@ -55,20 +62,36 @@ for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execF
 }
 syncBuiltinESMExports();
 
+function writeRecord(path, data) {
+  const fd = rawOpenSync(path, 'w');
+  try {
+    rawWriteSync(fd, data);
+  } finally {
+    rawCloseSync(fd);
+  }
+}
+
 let flushed = '';
 function flush() {
-  if (!OUT) return;
+  if (!RECORD_PATH) return;
   const data = JSON.stringify({ pid: process.pid, argv: process.argv.slice(1), calls: spy.calls, writesOutside, spawns });
   if (data === flushed) return;
   flushed = data;
   try {
-    const fd = rawOpenSync(`${OUT}.${process.pid}.json`, 'w');
-    rawWriteSync(fd, data);
-    rawCloseSync(fd);
+    const tmp = `${RECORD_PATH}.tmp`;
+    writeRecord(tmp, data);
+    try {
+      rawRenameSync(tmp, RECORD_PATH);
+    } catch {
+      // 改名失败（目标正被占用）时直接覆盖写
+      writeRecord(RECORD_PATH, data);
+    }
   } catch {
     // 记录写不出时由断言发现缺少该进程的记录
   }
 }
+// 预载完成时先落一次：进程被强行结束或还没到第一次定时写出时，也留有本进程挂了拦截的记录
+flush();
 process.on('exit', flush);
 const timer = setInterval(flush, 500);
 if (typeof timer.unref === 'function') timer.unref();

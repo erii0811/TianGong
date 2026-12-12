@@ -62,7 +62,8 @@ export function countCellSecrets(raw) {
 }
 
 /**
- * 清洗一个单元格：返回 { text, count }（count 为 0 时 text 原样）
+ * 清洗一个单元格：返回 { text, count }（count 为 0 时 text 原样）。识别出错时返回 { text: 原文, count: 0, failed: true }：
+ * 清洗不改写原文（不把库里的内容整段换成占位），由调用方记为失败、下次重试；扫描侧按出错计入，不会误报为干净
  */
 export function redactCell(raw) {
   const text = String(raw ?? '');
@@ -70,12 +71,14 @@ export function redactCell(raw) {
   if (looksLikeJson(text)) {
     try {
       const res = redactCredentialsDeep(JSON.parse(text));
+      if (res.failed) return { text, count: 0, failed: true };
       return res.count > 0 ? { text: JSON.stringify(res.value), count: res.count } : { text, count: 0 };
     } catch {
       // 不是合法 JSON：按文本处理
     }
   }
   const res = redactCredentials(text);
+  if (res.failed) return { text, count: 0, failed: true };
   return { text: res.text, count: res.count };
 }
 
@@ -102,7 +105,8 @@ function tableHasColumn(db, table, column) {
 /**
  * 库里的触发器连同所属记忆的标题、正文合并识别（与记忆写入、MCP 拒收同一口径）：默认只返回单独看不含凭据、
  * 合并后才认得出的触发器行（单独就含凭据的由逐单元格扫描处理）；includeIndividual 为 true 时两类都返回。
- * memoryId 给定时只看这一条记忆。返回 [{ rowid, memoryId, count, labels }]
+ * memoryId 给定时只看这一条记忆。返回 [{ rowid, memoryId, count, labels, failed? }]（failed 表示识别出错：写入路径照样丢弃，
+ * 清洗路径不删、报失败）
  */
 export function findContextualTriggerRows(db, { memoryId = 0, includeIndividual = false } = {}) {
   const out = [];
@@ -127,7 +131,9 @@ export function findContextualTriggerRows(db, { memoryId = 0, includeIndividual 
       items.forEach((item, k) => {
         if (spans[k].length === 0) return;
         if (!includeIndividual && findCredentials(item.value).length > 0) return;
-        out.push({ rowid: item.rowid, memoryId, count: spans[k].length, labels: [...new Set(spans[k].map((s) => s.label))] });
+        const hit = { rowid: item.rowid, memoryId, count: spans[k].length, labels: [...new Set(spans[k].map((s) => s.label))] };
+        if (spans[k].some((s) => s.failed)) hit.failed = true;
+        out.push(hit);
       });
     }
   } catch {
@@ -207,6 +213,7 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = fa
  * - 含凭据的单元格改写为「[已脱敏:类别]」；JSON 文本展开后逐个字符串清洗
  * - memory_triggers 的触发器取值含凭据时整行删除（凭据片段不作为触发器，也避免改写后撞唯一键）
  * - project_memories 的标题脱敏后与同作用域标题撞唯一键时，加「（#编号）」后缀
+ * - 识别出错的单元格与触发器不改写、不删除，记入 failed（不把库里的内容整段换成占位；ok 为 false，调用方不写完成标记、下次重试）
  * 单行失败记入 failed 继续处理其余行。返回 { redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemoryIds }
  */
 export function redactDatabaseSecrets(db) {
@@ -223,12 +230,20 @@ export function redactDatabaseSecrets(db) {
     for (const row of rows) {
       const sets = {};
       const counts = {};
+      const failedCols = [];
       for (const [col, val] of Object.entries(row)) {
         if (col === '__rid' || typeof val !== 'string' || !val) continue;
         const res = redactCell(val);
+        if (res.failed) {
+          failedCols.push(col);
+          continue;
+        }
         if (res.count <= 0) continue;
         sets[col] = res.text;
         counts[col] = res.count;
+      }
+      if (failedCols.length > 0) {
+        out.failed.push({ table, rowid: Number(row.__rid), error: `识别出错，未改写：${failedCols.join('、')}` });
       }
       const cols = Object.keys(sets);
       if (cols.length === 0) continue;
@@ -266,8 +281,12 @@ export function redactDatabaseSecrets(db) {
       }
     }
   }
-  // 逐单元格清洗之后，再把连同标题、正文才认得出的凭据触发器整行删除（与写入时丢弃同一口径）
+  // 逐单元格清洗之后，再把连同标题、正文才认得出的凭据触发器整行删除（与写入时丢弃同一口径）；识别出错的不删、记失败
   for (const hit of findContextualTriggerRows(db)) {
+    if (hit.failed) {
+      out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: '识别出错，未删除' });
+      continue;
+    }
     try {
       db.prepare('DELETE FROM memory_triggers WHERE rowid = ?').run(hit.rowid);
       out.droppedTriggers += 1;
@@ -457,6 +476,9 @@ function serializeLikeOriginal(original, value) {
   return `${text}${eol}`;
 }
 
+/**
+ * 清洗一段文本内容：返回 { text, count }；有任何部分识别出错时返回 { text: 原文, count: 0, failed: true }（整篇不改写）
+ */
 function redactTextContent(text, jsonKind) {
   if (jsonKind === 'jsonl') {
     let count = 0;
@@ -464,6 +486,7 @@ function redactTextContent(text, jsonKind) {
     for (let i = 0; i < lines.length; i += 2) {
       if (!lines[i].trim()) continue;
       const res = redactCell(lines[i]);
+      if (res.failed) return { text, count: 0, failed: true };
       if (res.count > 0) {
         lines[i] = res.text;
         count += res.count;
@@ -474,12 +497,14 @@ function redactTextContent(text, jsonKind) {
   if (jsonKind === 'json' && looksLikeJson(text)) {
     try {
       const res = redactCredentialsDeep(JSON.parse(text));
+      if (res.failed) return { text, count: 0, failed: true };
       return res.count > 0 ? { text: serializeLikeOriginal(text, res.value), count: res.count } : { text, count: 0 };
     } catch {
       // 不是合法 JSON：按文本处理
     }
   }
-  return redactCredentials(text);
+  const res = redactCredentials(text);
+  return res.failed ? { text, count: 0, failed: true } : res;
 }
 
 /**
@@ -518,6 +543,8 @@ export function redactTextFile(filePath, { lockPath = '' } = {}) {
         : { changed: false, count: 0 };
     }
     const res = redactTextContent(text, jsonKindOf(filePath));
+    // 识别出错：不改写（不把文件整篇换成占位），报失败留给下次重试与人工处理
+    if (res.failed) return { changed: false, count: 0, error: true, reason: 'redaction_error' };
     if (res.count <= 0) return { changed: false, count: 0 };
     const body = Buffer.from(res.text, 'utf8');
     atomicWriteFileSync(filePath, bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body);

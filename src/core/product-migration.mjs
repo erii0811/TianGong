@@ -281,7 +281,7 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
 
   // 此前写出的记忆文件（旧版本迁移、手工写入）里的凭据一并清洗
   const fileRedaction = redactMemoryFileSecrets({ dataDir, tiangongHome, now: nowMs });
-  report.memoryFileRedaction = { files: fileRedaction.files, redacted: fileRedaction.redacted };
+  report.memoryFileRedaction = { files: fileRedaction.files, redacted: fileRedaction.redacted, failed: Number(fileRedaction.failed || 0) };
 
   try {
     regenerateMemoryDirIndex({ scope: 'global' }, { dataDir, tiangongHome });

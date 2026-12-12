@@ -30,6 +30,8 @@ import { saveSettings } from '../src/core/settings.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PRELOAD_URL = pathToFileURL(join(ROOT, 'test', 'helpers', 'fs-spy-preload.mjs')).href;
+// 预载拦截的记录文件：<前缀>.<进程号>-<启动时刻>-<随机后缀>.json
+const SPY_RECORD_RE = /^spy\.\d+-\d+-[0-9a-f]+\.json$/;
 const DIST = {
   mcp: join(ROOT, 'dist', 'mcp-server.mjs'),
   hook: join(ROOT, 'dist', 'hook-dispatch.mjs'),
@@ -526,7 +528,7 @@ execFileSync(process.execPath, ['-e', '0']);
     timeout: 30000
   });
   assert.equal(r.status, 0, r.stderr);
-  const records = readdirSync(base).filter((f) => /^spy\.\d+\.json$/.test(f)).map((f) => JSON.parse(readFileSync(join(base, f), 'utf8')));
+  const records = readdirSync(base).filter((f) => SPY_RECORD_RE.test(f)).map((f) => JSON.parse(readFileSync(join(base, f), 'utf8')));
   const main = records.find((x) => resolve(String(x.argv[0] || '')) === resolve(script));
   assert.ok(main, '主进程写出了记录');
   assert.ok(records.length >= 2, '经 NODE_OPTIONS 传给孙进程的预载同样生效');
@@ -537,6 +539,36 @@ execFileSync(process.execPath, ['-e', '0']);
   assert.ok(main.calls.every((c) => Number.isFinite(c.ms)), '每次调用在外部计时');
   assert.deepEqual(main.writesOutside.map((w) => resolve(w.path)), [resolve(join(base, 'outside.txt'))], '临时目录外的写入被记录（拦截器自身的落盘不算）');
   assert.ok(main.spawns.some((s) => s.fn === 'execFileSync'), '子进程创建被记录');
+});
+
+test('拦截记录：文件名带进程号、启动时刻与随机后缀，预载时先落一次记录；进程号复用时两个进程各自留下记录、互不覆盖', () => {
+  const base = mkdtempSync(join(tmpdir(), 'tg-fresh-spyname-'));
+  tempDirs.push(base);
+  // 子进程启动后（业务代码运行前）就能在记录目录里找到自己的记录
+  const script = join(base, 'child.mjs');
+  writeFileSync(script, `
+import { readdirSync, readFileSync } from 'node:fs';
+const dir = process.argv[2];
+const id = process.argv[3];
+const own = readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(readFileSync(dir + '/' + f, 'utf8'))).filter((r) => r.argv[2] === id);
+process.stdout.write(JSON.stringify({ ownAtStart: own.length }));
+`, 'utf8');
+  const run = (id) => spawnSync(process.execPath, [script, base, id], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${PRELOAD_URL}`, TG_SPY_OUT: join(base, 'spy'), TG_SPY_WATCH: '[]', TG_SPY_ALLOW_WRITE: JSON.stringify([base]), TG_SPY_FAKE_PID: '4242' },
+    encoding: 'utf8',
+    timeout: 30000
+  });
+  const first = run('first');
+  const second = run('second');
+  for (const r of [first, second]) {
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).ownAtStart, 1, '预载时已落下本进程的记录');
+  }
+  const names = readdirSync(base).filter((f) => f.endsWith('.json'));
+  assert.equal(names.length, 2, `两个进程号相同的进程各留一份记录：${names.join('、')}`);
+  for (const n of names) assert.match(n, /^spy\.4242-\d+-[0-9a-f]{8}\.json$/);
+  const ids = names.map((n) => JSON.parse(readFileSync(join(base, n), 'utf8')).argv[2]).sort();
+  assert.deepEqual(ids, ['first', 'second']);
 });
 
 test('验收①补充：临时 CLAUDE_CONFIG_DIR 放合成记忆，开启导入后能查看、能经钩子送达；关闭后不再送达、不再读取记忆内容', () => {

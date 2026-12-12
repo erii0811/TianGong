@@ -1446,10 +1446,10 @@ function applyFileEdit(m, parsed, ctx) {
 /**
  * 清洗天工记忆目录里的凭据（全局与各项目目录的 .md / .json，按文本替换，其余内容不变）：
  * 与索引同步的记忆文件同时更新索引里的内容哈希；文件曾被手工修改（哈希本就对不上）的保持原哈希，由对账按清洗后的内容回写索引。
- * 返回 { files, redacted, items: [{ file, count }] }
+ * 识别出错或编码不对、改写不了的文件不改写，计入 failed。返回 { files, redacted, failed, items: [{ file, count }] }
  */
 export function redactMemoryFileSecrets(ctx = {}) {
-  const out = { files: 0, redacted: 0, items: [] };
+  const out = { files: 0, redacted: 0, failed: 0, items: [] };
   try {
     const tiangongHome = homeOf(ctx);
     const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
@@ -1476,7 +1476,10 @@ export function redactMemoryFileSecrets(ctx = {}) {
         }
         if (findCredentials(before).length === 0) continue;
         const res = redactTextFile(file);
-        if (!res.changed) continue;
+        if (!res.changed) {
+          if (res.error) out.failed += 1;
+          continue;
+        }
         out.files += 1;
         out.redacted += res.count;
         out.items.push({ file, count: res.count });

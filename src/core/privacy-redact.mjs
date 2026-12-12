@@ -55,6 +55,18 @@ const WIN_USERS_PREFIX_RE = /^[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)/i;
 const POSIX_USERS_PREFIX_RE = /^\/(?:Users|home)\//;
 const FORBIDDEN_CLONE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_REDACT_DEPTH = 12;
+// 通用隐私脱敏（诊断导出、本地检索索引）出错时整段换成的占位：不把没处理过的原文送出或写入索引
+export const SENSITIVE_REDACTION_ERROR_TEXT = '<REDACTED_ON_ERROR>';
+
+/**
+ * 脱敏出错时的安全取值：字符串整段换成占位，数组与对象换成空容器（不送出没处理过的内容），其余原样
+ */
+function failSafeValue(value, placeholder) {
+  if (typeof value === 'string') return placeholder;
+  if (Array.isArray(value)) return [];
+  if (value && typeof value === 'object') return {};
+  return value;
+}
 
 /**
  * 脱敏展示明文密钥 token（保留前后少量字符定位，私钥头保持原样供审计提示使用）
@@ -213,7 +225,8 @@ export function redactSensitiveText(text, { currentUserName = '' } = {}) {
 
     return segments.join('');
   } catch {
-    return typeof text === 'string' ? text : '';
+    // 出错时不返回原文：整段换成占位，调用方照常继续
+    return SENSITIVE_REDACTION_ERROR_TEXT;
   }
 }
 
@@ -301,7 +314,8 @@ export function redactSensitiveObject(value, opts = {}) {
   try {
     return walk(value, 0, new Set());
   } catch {
-    return value;
+    // 出错时不返回原对象：字符串换成占位，对象与数组换成空容器
+    return failSafeValue(value, SENSITIVE_REDACTION_ERROR_TEXT);
   }
 }
 
@@ -311,6 +325,11 @@ export function redactSensitiveObject(value, opts = {}) {
 // =============================================================================
 
 export const REDACTED_MARK_PREFIX = '[已脱敏';
+// 识别出错（某条规则抛错）时的类别与占位：送给模型与入库的文本整段换成占位说明，识别结果按整段含凭据处理（拒收、计入扫描、
+// 不作为触发器），清洗不改写原文、报失败；任何情况下都不把原文当作「没有凭据」原样返回
+export const REDACTION_ERROR_ID = 'redaction_error';
+export const REDACTION_ERROR_LABEL = '凭据（识别出错）';
+export const REDACTION_ERROR_TEXT = `${REDACTED_MARK_PREFIX}:${REDACTION_ERROR_LABEL}]`;
 
 /**
  * 键名分两类：口令类（password / passwd / passphrase / passcode，以及独立成词的 pass、pwd）与密钥令牌类（token / key / secret / credential）
@@ -318,7 +337,7 @@ export const REDACTED_MARK_PREFIX = '[已脱敏';
 const PASSWORD_KEY_ENDINGS = ['password', 'passwd', 'passphrase', 'passcode'];
 const SECRET_KEY_ENDINGS = [
   'secret', 'secretkey', 'clientsecret', 'apisecret',
-  'apikey', 'accesskey', 'privatekey', 'authkey', 'masterkey', 'encryptionkey', 'signingkey',
+  'apikey', 'accesskey', 'accountkey', 'privatekey', 'authkey', 'masterkey', 'encryptionkey', 'signingkey',
   'token', 'accesstoken', 'authtoken', 'apitoken', 'bearertoken', 'refreshtoken', 'sessiontoken',
   'csrftoken', 'idtoken', 'credential', 'credentials'
 ];
@@ -327,6 +346,10 @@ const SHORT_PASSWORD_KEY_RE = /(?:^|[^A-Za-z])(?:pass|pwd)$/i;
 const CAMEL_PASSWORD_KEY_RE = /[a-z0-9](?:Pass|PASS|Pwd|PWD)$/;
 // keytool 一类的口令参数：-storepass、-keypass、-srcstorepass、-destkeypass、-new
 const KEYTOOL_PASSWORD_PARAM_RE = /^(?:src|dest)?(?:store|key)pass$/i;
+// 否定或交互类前缀的开关（--no-password、--skip-password、--without-password、--ask-pass、--prompt-password）不接收口令
+const NEGATED_FLAG_KEY_RE = /^(?:no|skip|without|disable|ignore|ask|prompt)[-_]/i;
+// 凭据键名（上面两类结尾、独立成词的 pass / pwd、keytool 的 storepass / keypass）一定含其中一个字母串
+const CREDENTIAL_KEY_HINT_RE = /pass|pwd|secret|key|token|credential/i;
 // 计数类字段（maxToken、inputTokens、promptTokenCount 等）不是凭据
 const COUNTER_TOKEN_KEY_RE = /(?:max|min|input|output|total|num|count|prompt|completion|cached|cache|context|limit|remaining|used|reasoning|thinking|request|response|budget|per|estimated|estimate|avg|average|publickey)tokens?$/;
 const CREDENTIAL_VALUE_SKIP_RE = /^(?:true|false|null|nil|none|undefined|required|optional|string|str|number|int|integer|bool|boolean|object|any|bytes|text|value|empty|default|unset|prompt|hidden|masked|redacted|secure|securestring|plaintext|secret|password|passwd|token|changeme|your[_-]?\w*|\*+|x{3,}|\.{3,}|-+)$/i;
@@ -359,6 +382,7 @@ function credentialKeyKind(rawKey, { forParam = false } = {}) {
   if (!key || key.length > 80) return '';
   // 布尔标志（isSecret、hasCredential、useFieldToken、needsToken）不是凭据键
   if (BOOLEAN_FLAG_KEY_RE.test(raw.split(/[.:]/).pop() || '')) return '';
+  if (NEGATED_FLAG_KEY_RE.test(raw)) return '';
   if (PASSWORD_KEY_ENDINGS.some((ending) => key.endsWith(ending))) return 'password';
   if (SHORT_PASSWORD_KEY_RE.test(raw) || CAMEL_PASSWORD_KEY_RE.test(raw)) return 'password';
   if (forParam && KEYTOOL_PASSWORD_PARAM_RE.test(raw)) return 'password';
@@ -391,13 +415,16 @@ function looksLikePathValue(value) {
  * - kind 为 password（口令类键名）：纯数字也算（如 7166766）；字母取值要求大小写混合或至少 10 个字符
  * - kind 为 secret（密钥令牌类键名）：纯数字不算（计数字段），其余要求含数字或符号，或至少 20 个字符
  * - strong 为 true（命令行明确的口令参数，如 --password、-P、-AsPlainText 字面量）：只排除占位符与引用，不看强度
+ * - quoted 为 true（取值写在引号里，是字面量）：括号是取值的一部分，不按函数调用排除
  */
-function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong = false } = {}) {
+function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong = false, quoted = false } = {}) {
   const value = String(rawValue || '').trim();
   if (value.length < minLength || value.length > 512) return false;
   if (/\s/.test(value) || CJK_CHAR_RE.test(value)) return false;
   if (isReferenceOrPlaceholder(value)) return false;
-  if (/[()]/.test(value)) return false;
+  // 括号：不带引号的取值含括号是函数调用或表达式（代码）；带引号的字面量里括号可以是口令的一部分（"Db6(pass)Kk"），
+  // 但以括号开头（正则分组、元组）、函数调用形状（getPassword()）与正则量词（(a+)+$）仍按代码处理
+  if (/[()]/.test(value) && (!quoted || /^\(/.test(value) || /^[A-Za-z_$][\w$.]*\(.*\)$/.test(value) || /\)[+*?{]|\(\?/.test(value))) return false;
   // 以 - ! < 开头或含 [ { 的是参数、取反、泛型或索引表达式（代码），不是凭据
   if (/^[-!<]/.test(value) || /[[{]/.test(value)) return false;
   // 属性名加等号（:disabled=）是模板属性片段，不是凭据
@@ -428,45 +455,188 @@ function isBasicAuthPayload(token) {
 }
 
 /**
- * 在 [from, to) 内找第一个语句分隔符（换行、;、|、&&、||），用于把命令行参数限定在同一条命令里
+ * Bearer / Basic 后面的取值是否形似令牌：
+ * - 只有字母的长单词（Basic authenticationSchemeHandler）：40 字以上或能按 base64 解出「用户:口令」才算；
+ * - 英文单词用连字符、斜杠、点或下划线连起来、又不含数字的说明文字（basic configuration/setup、
+ *   bearer token-refresh-middleware）不算（各段都是小写词、首字母大写词或全大写缩写）；其余（含数字、base64 符号或大小写混排）算
  */
-function statementEnd(text, from) {
-  const re = /\r|\n|;|\|\||&&|\|/g;
-  re.lastIndex = from;
-  const m = re.exec(text);
-  return m ? m.index : text.length;
+function looksLikeAuthToken(token) {
+  if (/^[A-Za-z]+$/.test(token)) return token.length >= 40 || isBasicAuthPayload(token);
+  if (!/\d/.test(token) && /^[A-Za-z]+(?:[-/._~][A-Za-z]+)+$/.test(token)) {
+    const prose = token.split(/[-/._~]/).every((w) => /^[A-Z]?[a-z]+$/.test(w) || /^[A-Z]+$/.test(w));
+    if (prose) return false;
+  }
+  return true;
+}
+
+// 引号与转义引号在同一行内找收尾的最大跨度：超过的按不成对处理（保持线性耗时）
+const QUOTE_SCAN_MAX = 4096;
+const ARG_QUOTE_MAX = 512;
+
+/**
+ * 从 from 起在同一行、最多 max 个字符内找收尾引号 close：引号是 " 或 ' 时跳过转义的（\" 与 PowerShell 的 `"）。找不到返回 -1
+ */
+function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX) {
+  const end = Math.min(text.length, from + max);
+  const escapable = close === '"' || close === "'";
+  for (let j = from; j < end; j += 1) {
+    const c = text[j];
+    if (c === '\n' || c === '\r') return -1;
+    if (c !== close) continue;
+    if (escapable && j > from && (text[j - 1] === '\\' || text[j - 1] === '`')) continue;
+    return j;
+  }
+  return -1;
 }
 
 /**
- * 解析一个参数取值：引号包裹时取引号内全文，否则取到空白或分隔符为止。返回 { value, start } 或 null
+ * 转义引号（\"…\" 或 \'…\'，JSON 字符串里的命令行）从 from 起在同一行、最多 max 个字符内的收尾位置（反斜杠所在下标），找不到返回 -1
  */
-function readArgValue(text, pos) {
+function findEscapedQuoteClose(text, from, quote, max = QUOTE_SCAN_MAX) {
+  const end = Math.min(text.length - 1, from + max);
+  for (let j = from; j < end; j += 1) {
+    const c = text[j];
+    if (c === '\n' || c === '\r') return -1;
+    if (c === '\\' && text[j + 1] === quote) return j;
+  }
+  return -1;
+}
+
+/**
+ * 从 from 起找第一个语句分隔符（换行、;、|、&&、||；pipe 为 false 时 | 与 || 不算），用于把命令行参数限定在同一条命令里。
+ * 同一行内成对的单引号、双引号与转义引号（\"…\"）里的分隔符是参数的一部分（-Q "select 1; select 2"、-H "Cookie: a=1; b=2"、
+ * -i "a|b.sql"），跳过；引号在本行内不成对时按普通字符处理。一次扫完，线性耗时；limit 之前没找到返回 limit
+ */
+function statementEnd(text, from, { pipe = true, limit = text.length } = {}) {
+  let i = from;
+  while (i < limit) {
+    const c = text[i];
+    if (c === '\n' || c === '\r' || c === ';') return i;
+    if (c === '|') {
+      if (pipe) return i;
+      i += 1;
+      continue;
+    }
+    if (c === '&' && text[i + 1] === '&') return i;
+    if (c === '"' || c === "'") {
+      const close = findClosingQuote(text, i + 1, c, Math.min(QUOTE_SCAN_MAX, limit - i - 1));
+      if (close >= 0) {
+        i = close + 1;
+        continue;
+      }
+    } else if (c === '\\' && (text[i + 1] === '"' || text[i + 1] === "'")) {
+      const close = findEscapedQuoteClose(text, i + 2, text[i + 1], Math.min(QUOTE_SCAN_MAX, limit - i - 2));
+      i = close >= 0 ? close + 2 : i + 2;
+      continue;
+    }
+    i += 1;
+  }
+  return limit;
+}
+
+/**
+ * pos 所在语句的起点（在 [floor, pos) 内按换行、;、&& 切分，| 不算，引号里的分隔符跳过）：供管道写法 'X' | ConvertTo-SecureString 回看
+ */
+function statementStartBefore(text, floor, pos) {
+  let start = floor;
+  for (;;) {
+    const end = statementEnd(text, start, { pipe: false, limit: pos });
+    if (end >= pos) return start;
+    start = end + 1;
+  }
+}
+
+/**
+ * 解析一个参数取值：引号（"…"、'…'、反引号、转义引号 \"…\"）包裹时取同一行内引号里的全文，否则取到空白或分隔符为止。
+ * raw 为 true 时不去掉结尾的 , : ] }。返回 { value, start, end, quoted } 或 null
+ */
+function readArgValue(text, pos, { raw = false } = {}) {
   const ch = text[pos];
   // 转义引号（JSON 字符串里的命令行：-P \"X\"）
   if (ch === '\\' && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
-    const close = text.indexOf(`\\${text[pos + 1]}`, pos + 2);
+    const close = findEscapedQuoteClose(text, pos + 2, text[pos + 1], ARG_QUOTE_MAX);
     if (close < 0) return null;
     const value = text.slice(pos + 2, close);
-    if (!value || /[\r\n]/.test(value)) return null;
-    return { value, start: pos + 2 };
+    return value ? { value, start: pos + 2, end: close + 2, quoted: true } : null;
   }
-  if (ch === '"' || ch === "'") {
-    const close = text.indexOf(ch, pos + 1);
+  // 引号与 Markdown 反引号包裹的取值（-P "X"、--password `X`）
+  if (ch === '"' || ch === "'" || ch === '`') {
+    const close = findClosingQuote(text, pos + 1, ch);
     if (close < 0) return null;
     const value = text.slice(pos + 1, close);
-    if (!value || /[\r\n]/.test(value)) return null;
-    return { value, start: pos + 1 };
+    return value ? { value, start: pos + 1, end: close + 1, quoted: true } : null;
   }
   // 不带引号的取值在空白、分隔符或中文字符处截止（「口令 X，别外传」只取 X）
   const m = /^[^\s"'`;|&<>)\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/.exec(text.slice(pos, pos + 512));
   if (!m) return null;
-  const value = m[0].replace(/[,:\]}]+$/, '');
-  return value ? { value, start: pos } : null;
+  const value = raw ? m[0] : m[0].replace(/[,:\]}]+$/, '');
+  return value ? { value, start: pos, end: pos + m[0].length, quoted: false } : null;
 }
 
 /**
- * 按命令限定的短参数口令：只在命令名匹配时启用，避免误伤 ssh -p 22、mkdir -p、scp -P 22
- * attached 为 true 时同时识别紧贴写法（mysql -pXXX）；sub 为必须出现的子命令（docker login）；
+ * 把 [from, to) 内的命令行参数按空白切成词（引号里的整段算一个词），最多 max 个。返回 [{ value, start, end, quoted }]
+ */
+function tokenizeArgs(text, from, to, max = 40) {
+  const tokens = [];
+  let i = from;
+  while (i < to && tokens.length < max) {
+    while (i < to && /\s/.test(text[i])) i += 1;
+    if (i >= to) break;
+    const arg = readArgValue(text, i, { raw: true });
+    if (arg && arg.end <= to && arg.end > i) {
+      tokens.push(arg);
+      i = arg.end;
+      continue;
+    }
+    // 空引号或不成对的引号：到下一个空白为止算一个词
+    const start = i;
+    while (i < to && !/\s/.test(text[i])) i += 1;
+    tokens.push({ value: text.slice(start, i), start, end: i, quoted: false });
+  }
+  return tokens;
+}
+
+// 语句与命令的起点字符：命令名紧跟其后时处在命令位置（换行、;、|、&、括号、花括号、反引号与引号）
+const COMMAND_HEAD_CHARS = new Set(['\n', '\r', ';', '|', '&', '(', '{', '`', '"', "'"]);
+const COMMAND_SCAN_MAX = 260;
+
+// 命令行里的「词」只由 ASCII 可见字符组成：中文与全角标点（数据库：sqlcmd …、用sqlcmd -P …连接）按分隔处理
+function isWordChar(c) {
+  return c !== undefined && c.charCodeAt(0) < 0x80 && !/\s/.test(c) && !COMMAND_HEAD_CHARS.has(c);
+}
+
+/**
+ * 命令名是否处在命令位置：语句开头（含管道、&&、;、括号、引号之后），或跟在 sudo、exec、容器名、主机名这类前缀词之后。
+ * 以下不算：命令名是长选项的取值（docker run --name mongo、--entrypoint mysql、--name=mongo），
+ * 或同一个词里前面还有路径与赋值以外的内容（@mysql/xdevapi）。回看有上限，保持线性耗时
+ */
+function isCommandPosition(text, start) {
+  // 同一个词里命令名前面只允许路径前缀（C:\Tools\sqlcmd.exe、/usr/bin/mysql、.\sqlcmd）或赋值（CMD=sqlcmd）
+  const floor = Math.max(0, start - COMMAND_SCAN_MAX);
+  let i = start;
+  while (i > floor && isWordChar(text[i - 1])) i -= 1;
+  if (i > 0 && isWordChar(text[i - 1])) return false;
+  const prefix = text.slice(i, start);
+  if (prefix) {
+    if (/^-/.test(prefix) || /^\/[A-Za-z]+[:=]$/.test(prefix)) return false;
+    if (!/[\\/=:]$/.test(prefix)) return false;
+  }
+  // 前一个词：引号开头的命令（bash -c "mysql …"、"CommandLine":"sqlcmd …"）再往前看一个词
+  let j = i;
+  if (j > 0 && (text[j - 1] === '"' || text[j - 1] === "'")) j -= 1;
+  else if (j > 0 && COMMAND_HEAD_CHARS.has(text[j - 1])) return true;
+  const wsFloor = Math.max(0, j - COMMAND_SCAN_MAX);
+  while (j > wsFloor && (text[j - 1] === ' ' || text[j - 1] === '\t')) j -= 1;
+  if (j === 0 || COMMAND_HEAD_CHARS.has(text[j - 1]) || /\s/.test(text[j - 1])) return true;
+  let k = j;
+  const tokenFloor = Math.max(0, j - COMMAND_SCAN_MAX);
+  while (k > tokenFloor && isWordChar(text[k - 1])) k -= 1;
+  return !/^--[A-Za-z]/.test(text.slice(k, j));
+}
+
+/**
+ * 按命令限定的短参数口令：只在命令名匹配且处在命令位置时启用，避免误伤 ssh -p 22、mkdir -p、scp -P 22、
+ * docker run --name mongo -p 27017 mongo；attached 为 true 时同时识别紧贴写法（mysql -pXXX）；sub 为必须出现的子命令（docker login）；
  * weakSeparated 为 true 时分写的取值按口令强度判断（mysql -p 后面分写的通常是库名）
  */
 const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
@@ -478,6 +648,49 @@ const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
   { re: /(?<![\w.-])(?:mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false },
   { re: /(?<![\w.-])(?:docker|podman|nerdctl|buildah|skopeo|oras|az|oc|cf)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false, sub: /(?<![\w-])login(?![\w-])/i }
 ]);
+
+// 中文标签取值的引号（ASCII 引号、反引号、中文引号与直角引号）与对应的收尾引号
+const ZH_QUOTE_CLOSERS = Object.freeze({ '"': '"', "'": "'", '`': '`', '\u201c': '\u201d', '\u2018': '\u2019', '\u300c': '\u300d', '\u300e': '\u300f' });
+// 标签后的说明描述的是口令的属性（长度、次数、有效期、规则、文件、指纹等），后面的数字或词不是取值
+const ZH_DESC_META_RE = /长度|长短|位数|次数|个数|数量|时间|日期|期限|有效期|过期|周期|规则|策略|强度|复杂|格式|要求|提示|字段|参数|变量|选项|文件|路径|目录|位置|哈希|摘要|指纹|公钥|证书|算法|类型|模式|方式|名称|名字|桶|池|学|错|失败|校验|验证|输入|框|管理|生成|存储|加密|解密|轮换|服务|中心/;
+// 「账号/密码：A/B」一类写法：标签前是账号、用户名加斜杠时取值按斜杠后段
+const ZH_ACCOUNT_SLASH_RE = /(?:账号|帐号|账户|帐户|用户名|用户|登录名|user(?:name)?|login|account)[ \t]*[/／][ \t]*$/i;
+// 不含数字与大写字母的斜杠分隔小写词（keys/id_rsa）是相对路径，不是口令
+const LOWER_RELATIVE_PATH_RE = /^[a-z_.-]+(?:\/[a-z_.-]+)+$/;
+
+// 带凭据 URL：片段在空白、引号、尖括号与控制字符处截止（库文件字节里相邻字段之间隔着记录头，不会拼成一段）
+const URL_RUN_STOP_RE = /[\s"'`<>\x00-\x1f\x7f\ufffd]/;
+const URL_HOST_RE = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._~%-]*[A-Za-z0-9])?)/;
+
+/**
+ * 带凭据 URL 的口令位置（相对于协议头之后的片段开头）：按「@ 之后紧跟主机名、主机名后面不再是 @」取第一个成立的 @ 定界
+ * （口令可以含 @ 与 /：root:P@ssw0rd@localhost、app:Ab12/Cd34@db），没有成立的取最后一个 @（截断在 @ 处的文本）。
+ * 用户名不含 / ? #；口令至少 3 字、不是引用或占位；「主机:端口/路径/@包名」里端口加路径不算口令。返回 { start, end } 或 null
+ */
+function findUrlPassword(authority) {
+  let at = authority.indexOf('@');
+  if (at < 0) return null;
+  let chosen = -1;
+  let last = at;
+  while (at >= 0) {
+    last = at;
+    const host = URL_HOST_RE.exec(authority.slice(at + 1, at + 301));
+    if (host && authority[at + 1 + host[0].length] !== '@') {
+      chosen = at;
+      break;
+    }
+    at = authority.indexOf('@', at + 1);
+  }
+  if (chosen < 0) chosen = last;
+  const userinfo = authority.slice(0, chosen);
+  const colon = userinfo.indexOf(':');
+  if (colon < 0 || userinfo.length > 512) return null;
+  const user = userinfo.slice(0, colon);
+  const pwd = userinfo.slice(colon + 1);
+  if (/[/?#]/.test(user) || pwd.includes('#')) return null;
+  if (pwd.length < 3 || /^\d{1,5}\//.test(pwd) || isReferenceOrPlaceholder(pwd)) return null;
+  return { start: colon + 1, end: chosen };
+}
 
 /**
  * 统一凭据规则：find(text) 返回 { start, end } 需替换的凭据片段（只覆盖密钥本体，保留键名与上下文）
@@ -562,9 +775,9 @@ export const CREDENTIAL_RULES = Object.freeze([
       while ((m = re.exec(text)) !== null) {
         const token = m[1];
         if (SECRET_PLACEHOLDER_RE.test(token) || token.startsWith(REDACTED_MARK_PREFIX)) continue;
-        // 只有字母的长单词（如 Basic authenticationSchemeHandler）不是令牌：要求含数字或 base64 / URL 安全符号，或足够长；
-        // Basic 后的纯字母串能按 base64 解出「用户:口令」时同样算凭据
-        if (!/[\d+/=._~-]/.test(token) && token.length < 40 && !isBasicAuthPayload(token)) continue;
+        // 取值要形似令牌：只有字母的长单词（Basic authenticationSchemeHandler）与英文说明文字（basic configuration/setup、
+        // bearer token-refresh-middleware）不算；Basic 后的纯字母串能按 base64 解出「用户:口令」时同样算凭据
+        if (!looksLikeAuthToken(token)) continue;
         const start = m.index + m[0].length - token.length;
         out.push({ start, end: start + token.length });
       }
@@ -577,14 +790,27 @@ export const CREDENTIAL_RULES = Object.freeze([
     find(text) {
       const out = [];
       if (!text.includes('://')) return out;
-      // 协议名限长并锚定在词首，长文本上保持线性耗时；用户名允许为空（redis://:口令@主机）
-      const re = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/([^\s:@/'"`]*):([^\s@/'"`]+)@/g;
+      // 协议名限长并锚定在词首；用户名允许为空（redis://:口令@主机）。口令里可以有 @ 与 /（P@ssw0rd、Ab12/Cd34）：
+      // 在同一个无空白片段内（到下一个协议头为止、最多 2048 字）按「@ 之后紧跟主机名」定界，依次取第一个能成立的 @
+      const re = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//g;
       let m;
       while ((m = re.exec(text)) !== null) {
-        const pwd = m[2];
-        if (pwd.length < 3 || isReferenceOrPlaceholder(pwd)) continue;
-        const start = m.index + m[0].length - 1 - pwd.length;
-        out.push({ start, end: start + pwd.length });
+        const from = m.index + m[0].length;
+        const max = Math.min(text.length, from + 2048);
+        let end = from;
+        while (end < max && !URL_RUN_STOP_RE.test(text[end])) {
+          if (text[end] === ':' && text[end + 1] === '/' && text[end + 2] === '/') {
+            // 片段里还有下一个协议头时，本段只到它的协议名之前（逗号分隔的多个连接串各自定界）
+            let s = end;
+            while (s > from && end - s < 32 && /[A-Za-z0-9+.-]/.test(text[s - 1])) s -= 1;
+            end = s;
+            break;
+          }
+          end += 1;
+        }
+        re.lastIndex = Math.max(re.lastIndex, end);
+        const span = findUrlPassword(text.slice(from, end));
+        if (span) out.push({ start: from + span.start, end: from + span.end });
       }
       return out;
     }
@@ -617,9 +843,12 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      // 凭据键名（口令、密钥、令牌三类）都含这些字母串之一：文本里一个都没有时不可能命中，直接跳过（a=a=…、a://a://… 一类长文本不再逐键试取值）
+      if (!CREDENTIAL_KEY_HINT_RE.test(text)) return out;
       // 键名锚定在词首（线性耗时）；支持 = : => := 与全角冒号、等号；取值可带引号
-      // 二次转义的 JSON（\"password\":\"X\"）同样识别；不带引号的取值在中文字符处截止
-      const re = /(?<![\w.$-])([A-Za-z_$][\w.$:-]{0,79})(\\?["']?)[ \t]*(?:=>|:=|[:=：＝])[ \t]*(?:\\?(["'`])([^"'`\r\n\\]{1,256})\\?\3|([^\s"'`;,&)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+))/g;
+      // 多层转义的 JSON（\"password\":\"X\"、\\\"password\\\":\\\"X\\\"）同样识别；不带引号的取值在中文字符处截止，
+      // 最长取 513 字（超过 512 字本就不算凭据），病态长输入上保持线性耗时
+      const re = /(?<![\w.$-])([A-Za-z_$][\w.$:-]{0,79})(\\*["']?)[ \t]*(?:=>|:=|[:=：＝])[ \t]*(?:\\*(["'`])([^"'`\r\n\\]{1,256})\\*\3|([^\s"'`;,&)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]{1,513}))/g;
       let m;
       while ((m = re.exec(text)) !== null) {
         // 下一轮从键名之后继续扫：带引号的取值里可能还嵌着键值对（"ConnectionString": "...,password=X,..."）
@@ -628,21 +857,32 @@ export const CREDENTIAL_RULES = Object.freeze([
         const kind = credentialKeyKind(m[1]);
         if (!kind) continue;
         const quoted = m[4] !== undefined;
-        const value = quoted ? m[4] : m[5];
+        let value = quoted ? m[4] : m[5];
+        const start = quoted ? matchIndex + m[0].lastIndexOf(value) : matchIndex + m[0].length - value.length;
+        let valueEnd = matchIndex + m[0].length;
+        let literal = quoted;
         if (m[2] && /["']$/.test(m[2])) {
           // 键名带引号时，前面是「?」的是三元表达式（cond ? 'a-pass' : 'a-fail'），不是键值对
           const before = text.slice(Math.max(0, matchIndex - 4), matchIndex);
-          if (/\?\s*\\?["']$/.test(before)) continue;
+          if (/\?\s*\\*["']$/.test(before)) continue;
         }
         if (!quoted) {
           // 裸写的 pass / pwd 加冒号多见于测试报告（Step 1 PASS: ...），只认带引号的取值或等号赋值
           if (/^(?:pass|pwd)$/i.test(m[1]) && !/=/.test(m[0].slice(m[1].length + m[2].length))) continue;
+          // 括号夹在取值中间、后面还接着字符的（DB_PASS=Db6(pass)Kk）不是函数调用，括号是取值的一部分
+          if (/^[^()]+\([^()]+$/.test(value) && text[valueEnd] === ')') {
+            const tail = /^\)[A-Za-z0-9!@#$%^&*_+~-]+(?=$|[\s"'`;,&)}\]\\])/.exec(text.slice(valueEnd, valueEnd + 513));
+            if (tail) {
+              value += tail[0];
+              valueEnd += tail[0].length;
+              literal = true;
+            }
+          }
           // 取值后紧跟运算符的是代码表达式（auditPass = violations === 0 && ...）
-          const after = text.slice(matchIndex + m[0].length, matchIndex + m[0].length + 4);
+          const after = text.slice(valueEnd, valueEnd + 4);
           if (/^[ \t]*(?:&&|\|\||[=!<>]=|[?+<>]|\.[A-Za-z_])/.test(after)) continue;
         }
-        if (!looksLikeSecretValue(value, { kind })) continue;
-        const start = quoted ? matchIndex + m[0].lastIndexOf(value) : matchIndex + m[0].length - value.length;
+        if (!looksLikeSecretValue(value, { kind, quoted: literal })) continue;
         out.push({ start, end: start + value.length });
       }
       return out;
@@ -663,7 +903,7 @@ export const CREDENTIAL_RULES = Object.freeze([
         if (!kind) continue;
         const arg = readArgValue(text, m.index + m[0].length);
         if (!arg) continue;
-        if (!looksLikeSecretValue(arg.value, kind === 'password' ? { kind, minLength: 4, strong: true } : { kind, minLength: 4 })) continue;
+        if (!looksLikeSecretValue(arg.value, kind === 'password' ? { kind, minLength: 4, strong: true, quoted: arg.quoted } : { kind, minLength: 4, quoted: arg.quoted })) continue;
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
       // Windows 斜杠参数：/p:X、/pass:X、/pwd:X（msbuild 的 /p:名称=值 不算）
@@ -671,7 +911,7 @@ export const CREDENTIAL_RULES = Object.freeze([
       while ((m = slashRe.exec(text)) !== null) {
         const arg = readArgValue(text, m.index + m[0].length);
         if (!arg || arg.value.includes('=')) continue;
-        if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong: true })) continue;
+        if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong: true, quoted: arg.quoted })) continue;
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
       // openssl 的 -pass / -passin / -passout pass:X
@@ -694,6 +934,8 @@ export const CREDENTIAL_RULES = Object.freeze([
         const re = new RegExp(spec.re.source, spec.re.flags);
         let m;
         while ((m = re.exec(text)) !== null) {
+          // 命令名作为参数取值出现（docker run --name mongo -p 27017 mongo）时不启用
+          if (!isCommandPosition(text, m.index)) continue;
           const from = m.index + m[0].length;
           const to = statementEnd(text, from);
           const segment = text.slice(from, to);
@@ -707,7 +949,7 @@ export const CREDENTIAL_RULES = Object.freeze([
             if (!arg) continue;
             const separated = f[1].length > 0;
             const strong = !(separated && spec.weakSeparated);
-            if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong })) continue;
+            if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong, quoted: arg.quoted })) continue;
             out.push({ start: from + arg.start, end: from + arg.start + arg.value.length });
           }
           re.lastIndex = Math.max(re.lastIndex, to);
@@ -717,6 +959,7 @@ export const CREDENTIAL_RULES = Object.freeze([
       const userRe = /(?<![\w.\\/-])(?:curl|curl\.exe|smbclient|rpcclient)(?![\w.-])/gi;
       let m;
       while ((m = userRe.exec(text)) !== null) {
+        if (!isCommandPosition(text, m.index)) continue;
         const from = m.index + m[0].length;
         const to = statementEnd(text, from);
         const segment = text.slice(from, to);
@@ -749,16 +992,11 @@ export const CREDENTIAL_RULES = Object.freeze([
       let m;
       let boundary = 0;
       while ((m = re.exec(text)) !== null) {
-        // 语句起点向前最多看 4 KB，且不早于上一条已处理语句的终点（保持线性耗时）
+        // 语句起点向前最多看 4 KB，且不早于上一条已处理语句的终点（保持线性耗时）；起点与终点都跳过引号里的分隔符
+        // （明文字面量里带竖线或分号时，整个字面量仍算同一条语句的参数）
         const floor = Math.max(boundary, m.index - 4096);
-        const back = text.slice(floor, m.index);
-        const stmtStart = floor + Math.max(0, ...['\n', ';', '\r'].map((c) => back.lastIndexOf(c) + 1));
-        const stmtEnd = (() => {
-          const re2 = /\r|\n|;|\|/g;
-          re2.lastIndex = m.index + m[0].length;
-          const e = re2.exec(text);
-          return e ? e.index : text.length;
-        })();
+        const stmtStart = statementStartBefore(text, floor, m.index);
+        const stmtEnd = statementEnd(text, m.index + m[0].length);
         const tail = text.slice(m.index + m[0].length, stmtEnd);
         boundary = stmtEnd;
         re.lastIndex = Math.max(re.lastIndex, stmtEnd);
@@ -786,20 +1024,154 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
-      // 中文标签：密码是 X、密码：X、口令 X、密钥=X、令牌为 X（取值必须是 ASCII，排除「密码错误」「令牌数」等普通说法）
-      // 取值必须以字母、数字或常见口令符号开头（排除 "密码" [ref=..]、密钥/token、\n 转义等界面与说明文字）；
-      // 没有「是 / 为 / 冒号 / 等号」连接时还要求含数字（排除「请选择密钥 fde-keypair」「SSH密钥 management」）
-      const re = /(?:密码|口令|密钥|秘钥|令牌)[ \t]*(是|为|[:：=＝])?[ \t]*(?=[A-Za-z0-9!@#$%^&*_+~])/g;
+      // 中文标签：密码是 X、密码：X、口令 X、密钥=X、令牌为 X（取值必须是 ASCII，排除「密码错误」「令牌数」等普通说法）。
+      // 标签后允许一段括注（密码（测试库）：X）或不超过 6 个汉字的说明（改为、设置为、换成了），说明要以是、为、成、了结尾
+      // 或后接冒号、等号，且不是长度、次数、有效期、文件、指纹这类属性说明；取值可以包一层引号（ASCII 引号、反引号、中文引号），
+      // 全角空格算空白，取值里可以有斜杠（「账号/密码：A/B」取斜杠后段）。
+      // 取值必须以字母、数字或常见口令符号开头（排除 "密码" [ref=..]、密钥/token、\n 转义、.vscode/ 等界面、说明与路径文字），
+      // 以斜杠结尾的目录与 @scope/包名不算；没有连接词时还要求含数字（排除「请选择密钥 fde-keypair」「SSH密钥 management」）；
+      // 「密码、口令」后的纯数字算口令，「密钥、秘钥、令牌」后的纯数字是计数（本轮消耗令牌 350000），不算
+      const re = /(密码|口令|密钥|秘钥|令牌)(?:[（(]([^（）()\r\n]{1,16})[）)]|([\u3400-\u4dbf\u4e00-\u9fff]{1,6}))?[ \t\u3000]*(是|为|[:：=＝])?[ \t\u3000]*/g;
       let m;
       while ((m = re.exec(text)) !== null) {
+        const desc = m[3] || '';
+        let connected = Boolean(m[4]);
+        if (desc) {
+          if (ZH_DESC_META_RE.test(desc)) continue;
+          if (/[是为成了]$/.test(desc)) connected = true;
+          else if (!m[4]) continue;
+        }
         const pos = m.index + m[0].length;
-        const run = /^[A-Za-z0-9!@#$%^&*_+.~?=:-]+/.exec(text.slice(pos, pos + 256));
-        if (!run) continue;
-        const value = run[0].replace(/[.:,?]+$/, '');
-        if (!value || value.includes('=')) continue;
-        if (!m[1] && !/\d/.test(value)) continue;
+        let value = '';
+        let start = pos;
+        let quoted = false;
+        const ch = text[pos];
+        if (ch === '\\' && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
+          const arg = readArgValue(text, pos);
+          if (!arg) continue;
+          value = arg.value;
+          start = arg.start;
+          quoted = true;
+        } else if (ZH_QUOTE_CLOSERS[ch]) {
+          const close = findClosingQuote(text, pos + 1, ZH_QUOTE_CLOSERS[ch], 256);
+          if (close < 0) continue;
+          value = text.slice(pos + 1, close);
+          start = pos + 1;
+          quoted = true;
+        } else {
+          const run = /^[A-Za-z0-9!@#$%^&*_+.~?=:/-]+/.exec(text.slice(pos, pos + 256));
+          if (!run) continue;
+          value = run[0].replace(/[.:,?]+$/, '');
+          if (value.includes('=')) continue;
+        }
+        if (!value || !/^[A-Za-z0-9!@#$%^&*_+~]/.test(value)) continue;
+        // 以斜杠结尾的是目录（.vscode/、dist/），@scope/包名是依赖包，不是取值
+        if (/[\\/]$/.test(value) || /^@[a-z0-9-]+\//i.test(value)) continue;
+        if (value.includes('/')) {
+          if (ZH_ACCOUNT_SLASH_RE.test(text.slice(Math.max(0, m.index - 12), m.index))) {
+            const k = value.indexOf('/');
+            value = value.slice(k + 1);
+            start += k + 1;
+          } else if (LOWER_RELATIVE_PATH_RE.test(value)) {
+            continue;
+          }
+        }
+        if (!connected && !/\d/.test(value)) continue;
+        const kind = m[1] === '密码' || m[1] === '口令' ? 'password' : 'secret';
+        if (!looksLikeSecretValue(value, { kind, quoted })) continue;
+        out.push({ start, end: start + value.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'xml_key_value',
+    label: '口令',
+    find(text) {
+      const out = [];
+      // XML 配置的属性对：<add key="DbPassword" value="X" />、<property name="db.password" value="X"/>（键名与赋值规则同一套判断）
+      if (!/value[ \t]*=/i.test(text)) return out;
+      const re = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,256})\3/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const kind = credentialKeyKind(m[2]);
+        if (!kind || !looksLikeSecretValue(m[4], { kind, quoted: true })) continue;
+        const start = m.index + m[0].length - m[3].length - m[4].length;
+        out.push({ start, end: start + m[4].length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'pgpass_entry',
+    label: '口令',
+    find(text) {
+      const out = [];
+      // PostgreSQL 口令文件（.pgpass）的一行：主机:端口:库:用户:口令（主机是主机名、IP、localhost 或 *，端口是数字或 *）
+      const re = /(?<![\w.:/@\\-])(?:localhost|\*|\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):(?:\d{2,5}|\*):[^\s:'"`]{1,128}:[^\s:'"`]{1,128}:([^\s'"`]{1,256})(?=$|[\s'"`])/g;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const value = m[1];
         if (!looksLikeSecretValue(value, { kind: 'password' })) continue;
-        out.push({ start: pos, end: pos + value.length });
+        const start = m.index + m[0].length - value.length;
+        out.push({ start, end: start + value.length });
+      }
+      return out;
+    }
+  },
+  {
+    id: 'cli_positional_password',
+    label: '口令',
+    find(text) {
+      const out = [];
+      // 位置参数口令（按命令名逐个识别）：net user 用户 口令、net use \\服务器\共享 口令 /user:用户（口令也可在 /user 之后）、
+      // schtasks 的 /RP 口令与 /P 口令、dotnet user-secrets set 键 值（键名像口令、密钥、令牌时）；* 表示交互输入，不算
+      const re = /(?<![\w.\\/-])(net|net1|schtasks|dotnet)(?:\.exe)?(?![\w.-])/gi;
+      const push = (tok, opts) => {
+        if (tok && looksLikeSecretValue(tok.value, opts)) out.push({ start: tok.start, end: tok.start + tok.value.length });
+      };
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        if (!isCommandPosition(text, m.index)) continue;
+        const from = m.index + m[0].length;
+        const to = statementEnd(text, from);
+        re.lastIndex = Math.max(re.lastIndex, to);
+        const tokens = tokenizeArgs(text, from, to);
+        const cmd = m[1].toLowerCase();
+        const strongPw = (tok) => ({ kind: 'password', minLength: 4, strong: true, quoted: Boolean(tok?.quoted) });
+        if (cmd === 'net' || cmd === 'net1') {
+          const sub = String(tokens[0]?.value || '').toLowerCase();
+          const args = tokens.slice(1).filter((t) => !t.value.startsWith('/'));
+          if (sub === 'user') {
+            // net user 用户名 口令 [/add]：第二个位置参数是口令
+            if (args.length >= 2) push(args[1], strongPw(args[1]));
+          } else if (sub === 'use') {
+            // net use [盘符|*] \\服务器\共享 [口令] [/user:用户] [口令]：共享路径之后第一个位置参数是口令
+            const shareIdx = args.findIndex((t) => /^\\\\[^\\]/.test(t.value));
+            if (shareIdx >= 0 && args[shareIdx + 1]) push(args[shareIdx + 1], strongPw(args[shareIdx + 1]));
+          }
+        } else if (cmd === 'schtasks') {
+          for (let i = 0; i + 1 < tokens.length; i += 1) {
+            if (/^\/(?:rp|p)$/i.test(tokens[i].value) && !tokens[i + 1].value.startsWith('/')) push(tokens[i + 1], strongPw(tokens[i + 1]));
+          }
+        } else if (cmd === 'dotnet') {
+          const k = tokens.findIndex((t) => t.value.toLowerCase() === 'user-secrets');
+          const setIdx = k >= 0 ? tokens.findIndex((t, i) => i > k && t.value.toLowerCase() === 'set') : -1;
+          if (setIdx < 0) continue;
+          const args = [];
+          for (let i = setIdx + 1; i < tokens.length && args.length < 2; i += 1) {
+            const v = tokens[i].value;
+            if (/^-/.test(v)) {
+              // --project / -p / --id / -c 带取值的选项连同取值跳过；--verbose 这类开关只跳过本身
+              if (!/^(?:-v|--verbose|-h|--help|-\?)$/i.test(v)) i += 1;
+              continue;
+            }
+            args.push(tokens[i]);
+          }
+          const kind = args.length === 2 ? credentialKeyKind(args[0].value) : '';
+          if (kind === 'password') push(args[1], strongPw(args[1]));
+          else if (kind) push(args[1], { kind, minLength: 4, quoted: args[1].quoted });
+        }
       }
       return out;
     }
@@ -811,16 +1183,16 @@ export const CREDENTIAL_RULES = Object.freeze([
  */
 export const STRUCTURAL_CREDENTIAL_RULE_IDS = Object.freeze(['private_key', 'platform_token', 'cloud_key', 'bearer_token', 'url_credentials']);
 
+/**
+ * 跑全部（或指定的）规则并合并重叠片段。任何一条规则抛错都向上抛出：调用方据此返回安全结果
+ * （整段按凭据处理），不能丢掉这条规则的结果继续，否则这条规则负责的凭据会原样漏过
+ */
 function collectCredentialSpans(text, onlyRuleIds = null) {
   const spans = [];
   for (const rule of CREDENTIAL_RULES) {
     if (onlyRuleIds && !onlyRuleIds.includes(rule.id)) continue;
-    let found = [];
-    try {
-      found = rule.find(text);
-    } catch {
-      found = [];
-    }
+    const found = rule.find(text);
+    if (!Array.isArray(found)) throw new TypeError(`凭据规则 ${rule.id} 返回值不是数组`);
     for (const span of found) {
       if (span && span.end > span.start) spans.push({ ...span, id: rule.id, label: rule.label });
     }
@@ -839,16 +1211,18 @@ function collectCredentialSpans(text, onlyRuleIds = null) {
 }
 
 /**
- * 查找文本中的凭据片段（返回规则编号、类别与位置；不返回凭据原文）；only 为规则编号数组时只跑这些规则
+ * 查找文本中的凭据片段（返回规则编号、类别与位置；不返回凭据原文）；only 为规则编号数组时只跑这些规则。
+ * 识别出错时按整段含凭据返回一个片段（规则编号 redaction_error）：拒收、计入扫描、不作为触发器，不当作没有凭据
  */
 export function findCredentials(text, { only = null } = {}) {
+  let raw = '';
   try {
     if (text === null || text === undefined) return [];
-    const raw = typeof text === 'string' ? text : String(text);
+    raw = typeof text === 'string' ? text : String(text);
     if (!raw) return [];
     return collectCredentialSpans(raw, Array.isArray(only) ? only : null).map(({ id, label, start, end }) => ({ id, label, start, end }));
   } catch {
-    return [];
+    return [{ id: REDACTION_ERROR_ID, label: REDACTION_ERROR_LABEL, start: 0, end: raw.length }];
   }
 }
 
@@ -861,8 +1235,8 @@ export function detectCredentialLabel(text) {
 }
 
 /**
- * 统一凭据脱敏：把凭据本体替换为「[已脱敏:类别]」，保留键名与上下文供归因与检索
- * 返回 { text, count, labels }
+ * 统一凭据脱敏：把凭据本体替换为「[已脱敏:类别]」，保留键名与上下文供归因与检索。返回 { text, count, labels }；
+ * 识别出错时整段换成「[已脱敏:凭据（识别出错）]」并带 failed: true（送达与入库用占位，清洗据此不改写原文、报失败），不返回原文
  */
 export function redactCredentials(text) {
   try {
@@ -880,27 +1254,29 @@ export function redactCredentials(text) {
     out += raw.slice(cursor);
     return { text: out, count: spans.length, labels: [...new Set(spans.map((s) => s.label))] };
   } catch {
-    return { text: typeof text === 'string' ? text : '', count: 0, labels: [] };
+    return { text: REDACTION_ERROR_TEXT, count: 1, labels: [REDACTION_ERROR_LABEL], failed: true };
   }
 }
 
 /**
- * 只返回脱敏后的文本（便捷封装）
+ * 只返回脱敏后的文本（便捷封装；识别出错时为整段占位）
  */
 export function redactCredentialText(text) {
   return redactCredentials(text).text;
 }
 
 // 预热样本：带上各条规则的锚点（私钥头、平台令牌与云厂商密钥前缀、Bearer / Basic、带凭据 URL、连接串、赋值、
-// 长短参数与命令名、明文 SecureString、中文标签），取值都是占位，只为让每条规则的正则都执行到。
-// V8 按目标字符串是单字节还是双字节分别编译正则，纯 ASCII 与含中文的样本各跑一遍
+// 长短参数与命令名、引号里的分隔符、明文 SecureString、XML 属性对、.pgpass 行、位置参数口令、中文标签与引号），
+// 取值都是占位，只为让每条规则的正则都执行到。V8 按目标字符串是单字节还是双字节分别编译正则，纯 ASCII 与含中文的样本各跑一遍。
+// 私钥头按片段拼接：源码里不出现完整的私钥头，仓库卫生扫描不会把预热样本当成明文私钥
 const WARMUP_ASCII_SAMPLE = [
-  '-----BEGIN PRIVATE KEY-----', 'ghp_x github_pat_x xoxb-x eyJx.eyJx.x npm_x AIzaX sk-x AKIAX ASIAX AKIDX LTAIX',
+  '-----BEGIN ' + 'PRIVATE KEY-----', 'ghp_x github_pat_x xoxb-x eyJx.eyJx.x npm_x AIzaX sk-x AKIAX ASIAX AKIDX LTAIX',
   'Authorization: Bearer x Basic y', 'redis://u:p@h', 'Server=h;User Id=u;Password=x;', 'password=x api_key: y token => z',
-  '--password x -Password x /p:x -pass pass:x', 'sqlcmd -P x; mysql -px; redis-cli -a x; docker login -p x; curl -u u:p h',
-  "ConvertTo-SecureString 'x' -AsPlainText"
+  '--password x -Password x /p:x -pass pass:x', 'sqlcmd -Q "a; b" -P x; mysql -px; redis-cli -a x; docker login -p x; curl -u u:p h',
+  "ConvertTo-SecureString 'x' -AsPlainText", '<add key="k" value="v" />', 'h.x:5432:d:u:p',
+  'net user u p /add; net use \\\\s\\x p /user:u; schtasks /RP p; dotnet user-secrets set k v'
 ].join('\n');
-const WARMUP_SAMPLES = Object.freeze([WARMUP_ASCII_SAMPLE, `${WARMUP_ASCII_SAMPLE}\n密码是 x 口令：y`]);
+const WARMUP_SAMPLES = Object.freeze([WARMUP_ASCII_SAMPLE, `${WARMUP_ASCII_SAMPLE}\n密码是 x 口令：y 密码改为 “x” 账号/密码：u/p`]);
 let credentialRulesWarm = false;
 
 /**
@@ -985,7 +1361,8 @@ export function findContextualTriggerCredentials({ title = '', body = '' } = {},
     }
     return out.map(mergeSpanList);
   } catch {
-    return out;
+    // 识别出错：每条非空触发器都按整条含凭据处理（MCP 拒收、写入时丢弃、扫描计入；清洗按 failed 标记报失败、不删），不当作没有凭据
+    return list.map((v) => (v ? [{ start: 0, end: v.length, label: REDACTION_ERROR_LABEL, failed: true }] : []));
   }
 }
 
@@ -1001,10 +1378,10 @@ export function redactTriggerValuesInContext(context = {}, values = []) {
 /**
  * 记忆形状的对象（标题 + 正文 + 触发器，如修订快照、提案草案、提炼会话写回的提案）：按合并口径脱敏其中的触发器取值。
  * 送达索引条目（带 bodyFull 字段）只带截断后的正文，其触发器在库里已按全文核对过，这里不重复按截断正文核对
- * 返回 { node, count, labels }（没有改动时 node 为原对象）
+ * 返回 { node, count, labels, failed }（没有改动时 node 为原对象；failed 表示识别出错、触发器已整条换成占位）
  */
 function redactMemoryLikeTriggers(node) {
-  const none = { node, count: 0, labels: [] };
+  const none = { node, count: 0, labels: [], failed: false };
   if (!node || typeof node !== 'object' || Array.isArray(node)) return none;
   if (Object.prototype.hasOwnProperty.call(node, 'bodyFull')) return none;
   const title = typeof node.title === 'string' ? node.title : '';
@@ -1029,6 +1406,7 @@ function redactMemoryLikeTriggers(node) {
   refs.sort((a, b) => a.rank - b.rank);
   const spans = findContextualTriggerCredentials({ title, body }, refs.map((r) => r.value));
   let count = 0;
+  let failed = false;
   const labels = new Set();
   let out = null;
   refs.forEach((ref, k) => {
@@ -1039,24 +1417,30 @@ function redactMemoryLikeTriggers(node) {
     if (ref.src === 'triggers') out.triggers[ref.i] = { ...out.triggers[ref.i], value: redacted };
     else out[ref.src][ref.i] = redacted;
     count += spans[k].length;
-    for (const s of spans[k]) labels.add(s.label);
+    for (const s of spans[k]) {
+      labels.add(s.label);
+      if (s.failed) failed = true;
+    }
   });
-  return out ? { node: out, count, labels: [...labels] } : none;
+  return out ? { node: out, count, labels: [...labels], failed } : none;
 }
 
 /**
  * 键名像口令、密钥、令牌（与 secret_assignment 同一套键名判断）时，取值按凭据判断：与「"键": "值"」写法的口径一致
- * （带引号的取值不含引号、反斜杠与换行，最长 256 字；口令类键名的纯数字取值也算）。返回类别标签或空串
+ * （带引号的取值不含引号、反斜杠与换行，最长 256 字，括号算取值的一部分；口令类键名的纯数字取值也算）。返回类别标签或空串
  */
 function keyedCredentialLabel(key, value) {
   let text;
-  if (typeof value === 'string') text = value;
-  else if (typeof value === 'number' && Number.isFinite(value)) text = String(value);
+  let quoted = false;
+  if (typeof value === 'string') {
+    text = value;
+    quoted = true;
+  } else if (typeof value === 'number' && Number.isFinite(value)) text = String(value);
   else return '';
   if (!text || text.length > 256 || /[\r\n"'`\\]/.test(text)) return '';
   const kind = credentialKeyKind(key);
   if (!kind) return '';
-  return looksLikeSecretValue(text, { kind }) ? '口令' : '';
+  return looksLikeSecretValue(text, { kind, quoted }) ? '口令' : '';
 }
 
 /**
@@ -1065,14 +1449,17 @@ function keyedCredentialLabel(key, value) {
  * - 键名像口令、密钥、令牌（DB_PASSWORD、apiToken、client_secret 等）时取值整体按凭据判断，与文本里「"键": "值"」的口径一致；
  * - 键名本身含凭据的同样脱敏（撞名时加「#序号」后缀，不丢取值）；
  * - 记忆形状的对象（标题 + 正文 + 触发器）里的触发器连同标题、正文合并识别。
- * 线索、提案入库与库、文件的扫描清洗共用这一口径。返回 { value, count, labels }
+ * 线索、提案入库与库、文件的扫描清洗共用这一口径。返回 { value, count, labels }；有字符串识别出错时该字符串已换成整段占位，
+ * 结果另带 failed: true（清洗据此不改写原文、报失败）；遍历本身出错时不返回原对象，换成同类型的空值
  */
 export function redactCredentialsDeep(value) {
   let count = 0;
+  let failed = false;
   const labels = new Set();
   const walk = (node, depth, ancestors) => {
     if (typeof node === 'string') {
       const res = redactCredentials(node);
+      if (res.failed) failed = true;
       count += res.count;
       for (const l of res.labels) labels.add(l);
       return res.text;
@@ -1083,6 +1470,7 @@ export function redactCredentialsDeep(value) {
     try {
       if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1, ancestors));
       const ctx = redactMemoryLikeTriggers(node);
+      if (ctx.failed) failed = true;
       count += ctx.count;
       for (const l of ctx.labels) labels.add(l);
       const src = ctx.node;
@@ -1091,6 +1479,7 @@ export function redactCredentialsDeep(value) {
         if (FORBIDDEN_CLONE_KEYS.has(key)) continue;
         let outKey = key;
         const keyRes = redactCredentials(key);
+        if (keyRes.failed) failed = true;
         if (keyRes.count > 0) {
           count += keyRes.count;
           for (const l of keyRes.labels) labels.add(l);
@@ -1115,9 +1504,10 @@ export function redactCredentialsDeep(value) {
   };
   try {
     const out = walk(value, 0, new Set());
-    return { value: out, count, labels: [...labels] };
+    return failed ? { value: out, count, labels: [...labels], failed: true } : { value: out, count, labels: [...labels] };
   } catch {
-    return { value, count: 0, labels: [] };
+    labels.add(REDACTION_ERROR_LABEL);
+    return { value: failSafeValue(value, REDACTION_ERROR_TEXT), count: count + 1, labels: [...labels], failed: true };
   }
 }
 
@@ -1125,14 +1515,15 @@ export function redactCredentialsDeep(value) {
  * 面向本地全文检索索引（search-fts.db）的仅凭据脱敏：
  * - 移除 Bidi 控制符与 \u0000/\u0001/\u0002 控制符；
  * - 将全部明文凭据（sk-、ghp_/github_pat_、AIza、PEM 私钥块）与 conversation:// URI 替换为 [secret]；
- * - 显式保留个人路径，供本地检索匹配（对外诊断导出时仍使用 redactSensitiveText）。
+ * - 显式保留个人路径，供本地检索匹配（对外诊断导出时仍使用 redactSensitiveText）；
+ * - 出错时整段换成替换词，不把没处理过的原文写进索引。
  */
 export function redactIndexSecrets(text, replacement = '[secret]') {
+  const token = typeof replacement === 'string' && replacement ? replacement : '[secret]';
   try {
     if (text === null || text === undefined) return '';
     const raw = typeof text === 'string' ? text : String(text);
     if (!raw) return '';
-    const token = typeof replacement === 'string' && replacement ? replacement : '[secret]';
 
     let out = raw
       .replace(new RegExp(BIDI_CONTROL_RE.source, BIDI_CONTROL_RE.flags), '')
@@ -1148,6 +1539,6 @@ export function redactIndexSecrets(text, replacement = '[secret]') {
     out = out.replace(new RegExp(CONVERSATION_URI_RE.source, CONVERSATION_URI_RE.flags), token);
     return out;
   } catch {
-    return typeof text === 'string' ? text : '';
+    return token;
   }
 }

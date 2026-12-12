@@ -180,10 +180,10 @@ export function redactAllSecrets({ dataDir, now = Date.now(), skipIfLocked = fal
   const redacted = Number(database.redacted || 0) + Number(memoryFiles.redacted || 0) + hostCaches.redacted +
     Number(backups.redacted || 0) + Number(evolveRuns.redacted || 0);
   return {
-    ok: database.ok !== false && backups.ok !== false && evolveRuns.ok !== false && hostCaches.failed === 0,
+    ok: database.ok !== false && backups.ok !== false && evolveRuns.ok !== false && hostCaches.failed === 0 && !(Number(memoryFiles.failed) > 0),
     redacted,
     database,
-    memoryFiles: { files: memoryFiles.files, redacted: memoryFiles.redacted },
+    memoryFiles: { files: memoryFiles.files, redacted: memoryFiles.redacted, failed: Number(memoryFiles.failed || 0) },
     hostCaches,
     backups,
     evolveRuns,
