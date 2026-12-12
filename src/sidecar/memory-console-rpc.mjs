@@ -292,7 +292,10 @@ export function createMemoryConsoleRpc(ctx) {
         return res;
       }
       case 'skills.getStatus': {
-        return { ok: true, ...getSkillLibraryStatus(hostOpts()), cacheNote: CACHE_REBUILD_NOTE };
+        // scanHosts：显式扫描外部工具宿主（收归前查看已有技能）；不传时 Claude 未开启且从未生成过就不探测
+        const scanHosts = stringList(params?.scanHosts, 'scanHosts');
+        if (scanHosts) scanHosts.forEach((h) => requireHost(h));
+        return { ok: true, ...getSkillLibraryStatus({ ...hostOpts(), ...(scanHosts ? { scanHosts } : {}) }), cacheNote: CACHE_REBUILD_NOTE };
       }
       case 'skills.setHostEnabled': {
         const host = requireHost(params?.host);

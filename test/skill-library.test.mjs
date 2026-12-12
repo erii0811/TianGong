@@ -40,6 +40,7 @@ import { collectResidentCorpus, residentPathKey } from '../src/core/resident-rul
 import { createInboxProposal } from '../src/core/evolution-store.mjs';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
+import { spyFsPaths } from './helpers/fs-spy.mjs';
 
 const tempDirs = [];
 function makeTempDir(prefix) {
@@ -277,7 +278,12 @@ test('Claude 宿主：默认关闭、没有 Claude 配置目录时不可开启�
   assert.equal(setSkillHostEnabled('claude', true, o).code, 'HOST_UNAVAILABLE');
   const st0 = getSkillLibraryStatus(o);
   assert.equal(st0.hosts.find((h) => h.id === 'claude').available, false);
-  assert.equal(st0.skills[0].hostStates.claude.state, 'unavailable');
+  assert.equal(st0.hosts.find((h) => h.id === 'claude').probed, false, '未开启且从未生成过：不探测');
+  assert.equal(st0.skills[0].hostStates.claude.state, 'disabled');
+  const scanned0 = getSkillLibraryStatus({ ...o, scanHosts: ['claude'] });
+  assert.equal(scanned0.hosts.find((h) => h.id === 'claude').reason, 'no_config_dir', '显式扫描时才探测');
+  assert.equal(scanned0.skills[0].hostStates.claude.state, 'unavailable');
+  assert.equal(existsSync(env.claudeConfigDir), false);
 
   mkdirSync(env.claudeConfigDir, { recursive: true });
   assert.equal(setSkillHostEnabled('claude', true, o).ok, true);
@@ -293,6 +299,55 @@ test('Claude 宿主：默认关闭、没有 Claude 配置目录时不可开启�
   setSkillHostEnabled('claude', false, o);
   syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
   assert.equal(existsSync(join(env.claudeSkills, 'plan-run')), false);
+});
+
+test('Claude 未开启且从未生成过：技能库状态（含面板 RPC 与命令行）对 Claude 目录零访问、不列候选；显式扫描后才列出可收归的 Claude 技能', async () => {
+  const env = setupEnv('tg-skill-claude-quiet-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  mkdirSync(join(env.claudeSkills, 'user-claude-skill'), { recursive: true });
+  writeFileSync(join(env.claudeSkills, 'user-claude-skill', 'SKILL.md'), '---\nname: user-claude-skill\ndescription: 用户自管的 Claude 技能\n---\n正文\n');
+  writeLibrarySkill(env, 'plan-run', BASE);
+  const supervisor = createServerSupervisor({ dataDir: env.dataDir });
+  const bridge = createCdpBridge({ dataDir: env.dataDir, appDataDir: env.appDataDir, claudeConfigDir: env.claudeConfigDir, supervisor, portFile: join(env.base, 'missing-port') });
+  const { runEvolutionCli } = await import('../src/cli/evolution-cli.mjs');
+  const spy = spyFsPaths([env.claudeConfigDir]);
+  let st;
+  let rpc;
+  let cli = '';
+  try {
+    st = getSkillLibraryStatus(o);
+    rpc = await bridge.dispatchRpc('skills.getStatus', {});
+    await runEvolutionCli(['skills-status', '--data-dir', env.dataDir, '--config-root', env.configRoot, '--claude-config-dir', env.claudeConfigDir, '--json'], { stdout: (t) => { cli += t; }, cacheStateFn: COLD });
+    syncSkillLibrary({ ...o, mode: 'auto', cacheStateFn: COLD });
+  } finally {
+    spy.restore();
+    await bridge.stop();
+    await supervisor.stopAll();
+  }
+  assert.deepEqual(spy.calls, [], `Claude 未开启时不得访问 Claude 目录：${JSON.stringify(spy.calls)}`);
+  for (const status of [st, rpc, JSON.parse(cli)]) {
+    const claude = status.hosts.find((h) => h.id === 'claude');
+    assert.equal(claude.enabled, false);
+    assert.equal(claude.probed, false, '未探测');
+    assert.equal(status.adoptable.length, 0, '不列 Claude 候选');
+    assert.equal(status.skills[0].hostStates.claude.state, 'disabled');
+  }
+
+  // 显式扫描 Claude 技能（收归前的单独操作）：才探测并列出可收归的技能
+  const scanned = getSkillLibraryStatus({ ...o, scanHosts: ['claude'] });
+  assert.equal(scanned.hosts.find((h) => h.id === 'claude').available, true);
+  assert.deepEqual(scanned.adoptable.map((a) => [a.name, a.hosts]), [['user-claude-skill', ['claude']]]);
+  const scannedRpc = await (async () => {
+    const sup = createServerSupervisor({ dataDir: env.dataDir });
+    const br = createCdpBridge({ dataDir: env.dataDir, appDataDir: env.appDataDir, claudeConfigDir: env.claudeConfigDir, supervisor: sup, portFile: join(env.base, 'missing-port') });
+    try {
+      return await br.dispatchRpc('skills.getStatus', { scanHosts: ['claude'] });
+    } finally {
+      await br.stop();
+      await sup.stopAll();
+    }
+  })();
+  assert.deepEqual(scannedRpc.adoptable.map((a) => a.name), ['user-claude-skill']);
 });
 
 // =============================================================================
@@ -313,7 +368,9 @@ test('收归：合并两个宿主版本为通用流程加覆盖层，逐个宿�
   writeFileSync(join(env.claudeSkills, 'plan-run', 'refs', 'a.md'), '参考\n');
 
   const st0 = getSkillLibraryStatus(o);
-  assert.deepEqual(st0.adoptable.map((a) => [a.name, a.hosts.sort()]), [['plan-run', ['antigravity', 'claude']]]);
+  assert.deepEqual(st0.adoptable.map((a) => [a.name, a.hosts.sort()]), [['plan-run', ['antigravity']]], 'Claude 未开启时不扫描它的技能');
+  const scanned = getSkillLibraryStatus({ ...o, scanHosts: ['claude'] });
+  assert.deepEqual(scanned.adoptable.map((a) => [a.name, a.hosts.sort()]), [['plan-run', ['antigravity', 'claude']]]);
 
   const res = adoptHostSkill({ name: 'plan-run', hosts: ['claude', 'antigravity'], primaryHost: 'claude' }, o);
   assert.equal(res.ok, true, JSON.stringify(res));

@@ -654,7 +654,41 @@ function hostContext(hostId, opts, hostCfg) {
     label: SKILL_HOST_LABELS[hostId],
     enabled: hostCfg[hostId]?.enabled === true,
     available: probe.available,
+    probed: true,
     reason: probe.reason,
+    root: resolveSkillHostRoot(hostId, opts)
+  };
+}
+
+/**
+ * 外部工具宿主（Claude）：未开启且从未生成过时不碰它的目录——连存在性检查都不做（§2.7「装了也不打扰」）；
+ * 收归前要看它有哪些技能时，由调用方显式扫描（scanHosts）
+ */
+const QUIET_SKILL_HOSTS = new Set(['claude']);
+
+function hasGeneratedRecords(manifest, hostId) {
+  const prior = manifest?.hosts?.[hostId];
+  return isPlainObject(prior?.skills) && Object.keys(prior.skills).length > 0;
+}
+
+function shouldLeaveHostUntouched(hostId, hostCfg, manifest, scanHosts = []) {
+  return QUIET_SKILL_HOSTS.has(hostId)
+    && hostCfg[hostId]?.enabled !== true
+    && !hasGeneratedRecords(manifest, hostId)
+    && !scanHosts.includes(hostId);
+}
+
+/**
+ * 不探测的宿主上下文：只算路径（纯字符串运算，不访问文件系统），可用性未知
+ */
+function untouchedHostContext(hostId, opts) {
+  return {
+    hostId,
+    label: SKILL_HOST_LABELS[hostId],
+    enabled: false,
+    available: false,
+    probed: false,
+    reason: 'not_probed',
     root: resolveSkillHostRoot(hostId, opts)
   };
 }
@@ -814,9 +848,7 @@ export function syncSkillLibrary(opts = {}) {
       const hostsFilter = Array.isArray(opts.hosts) && opts.hosts.length > 0 ? opts.hosts : null;
       for (const hostId of SKILL_HOST_IDS) {
         if (hostsFilter && !hostsFilter.includes(hostId)) continue;
-        const prior = manifest.hosts[hostId];
-        const hasPrior = isPlainObject(prior?.skills) && Object.keys(prior.skills).length > 0;
-        if (hostCfg[hostId]?.enabled !== true && !hasPrior) {
+        if (hostCfg[hostId]?.enabled !== true && !hasGeneratedRecords(manifest, hostId)) {
           // 未开启且从未生成过：不碰该宿主的目录（Claude 未开启时连存在性检查都不做）
           result.hosts[hostId] = { enabled: false, available: null, root: '', written: [], removed: [], deferred: [], conflicts: [], upToDate: [], released: [], backups: [] };
           continue;
@@ -1145,21 +1177,26 @@ export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = 
 }
 
 /**
- * 技能库视图状态：技能（覆盖层、附带文件、来源）、各宿主生成状态与冲突、可收归的宿主技能、待生成与上次生成
+ * 技能库视图状态：技能（覆盖层、附带文件、来源）、各宿主生成状态与冲突、可收归的宿主技能、待生成与上次生成。
+ * 外部工具宿主（Claude）未开启且从未生成过时不探测、不列候选（probed 为 false）；scanHosts 列出的宿主显式扫描
+ * （收归前查看该宿主已有哪些技能）
  */
 export function getSkillLibraryStatus(opts = {}) {
   const home = homeOf(opts);
   const ctx = { ...opts, tiangongHome: home };
+  const scanHosts = Array.isArray(opts.scanHosts) ? opts.scanHosts.filter((h) => SKILL_HOST_IDS.includes(h)) : [];
   const library = listLibrarySkills(ctx);
   const hostCfg = readSkillHostConfig(ctx);
   const manifest = readSkillManifest(ctx);
   const hosts = [];
   const states = {};
   for (const hostId of SKILL_HOST_IDS) {
-    const hctx = hostContext(hostId, ctx, hostCfg);
-    hosts.push({ id: hostId, label: hctx.label, enabled: hctx.enabled, available: hctx.available, reason: hctx.reason, root: hctx.root });
-    const hm = hostManifestFor(manifest, hctx);
-    const plan = planHost(hctx, library, hm);
+    const untouched = shouldLeaveHostUntouched(hostId, hostCfg, manifest, scanHosts);
+    const hctx = untouched ? untouchedHostContext(hostId, ctx) : hostContext(hostId, ctx, hostCfg);
+    hosts.push({ id: hostId, label: hctx.label, enabled: hctx.enabled, available: hctx.available, probed: hctx.probed, reason: hctx.reason, root: hctx.root });
+    const plan = untouched
+      ? { ops: [], conflicts: [], upToDate: [], released: [] }
+      : planHost(hctx, library, hostManifestFor(manifest, hctx));
     const st = {};
     for (const n of plan.upToDate) st[n] = { state: 'generated' };
     for (const op of plan.ops) {
@@ -1172,7 +1209,8 @@ export function getSkillLibraryStatus(opts = {}) {
     const hostStates = {};
     for (const hostId of SKILL_HOST_IDS) {
       const h = hosts.find((x) => x.id === hostId);
-      if (!h.available) hostStates[hostId] = { state: 'unavailable' };
+      if (!h.probed) hostStates[hostId] = { state: 'disabled' };
+      else if (!h.available) hostStates[hostId] = { state: 'unavailable' };
       else if (!h.enabled) hostStates[hostId] = { state: 'disabled' };
       else hostStates[hostId] = states[hostId].st[s.name] || { state: 'not_generated', cacheSensitive: true };
     }
@@ -1189,7 +1227,7 @@ export function getSkillLibraryStatus(opts = {}) {
   const libNames = new Set(library.map((s) => s.name));
   const adoptable = new Map();
   for (const h of hosts) {
-    if (!h.available) continue;
+    if (!h.probed || !h.available) continue;
     const managed = new Set(Object.keys(hostManifestFor(manifest, { hostId: h.id, root: h.root }).skills));
     let ents = [];
     try {

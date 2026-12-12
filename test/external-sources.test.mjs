@@ -26,6 +26,7 @@ import {
   getExternalSourceStatus,
   linkExternalProject,
   setExternalSourceEnabled,
+  shouldDetectExternalSource,
   syncExternalSource
 } from '../src/core/external-sources.mjs';
 import {
@@ -230,6 +231,46 @@ test('后来才装 Claude：低频检测发现后按「有项目记忆、未开�
   assert.equal(later.projects, 1);
   const status = getExternalSourceStatus('claude', { dataDir: env.dataDir, adapterOpts: { claudeConfigDir: env.claudeDir } });
   assert.equal(status.hint.show, true);
+});
+
+test('开启过导入但一条都没导入就关闭：视为明确不要，不再低频检测、状态查询不列目录，一次性提示也不再出现', async () => {
+  const env = setupEnv('tg-ext-optout-');
+  // 开启时 Claude 里还没有项目记忆（只有会话目录）
+  mkdirSync(join(env.claudeDir, 'projects', env.projectKey), { recursive: true });
+  const opts = { dataDir: env.dataDir, adapterOpts: { claudeConfigDir: env.claudeDir }, workspaceRoots: [env.ws] };
+  setExternalSourceEnabled('claude', true, opts);
+  const first = syncExternalSource('claude', opts);
+  assert.equal(first.counts.imported, 0);
+  setExternalSourceEnabled('claude', false, opts);
+  // 关闭之后 Claude 里才出现项目记忆
+  writeMemories(env.memDir, { 'feedback_late.md': memoryMd({ name: '后来才写的记忆', body: '正文。' }) });
+
+  assert.equal(shouldDetectExternalSource('claude', opts), false, '开启过又关闭：不再做低频检测');
+  const spy = spyFsPaths([env.claudeDir]);
+  let status;
+  let cli = '';
+  try {
+    // 按 Sidecar 维护轮的口径：需要低频检测时才检测
+    if (shouldDetectExternalSource('claude', opts)) detectExternalSource('claude', { ...opts, now: Date.now() + 2 * DAY });
+    status = getExternalSourceStatus('claude', { ...opts, now: Date.now() + 2 * DAY });
+    syncExternalSource('claude', opts);
+    const code = await runEvolutionCli(['import-status', '--data-dir', env.dataDir, '--claude-config-dir', env.claudeDir, '--json'], { stdout: (t) => { cli += t; } });
+    assert.equal(code, 0);
+  } finally {
+    spy.restore();
+  }
+  assert.equal(status.enabled, false);
+  assert.equal(status.hint.show, false, '一次性提示不再出现');
+  assert.equal(JSON.parse(cli).source.hint.show, false);
+  assert.deepEqual([...new Set(spy.calls.map((c) => c.fn))], ['statSync'], `关闭后只允许状态查询的存在性检查：${JSON.stringify(spy.calls)}`);
+
+  // 从未开启过的来源照常低频检测（对照）
+  const fresh = setupEnv('tg-ext-optout-ctl-');
+  writeMemories(fresh.memDir, { 'a.md': memoryMd({ name: '对照', body: '正文。' }) });
+  assert.equal(shouldDetectExternalSource('claude', { dataDir: fresh.dataDir }), true);
+  // 重新开启后照常同步
+  setExternalSourceEnabled('claude', true, opts);
+  assert.equal(syncExternalSource('claude', opts).counts.imported, 1);
 });
 
 // =============================================================================

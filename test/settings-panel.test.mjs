@@ -5410,10 +5410,16 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
         }
         if (method === 'external.dismissHint') return { ok: true };
         if (method === 'skills.getStatus') {
+          const scanned = Array.isArray(params?.scanHosts) && params.scanHosts.includes('claude');
           return {
             ok: true, libraryDir: 'C:/tg/skills', cacheNote: '运行中的会话下一轮会重建一次提示缓存。',
-            hosts: [{ id: 'antigravity', label: 'Antigravity', enabled: true, available: true, reason: '', root: 'C:/ag/skills' }, { id: 'claude', label: 'Claude', enabled: false, available: false, reason: 'no_config_dir', root: 'C:/c/skills' }],
-            skills: [{ name: 'plan-run', description: '按计划执行', overlays: ['antigravity'], files: 1, origin: { origin: 'adopt' }, error: '', hostStates: { antigravity: { state: 'conflict_modified', message: '被改过' }, claude: { state: 'unavailable' } } }],
+            hosts: [
+              { id: 'antigravity', label: 'Antigravity', enabled: true, available: true, probed: true, reason: '', root: 'C:/ag/skills' },
+              scanned
+                ? { id: 'claude', label: 'Claude', enabled: false, available: false, probed: true, reason: 'no_config_dir', root: 'C:/c/skills' }
+                : { id: 'claude', label: 'Claude', enabled: false, available: false, probed: false, reason: 'not_probed', root: 'C:/c/skills' }
+            ],
+            skills: [{ name: 'plan-run', description: '按计划执行', overlays: ['antigravity'], files: 1, origin: { origin: 'adopt' }, error: '', hostStates: { antigravity: { state: 'conflict_modified', message: '被改过' }, claude: { state: scanned ? 'unavailable' : 'disabled' } } }],
             adoptable: [{ name: 'weekly', hosts: ['antigravity'], description: '周报' }],
             pendingRemovals: [], pending: { antigravity: { since: now, names: ['plan-run'], reason: 'running' } }, lastSync: null
           };
@@ -5521,7 +5527,14 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
       await waitFor(() => sr.getElementById('evo-panel-skills').querySelector('[data-skill-name="plan-run"]'));
       assert.ok(sr.getElementById('evo-panel-skills').querySelector('[data-skill-host-state="antigravity:conflict_modified"]'));
       assert.match(sr.getElementById('evo-sk-pending').textContent, /plan-run/);
-      assert.equal(sr.getElementById('evo-sk-host-claude').disabled, true, '没有 Claude 目录时开关置灰');
+      // Claude 未开启且从未生成过：不探测（开关可尝试开启），收归区给「扫描」入口；扫描后按探测结果置灰
+      assert.equal(sr.getElementById('evo-sk-host-claude').disabled, false, '未探测时开关可尝试开启');
+      assert.match(sr.getElementById('evo-panel-skills').textContent, /没有检查 Claude 配置目录/);
+      sr.getElementById('evo-panel-skills').querySelector('[data-skill-scan="claude"]').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'skills.getStatus' && c.params?.scanHosts?.includes('claude')));
+      await waitFor(() => sr.getElementById('evo-sk-host-claude')?.disabled === true);
+      assert.equal(sr.getElementById('evo-panel-skills').querySelector('[data-skill-scan="claude"]'), null);
+      assert.equal(sr.getElementById('evo-sk-host-claude').disabled, true, '扫描后没有 Claude 目录时开关置灰');
       sr.getElementById('btn-evo-skills-generate').click();
       await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
       sr.getElementById('evo-choice-ok').click();

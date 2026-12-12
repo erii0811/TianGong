@@ -89,7 +89,8 @@ const VALUE_FLAGS = new Set([
   'hosts',
   'name',
   'primary',
-  'overwrite'
+  'overwrite',
+  'scan'
 ]);
 const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear', 'now', 'enable', 'disable', 'yes']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
@@ -243,7 +244,7 @@ function emitUsage(writeOut) {
     '  import-link       --project <编码目录名> (--workspace <abs> | --clear) [--source claude] [--data-dir <dir>] [--json]  手动指定工作区',
     '  convert-external  --id <n> [--scope project|global] [--workspace <abs>] [--data-dir <dir>] [--json]  外部记忆转为天工记忆',
     '  mark-duplicate    --id <n> (--memory <外部记忆编号> | --file <abs> [--section <小节标题>] | --clear) [--note <说明>] [--data-dir <dir>] [--json]',
-    '  skills-status     [--data-dir <dir>] [--json]                  技能库、各宿主生成状态、冲突与可收归技能',
+    '  skills-status     [--scan claude] [--data-dir <dir>] [--json]  技能库、各宿主生成状态、冲突与可收归技能（--scan 显式扫描未开启的宿主）',
     '  skills-host       --host antigravity|claude (--enable | --disable) [--data-dir <dir>] [--json]  开关某宿主的技能生成',
     '  skills-sync       [--now] [--host <宿主>] [--name <技能>] [--overwrite <技能>] [--data-dir <dir>] [--json]',
     '                    生成到已启用的宿主；不带 --now 时改变技能列表的只在没有热缓存时写；--now 立即写（运行中的会话下一轮重建一次缓存）',
@@ -647,7 +648,9 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       };
       const listFlag = (key) => (typeof flags[key] === 'string' ? flags[key].split(',').map((x) => x.trim()).filter(Boolean) : null);
       if (command === 'skills-status') {
-        emitJson(writeOut, { ok: true, ...getSkillLibraryStatus(hostOpts) });
+        const scanHosts = listFlag('scan');
+        if (scanHosts) scanHosts.forEach((h) => { if (!SKILL_HOST_IDS.includes(h)) throw new Error(`未知的宿主：${h}`); });
+        emitJson(writeOut, { ok: true, ...getSkillLibraryStatus({ ...hostOpts, ...(scanHosts ? { scanHosts } : {}) }) });
         return EVOLUTION_CLI_EXIT_CODES.OK;
       }
       if (command === 'skills-host') {

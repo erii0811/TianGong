@@ -32,6 +32,8 @@ interface HostInfo {
   label: string;
   enabled: boolean;
   available: boolean;
+  /** false：外部工具宿主未开启且从未生成过，为不打扰没有检查它的目录（可用性未知） */
+  probed?: boolean;
   reason: string;
   root: string;
 }
@@ -88,6 +90,8 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
   let loadedOnce = false;
   let seq = 0;
   let working = false;
+  // 用户点过「扫描」的外部工具宿主：之后读取状态时显式扫描它已有的技能（收归前查看）
+  const scanHosts = new Set<string>();
 
   function render() {
     if (disposed) return;
@@ -111,6 +115,7 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
     for (const h of st.hosts) {
       const item = createEl('div', 'evo-sk-host');
       const id = `evo-sk-host-${h.id}`;
+      const probed = h.probed !== false;
       const lbl = createEl('label', 'evo-mc-switch-label', h.label);
       lbl.setAttribute('for', id);
       const sw = createEl('input') as HTMLInputElement;
@@ -118,12 +123,15 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
       sw.id = id;
       sw.setAttribute('switch', '');
       sw.checked = h.enabled;
-      sw.disabled = working || (!h.available && !h.enabled);
+      // 未探测的宿主可直接尝试开启：开启时才检查配置目录，没有目录会提示不能开启
+      sw.disabled = working || (probed && !h.available && !h.enabled);
       sw.addEventListener('change', () => { void setHost(h, sw.checked); });
       item.append(lbl, sw);
-      item.appendChild(createEl('span', 'hint', h.available
-        ? `${h.root}`
-        : `未检测到 ${h.label} 配置目录，不能开启，也不会创建目录`));
+      item.appendChild(createEl('span', 'hint', !probed
+        ? `未开启；为不打扰，没有检查 ${h.label} 配置目录`
+        : h.available
+          ? `${h.root}`
+          : `未检测到 ${h.label} 配置目录，不能开启，也不会创建目录`));
       hostRow.appendChild(item);
     }
     hostCard.appendChild(hostRow);
@@ -195,6 +203,22 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
     const adoptCard = createEl('section', 'card evo-sk-adopt');
     adoptCard.appendChild(createEl('h3', 'evo-form-heading', `可收归的宿主技能（${st.adoptable.length}）`));
     adoptCard.appendChild(createEl('p', 'hint', '收归把宿主里已有的技能导入技能库；同名技能在多个宿主都有时可合并为通用流程加各宿主差异，合并结果与原文等价才落盘，原副本先备份。收归后这些宿主副本改为由天工生成。'));
+    const unprobed = st.hosts.filter((h) => h.probed === false);
+    if (unprobed.length > 0) {
+      const scanRow = createEl('div', 'evo-sk-scan-row');
+      for (const h of unprobed) {
+        const scanBtn = createButton(`扫描 ${h.label} 技能`, 'btn btn-sm btn-ghost');
+        scanBtn.setAttribute('data-skill-scan', h.id);
+        scanBtn.disabled = working;
+        scanBtn.addEventListener('click', () => {
+          scanHosts.add(h.id);
+          void load();
+        });
+        scanRow.appendChild(scanBtn);
+      }
+      scanRow.appendChild(createEl('span', 'hint', `${unprobed.map((h) => h.label).join('、')} 未开启，平时不读取它的目录；需要收归它的技能时先扫描。`));
+      adoptCard.appendChild(scanRow);
+    }
     if (st.adoptable.length === 0) {
       adoptCard.appendChild(createEl('p', 'hint', '没有可收归的技能。'));
     } else {
@@ -222,7 +246,7 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
     loadError = '';
     render();
     try {
-      const res = await deps.callHost('skills.getStatus', {}) as Partial<SkillStatus> | null;
+      const res = await deps.callHost('skills.getStatus', scanHosts.size > 0 ? { scanHosts: [...scanHosts] } : {}) as Partial<SkillStatus> | null;
       if (disposed || mySeq !== seq) return;
       status = {
         libraryDir: String(res?.libraryDir || ''),

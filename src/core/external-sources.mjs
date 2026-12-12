@@ -74,7 +74,8 @@ function isPlainObject(v) {
 // =============================================================================
 
 /**
- * 读取外部来源配置：{ enabled, links: { 编码目录名: 工作区路径 }, hintDismissedAt }
+ * 读取外部来源配置：{ enabled, links: { 编码目录名: 工作区路径 }, hintDismissedAt, everEnabledAt }
+ * everEnabledAt 为第一次开启导入的时间：开启过又关闭的来源视为明确不要，不再低频检测，也不再出现一次性提示
  */
 export function readExternalSourceConfig(sourceId, opts = {}) {
   getAdapter(sourceId);
@@ -89,7 +90,8 @@ export function readExternalSourceConfig(sourceId, opts = {}) {
   return {
     enabled: raw.enabled === true,
     links,
-    hintDismissedAt: Number(raw.hintDismissedAt) > 0 ? Number(raw.hintDismissedAt) : 0
+    hintDismissedAt: Number(raw.hintDismissedAt) > 0 ? Number(raw.hintDismissedAt) : 0,
+    everEnabledAt: Number(raw.everEnabledAt) > 0 ? Number(raw.everEnabledAt) : 0
   };
 }
 
@@ -212,13 +214,23 @@ export function probeExternalSource(sourceId, adapterOpts = {}) {
 }
 
 /**
- * 是否需要做低频检测：用户开启过导入（已导入过）后又关闭的，视为明确不要该来源，不再检测（关闭后停止读取，也不再提示）
+ * 用户是否开启过该来源的导入：开启时记下的 everEnabledAt，或导入状态里已导入过记忆（开启导入才会导入）
+ */
+function hasEverEnabled(sourceId, cfg, ctxOpts, state = null) {
+  if (cfg.everEnabledAt > 0) return true;
+  return (state || readExternalImportState(sourceId, ctxOpts)).hasImported === true;
+}
+
+/**
+ * 是否需要做低频检测：只对从未开启过导入的来源做（开启中的由同步负责）；开启过又关闭的视为明确不要该来源，
+ * 不再检测，也不再提示——不论当时是否导入到了记忆
  */
 export function shouldDetectExternalSource(sourceId, opts = {}) {
   getAdapter(sourceId);
   const ctxOpts = { tiangongHome: homeOf(opts), dataDir: opts.dataDir };
-  if (readExternalSourceConfig(sourceId, ctxOpts).enabled) return false;
-  return !readExternalImportState(sourceId, ctxOpts).hasImported;
+  const cfg = readExternalSourceConfig(sourceId, ctxOpts);
+  if (cfg.enabled) return false;
+  return !hasEverEnabled(sourceId, cfg, ctxOpts);
 }
 
 /**
@@ -408,6 +420,14 @@ export function syncExternalSource(sourceId, opts = {}) {
   const probe = adapter.probe(opts.adapterOpts || {});
   const state = readExternalImportState(sourceId, ctxOpts);
   state.lastSyncAt = nowMs;
+  // 开关不是经 setExternalSourceEnabled 打开的（如手工改 config.json）：同步时补记「开启过」
+  if (!cfg.everEnabledAt) {
+    try {
+      patchExternalSourceConfig(sourceId, { everEnabledAt: nowMs }, ctxOpts);
+    } catch {
+      // 补记失败不影响同步；导入过记忆后 hasImported 同样算开启过
+    }
+  }
 
   if (!probe.exists && !probe.code) {
     // 来源目录不存在：未安装或已卸载 -> 停止送达，不写日志
@@ -642,13 +662,18 @@ export function syncExternalSource(sourceId, opts = {}) {
 }
 
 /**
- * 开启或关闭导入：关闭时立即停止送达（不读外部目录）；开启时由下一轮同步读取（调用方可紧接着调用 syncExternalSource）
+ * 开启或关闭导入：关闭时立即停止送达（不读外部目录）；开启时由下一轮同步读取（调用方可紧接着调用 syncExternalSource）。
+ * 第一次开启时记下 everEnabledAt，之后关闭即视为明确不要该来源
  */
 export function setExternalSourceEnabled(sourceId, enabled, opts = {}) {
   getAdapter(sourceId);
   const nowMs = nowOf(opts.now);
-  patchExternalSourceConfig(sourceId, { enabled: enabled === true }, opts);
-  if (enabled === true) return { ok: true, enabled: true, affectedWorkspaces: [] };
+  const on = enabled === true;
+  const prev = readExternalSourceConfig(sourceId, opts);
+  // 开启时记下；从开启状态关闭而还没有记录的（如开关由旧版本打开）关闭时补记
+  const markEver = !prev.everEnabledAt && (on || prev.enabled);
+  patchExternalSourceConfig(sourceId, { enabled: on, ...(markEver ? { everEnabledAt: nowMs } : {}) }, opts);
+  if (on) return { ok: true, enabled: true, affectedWorkspaces: [] };
   const res = syncExternalSource(sourceId, { ...opts, now: nowMs });
   return { ok: true, enabled: false, affectedWorkspaces: res.affectedWorkspaces || [] };
 }
@@ -679,7 +704,9 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
   const cfg = readExternalSourceConfig(sourceId, ctxOpts);
   const probe = adapter.probe(opts.adapterOpts || {});
   let state = readExternalImportState(sourceId, ctxOpts);
-  if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false && !cfg.enabled && !state.hasImported) {
+  // 从未开启过导入的来源才做检测与一次性提示；开启过又关闭的视为明确不要
+  const neverEnabled = !cfg.enabled && !hasEverEnabled(sourceId, cfg, ctxOpts, state);
+  if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false && neverEnabled) {
     detectExternalSource(sourceId, { ...ctxOpts, adapterOpts: opts.adapterOpts, now: nowMs });
     state = readExternalImportState(sourceId, ctxOpts);
   }
@@ -747,7 +774,7 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
     links: cfg.links,
     readFailure: failures.length > 0 ? failures : null,
     hint: {
-      show: !cfg.enabled && !state.hasImported && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
+      show: neverEnabled && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
       projects: projectsWithMemory
     }
   };
