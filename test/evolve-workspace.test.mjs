@@ -15,8 +15,8 @@ import { join } from 'node:path';
 import {
   buildEvolveRoundPrompt,
   ensureEvolveProject,
-  getEvolveProjectId,
   getEvolveRulesPath,
+  readEvolveProjectId,
   toAgFolderUri,
   writeEvolveRules
 } from '../src/core/evolve-workspace.mjs';
@@ -96,9 +96,9 @@ test('ensureEvolveProject: 首次生成编号先写 config.json 再 CreateProjec
     assert.equal(first.ok, true, first.message);
     assert.equal(first.created, true);
     assert.equal(first.verified, true);
-    const projectId = getEvolveProjectId({ dataDir });
+    const projectId = readEvolveProjectId({ dataDir }).projectId;
     assert.equal(first.projectId, projectId);
-    assert.equal(readTiangongConfig(home).evolve.projectName, '天工演进');
+    assert.equal(readTiangongConfig(home).config.evolve.projectName, '天工演进');
     const create = ls.requests.find((r) => r.url.endsWith('/CreateProject'));
     assert.equal(create.headers['connect-protocol-version'], '1');
     assert.equal(create.headers['content-type'], 'application/json');

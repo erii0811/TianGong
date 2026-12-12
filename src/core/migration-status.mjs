@@ -3,12 +3,13 @@
  * - 记录 evolution.db 迁移、产品迁移（§2.6）、数据归位（旧库与旧草案移入备份等）与各仓库 .claude/ -> .tiangong/ 文件迁移的结果，
  *   供面板「迁移与导入」视图展示
  * - 任意进程（Sidecar / CLI / MCP / Hook）均可写入：跨进程文件锁 + 原子落盘，UTF-8 无 BOM，全链路 Fail-Open
+ * - 读取容忍 UTF-8 BOM；文件损坏时先把原文件备份到天工目录 backups/ 再重写，不悄悄丢掉旧记录
  */
 
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
-import { resolveTiangongHome } from './tiangong-home.mjs';
+import { getTiangongBackupsDir, resolveTiangongHome } from './tiangong-home.mjs';
 
 export const MIGRATION_STATUS_VERSION = 1;
 const MAX_STATUS_BYTES = 1024 * 1024;
@@ -30,28 +31,46 @@ function emptyStatus() {
 }
 
 /**
- * 读取迁移状态（缺失、BOM、超限或损坏时返回空结构）
+ * 读迁移状态文件：{ status, corrupt, buf }。corrupt 表示文件在但读不出（损坏、超限、不是对象），buf 为原始字节（可备份时）
  */
-export function readMigrationStatus(tiangongHome) {
+function loadMigrationStatus(p) {
   try {
-    const p = getMigrationStatusPath(tiangongHome);
-    if (!existsSync(p)) return emptyStatus();
+    if (!existsSync(p)) return { status: emptyStatus(), corrupt: false, buf: null };
     const st = statSync(p);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_STATUS_BYTES) return emptyStatus();
+    if (!st.isFile()) return { status: emptyStatus(), corrupt: true, buf: null };
+    if (st.size <= 0) return { status: emptyStatus(), corrupt: false, buf: null };
     const buf = readFileSyncWithRetry(p, { encoding: null });
-    if (!Buffer.isBuffer(buf) || (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) return emptyStatus();
-    const parsed = JSON.parse(buf.toString('utf8'));
-    if (!isPlainObject(parsed)) return emptyStatus();
+    if (!Buffer.isBuffer(buf)) return { status: emptyStatus(), corrupt: false, buf: null };
+    if (buf.length > MAX_STATUS_BYTES) return { status: emptyStatus(), corrupt: true, buf };
+    const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+    let parsed;
+    try {
+      parsed = JSON.parse((hasBom ? buf.subarray(3) : buf).toString('utf8'));
+    } catch {
+      return { status: emptyStatus(), corrupt: true, buf };
+    }
+    if (!isPlainObject(parsed)) return { status: emptyStatus(), corrupt: true, buf };
     return {
-      version: MIGRATION_STATUS_VERSION,
-      evolutionDb: isPlainObject(parsed.evolutionDb) ? parsed.evolutionDb : null,
-      product: isPlainObject(parsed.product) ? parsed.product : null,
-      relocation: isPlainObject(parsed.relocation) ? parsed.relocation : null,
-      repos: isPlainObject(parsed.repos) ? parsed.repos : {}
+      status: {
+        version: MIGRATION_STATUS_VERSION,
+        evolutionDb: isPlainObject(parsed.evolutionDb) ? parsed.evolutionDb : null,
+        product: isPlainObject(parsed.product) ? parsed.product : null,
+        relocation: isPlainObject(parsed.relocation) ? parsed.relocation : null,
+        repos: isPlainObject(parsed.repos) ? parsed.repos : {}
+      },
+      corrupt: false,
+      buf: null
     };
   } catch {
-    return emptyStatus();
+    return { status: emptyStatus(), corrupt: false, buf: null };
   }
+}
+
+/**
+ * 读取迁移状态（缺失、超限或损坏时返回空结构；容忍 UTF-8 BOM）
+ */
+export function readMigrationStatus(tiangongHome) {
+  return loadMigrationStatus(getMigrationStatusPath(tiangongHome)).status;
 }
 
 function sanitize(value) {
@@ -66,13 +85,27 @@ function sanitize(value) {
 }
 
 /**
+ * 迁移状态文件损坏时，重写前先把原字节备份到 <天工目录>/backups/<时间>/state/migration.json（Fail-Open）
+ */
+function backupCorruptStatus(tiangongHome, buf) {
+  if (!Buffer.isBuffer(buf)) return;
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    atomicWriteFileSync(join(getTiangongBackupsDir(tiangongHome), stamp, 'state', 'migration.json'), buf);
+  } catch {
+    // 备份失败不影响记录迁移结果
+  }
+}
+
+/**
  * 在锁内读改写迁移状态：mutate(status) 返回新状态（或直接修改入参）
  */
 export function updateMigrationStatus(mutate, tiangongHome) {
   try {
     const p = getMigrationStatusPath(tiangongHome);
     return withFileLockSync(`${p}.lock`, () => {
-      const current = readMigrationStatus(tiangongHome);
+      const loaded = loadMigrationStatus(p);
+      const current = loaded.status;
       const before = JSON.stringify(sanitize(current));
       const next = typeof mutate === 'function' ? (mutate(current) || current) : current;
       const repos = isPlainObject(next.repos) ? next.repos : {};
@@ -85,7 +118,8 @@ export function updateMigrationStatus(mutate, tiangongHome) {
       }
       const payload = sanitize({ ...next, version: MIGRATION_STATUS_VERSION, repos });
       // 内容没变就不重写（钩子等高频调用方不反复落盘）
-      if (existsSync(p) && JSON.stringify(payload) === before) return payload;
+      if (existsSync(p) && !loaded.corrupt && JSON.stringify(payload) === before) return payload;
+      if (loaded.corrupt) backupCorruptStatus(tiangongHome, loaded.buf);
       atomicWriteFileSync(p, `${JSON.stringify(payload, null, 2)}\n`);
       return payload;
     }, { timeoutMs: 3000, staleMs: 30000 });
@@ -140,45 +174,134 @@ function sameKeySet(a, b, field = 'from') {
   return ka.size === kb.size && [...ka].every((k) => kb.has(k));
 }
 
+function listLength(list) {
+  return Array.isArray(list) ? list.length : 0;
+}
+
+/**
+ * 排除条目的比较键：记录里写入成功的条目带前导斜杠（/.tiangong/x），待补条目是仓库相对路径（.tiangong/x）
+ */
+function excludeKey(entry) {
+  return String(entry || '').replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+function uniqueExcludes(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    const k = excludeKey(raw);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out;
+}
+
+/**
+ * 仓库迁移记录的状态：没有冲突、跳过与待补排除时为 migrated；整目录跳过（只有跳过项）沿用 skipped；其余为 partial
+ */
+function repoStateFor(conflicts, skipped, excludePending, fallback = '') {
+  const c = listLength(conflicts);
+  const s = listLength(skipped);
+  const p = listLength(excludePending);
+  if (c + s + p === 0) return 'migrated';
+  if (fallback === 'skipped' && c === 0 && p === 0) return 'skipped';
+  return 'partial';
+}
+
 /**
  * 合并写入单个仓库的文件迁移结果：已移动、已去重与写入排除的记录累积（重复运行只处理剩余文件，不能把首次的记录冲掉），
- * needsCommit 一旦为真保持为真；冲突与跳过以本次为准。本次没有新的移动、去重，冲突与跳过也没有新增时保留「已读」；
- * 什么都没变时不改记录（不刷新时间、不落盘）
+ * needsCommit 一旦为真保持为真；冲突与跳过以本次为准；待补写的排除（excludePending：.git/info/exclude 写不进、当前没有被忽略的文件）
+ * 累积到写入成功为止（excludeSettled 为本次已写入或本来就在的条目，不入记录）。
+ * 本次没有新的移动、去重、待补排除，冲突与跳过也没有新增时保留「已读」；什么都没变时不改记录（不刷新时间、不落盘）
  */
 export function mergeRepoMigrationStatus(workspaceHash, value, tiangongHome) {
   const key = String(workspaceHash || '').trim();
   if (!key || FORBIDDEN_KEYS.has(key) || !isPlainObject(value)) return null;
+  const { excludeSettled = [], ...incoming } = value;
   return updateMigrationStatus((status) => {
     status.repos = isPlainObject(status.repos) ? status.repos : {};
     const prev = isPlainObject(status.repos[key]) ? status.repos[key] : null;
+    const excluded = unionBy(prev?.excluded, incoming.excluded, '');
+    const settledKeys = new Set([...excludeSettled, ...excluded].map(excludeKey));
+    const pending = uniqueExcludes([...(prev?.excludePending || []), ...(incoming.excludePending || [])])
+      .filter((p) => !settledKeys.has(p));
+    const mergedState = incoming.state === 'failed'
+      ? 'failed'
+      : repoStateFor(incoming.conflicts, incoming.skipped, pending, incoming.state);
     if (!prev) {
-      status.repos[key] = value;
+      const rec = { ...incoming, excluded, state: mergedState };
+      if (pending.length > 0) rec.excludePending = pending;
+      else delete rec.excludePending;
+      status.repos[key] = rec;
       return status;
     }
-    const newMoved = (value.moved || []).filter((m) => !itemKeys(prev.moved).has(String(m.from)));
-    const newDedup = (value.deduplicated || []).filter((m) => !itemKeys(prev.deduplicated).has(String(m.from)));
-    const newConflicts = (value.conflicts || []).filter((m) => !itemKeys(prev.conflicts).has(String(m.from)));
-    const newSkipped = (value.skipped || []).filter((m) => !itemKeys(prev.skipped).has(String(m.from)));
-    const newExcluded = (value.excluded || []).filter((x) => !itemKeys(prev.excluded, '').has(String(x)));
+    const newMoved = (incoming.moved || []).filter((m) => !itemKeys(prev.moved).has(String(m.from)));
+    const newDedup = (incoming.deduplicated || []).filter((m) => !itemKeys(prev.deduplicated).has(String(m.from)));
+    const newConflicts = (incoming.conflicts || []).filter((m) => !itemKeys(prev.conflicts).has(String(m.from)));
+    const newSkipped = (incoming.skipped || []).filter((m) => !itemKeys(prev.skipped).has(String(m.from)));
+    const newExcluded = (incoming.excluded || []).filter((x) => !itemKeys(prev.excluded, '').has(String(x)));
+    const prevPending = uniqueExcludes(prev.excludePending);
+    const newPending = pending.filter((p) => !prevPending.includes(p));
     const unchanged = newMoved.length === 0 && newDedup.length === 0 && newExcluded.length === 0 &&
-      sameKeySet(prev.conflicts, value.conflicts) && sameKeySet(prev.skipped, value.skipped) &&
-      String(prev.state || '') === String(value.state || '') && !value.error === !prev.error;
+      sameKeySet(prev.conflicts, incoming.conflicts) && sameKeySet(prev.skipped, incoming.skipped) &&
+      sameKeySet(prevPending, pending, '') &&
+      String(prev.state || '') === mergedState && !incoming.error === !prev.error;
     if (unchanged) return status;
-    const hasNews = newMoved.length > 0 || newDedup.length > 0 || newConflicts.length > 0 || newSkipped.length > 0;
+    const hasNews = newMoved.length > 0 || newDedup.length > 0 || newConflicts.length > 0 || newSkipped.length > 0 || newPending.length > 0;
     const merged = {
       ...prev,
-      ...value,
-      moved: unionBy(prev.moved, value.moved),
-      deduplicated: unionBy(prev.deduplicated, value.deduplicated),
-      excluded: unionBy(prev.excluded, value.excluded, ''),
-      needsCommit: Boolean(prev.needsCommit) || Boolean(value.needsCommit)
+      ...incoming,
+      state: mergedState,
+      moved: unionBy(prev.moved, incoming.moved),
+      deduplicated: unionBy(prev.deduplicated, incoming.deduplicated),
+      excluded,
+      needsCommit: Boolean(prev.needsCommit) || Boolean(incoming.needsCommit)
     };
+    if (pending.length > 0) merged.excludePending = pending;
+    else delete merged.excludePending;
     if (hasNews) delete merged.acknowledgedAt;
     else if (prev.acknowledgedAt) merged.acknowledgedAt = prev.acknowledgedAt;
-    if (!value.error) delete merged.error;
+    if (!incoming.error) delete merged.error;
     status.repos[key] = merged;
     return status;
   }, tiangongHome);
+}
+
+/**
+ * 复核写回仓库迁移记录的遗留项（用户手工处理了冲突、跳过项，或补写排除成功之后）：
+ * resolvedConflicts / resolvedSkipped 为源文件已不存在（或越界原因已消除）的 from，settledExcludes 为已写入或本来就在排除里的路径，
+ * addedExcludes 为本次补写进去的条目。移除已解决的遗留项；没有遗留项时状态改为 migrated。返回 { changed }，什么都没变时不改记录
+ */
+export function reconcileRepoMigrationRecord(workspaceHash, changes = {}, tiangongHome) {
+  const key = String(workspaceHash || '').trim();
+  if (!key || FORBIDDEN_KEYS.has(key)) return { changed: false };
+  let changed = false;
+  const res = updateMigrationStatus((status) => {
+    const rec = isPlainObject(status.repos?.[key]) ? status.repos[key] : null;
+    if (!rec) return status;
+    const rc = new Set((changes.resolvedConflicts || []).map(String));
+    const rs = new Set((changes.resolvedSkipped || []).map(String));
+    const settled = new Set((changes.settledExcludes || []).map(excludeKey));
+    const conflicts = (Array.isArray(rec.conflicts) ? rec.conflicts : []).filter((c) => !rc.has(String(isPlainObject(c) ? c.from : c)));
+    const skipped = (Array.isArray(rec.skipped) ? rec.skipped : []).filter((s) => !rs.has(String(isPlainObject(s) ? s.from : s)));
+    const excluded = unionBy(rec.excluded, changes.addedExcludes || [], '');
+    const pending = uniqueExcludes(rec.excludePending).filter((p) => !settled.has(p));
+    if (conflicts.length === listLength(rec.conflicts) && skipped.length === listLength(rec.skipped) &&
+      pending.length === listLength(rec.excludePending) && excluded.length === listLength(rec.excluded)) {
+      return status;
+    }
+    changed = true;
+    rec.conflicts = conflicts;
+    rec.skipped = skipped;
+    rec.excluded = excluded;
+    if (pending.length > 0) rec.excludePending = pending;
+    else delete rec.excludePending;
+    if (conflicts.length + skipped.length + pending.length === 0) rec.state = 'migrated';
+    rec.reconciledAt = Number(changes.now) || Date.now();
+    return status;
+  }, tiangongHome);
+  return { changed: changed && res !== null };
 }
 
 /**

@@ -45,6 +45,15 @@ interface SourceStatus {
   projects: Array<{ projectKey: string; status: string; workspaceRoot: string; files: number; readFailed: boolean }>;
   readFailure: Array<{ scope: string; since: number; lastAt: number; code: string; stopped: boolean }> | null;
   detection: { projects: number; memoryFiles: number } | null;
+  configError?: { code: string; message: string; backupPath: string } | null;
+}
+
+interface ConfigStatus {
+  ok: boolean;
+  path?: string;
+  reason?: string;
+  message?: string;
+  backupPath?: string;
 }
 
 interface MigrationStatus {
@@ -52,6 +61,7 @@ interface MigrationStatus {
   product: Record<string, unknown> | null;
   relocation: Record<string, unknown> | null;
   repos: Array<Record<string, unknown>>;
+  config: ConfigStatus | null;
 }
 
 interface RulesStatus {
@@ -103,6 +113,29 @@ const UNLINKED_LABELS: Record<string, string> = {
   ambiguous: '对应多个工作区（有歧义）'
 };
 
+// 仓库文件迁移的跳过原因
+const REPO_SKIP_LABELS: Record<string, string> = {
+  claude_dir_link: '仓库的 .claude 是指向其他位置的链接（目录联接或符号链接），天工没有移动其中的文件，以免改动仓库之外的目录；需要迁移的天工文件请手工复制到本仓库的 .tiangong/',
+  claude_dir_outside_repo: '仓库的 .claude 实际位于仓库之外，天工没有移动其中的文件；需要迁移的天工文件请手工复制到本仓库的 .tiangong/',
+  tiangong_dir_link: '仓库的 .tiangong 是指向其他位置的链接，天工没有把文件移进去，以免把仓库里的文件移到仓库之外；改成普通目录后会自动迁移',
+  tiangong_dir_outside_repo: '仓库的 .tiangong 实际位于仓库之外，天工没有把文件移进去；改成普通目录后会自动迁移',
+  symlink: '是符号链接，没有移动',
+  outside_repo: '实际位置在仓库之外，没有移动',
+  not_file: '不是普通文件，没有移动',
+  error: '移动失败（文件被占用或没有权限），稍后自动重试'
+};
+
+// config.json 读不出的原因
+const CONFIG_REASON_LABELS: Record<string, string> = {
+  parse_error: '不是合法的 JSON（例如多了逗号或少了引号）',
+  encoding: '不是 UTF-8 文本',
+  empty: '是空文件',
+  too_large: '超过 256 KB',
+  not_object: '顶层不是对象',
+  not_file: '不是普通文件',
+  read_error: '读取失败'
+};
+
 export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDeps): MigrationImportController {
   let disposed = false;
   let loadedOnce = false;
@@ -150,7 +183,8 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       sw.id = swId;
       sw.setAttribute('switch', '');
       sw.checked = src.enabled;
-      sw.disabled = working || (!src.available && !src.enabled);
+      // 天工配置读不出时开关状态未知：不让切换（切换会写配置，而天工不改写读不出的配置文件）
+      sw.disabled = working || Boolean(src.configError) || (!src.available && !src.enabled);
       sw.addEventListener('change', () => { void setSourceEnabled(src, sw.checked); });
       head.append(lbl, sw);
       const statusText = !src.available
@@ -159,7 +193,7 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       const statusEl = createEl('span', `status-pill ${src.available ? 'is-info' : 'is-muted'}`, statusText);
       statusEl.setAttribute('data-source-detect', src.available ? (src.hasProjectMemories ? 'found' : 'empty') : 'missing');
       head.appendChild(statusEl);
-      if (src.enabled && src.available) {
+      if (src.enabled && src.available && !src.configError) {
         const syncBtn = createButton('立即同步', 'btn btn-sm');
         syncBtn.setAttribute('data-source-sync', src.id);
         syncBtn.disabled = working;
@@ -167,6 +201,11 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
         head.appendChild(syncBtn);
       }
       box.appendChild(head);
+      if (src.configError) {
+        const cfgNote = createEl('p', 'evo-error-text', '天工配置文件读不出，导入开关状态未知：已导入的记忆保持原状（不会停止送达，也暂不同步），不做检测；修正配置文件后自动恢复。');
+        cfgNote.setAttribute('data-mi-field', 'sourceConfigError');
+        box.appendChild(cfgNote);
+      }
       if (src.available) kv(box, '配置目录', src.configDir);
       kv(box, '已导入', String(src.counts.imported), 'imported');
       kv(box, '已跳过', String(src.counts.skipped), 'skipped');
@@ -325,6 +364,27 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     return sec;
   }
 
+  function renderConfig(): HTMLElement | null {
+    const cfg = migration?.config || null;
+    if (!cfg || cfg.ok !== false) return null;
+    const sec = section('天工配置文件读不出', 'evo-mi-config');
+    sec.setAttribute('role', 'alert');
+    const reason = CONFIG_REASON_LABELS[String(cfg.reason || '')] || '读不出';
+    const p = createEl('p', 'evo-error-text', `配置文件 ${String(cfg.path || 'config.json')} ${reason}。天工不会改写这个文件；读不出期间外部导入、技能生成宿主与「天工演进」工作区都按读不到处理，不做任何改动（不停止导入、不删除生成的技能、不新建「天工演进」项目）。`);
+    p.setAttribute('data-mi-field', 'configError');
+    sec.appendChild(p);
+    if (cfg.backupPath) kv(sec, '原文件备份', String(cfg.backupPath), 'configBackup');
+    sec.appendChild(createEl('p', 'hint', '请手工修正这个文件后保存，天工会自动恢复；如果不需要原有设置，也可以删除它，天工会重建默认配置（原有设置会丢失，「天工演进」项目编号也会重新生成）。'));
+    return sec;
+  }
+
+  function repoSkipText(s: Record<string, unknown>): string {
+    const reason = String(s.reason || '');
+    const label = REPO_SKIP_LABELS[reason] || reason || '已跳过';
+    if (reason.endsWith('_dir_link') || reason.endsWith('_dir_outside_repo')) return label;
+    return `${String(s.from || '')}：${label}${s.code && reason === 'error' ? `（${String(s.code)}）` : ''}`;
+  }
+
   function renderMigration(): HTMLElement {
     const sec = section('迁移结果', 'evo-mi-migration');
     const product = migration?.product || null;
@@ -372,9 +432,11 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
         row.setAttribute('data-repo-hash', String(r.workspaceHash || ''));
         const moved = Array.isArray(r.moved) ? r.moved.length : 0;
         const conflicts = Array.isArray(r.conflicts) ? r.conflicts.length : 0;
+        const skipped = (Array.isArray(r.skipped) ? r.skipped : []) as Array<Record<string, unknown>>;
+        const pendingExcludes = (Array.isArray(r.excludePending) ? r.excludePending : []).map((x) => String(x));
         const name = String(r.workspaceName || r.workspaceRoot || r.workspaceHash || '');
-        row.appendChild(createEl('span', '', `${name}：移动 ${moved} 个文件${conflicts ? `，${conflicts} 个冲突（两份都保留）` : ''}${r.needsCommit ? '，改动留在工作区待你提交' : ''}`));
-        if (!r.acknowledgedAt && (r.needsCommit || conflicts > 0)) {
+        row.appendChild(createEl('span', '', `${name}：移动 ${moved} 个文件${conflicts ? `，${conflicts} 个冲突（两份都保留）` : ''}${skipped.length ? `，${skipped.length} 项跳过` : ''}${r.needsCommit ? '，改动留在工作区待你提交' : ''}`));
+        if (!r.acknowledgedAt && (r.needsCommit || conflicts > 0 || skipped.length > 0 || pendingExcludes.length > 0)) {
           const ack = createButton('知道了', 'btn btn-sm btn-ghost');
           ack.addEventListener('click', () => {
             void runWork(async () => {
@@ -384,6 +446,17 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
           row.appendChild(ack);
         }
         sec.appendChild(row);
+        if (skipped.length > 0) {
+          const ul = createEl('ul', 'evo-mi-list');
+          ul.setAttribute('data-mi-repo-skipped', String(r.workspaceHash || ''));
+          for (const s of skipped.slice(0, 20)) ul.appendChild(createEl('li', '', repoSkipText(s)));
+          sec.appendChild(ul);
+        }
+        if (pendingExcludes.length > 0) {
+          const note = createEl('p', 'evo-error-text', `下列文件原本被 Git 忽略，移到 .tiangong/ 后写入 .git/info/exclude 失败，当前没有被忽略（请不要提交它们）；天工会在下次检查时补写，也可以手工把它们加入 .git/info/exclude：${pendingExcludes.join('、')}`);
+          note.setAttribute('data-mi-repo-exclude-pending', String(r.workspaceHash || ''));
+          sec.appendChild(note);
+        }
       }
     }
     return sec;
@@ -400,6 +473,8 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       panel.appendChild(renderStateBox(`读取失败：${loadError}`, { error: true, onRetry: () => { void load(); } }));
       return;
     }
+    const configSec = renderConfig();
+    if (configSec) panel.appendChild(configSec);
     panel.append(renderSources(), renderRules(), renderClaudeMd(), renderMigration());
   }
 
@@ -420,7 +495,8 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
         evolutionDb: (mig.evolutionDb as Record<string, unknown>) || null,
         product: (mig.product as Record<string, unknown>) || null,
         relocation: (mig.relocation as Record<string, unknown>) || null,
-        repos: Array.isArray(mig.repos) ? mig.repos as Array<Record<string, unknown>> : []
+        repos: Array.isArray(mig.repos) ? mig.repos as Array<Record<string, unknown>> : [],
+        config: mig.config && typeof mig.config === 'object' ? mig.config as ConfigStatus : null
       } : null;
       sources = Array.isArray(ext?.sources) ? (ext!.sources as SourceStatus[]).map((s) => ({
         ...s,
@@ -515,7 +591,11 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     });
     if (!answer.ok) return;
     await runWork(async () => {
-      await deps.callHost('external.addProjectRuleReference', { workspaceRoot: h.workspaceRoot, confirm: true });
+      const res = await deps.callHost('external.addProjectRuleReference', { workspaceRoot: h.workspaceRoot, confirm: true }) as { excludeFailed?: boolean; excludeMessage?: string } | null;
+      if (res?.excludeFailed) {
+        deps.onStatus?.(String(res.excludeMessage || '引用已加入，但没能加入 Git 本地排除，该文件当前没有被忽略'), true);
+        return;
+      }
       deps.onStatus?.(`已在 ${h.workspaceRoot} 的 .agents/AGENTS.md 加入 CLAUDE.md 引用`);
     });
   }

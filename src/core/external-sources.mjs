@@ -74,12 +74,15 @@ function isPlainObject(v) {
 // =============================================================================
 
 /**
- * 读取外部来源配置：{ enabled, links: { 编码目录名: 工作区路径 }, hintDismissedAt, everEnabledAt }
- * everEnabledAt 为第一次开启导入的时间：开启过又关闭的来源视为明确不要，不再低频检测，也不再出现一次性提示
+ * 读取外部来源配置：{ ok: true, enabled, links: { 编码目录名: 工作区路径 }, hintDismissedAt, everEnabledAt }
+ * everEnabledAt 为第一次开启导入的时间：开启过又关闭的来源视为明确不要，不再低频检测，也不再出现一次性提示。
+ * config.json 读不出时返回 { ok: false, code, message, backupPath }：开关状态未知，调用方不得当作「未开启」去停止送达或做检测
  */
 export function readExternalSourceConfig(sourceId, opts = {}) {
   getAdapter(sourceId);
-  const cfg = readTiangongConfig(homeOf(opts));
+  const read = readTiangongConfig(homeOf(opts));
+  if (!read.ok) return { ok: false, code: read.code, message: read.message, backupPath: read.backupPath || '' };
+  const cfg = read.config;
   const raw = isPlainObject(cfg?.imports?.[sourceId]) ? cfg.imports[sourceId] : {};
   const links = {};
   if (isPlainObject(raw.links)) {
@@ -88,6 +91,7 @@ export function readExternalSourceConfig(sourceId, opts = {}) {
     }
   }
   return {
+    ok: true,
     enabled: raw.enabled === true,
     links,
     hintDismissedAt: Number(raw.hintDismissedAt) > 0 ? Number(raw.hintDismissedAt) : 0,
@@ -95,6 +99,13 @@ export function readExternalSourceConfig(sourceId, opts = {}) {
   };
 }
 
+function configFailure(res) {
+  return { ok: false, code: res?.code || 'CONFIG_WRITE_FAILED', message: res?.message || '写入天工配置文件失败', backupPath: res?.backupPath || '' };
+}
+
+/**
+ * 只改 config.json 里 imports.<来源> 补丁出现的键；读不出时不写，返回错误
+ */
 function patchExternalSourceConfig(sourceId, patch, opts = {}) {
   return updateTiangongConfig({ imports: { [sourceId]: patch } }, homeOf(opts));
 }
@@ -104,7 +115,8 @@ function patchExternalSourceConfig(sourceId, patch, opts = {}) {
  */
 export function dismissExternalSourceHint(sourceId, opts = {}) {
   getAdapter(sourceId);
-  patchExternalSourceConfig(sourceId, { hintDismissedAt: nowOf(opts.now) }, opts);
+  const res = patchExternalSourceConfig(sourceId, { hintDismissedAt: nowOf(opts.now) }, opts);
+  if (!res.ok) return configFailure(res);
   return { ok: true };
 }
 
@@ -119,7 +131,8 @@ export function linkExternalProject(sourceId, projectKey, workspaceRoot, opts = 
   }
   const raw = String(workspaceRoot || '').trim();
   if (!raw) {
-    patchExternalSourceConfig(sourceId, { links: { [key]: '' } }, opts);
+    const cleared = patchExternalSourceConfig(sourceId, { links: { [key]: '' } }, opts);
+    if (!cleared.ok) return configFailure(cleared);
     return { ok: true, projectKey: key, workspaceRoot: '' };
   }
   if (!isAbsolute(raw)) return { ok: false, code: 'INVALID_PARAMS', message: '工作区路径必须是绝对路径' };
@@ -129,7 +142,8 @@ export function linkExternalProject(sourceId, projectKey, workspaceRoot, opts = 
   } catch {
     return { ok: false, code: 'INVALID_WORKSPACE', message: `工作区路径不存在或无法访问：${raw}` };
   }
-  patchExternalSourceConfig(sourceId, { links: { [key]: norm } }, opts);
+  const linked = patchExternalSourceConfig(sourceId, { links: { [key]: norm } }, opts);
+  if (!linked.ok) return configFailure(linked);
   return { ok: true, projectKey: key, workspaceRoot: norm, workspaceHash: computeWorkspaceHash(norm, { requireExists: false }) };
 }
 
@@ -223,13 +237,13 @@ function hasEverEnabled(sourceId, cfg, ctxOpts, state = null) {
 
 /**
  * 是否需要做低频检测：只对从未开启过导入的来源做（开启中的由同步负责）；开启过又关闭的视为明确不要该来源，
- * 不再检测，也不再提示——不论当时是否导入到了记忆
+ * 不再检测，也不再提示——不论当时是否导入到了记忆。config.json 读不出时开关状态未知，不检测
  */
 export function shouldDetectExternalSource(sourceId, opts = {}) {
   getAdapter(sourceId);
   const ctxOpts = { tiangongHome: homeOf(opts), dataDir: opts.dataDir };
   const cfg = readExternalSourceConfig(sourceId, ctxOpts);
-  if (cfg.enabled) return false;
+  if (!cfg.ok || cfg.enabled) return false;
   return !hasEverEnabled(sourceId, cfg, ctxOpts);
 }
 
@@ -389,6 +403,7 @@ function stateOpsForRows(rows, state, reason) {
  *   超出大小上限的文件不读、记入已跳过
  * - 编码目录名对不上或有歧义的项目：导入但不关联工作区（不送达），记入未关联清单，可手动指定
  * - 已「转为天工记忆」的源文件不再跟随
+ * - config.json 读不出：开关与手动关联都读不到，本轮什么都不做（不读外部目录、不停止送达、不写状态），返回 config_unreadable
  * 返回 { ok, skipped?, reason?, counts, affectedWorkspaces }
  */
 export function syncExternalSource(sourceId, opts = {}) {
@@ -403,6 +418,10 @@ export function syncExternalSource(sourceId, opts = {}) {
     projects: 0, files: 0, read: 0, imported: 0, updated: 0, unchanged: 0, skipped: 0, deleted: 0, deferred: 0,
     unlinkedProjects: 0, converted: 0, stateChanges: 0
   };
+
+  if (!cfg.ok) {
+    return { ok: false, skipped: true, reason: 'config_unreadable', code: cfg.code, message: cfg.message, counts, affectedWorkspaces: [] };
+  }
 
   if (!cfg.enabled) {
     // 未开启导入：不读外部目录；只有此前导入过时才把仍在送达的外部记忆停下
@@ -663,16 +682,18 @@ export function syncExternalSource(sourceId, opts = {}) {
 
 /**
  * 开启或关闭导入：关闭时立即停止送达（不读外部目录）；开启时由下一轮同步读取（调用方可紧接着调用 syncExternalSource）。
- * 第一次开启时记下 everEnabledAt，之后关闭即视为明确不要该来源
+ * 第一次开启时记下 everEnabledAt，之后关闭即视为明确不要该来源。config.json 读不出或写不进时不改任何东西，返回错误
  */
 export function setExternalSourceEnabled(sourceId, enabled, opts = {}) {
   getAdapter(sourceId);
   const nowMs = nowOf(opts.now);
   const on = enabled === true;
   const prev = readExternalSourceConfig(sourceId, opts);
+  if (!prev.ok) return configFailure(prev);
   // 开启时记下；从开启状态关闭而还没有记录的（如开关由旧版本打开）关闭时补记
   const markEver = !prev.everEnabledAt && (on || prev.enabled);
-  patchExternalSourceConfig(sourceId, { enabled: on, ...(markEver ? { everEnabledAt: nowMs } : {}) }, opts);
+  const written = patchExternalSourceConfig(sourceId, { enabled: on, ...(markEver ? { everEnabledAt: nowMs } : {}) }, opts);
+  if (!written.ok) return configFailure(written);
   if (on) return { ok: true, enabled: true, affectedWorkspaces: [] };
   const res = syncExternalSource(sourceId, { ...opts, now: nowMs });
   return { ok: true, enabled: false, affectedWorkspaces: res.affectedWorkspaces || [] };
@@ -695,17 +716,20 @@ function describeFailure(f) {
 
 /**
  * 外部来源状态：开关、是否检测到、项目记忆数、已导入 / 已跳过 / 未关联 / 来源已删除清单、读取失败、上次同步时间、一次性提示
- * 只做一次存在性检查；目录存在且从未检测过时补一次只列文件名的检测
+ * 只做一次存在性检查；目录存在且从未检测过时补一次只列文件名的检测。
+ * config.json 读不出时开关状态未知：不检测、不提示，带 configError（enabled 为 false 只是占位，界面据 configError 禁用开关）
  */
 export function getExternalSourceStatus(sourceId, opts = {}) {
   const adapter = getAdapter(sourceId);
   const nowMs = nowOf(opts.now);
   const ctxOpts = { tiangongHome: homeOf(opts), dataDir: opts.dataDir };
-  const cfg = readExternalSourceConfig(sourceId, ctxOpts);
+  const cfgRead = readExternalSourceConfig(sourceId, ctxOpts);
+  const configError = cfgRead.ok ? null : { code: cfgRead.code, message: cfgRead.message, backupPath: cfgRead.backupPath || '' };
+  const cfg = cfgRead.ok ? cfgRead : { enabled: false, links: {}, hintDismissedAt: 0, everEnabledAt: 0 };
   const probe = adapter.probe(opts.adapterOpts || {});
   let state = readExternalImportState(sourceId, ctxOpts);
-  // 从未开启过导入的来源才做检测与一次性提示；开启过又关闭的视为明确不要
-  const neverEnabled = !cfg.enabled && !hasEverEnabled(sourceId, cfg, ctxOpts, state);
+  // 从未开启过导入的来源才做检测与一次性提示；开启过又关闭的视为明确不要；配置读不出时不检测、不提示
+  const neverEnabled = !configError && !cfg.enabled && !hasEverEnabled(sourceId, cfg, ctxOpts, state);
   if (probe.exists && (!state.detection || !state.detection.exists) && opts.detect !== false && neverEnabled) {
     detectExternalSource(sourceId, { ...ctxOpts, adapterOpts: opts.adapterOpts, now: nowMs });
     state = readExternalImportState(sourceId, ctxOpts);
@@ -773,6 +797,7 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
     projects,
     links: cfg.links,
     readFailure: failures.length > 0 ? failures : null,
+    configError,
     hint: {
       show: neverEnabled && probe.exists && projectsWithMemory > 0 && !cfg.hintDismissedAt,
       projects: projectsWithMemory

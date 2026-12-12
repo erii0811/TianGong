@@ -2,8 +2,9 @@
  * 天工（TianGong）「天工演进」专用工作区（方案 §7.5 的 W1 部分）
  * - 首次提炼前用 Language Server 本地接口 LanguageServerService/CreateProject 创建 AG 项目「天工演进」，工作区目录指向天工目录；
  *   项目编号由天工生成并先写入 config.json（evolve.projectId），创建前用 ReadProjects 按编号查重，已存在就复用
+ * - config.json 读不出（损坏）或编号格式不对时按读取失败处理：本次不拉起、不生成新编号、不新建项目，提示手工处理
  * - 提炼协议写在 <天工目录>/.agents/rules/tiangong-evolve.md（该项目的工作区规则，只对项目内会话常驻），启动提示只保留本轮参数
- * - 采集器按项目编号排除提炼会话（getEvolveProjectId）
+ * - 采集器按项目编号排除提炼会话（readEvolveProjectId）
  * - 天工从不删除该项目：DeleteProject 会连带删除项目下全部会话，只在用户明确操作时由用户自己删除
  * - 零第三方依赖、全链路 Fail-Open：任何失败返回结构化结果，由调用方决定是否回退
  */
@@ -31,17 +32,34 @@ function homeOf({ dataDir, tiangongHome } = {}) {
   return tiangongHome ? resolve(tiangongHome) : resolveTiangongHomeForData(dataDir);
 }
 
+const EVOLVE_PROJECT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
 /**
- * 读取 config.json 记录的「天工演进」项目编号（未创建过返回空串）
+ * 读取 config.json 记录的「天工演进」项目编号：
+ * - { ok: true, projectId }：projectId 为空串表示还没创建过
+ * - { ok: false, code, message }：config.json 读不出（CONFIG_UNREADABLE），或记着编号但格式不对（EVOLVE_PROJECT_ID_INVALID）。
+ *   这时编号「读不到」而不是「没有」：调用方不得生成新编号、不得新建项目，也不得据此判定会话不属于「天工演进」
  */
-export function getEvolveProjectId(opts = {}) {
+export function readEvolveProjectId(opts = {}) {
+  let read;
   try {
-    const cfg = readTiangongConfig(homeOf(opts));
-    const id = String(cfg?.evolve?.projectId || '').trim();
-    return /^[A-Za-z0-9_-]{8,64}$/.test(id) ? id : '';
-  } catch {
-    return '';
+    read = readTiangongConfig(homeOf(opts));
+  } catch (err) {
+    return { ok: false, projectId: '', code: 'CONFIG_UNREADABLE', message: `读取天工配置文件失败：${String(err?.message || err)}`, backupPath: '' };
   }
+  if (!read.ok) return { ok: false, projectId: '', code: read.code, message: read.message, backupPath: read.backupPath || '' };
+  const raw = read.config?.evolve?.projectId;
+  if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) return { ok: true, projectId: '' };
+  const id = typeof raw === 'string' ? raw.trim() : '';
+  if (!EVOLVE_PROJECT_ID_RE.test(id)) {
+    return {
+      ok: false,
+      projectId: '',
+      code: 'EVOLVE_PROJECT_ID_INVALID',
+      message: `天工配置文件 config.json 里的「天工演进」项目编号 evolve.projectId 格式不对（应为 8–64 位字母、数字、连字符或下划线），天工不会改写它：${read.path}`
+    };
+  }
+  return { ok: true, projectId: id };
 }
 
 /**
@@ -173,7 +191,8 @@ let ensuringProject = null;
 
 /**
  * 确保「天工演进」项目存在：按 config.json 的编号 ReadProjects 查重，存在就复用；不存在就用该编号 CreateProject；
- * 没有编号时先生成并写入 config.json 再创建（重试时沿用同一编号，避免重复创建）。同一进程内并发调用合并为一次
+ * 没有编号时先生成并写入 config.json 再创建（重试时沿用同一编号，避免重复创建）。同一进程内并发调用合并为一次。
+ * config.json 读不出或编号格式不对时不生成新编号、不新建项目，返回错误由调用方提示手工处理
  * 返回 { ok, projectId, created, reused, code?, message? }
  */
 export function ensureEvolveProject(opts = {}) {
@@ -196,13 +215,18 @@ async function ensureEvolveProjectOnce({
   const home = homeOf({ dataDir, tiangongHome });
   const ensured = ensureTiangongHome(home, { now });
   if (!ensured.ok) return { ok: false, projectId: '', code: 'HOME_UNAVAILABLE', message: ensured.error || '天工目录不可用' };
+  // 编号读不到（配置损坏）时按读取失败处理：先于一切写入与请求返回，不生成新编号、不建第二个「天工演进」项目
+  const idState = readEvolveProjectId({ tiangongHome: home });
+  if (!idState.ok) {
+    return { ok: false, projectId: '', code: idState.code, message: `${idState.message}；本次不拉起提炼会话，修正 config.json 后再试` };
+  }
   const rules = writeEvolveRules({ tiangongHome: home, skillPath });
   if (!rules.ok) return { ok: false, projectId: '', code: 'RULES_WRITE_FAILED', message: rules.error || '写入工作区规则失败' };
   if (!origin || !csrfToken || typeof fetchImpl !== 'function') {
     return { ok: false, projectId: '', code: 'LS_UNAVAILABLE', message: '缺少本机 Language Server 地址或凭据' };
   }
 
-  let projectId = getEvolveProjectId({ tiangongHome: home });
+  let projectId = idState.projectId;
   if (projectId) {
     const read = await callLanguageServer(origin, csrfToken, 'ReadProjects', { ids: [projectId] }, { fetchImpl });
     if (!read.ok) {
@@ -210,8 +234,26 @@ async function ensureEvolveProjectOnce({
     }
     if (projectListed(read, projectId)) return { ok: true, projectId, created: false, reused: true };
   } else {
-    projectId = randomUUID();
-    updateTiangongConfig({ evolve: { projectId, projectName: EVOLVE_PROJECT_NAME, createdAt: Math.trunc(Number(now) || Date.now()) } }, home);
+    // 先写编号再建项目；写入在配置锁内复核：别的进程刚写下的编号直接沿用，读不出或写不进时不建项目
+    let chosen = randomUUID();
+    let conflict = null;
+    const written = updateTiangongConfig((current) => {
+      const existing = current?.evolve?.projectId;
+      if (typeof existing === 'string' && EVOLVE_PROJECT_ID_RE.test(existing.trim())) {
+        chosen = existing.trim();
+        return null;
+      }
+      if (existing !== undefined && existing !== null && !(typeof existing === 'string' && !existing.trim())) {
+        conflict = { code: 'EVOLVE_PROJECT_ID_INVALID', message: '天工配置文件 config.json 里的「天工演进」项目编号 evolve.projectId 格式不对，天工不会改写它' };
+        return null;
+      }
+      return { evolve: { projectId: chosen, projectName: EVOLVE_PROJECT_NAME, createdAt: Math.trunc(Number(now) || Date.now()) } };
+    }, home);
+    if (!written.ok) {
+      return { ok: false, projectId: '', code: written.code, message: `${written.message}；本次不拉起提炼会话，修正 config.json 后再试` };
+    }
+    if (conflict) return { ok: false, projectId: '', code: conflict.code, message: `${conflict.message}；本次不拉起提炼会话，修正 config.json 后再试` };
+    projectId = chosen;
   }
 
   const created = await callLanguageServer(origin, csrfToken, 'CreateProject', buildProjectBody(projectId, home), { fetchImpl });

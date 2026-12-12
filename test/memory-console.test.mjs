@@ -166,6 +166,29 @@ test('迁移与导入、审查清单 RPC：迁移状态含数据归位与仓库�
   });
 });
 
+test('W1R2-14 面板 RPC：config.json 读不出时迁移状态带配置错误与备份位置，技能库状态带 configError，改开关返回错误且不改写配置', async () => {
+  await withBridge(async ({ dataDir, bridge }) => {
+    const home = resolveTiangongHomeForData(dataDir);
+    mkdirSync(home, { recursive: true });
+    const cfgPath = join(home, 'config.json');
+    const broken = Buffer.from('{ "imports": { "claude": { "enabled": true } }, }');
+    writeFileSync(cfgPath, broken);
+    const st = await bridge.dispatchRpc('migration.getStatus', {});
+    assert.equal(st.config?.ok, false, '迁移状态带配置读不出的提示');
+    assert.equal(st.config.reason, 'parse_error');
+    assert.ok(st.config.backupPath && existsSync(st.config.backupPath), '原文件已备份');
+    assert.deepEqual(readFileSync(st.config.backupPath), broken);
+    const skills = await bridge.dispatchRpc('skills.getStatus', {});
+    assert.equal(skills.configError.code, 'CONFIG_UNREADABLE');
+    await assert.rejects(() => bridge.dispatchRpc('skills.setHostEnabled', { host: 'antigravity', enabled: false }), (e) => e.code === 'CONFIG_UNREADABLE');
+    await assert.rejects(() => bridge.dispatchRpc('external.dismissHint', { sourceId: 'claude' }), (e) => e.code === 'CONFIG_UNREADABLE');
+    assert.deepEqual(readFileSync(cfgPath), broken, '配置文件不被改写');
+    // 修正后恢复
+    writeFileSync(cfgPath, '{ "imports": { "claude": { "enabled": false } } }');
+    assert.equal((await bridge.dispatchRpc('migration.getStatus', {})).config.ok, true);
+  });
+});
+
 test('技能草案提案在收件箱以「加入技能库」落地；外部来源状态在没有 Claude 目录时只报未检测到', async () => {
   await withBridge(async ({ dataDir, bridge }) => {
     const st = await bridge.dispatchRpc('external.getStatus', {});

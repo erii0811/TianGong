@@ -46,7 +46,7 @@ import {
   listRecordedWorkspaceMetas,
   mergePendingSignalsFile
 } from './evolution-store.mjs';
-import { getEvolveProjectId } from './evolve-workspace.mjs';
+import { readEvolveProjectId } from './evolve-workspace.mjs';
 import {
   computeSignalUid,
   resolvePluginDataDir
@@ -1550,7 +1550,8 @@ function summaryFor(ctx, cid) {
 /**
  * 判断会话是否为「天工演进」项目里的提炼与复审会话或其子会话（提炼过程自身的尝试不应回流为项目摩擦）
  * 识别依据（§7.5）：会话所属 AG 项目等于天工目录 config.json 记录的「天工演进」项目编号；
- * 子会话沿父会话链与子代理首条消息的 sender 追溯
+ * 子会话沿父会话链与子代理首条消息的 sender 追溯。
+ * 返回 true / false；「天工演进」项目编号读不到（config.json 读不出）而会话属于某个项目时返回 null（判不了，本轮不下结论）
  */
 function isEvolveConversation(convId, ctx, depth = 0) {
   const cid = String(convId || '').trim();
@@ -1562,18 +1563,22 @@ function isEvolveConversation(convId, ctx, depth = 0) {
 
   let result = false;
   const sum = summaryFor(ctx, cid);
-  if (ctx.evolveProjectId && sum && String(sum.projectId || '') === ctx.evolveProjectId) {
-    result = true;
-  } else if (sum?.parentConversationId && isEvolveConversation(sum.parentConversationId, ctx, depth + 1)) {
+  const projectId = String(sum?.projectId || '');
+  if (projectId && ctx.evolveProjectUnknown) {
+    result = null;
+  } else if (ctx.evolveProjectId && sum && projectId === ctx.evolveProjectId) {
     result = true;
   } else {
-    const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
-    const firstType = String(first?.type || '').toUpperCase();
-    const firstContent = typeof first?.content === 'string' ? first.content : '';
-    if (firstType === 'SYSTEM_MESSAGE') {
-      const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(firstContent);
-      if (m && m[1] !== cid && isEvolveConversation(m[1], ctx, depth + 1)) {
-        result = true;
+    const parent = sum?.parentConversationId ? isEvolveConversation(sum.parentConversationId, ctx, depth + 1) : false;
+    if (parent !== false) {
+      result = parent;
+    } else {
+      const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
+      const firstType = String(first?.type || '').toUpperCase();
+      const firstContent = typeof first?.content === 'string' ? first.content : '';
+      if (firstType === 'SYSTEM_MESSAGE') {
+        const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(firstContent);
+        if (m && m[1] !== cid) result = isEvolveConversation(m[1], ctx, depth + 1);
       }
     }
   }
@@ -1800,12 +1805,15 @@ export function collectFrictionSignalsOnce({
       workspaceByConversation,
       summaries
     });
+    // 「天工演进」项目编号读不到（config.json 读不出）时不当作「没有编号」：属于某个项目的会话本轮不下结论
+    const evolveProject = readEvolveProjectId({ dataDir });
     const evolveCtx = {
       state,
       memo: new Map(),
       summaryById: new Map(summaries.filter((s) => s?.conversationId).map((s) => [s.conversationId, s])),
       loadSummary: (cid) => readConversationSummaries({ appDataDir, conversationIds: [cid] })[0] || null,
-      evolveProjectId: getEvolveProjectId({ dataDir }),
+      evolveProjectId: evolveProject.ok ? evolveProject.projectId : '',
+      evolveProjectUnknown: !evolveProject.ok,
       brainDir: join(getAntigravityRoot(appDataDir), 'brain')
     };
 
@@ -1829,7 +1837,12 @@ export function collectFrictionSignalsOnce({
       }
 
       if (!prev.evolveChecked) {
-        prev.evolveExcluded = isEvolveConversation(item.convId, evolveCtx);
+        const verdict = isEvolveConversation(item.convId, evolveCtx);
+        if (verdict === null) {
+          // 判不了是不是提炼会话（「天工演进」项目编号读不到）：本轮不扫描、不推进游标、不缓存结论，配置恢复后再判
+          continue;
+        }
+        prev.evolveExcluded = verdict;
         prev.evolveChecked = true;
         stateDirty = true;
       }
@@ -1878,8 +1891,9 @@ export function collectFrictionSignalsOnce({
       if (!cid) return true;
       const known = state.sessions[cid];
       if (known?.evolveChecked) return known.evolveExcluded !== true;
-      // 未进入本轮会话窗口的会话按标题/父会话链/transcript 开头补查，结果仅缓存在本轮 memo
-      return !isEvolveConversation(cid, evolveCtx);
+      // 未进入本轮会话窗口的会话按标题/父会话链/transcript 开头补查，结果仅缓存在本轮 memo；
+      // 判不了（「天工演进」项目编号读不到）的门禁事件照常计入，事件游标已推进，丢弃会永久丢失用户会话里的事件
+      return isEvolveConversation(cid, evolveCtx) !== true;
     }));
 
     // memory_get 调用不入线索库，只用于回填 MCP 送达事件的会话编号（§6.6）

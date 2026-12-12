@@ -1,18 +1,20 @@
 /**
  * 天工（TianGong）迁移与归位边界回归测试
  * - 仓库文件迁移：遗留冲突时不再每次重跑迁移、迁移记录合并累积并保留「已读」；中途某个文件失败时已移走的原被忽略文件立即写入排除
+ * - 仓库文件迁移（W1 验收第 2 轮）：.claude 或 .tiangong 是指向仓库外的目录联接时整体跳过、不越界移动；.git/info/exclude 写不进时
+ *   记为待补写并在下一轮补上；用户手工处理冲突后迁移记录随之更新；因出错跳过的文件 10 分钟后重试
  * - evolution.db：标记在而新库缺失时重新迁移（不悄悄改用空库）；新库不是迁移得到的库时不归位；改名后标记写入失败时归位补写标记；
  *   迁移失败退回旧库时不在原地升级旧库、不执行产品迁移
  * - 未证实项核查：迁移中途崩溃的临时副本被清理；归位前合并旧库 WAL；迁移后旧版进程写进旧库的线索并入新库；归位后旧版进程
  *   重建的旧库里线索之外的行记 diverged
- * - 全部为合成数据，使用独立临时目录
+ * - 全部为合成数据，使用独立临时目录（目录联接在 Windows 上不需要管理员权限）
  */
 
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,9 +30,15 @@ import {
   resolveEvolutionDbLocation
 } from '../src/core/evolution-db-location.mjs';
 import { listProjectMemories, openEvolutionDb } from '../src/core/evolution-store.mjs';
-import { acknowledgeRepoMigration, readMigrationStatus } from '../src/core/migration-status.mjs';
+import { acknowledgeRepoMigration, getMigrationStatusPath, readMigrationStatus } from '../src/core/migration-status.mjs';
 import { runProductMigration } from '../src/core/product-migration.mjs';
-import { ensureRepoTiangongMigrated, migrateRepoTiangongFiles, resetRepoMigrationCheckCache } from '../src/core/repo-tiangong.mjs';
+import { addProjectClaudeMdReference } from '../src/core/project-rule-hints.mjs';
+import {
+  ensureRepoTiangongMigrated,
+  migrateRepoTiangongFiles,
+  reconcileRepoMigrationRecords,
+  resetRepoMigrationCheckCache
+} from '../src/core/repo-tiangong.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { spyFsPaths } from './helpers/fs-spy.mjs';
@@ -125,11 +133,17 @@ test('仓库迁移遗留冲突时：检查戳没变就不再重跑迁移；重�
   assert.deepEqual(merged.moved.map((m) => m.to), ['.tiangong/execution-board.md']);
   assert.equal(merged.acknowledgedAt, 123);
 
-  // 用户处理了冲突（删掉旧文件）：检查戳变化，再跑一次迁移
+  // 用户处理了冲突（删掉旧文件）：检查时把已解决的冲突从迁移记录移除，状态改为 migrated，已移动与「已读」保留
   rmSync(join(root, '.claude', 'design-system.md'));
   resetRepoMigrationCheckCache();
   const resolved = ensureRepoTiangongMigrated(root, { tiangongHome: home });
-  assert.notEqual(resolved.unchanged, true);
+  assert.equal(resolved.ok, true);
+  const record = readMigrationStatus(home).repos[hash];
+  assert.deepEqual(record.conflicts, [], '已解决的冲突从记录移除，面板不再提示');
+  assert.equal(record.state, 'migrated');
+  assert.deepEqual(record.moved.map((m) => m.to), ['.tiangong/execution-board.md'], '首次的已移动记录保留');
+  assert.equal(record.acknowledgedAt, 123, '只是遗留项减少，不清掉「已读」');
+  assert.equal(readFileSync(join(root, '.tiangong', 'design-system.md'), 'utf8'), '# new\n', '仓库里保留的那份不动');
 });
 
 test('仓库迁移中途某个文件改名失败：记为跳过并继续，已移走的原被忽略文件立即写入排除；重试补齐剩余文件', () => {
@@ -165,6 +179,264 @@ test('仓库迁移中途某个文件改名失败：记为跳过并继续，已�
   assert.equal(git(root, ['status', '--porcelain', '-uall']).trim(), '', '两个文件都保持忽略');
   const status = readMigrationStatus(home).repos[workspaceHash(root)];
   assert.deepEqual(status.moved.map((m) => m.to).sort(), ['.tiangong/execution-board.md', '.tiangong/swarm-blueprint.json']);
+});
+
+// =============================================================================
+// 仓库文件迁移：越界、排除待补写、遗留项复核（W1 验收第 2 轮）
+// =============================================================================
+
+function initCommittedRepo(root, gitignore) {
+  mkdirSync(root, { recursive: true });
+  git(root, ['init', '-q']);
+  git(root, ['config', 'user.email', 't@example.invalid']);
+  git(root, ['config', 'user.name', 't']);
+  if (gitignore) {
+    writeFileSync(join(root, '.gitignore'), gitignore, 'utf8');
+    git(root, ['add', '.gitignore']);
+    git(root, ['commit', '-q', '-m', 'init']);
+  }
+}
+
+test('W1R2-10 仓库 .claude 是指向仓库外目录的目录联接：整体跳过，仓库外文件不移动不删除、不建 .tiangong，记录跳过原因；换成普通目录后照常迁移', () => {
+  const base = makeTempDir('tg-mig-claudelink-');
+  const shared = join(base, 'shared-claude');
+  mkdirSync(shared, { recursive: true });
+  writeFileSync(join(shared, 'tiangong.json'), '{"stackTags":["shared"]}\n', 'utf8');
+  writeFileSync(join(shared, 'execution-board.md'), '# 共享执行板\n', 'utf8');
+  const root = join(base, 'repo');
+  initCommittedRepo(root);
+  symlinkSync(shared, join(root, '.claude'), 'junction');
+  const home = join(base, 'home');
+  const hash = workspaceHash(root);
+  const sharedListing = () => readdirSync(shared).sort();
+
+  const first = ensureRepoTiangongMigrated(root, { tiangongHome: home });
+  assert.equal(first.state, 'skipped');
+  assert.deepEqual(first.moved, []);
+  assert.deepEqual(first.skipped.map((s) => [s.from, s.reason]), [['.claude', 'claude_dir_link']]);
+  assert.deepEqual(sharedListing(), ['execution-board.md', 'tiangong.json'], '仓库外共享目录里的文件原样保留');
+  assert.equal(readFileSync(join(shared, 'tiangong.json'), 'utf8'), '{"stackTags":["shared"]}\n');
+  assert.equal(existsSync(join(root, '.tiangong')), false, '不在仓库里建 .tiangong，也不在共享目录建迁移锁');
+  assert.equal(lstatSync(join(root, '.claude')).isSymbolicLink(), true, '链接本身不动');
+  const rec = readMigrationStatus(home).repos[hash];
+  assert.equal(rec.state, 'skipped');
+  assert.deepEqual(rec.skipped.map((s) => s.reason), ['claude_dir_link'], '跳过原因记入迁移记录供面板提示');
+  assert.deepEqual(rec.moved, []);
+
+  // 新的钩子进程：检查戳没变，不重跑、不重写记录
+  const statusPath = getMigrationStatusPath(home);
+  const mtime = statSync(statusPath).mtimeMs;
+  resetRepoMigrationCheckCache();
+  assert.equal(ensureRepoTiangongMigrated(root, { tiangongHome: home }).state, 'nothing');
+  assert.equal(statSync(statusPath).mtimeMs, mtime);
+
+  // 直接调用迁移同样整体跳过
+  assert.equal(migrateRepoTiangongFiles(root, { tiangongHome: home }).state, 'skipped');
+  assert.deepEqual(sharedListing(), ['execution-board.md', 'tiangong.json']);
+
+  // 用户把链接换成仓库里的普通目录：照常迁移，跳过项随之移除
+  rmSync(join(root, '.claude'));
+  mkdirSync(join(root, '.claude'));
+  writeFileSync(join(root, '.claude', 'execution-board.md'), '# 本仓库执行板\n', 'utf8');
+  resetRepoMigrationCheckCache();
+  const after = ensureRepoTiangongMigrated(root, { tiangongHome: home });
+  assert.equal(after.state, 'migrated');
+  assert.equal(readFileSync(join(root, '.tiangong', 'execution-board.md'), 'utf8'), '# 本仓库执行板\n');
+  const rec2 = readMigrationStatus(home).repos[hash];
+  assert.equal(rec2.state, 'migrated');
+  assert.deepEqual(rec2.skipped, []);
+  assert.deepEqual(sharedListing(), ['execution-board.md', 'tiangong.json'], '共享目录始终未动');
+});
+
+test('W1R2-10 仓库 .tiangong 是指向仓库外目录的目录联接：整体跳过，不把仓库里的天工文件移出仓库', () => {
+  const base = makeTempDir('tg-mig-tglink-');
+  const outside = join(base, 'outside-tiangong');
+  mkdirSync(outside, { recursive: true });
+  const root = join(base, 'repo');
+  initCommittedRepo(root);
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  writeFileSync(join(root, '.claude', 'execution-board.md'), '# 执行板\n', 'utf8');
+  symlinkSync(outside, join(root, '.tiangong'), 'junction');
+  const home = join(base, 'home');
+
+  const res = ensureRepoTiangongMigrated(root, { tiangongHome: home });
+  assert.equal(res.state, 'skipped');
+  assert.deepEqual(res.skipped.map((s) => [s.from, s.reason]), [['.tiangong', 'tiangong_dir_link']]);
+  assert.equal(readFileSync(join(root, '.claude', 'execution-board.md'), 'utf8'), '# 执行板\n', '仓库里的文件留在原处');
+  assert.deepEqual(readdirSync(outside), [], '仓库外目录里没有多出文件，也没有迁移锁');
+  assert.equal(readMigrationStatus(home).repos[workspaceHash(root)].skipped[0].reason, 'tiangong_dir_link');
+});
+
+test('W1R2-10 .claude 里的天工文件本身是链接（目录联接）：跳过且不动链接与链接目标，其余文件照常迁移', () => {
+  const base = makeTempDir('tg-mig-filelink-');
+  const outsideDir = join(base, 'outside-policy');
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'keep.txt'), 'x', 'utf8');
+  const root = join(base, 'repo');
+  initCommittedRepo(root);
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  symlinkSync(outsideDir, join(root, '.claude', 'tiangong.json'), 'junction');
+  writeFileSync(join(root, '.claude', 'execution-board.md'), '# 执行板\n', 'utf8');
+  const home = join(base, 'home');
+
+  const res = migrateRepoTiangongFiles(root, { tiangongHome: home });
+  assert.equal(res.state, 'partial');
+  assert.deepEqual(res.moved.map((m) => m.to), ['.tiangong/execution-board.md']);
+  assert.deepEqual(res.skipped.map((s) => [s.from, s.reason]), [['.claude/tiangong.json', 'symlink']]);
+  assert.equal(lstatSync(join(root, '.claude', 'tiangong.json')).isSymbolicLink(), true, '链接留在原处');
+  assert.deepEqual(readdirSync(outsideDir), ['keep.txt'], '链接目标不动');
+  assert.equal(existsSync(join(root, '.tiangong', 'policy.json')), false);
+});
+
+test('W1R2-28 .git/info/exclude 写不进：迁移记录如实标出该文件当前没有被忽略；下一轮（.claude 已移空删掉）补写后恢复忽略并更新记录', () => {
+  const base = makeTempDir('tg-mig-exclude-');
+  const root = join(base, 'repo');
+  initCommittedRepo(root, '.claude/execution-board.md\n');
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  writeFileSync(join(root, '.claude', 'execution-board.md'), '# board\n', 'utf8');
+  const home = join(base, 'home');
+  const hash = workspaceHash(root);
+  const exclude = join(root, '.git', 'info', 'exclude');
+
+  const spy = spyFsPaths([exclude], { throwFor: (fn) => (/^(appendFileSync|writeFileSync|openSync)$/.test(fn) ? simulated('EBUSY') : null) });
+  let first;
+  try {
+    first = ensureRepoTiangongMigrated(root, { tiangongHome: home });
+  } finally {
+    spy.restore();
+  }
+  assert.deepEqual(first.moved.map((m) => m.to), ['.tiangong/execution-board.md']);
+  assert.deepEqual(first.excluded, []);
+  assert.deepEqual(first.excludePending, ['.tiangong/execution-board.md'], '写不进的排除记为待补写');
+  assert.equal(first.state, 'partial');
+  assert.match(git(root, ['status', '--porcelain', '-uall']), /\?\? \.tiangong\/execution-board\.md/, '此时该文件确实没有被忽略');
+  const rec = readMigrationStatus(home).repos[hash];
+  assert.equal(rec.state, 'partial');
+  assert.deepEqual(rec.excludePending, ['.tiangong/execution-board.md'], '记录如实标出当前没有被忽略的文件');
+  assert.deepEqual(rec.excluded, []);
+  assert.equal(rec.needsCommit, false, '原被忽略的文件不该提交');
+  assert.equal(existsSync(join(root, '.claude')), false, '.claude 已移空删掉');
+
+  // 新的钩子进程：.claude 已不存在，照样补写排除
+  resetRepoMigrationCheckCache();
+  assert.equal(ensureRepoTiangongMigrated(root, { tiangongHome: home }).state, 'nothing');
+  assert.equal(git(root, ['status', '--porcelain', '-uall']).trim(), '', '补写后恢复忽略');
+  const rec2 = readMigrationStatus(home).repos[hash];
+  assert.equal(rec2.state, 'migrated');
+  assert.equal(rec2.excludePending, undefined);
+  assert.deepEqual(rec2.excluded, ['/.tiangong/execution-board.md']);
+  assert.equal(existsSync(join(home, 'state', 'repo-migrate-checks.json')), false, '没有待补项后检查状态文件删掉');
+});
+
+test('W1R2-28 没再打开该仓库时，面板读取迁移状态前同样补写待补的排除；项目 CLAUDE.md 引用文件写不进排除时如实返回', () => {
+  const base = makeTempDir('tg-mig-exclude-panel-');
+  const root = join(base, 'repo');
+  initCommittedRepo(root, '.claude/relay-state.json\n');
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  writeFileSync(join(root, '.claude', 'relay-state.json'), '{"boardFile":".claude/execution-board.md"}\n', 'utf8');
+  const home = join(base, 'home');
+  const exclude = join(root, '.git', 'info', 'exclude');
+  const throwFor = (fn) => (/^(appendFileSync|writeFileSync|openSync)$/.test(fn) ? simulated('EPERM') : null);
+  let spy = spyFsPaths([exclude], { throwFor });
+  try {
+    assert.deepEqual(migrateRepoTiangongFiles(root, { tiangongHome: home }).excludePending, ['.tiangong/relay-state.json']);
+  } finally {
+    spy.restore();
+  }
+  assert.equal(reconcileRepoMigrationRecords(home).changed > 0, true);
+  assert.equal(git(root, ['status', '--porcelain', '-uall']).trim(), '');
+  const rec = readMigrationStatus(home).repos[workspaceHash(root)];
+  assert.equal(rec.state, 'migrated');
+  assert.equal(rec.excludePending, undefined);
+
+  // 同类落点：面板「加引用」写的 .agents/AGENTS.md 写不进排除时不当作已忽略
+  writeFileSync(join(root, 'CLAUDE.md'), '# 项目约定\n', 'utf8');
+  spy = spyFsPaths([exclude], { throwFor });
+  let added;
+  try {
+    added = addProjectClaudeMdReference(root, { appDataDir: join(base, 'antigravity') });
+  } finally {
+    spy.restore();
+  }
+  assert.equal(added.ok, true);
+  assert.equal(added.excludeFailed, true);
+  assert.match(added.excludeMessage, /当前没有被 Git 忽略/);
+  assert.match(git(root, ['status', '--porcelain', '-uall']), /\.agents\/AGENTS\.md/);
+});
+
+test('W1R2-29 用户删掉整个 .claude 或处理冲突后没再打开仓库：检查与面板读取状态时都把已解决的冲突从记录移除，状态改为 migrated', () => {
+  const base = makeTempDir('tg-mig-resolved-');
+  const home = join(base, 'home');
+  const makeConflictRepo = (name) => {
+    const root = join(base, name);
+    initCommittedRepo(root);
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    mkdirSync(join(root, '.tiangong'), { recursive: true });
+    writeFileSync(join(root, '.claude', 'design-system.md'), '# old\n', 'utf8');
+    writeFileSync(join(root, '.tiangong', 'design-system.md'), '# new\n', 'utf8');
+    assert.equal(ensureRepoTiangongMigrated(root, { tiangongHome: home }).state, 'partial');
+    return { root, hash: workspaceHash(root) };
+  };
+  const a = makeConflictRepo('repo-a');
+  const b = makeConflictRepo('repo-b');
+
+  // A：用户删掉整个 .claude 目录，下一个钩子进程检查时更新记录
+  rmSync(join(a.root, '.claude'), { recursive: true, force: true });
+  resetRepoMigrationCheckCache();
+  ensureRepoTiangongMigrated(a.root, { tiangongHome: home });
+  const recA = readMigrationStatus(home).repos[a.hash];
+  assert.deepEqual(recA.conflicts, []);
+  assert.equal(recA.state, 'migrated');
+
+  // B：删掉冲突旧文件后没再打开仓库，面板读取迁移状态前复核
+  rmSync(join(b.root, '.claude', 'design-system.md'));
+  assert.equal(readMigrationStatus(home).repos[b.hash].conflicts.length, 1);
+  reconcileRepoMigrationRecords(home);
+  const recB = readMigrationStatus(home).repos[b.hash];
+  assert.deepEqual(recB.conflicts, []);
+  assert.equal(recB.state, 'migrated');
+  assert.equal(readFileSync(join(b.root, '.tiangong', 'design-system.md'), 'utf8'), '# new\n');
+});
+
+test('仓库迁移因出错（被占用）跳过的文件：检查戳没变时 10 分钟后重试补齐；用户删掉该文件则从记录移除', () => {
+  const base = makeTempDir('tg-mig-retry-');
+  const home = join(base, 'home');
+  const t0 = Date.parse('2026-12-13T08:00:00Z');
+  const makeBusyRepo = (name, files) => {
+    const root = join(base, name);
+    initCommittedRepo(root);
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    for (const f of files) writeFileSync(join(root, '.claude', f), `# ${f}\n`, 'utf8');
+    const spy = spyFsPaths(files.map((f) => join(root, '.claude', f)), { throwFor: (fn) => (fn === 'renameSync' ? simulated('EBUSY') : null) });
+    try {
+      const first = ensureRepoTiangongMigrated(root, { tiangongHome: home, now: t0 });
+      assert.deepEqual(first.skipped.map((s) => s.reason), files.map(() => 'error'));
+    } finally {
+      spy.restore();
+    }
+    return { root, hash: workspaceHash(root) };
+  };
+
+  // 文件没变（检查戳不变）：不到 10 分钟不重跑，到点重试补齐
+  const a = makeBusyRepo('repo-a', ['execution-board.md', 'pause-checkpoint.md']);
+  resetRepoMigrationCheckCache();
+  assert.equal(ensureRepoTiangongMigrated(a.root, { tiangongHome: home, now: t0 + 60_000 }).unchanged, true, '不到重试时间不重跑');
+  assert.equal(existsSync(join(a.root, '.claude', 'execution-board.md')), true);
+  resetRepoMigrationCheckCache();
+  const later = ensureRepoTiangongMigrated(a.root, { tiangongHome: home, now: t0 + 11 * 60_000 });
+  assert.deepEqual((later.moved || []).map((m) => m.to).sort(), ['.tiangong/execution-board.md', '.tiangong/pause-checkpoint.md'], '到点重试补齐');
+  const recA = readMigrationStatus(home).repos[a.hash];
+  assert.deepEqual(recA.skipped, []);
+  assert.equal(recA.state, 'migrated');
+
+  // 用户删掉了出错跳过的文件：从记录移除
+  const b = makeBusyRepo('repo-b', ['execution-board.md']);
+  rmSync(join(b.root, '.claude', 'execution-board.md'));
+  resetRepoMigrationCheckCache();
+  ensureRepoTiangongMigrated(b.root, { tiangongHome: home, now: t0 + 60_000 });
+  const recB = readMigrationStatus(home).repos[b.hash];
+  assert.deepEqual(recB.skipped, []);
+  assert.equal(recB.state, 'migrated');
 });
 
 // =============================================================================

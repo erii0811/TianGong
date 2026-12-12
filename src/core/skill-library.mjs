@@ -581,15 +581,22 @@ function withManifestLock(opts, fn) {
 }
 
 /**
- * 各宿主的技能生成开关：config.json 的 hosts.<宿主>.enabled（AG 默认开，Claude 默认关）
+ * 各宿主的技能生成开关：config.json 的 hosts.<宿主>.enabled（AG 默认开，Claude 默认关）。
+ * 返回 { ok: true, hosts: { 宿主: { enabled } } }；config.json 读不出时返回 { ok: false, code, message, backupPath }——
+ * 开关状态未知，调用方不得按默认值生成或删除任何宿主里的副本
  */
 export function readSkillHostConfig(opts = {}) {
-  const cfg = readTiangongConfig(homeOf(opts));
-  const out = {};
+  const read = readTiangongConfig(homeOf(opts));
+  if (!read.ok) return { ok: false, code: read.code, message: read.message, backupPath: read.backupPath || '' };
+  const hosts = {};
   for (const id of SKILL_HOST_IDS) {
-    out[id] = { enabled: cfg?.hosts?.[id]?.enabled === true };
+    hosts[id] = { enabled: read.config?.hosts?.[id]?.enabled === true };
   }
-  return out;
+  return { ok: true, hosts };
+}
+
+function configUnreadableFailure(hostCfg) {
+  return fail(hostCfg.code || 'CONFIG_UNREADABLE', `${hostCfg.message || '天工配置文件 config.json 读不出'}；技能生成开关状态未知，本次不改动任何宿主`, { backupPath: hostCfg.backupPath || '' });
 }
 
 export function resolveSkillHostRoot(hostId, { appDataDir, configRoot, claudeConfigDir } = {}) {
@@ -618,7 +625,8 @@ export function setSkillHostEnabled(hostId, enabled, opts = {}) {
     const probe = probeSkillHost(hostId, opts);
     if (!probe.available) return fail('HOST_UNAVAILABLE', `未检测到 ${SKILL_HOST_LABELS[hostId]} 配置目录，不能开启技能生成`);
   }
-  updateTiangongConfig({ hosts: { [hostId]: { enabled: enabled === true } } }, homeOf(opts));
+  const written = updateTiangongConfig({ hosts: { [hostId]: { enabled: enabled === true } } }, homeOf(opts));
+  if (!written.ok) return fail(written.code || 'CONFIG_WRITE_FAILED', written.message || '写入天工配置文件失败', { backupPath: written.backupPath || '' });
   return { ok: true, host: hostId, enabled: enabled === true };
 }
 
@@ -725,16 +733,17 @@ function shouldLeaveHostUntouched(hostId, hostCfg, manifest, scanHosts = []) {
 }
 
 /**
- * 不探测的宿主上下文：只算路径（纯字符串运算，不访问文件系统），可用性未知
+ * 不探测的宿主上下文：只算路径（纯字符串运算，不访问文件系统），可用性未知；
+ * reason 为 not_probed（未开启且从未生成过）或 config_unreadable（config.json 读不出，开关状态未知）
  */
-function untouchedHostContext(hostId, opts) {
+function untouchedHostContext(hostId, opts, reason = 'not_probed') {
   return {
     hostId,
     label: SKILL_HOST_LABELS[hostId],
     enabled: false,
     available: false,
     probed: false,
-    reason: 'not_probed',
+    reason,
     root: resolveSkillHostRoot(hostId, opts)
   };
 }
@@ -883,6 +892,7 @@ function hostManifestFor(manifest, hctx) {
  * - mode 'auto'：只改正文与附带文件的随时写；改变技能列表的（新增、删除、名称或描述变化）只在没有热缓存时写，否则记为待生成
  * - mode 'now'：全部立即写（面板与命令行手动触发；运行中的会话下一轮会重建一次缓存）
  * - force：技能名列表，覆盖冲突（先把宿主里的原目录备份到 <天工目录>/backups/<时间>/skills/<宿主>/<名称>/）
+ * - config.json 读不出：宿主开关状态未知，不生成、不删除、不改生成清单，返回 { ok: false, skipped: true, reason: 'config_unreadable' }
  * 返回 { ok, mode, hosts: { 宿主: { enabled, available, written, removed, deferred, conflicts, upToDate } }, cache }
  */
 export function syncSkillLibrary(opts = {}) {
@@ -891,8 +901,16 @@ export function syncSkillLibrary(opts = {}) {
   const home = homeOf(opts);
   const ctx = { ...opts, tiangongHome: home };
   const library = listLibrarySkills(ctx);
-  const hostCfg = readSkillHostConfig(ctx);
   const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0, manifestDropped: 0 };
+  if (mode === 'auto' && library.length === 0 && !existsSync(getSkillManifestPath(ctx))) {
+    // 没有技能库也从未生成过：不写任何文件
+    return result;
+  }
+  const hostRead = readSkillHostConfig(ctx);
+  if (!hostRead.ok) {
+    return { ...result, ok: false, skipped: true, reason: 'config_unreadable', code: hostRead.code, error: hostRead.message, backupPath: hostRead.backupPath };
+  }
+  const hostCfg = hostRead.hosts;
   let cache = null;
   const cacheState = () => {
     if (!cache) {
@@ -902,10 +920,6 @@ export function syncSkillLibrary(opts = {}) {
     }
     return cache;
   };
-  if (mode === 'auto' && library.length === 0 && !existsSync(getSkillManifestPath(ctx))) {
-    // 没有技能库也从未生成过：不写任何文件
-    return result;
-  }
   try {
     withManifestLock(ctx, () => {
       // 不合规的生成记录（技能名或文件路径越界）读入时已丢弃，本轮写回清单时一并去掉
@@ -1016,6 +1030,9 @@ export function adoptHostSkill(input = {}, opts = {}) {
   const nowMs = nowOf(opts.now);
   const home = homeOf(opts);
   const ctx = { ...opts, tiangongHome: home };
+  // 收归最后要开启来源宿主的技能生成：配置读不出时先放弃，避免写进技能库后开关写不进、副本被当作「已关闭」删除
+  const hostReadBefore = readSkillHostConfig(ctx);
+  if (!hostReadBefore.ok) return configUnreadableFailure(hostReadBefore);
   const libDir = join(getSkillLibraryDir(ctx), name);
   if (existsSync(libDir)) return fail('SKILL_EXISTS', `技能库里已有「${name}」`);
   const versions = {};
@@ -1076,7 +1093,8 @@ export function adoptHostSkill(input = {}, opts = {}) {
   try {
     withManifestLock(ctx, () => {
       const manifest = readSkillManifest(ctx);
-      const hostCfg = readSkillHostConfig(ctx);
+      const hostRead = readSkillHostConfig(ctx);
+      const hostCfg = hostRead.ok ? hostRead.hosts : hostReadBefore.hosts;
       for (const h of sourceHosts) {
         const hctx = hostContext(h, ctx, hostCfg);
         const hm = hostManifestFor(manifest, hctx);
@@ -1092,10 +1110,15 @@ export function adoptHostSkill(input = {}, opts = {}) {
   }
   // 收归后宿主副本由天工生成：来源宿主的技能生成随之开启（否则未开启的宿主会被当作「已关闭」而删除生成副本）
   const enabledHosts = [];
-  const hostCfgNow = readSkillHostConfig(ctx);
+  const hostReadNow = readSkillHostConfig(ctx);
+  const hostCfgNow = hostReadNow.ok ? hostReadNow.hosts : {};
   for (const h of sourceHosts) {
     if (hostCfgNow[h]?.enabled === true) continue;
-    updateTiangongConfig({ hosts: { [h]: { enabled: true } } }, home);
+    const written = updateTiangongConfig({ hosts: { [h]: { enabled: true } } }, home);
+    if (!written.ok) {
+      // 开关写不进：配置读不出期间技能生成整体跳过，不会删除这些副本；修正 config.json 后在技能库视图开启该宿主
+      return fail(written.code || 'CONFIG_WRITE_FAILED', `技能已进技能库，但开启 ${SKILL_HOST_LABELS[h]} 技能生成失败：${written.message || ''}；修正 config.json 后请在技能库视图开启该宿主`, { name, dir: libDir, enabledHosts, backups });
+    }
     enabledHosts.push(h);
   }
   return { ok: true, name, dir: libDir, primaryHost, modes, overlays: Object.keys(overlays), backups, enabledHosts };
@@ -1253,13 +1276,18 @@ export function getSkillLibraryStatus(opts = {}) {
   const ctx = { ...opts, tiangongHome: home };
   const scanHosts = Array.isArray(opts.scanHosts) ? opts.scanHosts.filter((h) => SKILL_HOST_IDS.includes(h)) : [];
   const library = listLibrarySkills(ctx);
-  const hostCfg = readSkillHostConfig(ctx);
+  // config.json 读不出：开关状态未知，各宿主都不探测、不规划（不列待删除项），状态里带 configError 供界面提示
+  const hostRead = readSkillHostConfig(ctx);
+  const configError = hostRead.ok ? null : { code: hostRead.code, message: hostRead.message, backupPath: hostRead.backupPath || '' };
+  const hostCfg = hostRead.ok ? hostRead.hosts : {};
   const manifest = readSkillManifest(ctx);
   const hosts = [];
   const states = {};
   for (const hostId of SKILL_HOST_IDS) {
-    const untouched = shouldLeaveHostUntouched(hostId, hostCfg, manifest, scanHosts);
-    const hctx = untouched ? untouchedHostContext(hostId, ctx) : hostContext(hostId, ctx, hostCfg);
+    const untouched = Boolean(configError) || shouldLeaveHostUntouched(hostId, hostCfg, manifest, scanHosts);
+    const hctx = untouched
+      ? untouchedHostContext(hostId, ctx, configError ? 'config_unreadable' : 'not_probed')
+      : hostContext(hostId, ctx, hostCfg);
     hosts.push({ id: hostId, label: hctx.label, enabled: hctx.enabled, available: hctx.available, probed: hctx.probed, reason: hctx.reason, root: hctx.root });
     const plan = untouched
       ? { ops: [], conflicts: [], upToDate: [], released: [] }
@@ -1276,7 +1304,8 @@ export function getSkillLibraryStatus(opts = {}) {
     const hostStates = {};
     for (const hostId of SKILL_HOST_IDS) {
       const h = hosts.find((x) => x.id === hostId);
-      if (!h.probed) hostStates[hostId] = { state: 'disabled' };
+      if (configError) hostStates[hostId] = { state: 'unknown' };
+      else if (!h.probed) hostStates[hostId] = { state: 'disabled' };
       else if (!h.available) hostStates[hostId] = { state: 'unavailable' };
       else if (!h.enabled) hostStates[hostId] = { state: 'disabled' };
       else hostStates[hostId] = states[hostId].st[s.name] || { state: 'not_generated', cacheSensitive: true };
@@ -1325,7 +1354,8 @@ export function getSkillLibraryStatus(opts = {}) {
     adoptable: [...adoptable.values()].sort((a, b) => a.name.localeCompare(b.name)),
     pendingRemovals: removals,
     pending: manifest.pending,
-    lastSync: manifest.lastSync
+    lastSync: manifest.lastSync,
+    configError
   };
 }
 

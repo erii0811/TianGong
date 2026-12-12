@@ -5629,3 +5629,105 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('迁移与导入、技能库：config.json 读不出时提示原因与备份位置并禁用开关；仓库迁移的跳过原因与「当前没有被忽略」的文件如实列出', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-cfg-repo-'));
+  const now = Date.now();
+  const configError = { code: 'CONFIG_UNREADABLE', message: '天工配置文件 config.json 不是合法的 JSON，天工不会改写它', backupPath: 'C:/Users/someone/.tiangong/backups/x/config.json' };
+  try {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.23.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.23.0' },
+            catalog: { models: [], effortLabels: {}, researchSubagentModels: [] }
+          };
+        }
+        if (method === 'migration.getStatus') {
+          return {
+            ok: true,
+            evolutionDb: null,
+            product: null,
+            relocation: null,
+            config: { ok: false, code: 'CONFIG_UNREADABLE', reason: 'parse_error', path: 'C:/Users/someone/.tiangong/config.json', message: configError.message, backupPath: configError.backupPath },
+            repos: [
+              { workspaceHash: 'hash-link', workspaceName: 'repo-link', state: 'skipped', moved: [], conflicts: [], skipped: [{ from: '.claude', to: '.tiangong', reason: 'claude_dir_link' }], excluded: [], needsCommit: false, at: now },
+              { workspaceHash: 'hash-excl', workspaceName: 'repo-excl', state: 'partial', moved: [{ from: '.claude/execution-board.md', to: '.tiangong/execution-board.md', gitTracked: false }], conflicts: [], skipped: [], excluded: [], excludePending: ['.tiangong/execution-board.md'], needsCommit: false, at: now - 1 },
+              { workspaceHash: 'hash-done', workspaceName: 'repo-done', state: 'migrated', moved: [{ from: '.claude/design-system.md', to: '.tiangong/design-system.md', gitTracked: true }], conflicts: [], skipped: [], excluded: [], needsCommit: false, at: now - 2 }
+            ]
+          };
+        }
+        if (method === 'external.getStatus') {
+          return { ok: true, sources: [{ id: 'claude', label: 'Claude', enabled: false, available: true, configDir: 'C:/c', hasProjectMemories: true, lastSyncAt: 0, lastSyncOkAt: 0, counts: { imported: 2, skipped: 0, unlinked: 0, deleted: 0, converted: 0 }, skipped: [], deleted: [], unlinked: [], projects: [], readFailure: null, detection: { projects: 1, memoryFiles: 2 }, configError }] };
+        }
+        if (method === 'external.listProjectRuleHints') return { ok: true, items: [] };
+        if (method === 'rules.getStatus') {
+          return { ok: true, rulesFilePath: 'C:/ag/AGENTS.md', rulesFileExists: true, globalPath: 'C:/tg/rules/global.md', globalExists: false, referenceLine: '@[天工常驻规则](~/.tiangong/rules/global.md)', connected: false, inlineOnly: false, pending: null, lastAction: null, cacheNote: '' };
+        }
+        if (method === 'skills.getStatus') {
+          return {
+            ok: true, libraryDir: 'C:/tg/skills', cacheNote: '',
+            hosts: [
+              { id: 'antigravity', label: 'Antigravity', enabled: false, available: false, probed: false, reason: 'config_unreadable', root: 'C:/ag/skills' },
+              { id: 'claude', label: 'Claude', enabled: false, available: false, probed: false, reason: 'config_unreadable', root: 'C:/c/skills' }
+            ],
+            skills: [{ name: 'plan-run', description: '按计划执行', overlays: [], files: 0, origin: null, error: '', hostStates: { antigravity: { state: 'unknown' }, claude: { state: 'unknown' } } }],
+            adoptable: [], pendingRemovals: [], pending: {}, lastSync: null, configError
+          };
+        }
+        return {};
+      }
+    });
+    const sr = session.shadowRoot;
+    try {
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-subtab-migration'));
+      sr.getElementById('evo-subtab-migration').click();
+      await waitFor(() => sr.getElementById('evo-mi-config'));
+      const panelEl = sr.getElementById('evo-panel-migration');
+      const cfgNote = panelEl.querySelector('[data-mi-field="configError"]').textContent;
+      assert.match(cfgNote, /不是合法的 JSON/);
+      assert.match(cfgNote, /天工不会改写这个文件/);
+      assert.equal(panelEl.querySelector('[data-mi-field="configBackup"]').textContent, configError.backupPath);
+      assert.equal(sr.getElementById('evo-mi-source-claude').disabled, true, '配置读不出时导入开关不可切换');
+      assert.ok(panelEl.querySelector('[data-mi-field="sourceConfigError"]'));
+
+      // 仓库迁移：.claude 是链接时整体跳过的原因；写不进排除时如实列出当前没有被忽略的文件；都给「知道了」
+      const linkList = panelEl.querySelector('[data-mi-repo-skipped="hash-link"]').textContent;
+      assert.match(linkList, /\.claude 是指向其他位置的链接/);
+      assert.match(linkList, /没有移动其中的文件/);
+      const linkRow = panelEl.querySelector('[data-repo-hash="hash-link"]');
+      assert.match(linkRow.textContent, /1 项跳过/);
+      assert.ok(linkRow.querySelectorAll('button').some((b) => b.textContent === '知道了'));
+      const exclNote = panelEl.querySelector('[data-mi-repo-exclude-pending="hash-excl"]').textContent;
+      assert.match(exclNote, /当前没有被忽略/);
+      assert.match(exclNote, /\.tiangong\/execution-board\.md/);
+      assert.ok(panelEl.querySelector('[data-repo-hash="hash-excl"]').querySelectorAll('button').some((b) => b.textContent === '知道了'));
+      // 遗留项已解决的仓库：不再提示冲突，也没有「知道了」
+      const doneRow = panelEl.querySelector('[data-repo-hash="hash-done"]');
+      assert.doesNotMatch(doneRow.textContent, /冲突/);
+      assert.equal(doneRow.querySelectorAll('button').length, 0);
+
+      // 技能库：配置读不出时提示并禁用宿主开关与立即生成
+      sr.getElementById('evo-subtab-skills').click();
+      await waitFor(() => sr.getElementById('evo-sk-config-error'));
+      assert.match(sr.getElementById('evo-sk-config-error').textContent, /开关状态未知/);
+      assert.equal(sr.getElementById('evo-sk-host-antigravity').disabled, true);
+      assert.equal(sr.getElementById('evo-sk-host-claude').disabled, true);
+      assert.equal(sr.getElementById('btn-evo-skills-generate').disabled, true);
+      assert.ok(sr.getElementById('evo-panel-skills').querySelector('[data-skill-host-state="claude:unknown"]'));
+      assert.equal(sr.getElementById('evo-panel-skills').querySelector('[data-skill-scan]'), null, '配置读不出时不给扫描入口');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

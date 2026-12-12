@@ -57,6 +57,7 @@ interface SkillStatus {
   pending: Record<string, { since: number; names: string[]; reason: string }>;
   lastSync: { at: number; mode: string; written: number; removed: number; deferred: number; conflicts: number } | null;
   cacheNote: string;
+  configError?: { code: string; message: string; backupPath: string } | null;
 }
 
 const HOST_STATE_LABELS: Record<string, { label: string; tone: string }> = {
@@ -67,7 +68,8 @@ const HOST_STATE_LABELS: Record<string, { label: string; tone: string }> = {
   conflict_modified: { label: '冲突：生成副本被手动改过', tone: 'is-danger' },
   conflict_render_failed: { label: '生成失败', tone: 'is-danger' },
   disabled: { label: '未开启', tone: 'is-muted' },
-  unavailable: { label: '未检测到宿主', tone: 'is-muted' }
+  unavailable: { label: '未检测到宿主', tone: 'is-muted' },
+  unknown: { label: '开关状态未知', tone: 'is-muted' }
 };
 
 const ORIGIN_LABELS: Record<string, string> = {
@@ -111,6 +113,13 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
     const hostCard = createEl('section', 'card evo-sk-hosts');
     hostCard.setAttribute('aria-label', '技能生成宿主');
     hostCard.appendChild(createEl('h3', 'evo-form-heading', '生成到宿主'));
+    const configBroken = Boolean(st.configError);
+    if (configBroken) {
+      const warn = createEl('p', 'evo-error-text', `${st.configError?.message || '天工配置文件 config.json 读不出'}。各宿主的技能生成开关状态未知：天工暂不生成、不删除任何宿主里的技能，修正配置文件后自动恢复（详见「迁移与导入」）。`);
+      warn.id = 'evo-sk-config-error';
+      warn.setAttribute('role', 'alert');
+      hostCard.appendChild(warn);
+    }
     const hostRow = createEl('div', 'evo-sk-host-row');
     for (const h of st.hosts) {
       const item = createEl('div', 'evo-sk-host');
@@ -123,15 +132,17 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
       sw.id = id;
       sw.setAttribute('switch', '');
       sw.checked = h.enabled;
-      // 未探测的宿主可直接尝试开启：开启时才检查配置目录，没有目录会提示不能开启
-      sw.disabled = working || (probed && !h.available && !h.enabled);
+      // 未探测的宿主可直接尝试开启：开启时才检查配置目录，没有目录会提示不能开启；配置读不出时不让切换
+      sw.disabled = working || configBroken || (probed && !h.available && !h.enabled);
       sw.addEventListener('change', () => { void setHost(h, sw.checked); });
       item.append(lbl, sw);
-      item.appendChild(createEl('span', 'hint', !probed
-        ? `未开启；为不打扰，没有检查 ${h.label} 配置目录`
-        : h.available
-          ? `${h.root}`
-          : `未检测到 ${h.label} 配置目录，不能开启，也不会创建目录`));
+      item.appendChild(createEl('span', 'hint', configBroken
+        ? '配置读不出，开关状态未知'
+        : !probed
+          ? `未开启；为不打扰，没有检查 ${h.label} 配置目录`
+          : h.available
+            ? `${h.root}`
+            : `未检测到 ${h.label} 配置目录，不能开启，也不会创建目录`));
       hostRow.appendChild(item);
     }
     hostCard.appendChild(hostRow);
@@ -139,7 +150,7 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
       .map(([host, p]) => `${st.hosts.find((h) => h.id === host)?.label || host}：${p.names.join('、')}（${PENDING_REASON_LABELS[p.reason] || p.reason || '等待没有热缓存'}）`);
     const genRow = createEl('div', 'evo-sk-gen-row');
     const genBtn = createButton('立即生成', 'btn btn-sm btn-accent', 'btn-evo-skills-generate');
-    genBtn.disabled = working || (st.skills.length === 0 && st.pendingRemovals.length === 0);
+    genBtn.disabled = working || configBroken || (st.skills.length === 0 && st.pendingRemovals.length === 0);
     genBtn.addEventListener('click', () => { void generateNow([]); });
     genRow.appendChild(genBtn);
     genRow.appendChild(createEl('span', 'hint', st.cacheNote || '运行中的会话下一轮会重建一次提示缓存。'));
@@ -203,7 +214,7 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
     const adoptCard = createEl('section', 'card evo-sk-adopt');
     adoptCard.appendChild(createEl('h3', 'evo-form-heading', `可收归的宿主技能（${st.adoptable.length}）`));
     adoptCard.appendChild(createEl('p', 'hint', '收归把宿主里已有的技能导入技能库；同名技能在多个宿主都有时可合并为通用流程加各宿主差异，合并结果与原文等价才落盘，原副本先备份。收归后这些宿主副本改为由天工生成。'));
-    const unprobed = st.hosts.filter((h) => h.probed === false);
+    const unprobed = configBroken ? [] : st.hosts.filter((h) => h.probed === false);
     if (unprobed.length > 0) {
       const scanRow = createEl('div', 'evo-sk-scan-row');
       for (const h of unprobed) {
@@ -256,7 +267,8 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
         pendingRemovals: Array.isArray(res?.pendingRemovals) ? res!.pendingRemovals! : [],
         pending: res?.pending && typeof res.pending === 'object' ? res.pending : {},
         lastSync: res?.lastSync || null,
-        cacheNote: String(res?.cacheNote || '')
+        cacheNote: String(res?.cacheNote || ''),
+        configError: res?.configError && typeof res.configError === 'object' ? res.configError : null
       };
       loadedOnce = true;
     } catch (err) {

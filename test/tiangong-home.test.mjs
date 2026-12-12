@@ -138,19 +138,19 @@ test('天工目录：显式路径 > TIANGONG_HOME；测试隔离下插件数据�
   }
   const cfgBuf = readFileSync(join(home, 'config.json'));
   assert.notDeepEqual([...cfgBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'config.json 不得带 BOM');
-  const cfg = readTiangongConfig(home);
+  const cfg = readTiangongConfig(home).config;
   assert.equal(cfg.dirVersion, 1);
   assert.equal(cfg.imports.claude.enabled, false, 'Claude 导入默认关闭');
   assert.equal(cfg.hosts.antigravity.enabled, true);
 
   updateTiangongConfig({ imports: { claude: { enabled: true } } }, home);
-  assert.equal(readTiangongConfig(home).imports.claude.enabled, true);
-  assert.equal(readTiangongConfig(home).hosts.antigravity.enabled, true, '浅合并不得丢失其他节');
+  assert.equal(readTiangongConfig(home).config.imports.claude.enabled, true);
+  assert.equal(readTiangongConfig(home).config.hosts.antigravity.enabled, true, '浅合并不得丢失其他节');
   assert.equal(ensureTiangongHome(home).created, false, '二次确保应幂等');
 
-  // BOM / 损坏配置回退默认值
+  // 带 BOM 的配置照常读出（BOM 与损坏配置的完整边界见 config-repo-boundaries.test.mjs）
   writeFileSync(join(home, 'config.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"imports":{"claude":{"enabled":true}}}')]));
-  assert.equal(readTiangongConfig(home).imports.claude.enabled, false);
+  assert.equal(readTiangongConfig(home).config.imports.claude.enabled, true);
 });
 
 test('项目记忆目录：名称-哈希8位、非法字符清洗、按 workspace.json 消歧且目录名一经创建不随名称改变', () => {

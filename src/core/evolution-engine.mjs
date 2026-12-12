@@ -3610,14 +3610,18 @@ export async function triggerSemanticEvolveSession({
       now: nowMs
     });
     if (!project.ok) {
+      // 项目编号读不到（config.json 读不出或编号格式不对）：本次不拉起，提示先手工修正配置，不生成新编号、不建第二个项目
+      const configBroken = project.code === 'CONFIG_UNREADABLE' || project.code === 'EVOLVE_PROJECT_ID_INVALID';
       return {
         ok: false,
         skipped: false,
-        code: 'EVOLVE_PROJECT_UNAVAILABLE',
+        code: configBroken ? project.code : 'EVOLVE_PROJECT_UNAVAILABLE',
         workspaceRoot: absRoot,
         workspaceHash: wsHash,
         workspaceName: wsLabel,
-        summary: `未能准备「天工演进」工作区（${project.message || project.code}），请在对话窗口中手动输入 /evolve。`
+        summary: configBroken
+          ? `「天工演进」项目编号读不到：${project.message || project.code}。`
+          : `未能准备「天工演进」工作区（${project.message || project.code}），请在对话窗口中手动输入 /evolve。`
       };
     }
 

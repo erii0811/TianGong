@@ -3,7 +3,9 @@
  * - 仓库共享经验 memory.json、仓库策略 policy.json、卫生规则 hygiene.json、审查清单 review-checklist.md、
  *   设计系统 design-system.md、蓝图 / 执行板 / 接力 / 暂停状态、开发服务器配置 launch.json
  * - 天工首次在仓库运行时把 .claude/ 下的天工文件移到 .tiangong/：改动留在工作区由用户提交；
- *   源文件原本被 Git 忽略的，目标路径写入 .git/info/exclude，保持原有入库与忽略状态
+ *   源文件原本被 Git 忽略的，目标路径写入 .git/info/exclude，保持原有入库与忽略状态；写不进时记为待补写，下一轮补上
+ * - 不越出仓库：.claude 或 .tiangong 是链接（含 Windows 目录联接）、真实路径不在仓库内时整体跳过；逐个文件再核对真实路径
+ * - 遗留的冲突、跳过项被用户手工处理后，迁移记录随之更新
  * - .claude/launch.json 属于外部工具的配置，不移动，作为外部来源继续读取
  * - 零第三方依赖，全链路 Fail-Open
  */
@@ -16,14 +18,15 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   statSync,
   unlinkSync
 } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
-import { mergeRepoMigrationStatus } from './migration-status.mjs';
+import { mergeRepoMigrationStatus, readMigrationStatus, reconcileRepoMigrationRecord } from './migration-status.mjs';
 import { resolveTiangongHome } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
@@ -83,9 +86,15 @@ const MIGRATE_LOCK_NAME = '.migrate.lock';
 const DOCS_CHECKLIST_REL = 'docs/review-checklist.md';
 const MAX_POLICY_PEEK_BYTES = 64 * 1024;
 const GIT_TIMEOUT_MS = 4000;
-// 进程内：已确认无需迁移的仓库（键为规范根路径 + .claude 目录 mtime）
+// 进程内：已确认无需迁移的仓库（键为根路径，值为检查戳）
 const checkedRepos = new Map();
 const MAX_CHECKED_REPOS = 256;
+const MAX_PENDING_EXCLUDE_REPOS = 256;
+// 因出错（被占用、权限）跳过的文件：检查戳没变时也每隔这么久重试一次
+const ERROR_SKIP_RETRY_MS = 10 * 60 * 1000;
+// 排除文件位置未知（git 子进程失败）时补写排除的最短间隔
+const EXCLUDE_GIT_RETRY_MS = 60 * 1000;
+const DEFAULT_EXCLUDE_COMMENT = '天工：.claude/ 迁移到 .tiangong/ 后保持原有忽略状态';
 
 export function getRepoTiangongDir(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
@@ -203,36 +212,68 @@ function detectGitIgnored(root, relPaths) {
   return { isRepo: true, ignored };
 }
 
-/**
- * 把仓库相对路径追加到 .git/info/exclude（已存在的条目不重复写；不是 Git 仓库或失败时返回空数组）
- */
-export function appendGitInfoExclude(root, relPaths, comment = '天工：.claude/ 迁移到 .tiangong/ 后保持原有忽略状态') {
-  if (relPaths.length === 0) return [];
+function isInsideGitWorkTree(root) {
   try {
-    let excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
-    if (!excludePath) return [];
+    return git(root, ['rev-parse', '--is-inside-work-tree']).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 把仓库相对路径追加到 .git/info/exclude（已存在的条目不重复写）。返回：
+ * - { ok: true, added, present, excludePath }：added 为这次写进去的条目（带前导斜杠），present 为本来就在的条目
+ * - { ok: true, notRepo: true, added: [] }：不是 Git 仓库（isRepo 为 true 时不做这项判断）
+ * - { ok: false, code, error, excludePath }：写不进（被占用、权限、git 子进程失败），调用方据此记为待补写，不能当作已忽略
+ * excludePath 已知时（补写待补条目）不再起 git 子进程；它所在的 Git 目录已不存在时不补建目录
+ */
+export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_COMMENT, { excludePath: knownPath = '', isRepo = false } = {}) {
+  const rels = [...new Set((Array.isArray(relPaths) ? relPaths : [])
+    .map((r) => String(r || '').replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter(Boolean))];
+  if (rels.length === 0) return { ok: true, added: [], present: [], excludePath: String(knownPath || '') };
+  let excludePath = String(knownPath || '');
+  if (!excludePath) {
+    try {
+      excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
+    } catch (err) {
+      if (!isRepo && !isInsideGitWorkTree(root)) return { ok: true, notRepo: true, added: [], present: [], excludePath: '' };
+      return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: String(err?.message || err).slice(0, 300) };
+    }
+    if (!excludePath) return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: 'git 未返回排除文件位置' };
     if (!isAbsolute(excludePath)) excludePath = join(root, excludePath);
-    mkdirSync(join(excludePath, '..'), { recursive: true });
+  }
+  try {
+    const infoDir = dirname(excludePath);
+    if (!existsSync(dirname(infoDir))) {
+      return { ok: false, added: [], present: [], excludePath, code: 'GIT_DIR_MISSING', error: 'Git 目录不存在' };
+    }
+    mkdirSync(infoDir, { recursive: true });
     let existing = '';
     try {
       existing = readFileSync(excludePath, 'utf8');
     } catch {
+      // 读不到时按空文件追加（重复的条目不影响忽略效果）
       existing = '';
     }
     const lines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
     const added = [];
-    for (const rel of relPaths) {
+    const present = [];
+    for (const rel of rels) {
       const entry = `/${rel}`;
-      if (lines.has(entry) || lines.has(rel)) continue;
+      if (lines.has(entry) || lines.has(rel)) {
+        present.push(entry);
+        continue;
+      }
       added.push(entry);
     }
     if (added.length > 0) {
       const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
       appendFileSync(excludePath, `${prefix}# ${comment}\n${added.join('\n')}\n`, 'utf8');
     }
-    return added;
-  } catch {
-    return [];
+    return { ok: true, added, present, excludePath };
+  } catch (err) {
+    return { ok: false, added: [], present: [], excludePath, code: String(err?.code || 'ERROR'), error: String(err?.message || err).slice(0, 300) };
   }
 }
 
@@ -301,8 +342,10 @@ function listLegacyCandidates(absRoot) {
 
 /**
  * 把仓库 .claude/ 下的天工文件移到 .tiangong/（幂等）：
- * 目标不存在 -> 移动；目标已存在且内容相同 -> 删除旧文件；内容不同 -> 保留两份并记为冲突；符号链接 -> 跳过
- * 返回 { ok, state: nothing | migrated | partial, moved, deduplicated, conflicts, skipped, excluded }
+ * 目标不存在 -> 移动；目标已存在且内容相同 -> 删除旧文件；内容不同 -> 保留两份并记为冲突；符号链接 -> 跳过；
+ * .claude 或 .tiangong 是链接、真实路径不在仓库内 -> 整体跳过（不移动、不删除任何文件，也不建 .tiangong）；
+ * 单个文件真实路径不在仓库内 -> 跳过。原被忽略的文件写不进 .git/info/exclude 时记为待补写（excludePending），由下一轮检查补写
+ * 返回 { ok, state: nothing | migrated | partial | skipped, moved, deduplicated, conflicts, skipped, excluded, excludePending }
  */
 export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Date.now(), recordStatus = true } = {}) {
   let absRoot;
@@ -313,27 +356,81 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
   } catch (err) {
     return { ok: false, state: 'invalid_workspace', error: String(err?.message || err) };
   }
+  const nowMs = Number(now) || Date.now();
   const candidates = listLegacyCandidates(absRoot);
-  if (candidates.length === 0) return { ok: true, state: 'nothing', moved: [], deduplicated: [], conflicts: [], skipped: [], excluded: [] };
+  if (candidates.length === 0) return { ok: true, state: 'nothing', moved: [], deduplicated: [], conflicts: [], skipped: [], excluded: [], excludePending: [] };
 
+  let result;
+  const boundary = checkRepoDirBoundary(absRoot);
+  if (boundary) {
+    result = { ok: true, state: 'skipped', moved: [], deduplicated: [], conflicts: [], skipped: [boundary], excluded: [], excludePending: [] };
+  } else {
+    result = moveLegacyFilesLocked(absRoot);
+  }
+
+  if (recordStatus && result.state !== 'nothing') {
+    // 与此前的记录合并：已移动记录累积、needsCommit 保留，没有新变化时保留「已读」且不重写
+    mergeRepoMigrationStatus(wsHash, {
+      workspaceRoot: absRoot,
+      at: nowMs,
+      state: result.state,
+      moved: result.moved || [],
+      deduplicated: result.deduplicated || [],
+      conflicts: result.conflicts || [],
+      skipped: result.skipped || [],
+      excluded: result.excluded || [],
+      excludePending: result.excludePending || [],
+      excludeSettled: result.excludeSettled || [],
+      needsCommit: (result.moved || []).some((m) => m.gitTracked),
+      ...(result.error ? { error: result.error } : {})
+    }, tiangongHome);
+    if ((result.excludePending || []).length > 0) {
+      // 写不进的排除记进天工目录的检查状态，下一轮检查（含 .claude 已经移空删掉之后）补写
+      recordPendingExclude(tiangongHome, repoKey(resolve(String(workspaceRoot).trim())), {
+        root: absRoot,
+        hash: wsHash,
+        paths: result.excludePending,
+        excludePath: result.excludeError?.excludePath || '',
+        code: result.excludeError?.code || '',
+        now: nowMs
+      });
+    }
+  }
+  checkedRepos.delete(absRoot);
+  checkedRepos.delete(resolve(String(workspaceRoot).trim()));
+  const { excludeError, excludeSettled, ...publicResult } = result;
+  return excludeError ? { ...publicResult, excludeError: excludeError.code || 'ERROR' } : publicResult;
+}
+
+/**
+ * 在仓库 .tiangong/.migrate.lock 锁内逐个移动候选文件（调用方已核对 .claude 与 .tiangong 不越出仓库）
+ */
+function moveLegacyFilesLocked(absRoot) {
   const tgDir = getRepoTiangongDir(absRoot);
   try {
     mkdirSync(tgDir, { recursive: true });
   } catch (err) {
-    return { ok: false, state: 'failed', error: String(err?.message || err) };
+    return { ok: false, state: 'failed', error: String(err?.message || err), moved: [], conflicts: [] };
   }
-
-  let result;
   try {
-    result = withFileLockSync(join(tgDir, MIGRATE_LOCK_NAME), () => {
+    return withFileLockSync(join(tgDir, MIGRATE_LOCK_NAME), () => {
+      // 锁内再核对一次越界（拿锁前后目录被换成链接的极端情况）
+      const lateBoundary = checkRepoDirBoundary(absRoot);
+      if (lateBoundary) {
+        return { ok: true, state: 'skipped', moved: [], deduplicated: [], conflicts: [], skipped: [lateBoundary], excluded: [], excludePending: [] };
+      }
       const fresh = listLegacyCandidates(absRoot);
       const moved = [];
       const deduplicated = [];
       const conflicts = [];
       const skipped = [];
       const toExclude = [];
+      const realRootKey = pathKeyOf(safeRealpath(absRoot) || absRoot);
       const gitInfo = detectGitIgnored(absRoot, fresh.map((c) => `${LEGACY_DIRNAME}/${c.legacy}`));
       let excluded = [];
+      let excludePending = [];
+      let excludeSettled = [];
+      let excludeError = null;
       try {
         for (const c of fresh) {
           const legacyRel = `${LEGACY_DIRNAME}/${c.legacy}`;
@@ -341,6 +438,16 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
           const target = join(absRoot, targetRel);
           if (c.isSymlink || !c.isFile) {
             skipped.push({ from: legacyRel, to: targetRel, reason: c.isSymlink ? 'symlink' : 'not_file' });
+            continue;
+          }
+          // 逐个文件核对真实路径在仓库内：仓库外的文件不移动、不删除
+          const realSrc = safeRealpath(c.src);
+          if (!realSrc) {
+            skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: 'REALPATH_FAILED' });
+            continue;
+          }
+          if (!pathKeyOf(realSrc).startsWith(`${realRootKey}/`)) {
+            skipped.push({ from: legacyRel, to: targetRel, reason: 'outside_repo' });
             continue;
           }
           const wasIgnored = gitInfo.ignored.has(legacyRel);
@@ -372,8 +479,17 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
           }
         }
       } finally {
-        // 无论循环是否中途出错，已移走的原被忽略文件都立即写入 .git/info/exclude
-        excluded = gitInfo.isRepo ? appendGitInfoExclude(absRoot, toExclude) : [];
+        // 无论循环是否中途出错，已移走的原被忽略文件都立即写入 .git/info/exclude；写不进的记为待补写（当前没有被忽略）
+        if (gitInfo.isRepo && toExclude.length > 0) {
+          const ex = appendGitInfoExclude(absRoot, toExclude, DEFAULT_EXCLUDE_COMMENT, { isRepo: true });
+          if (ex.ok) {
+            excluded = ex.added;
+            excludeSettled = toExclude.slice();
+          } else {
+            excludePending = toExclude.slice();
+            excludeError = { code: ex.code || 'ERROR', excludePath: ex.excludePath || '' };
+          }
+        }
       }
       try {
         const legacyDir = join(absRoot, LEGACY_DIRNAME);
@@ -383,36 +499,21 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
       }
       return {
         ok: true,
-        state: conflicts.length > 0 || skipped.length > 0 ? 'partial' : 'migrated',
+        state: conflicts.length > 0 || skipped.length > 0 || excludePending.length > 0 ? 'partial' : 'migrated',
         moved,
         deduplicated,
         conflicts,
         skipped,
         excluded,
+        excludePending,
+        excludeSettled,
+        excludeError,
         isGitRepo: gitInfo.isRepo
       };
     }, { timeoutMs: 3000, staleMs: 30000 });
   } catch (err) {
-    result = { ok: false, state: 'failed', error: String(err?.message || err), moved: [], conflicts: [] };
+    return { ok: false, state: 'failed', error: String(err?.message || err), moved: [], conflicts: [] };
   }
-
-  if (recordStatus && result.state !== 'nothing') {
-    // 与此前的记录合并：已移动记录累积、needsCommit 保留，没有新变化时保留「已读」且不重写
-    mergeRepoMigrationStatus(wsHash, {
-      workspaceRoot: absRoot,
-      at: Number(now) || Date.now(),
-      state: result.state,
-      moved: result.moved || [],
-      deduplicated: result.deduplicated || [],
-      conflicts: result.conflicts || [],
-      skipped: result.skipped || [],
-      excluded: result.excluded || [],
-      needsCommit: (result.moved || []).some((m) => m.gitTracked),
-      ...(result.error ? { error: result.error } : {})
-    }, tiangongHome);
-  }
-  checkedRepos.delete(absRoot);
-  return result;
 }
 
 /**
@@ -432,6 +533,83 @@ function legacyCheckStamp(legacyDir, dirStat) {
   return { stamp: parts.join('|'), hasCandidate: parts.length > 1 };
 }
 
+function lstatKind(p) {
+  try {
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) return 'link';
+    return st.isDirectory() ? 'dir' : 'other';
+  } catch {
+    return 'none';
+  }
+}
+
+/**
+ * 轻量探测仓库 .claude：{ stamp, hasCandidate }。.claude 是链接时同样按链接后的候选文件计（迁移时整体跳过）；
+ * 有候选时把 .claude 与 .tiangong 是不是链接记进戳，用户把链接换成普通目录后会重新检查
+ */
+function probeLegacyDir(absRoot) {
+  const legacyDir = join(absRoot, LEGACY_DIRNAME);
+  let st = null;
+  try {
+    st = lstatSync(legacyDir);
+  } catch {
+    st = null;
+  }
+  if (!st || !(st.isDirectory() || st.isSymbolicLink())) return { stamp: 'none', hasCandidate: false };
+  const kind = st.isSymbolicLink() ? 'link' : 'dir';
+  const { stamp, hasCandidate } = legacyCheckStamp(legacyDir, st);
+  if (!hasCandidate) return { stamp: `${kind}|${stamp}`, hasCandidate };
+  return { stamp: `${kind}|tg:${lstatKind(join(absRoot, REPO_TIANGONG_DIRNAME))}|${stamp}`, hasCandidate };
+}
+
+function safeRealpath(p) {
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    try {
+      return realpathSync(p);
+    } catch {
+      return '';
+    }
+  }
+}
+
+function pathKeyOf(p) {
+  const norm = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+/**
+ * 核对仓库里的 .claude 与 .tiangong 不越出仓库：是链接（含 Windows 目录联接）或真实路径不在仓库内时返回整体跳过项
+ * { from, to, reason }（reason：claude_dir_link / claude_dir_outside_repo / tiangong_dir_link / tiangong_dir_outside_repo），
+ * 都在仓库内时返回 null。只做 lstat 与 realpath，不读写文件
+ */
+export function checkRepoDirBoundary(absRoot) {
+  const realRoot = safeRealpath(absRoot);
+  const rootKey = pathKeyOf(realRoot || absRoot);
+  const check = (dirName, prefix) => {
+    const dir = join(absRoot, dirName);
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      return '';
+    }
+    if (st.isSymbolicLink()) return `${prefix}_dir_link`;
+    if (!st.isDirectory()) return '';
+    const realDir = safeRealpath(dir);
+    if (!realRoot || !realDir || pathKeyOf(realDir) !== `${rootKey}/${dirName}`) return `${prefix}_dir_outside_repo`;
+    return '';
+  };
+  const claudeReason = check(LEGACY_DIRNAME, 'claude');
+  if (claudeReason) return { from: LEGACY_DIRNAME, to: REPO_TIANGONG_DIRNAME, reason: claudeReason };
+  const tgReason = check(REPO_TIANGONG_DIRNAME, 'tiangong');
+  if (tgReason) return { from: REPO_TIANGONG_DIRNAME, to: REPO_TIANGONG_DIRNAME, reason: tgReason };
+  return null;
+}
+
+const BOUNDARY_SKIP_REASONS = new Set(['claude_dir_link', 'claude_dir_outside_repo', 'tiangong_dir_link', 'tiangong_dir_outside_repo']);
+
 function checkCachePath(tiangongHome) {
   return join(resolveTiangongHome(tiangongHome), 'state', 'repo-migrate-checks.json');
 }
@@ -441,90 +619,267 @@ function repoKey(absRoot) {
   return process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
 
-function readPersistedCheck(tiangongHome, absRoot) {
+function isPlainObjectValue(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * 天工目录 state/repo-migrate-checks.json：仓库迁移的后续检查状态
+ * - repos：留有冲突或跳过项的仓库的检查戳（戳没变不重跑迁移）
+ * - retryAt：因出错跳过的文件下次重试的时间
+ * - pendingExcludes：写不进 .git/info/exclude 的待补条目（{ root, hash, paths, excludePath, since, lastTryAt, code }）
+ * 文件不存在时调用方一次 stat 就返回；三项都空时删掉文件
+ */
+function readFollowUps(tiangongHome) {
   try {
     const p = checkCachePath(tiangongHome);
     const st = statSync(p, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size > 256 * 1024) return '';
-    const parsed = JSON.parse(readFileSync(p, 'utf8'));
-    const v = parsed?.repos?.[repoKey(absRoot)];
-    return typeof v === 'string' ? v : '';
+    if (!st || !st.isFile() || st.size > 512 * 1024) return null;
+    const parsed = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    return isPlainObjectValue(parsed) ? parsed : null;
   } catch {
-    return '';
+    return null;
   }
 }
 
-function persistCheck(tiangongHome, absRoot, stamp) {
+function updateFollowUps(tiangongHome, mutate) {
   try {
     const p = checkCachePath(tiangongHome);
     withFileLockSync(`${p}.lock`, () => {
-      let doc = { repos: {} };
-      try {
-        const parsed = JSON.parse(readFileSync(p, 'utf8'));
-        if (parsed && typeof parsed.repos === 'object' && !Array.isArray(parsed.repos)) doc = parsed;
-      } catch {
-        doc = { repos: {} };
+      const prev = readFollowUps(tiangongHome) || {};
+      const doc = {
+        repos: isPlainObjectValue(prev.repos) ? prev.repos : {},
+        retryAt: isPlainObjectValue(prev.retryAt) ? prev.retryAt : {},
+        pendingExcludes: isPlainObjectValue(prev.pendingExcludes) ? prev.pendingExcludes : {}
+      };
+      const before = JSON.stringify(doc);
+      mutate(doc);
+      const cap = (map, max) => {
+        const keys = Object.keys(map);
+        if (keys.length > max) for (const k of keys.slice(0, keys.length - max)) delete map[k];
+      };
+      cap(doc.repos, MAX_CHECKED_REPOS);
+      cap(doc.retryAt, MAX_CHECKED_REPOS);
+      cap(doc.pendingExcludes, MAX_PENDING_EXCLUDE_REPOS);
+      if (JSON.stringify(doc) === before && existsSync(p)) return;
+      const empty = Object.keys(doc.repos).length === 0 && Object.keys(doc.retryAt).length === 0 && Object.keys(doc.pendingExcludes).length === 0;
+      if (empty) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // 删不掉时下次再删
+        }
+        return;
       }
-      const key = repoKey(absRoot);
-      if (doc.repos[key] === stamp) return;
-      doc.repos[key] = stamp;
-      const keys = Object.keys(doc.repos);
-      if (keys.length > MAX_CHECKED_REPOS) for (const k of keys.slice(0, keys.length - MAX_CHECKED_REPOS)) delete doc.repos[k];
       atomicWriteFileSync(p, `${JSON.stringify(doc)}\n`);
     }, { timeoutMs: 500, staleMs: 10000 });
   } catch {
-    // 检查戳写不进时下次再迁移检查一次，不影响结果
+    // 检查状态写不进时下次再检查一次，不影响结果
+  }
+}
+
+function recordPendingExclude(tiangongHome, key, { root, hash, paths, excludePath, code, now }) {
+  updateFollowUps(tiangongHome, (doc) => {
+    const prev = isPlainObjectValue(doc.pendingExcludes[key]) ? doc.pendingExcludes[key] : null;
+    const merged = [...new Set([...(Array.isArray(prev?.paths) ? prev.paths : []), ...paths].map((x) => String(x || '')).filter(Boolean))];
+    doc.pendingExcludes[key] = {
+      root,
+      hash,
+      paths: merged,
+      excludePath: excludePath || String(prev?.excludePath || ''),
+      since: Number(prev?.since || now),
+      lastTryAt: now,
+      code: code || ''
+    };
+  });
+}
+
+function isPendingRel(rel) {
+  const norm = String(rel || '');
+  return norm.startsWith(`${REPO_TIANGONG_DIRNAME}/`) && !norm.split('/').includes('..');
+}
+
+/**
+ * 补写一个仓库待补的排除条目：成功（含条目本来就在）后迁移记录里移到「已排除」、清掉待补；返回 { done }
+ * 排除文件位置已知时只追加文件，不起 git 子进程；位置未知时（git 子进程失败过）按 EXCLUDE_GIT_RETRY_MS 限频
+ */
+function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true } = {}) {
+  const paths = (Array.isArray(entry?.paths) ? entry.paths : []).map((x) => String(x || '')).filter(isPendingRel);
+  const root = String(entry?.root || '');
+  const hash = String(entry?.hash || '');
+  if (paths.length === 0 || !root) {
+    // 没有可补的条目：清掉待补
+    updateFollowUps(tiangongHome, (doc) => { delete doc.pendingExcludes[key]; });
+    return { done: true };
+  }
+  // 仓库暂时不在（网络盘断开、移动盘拔出）：保留待补，回来后再补
+  if (!existsSync(root)) return { done: false };
+  const known = String(entry?.excludePath || '');
+  if (!known && (!allowGit || nowMs - Number(entry?.lastTryAt || 0) < EXCLUDE_GIT_RETRY_MS)) return { done: false };
+  const ex = appendGitInfoExclude(root, paths, DEFAULT_EXCLUDE_COMMENT, { excludePath: known, isRepo: true });
+  if (!ex.ok) {
+    // 排除文件位置已知时每轮直接重试（只是一次追加，不写检查状态）；位置未知时记下尝试时间限频
+    if (!known) {
+      updateFollowUps(tiangongHome, (doc) => {
+        const cur = doc.pendingExcludes[key];
+        if (!isPlainObjectValue(cur)) return;
+        cur.lastTryAt = nowMs;
+        cur.code = ex.code || '';
+        if (ex.excludePath) cur.excludePath = ex.excludePath;
+      });
+    }
+    return { done: false };
+  }
+  if (hash) {
+    reconcileRepoMigrationRecord(hash, { settledExcludes: paths, addedExcludes: ex.added, now: nowMs }, tiangongHome);
+  }
+  updateFollowUps(tiangongHome, (doc) => { delete doc.pendingExcludes[key]; });
+  return { done: true };
+}
+
+function legacyEntryExists(root, rel) {
+  const norm = String(rel || '').replace(/\\/g, '/');
+  if (!norm || isAbsolute(norm) || norm.split('/').includes('..')) return false;
+  try {
+    lstatSync(join(root, norm));
+    return true;
+  } catch {
+    return false;
   }
 }
 
 /**
+ * 复核一个仓库迁移记录里的遗留项：冲突与跳过项的源文件已不存在（用户手工处理了），或整体跳过的越界原因已消除时，
+ * 从记录里移除；没有遗留项时状态改为 migrated。只做 lstat / realpath，不读写仓库文件。返回 { changed }
+ */
+function reconcileRepoRecord(wsHash, root, tiangongHome, nowMs) {
+  // 仓库暂时不在（网络盘断开等）时不复核，免得把仍在的冲突当成已解决
+  if (!root || !existsSync(root)) return { changed: false };
+  const rec = readMigrationStatus(tiangongHome).repos?.[wsHash];
+  if (!isPlainObjectValue(rec)) return { changed: false };
+  const conflicts = Array.isArray(rec.conflicts) ? rec.conflicts : [];
+  const skipped = Array.isArray(rec.skipped) ? rec.skipped : [];
+  if (conflicts.length === 0 && skipped.length === 0) return { changed: false };
+  const boundary = skipped.some((s) => BOUNDARY_SKIP_REASONS.has(String(s?.reason || ''))) ? checkRepoDirBoundary(root) : null;
+  const resolvedConflicts = conflicts.filter((c) => !legacyEntryExists(root, c?.from)).map((c) => String(c?.from));
+  const resolvedSkipped = skipped.filter((s) => {
+    const reason = String(s?.reason || '');
+    if (BOUNDARY_SKIP_REASONS.has(reason)) return !boundary || boundary.reason !== reason;
+    return !legacyEntryExists(root, s?.from);
+  }).map((s) => String(s?.from));
+  if (resolvedConflicts.length === 0 && resolvedSkipped.length === 0) return { changed: false };
+  return reconcileRepoMigrationRecord(wsHash, { resolvedConflicts, resolvedSkipped, now: nowMs }, tiangongHome);
+}
+
+function repoIdentity(absRoot) {
+  try {
+    const norm = normalizeWorkspaceRoot(absRoot, { collapseWorktree: false, requireExists: false });
+    return { root: norm, hash: computeWorkspaceHash(norm, { requireExists: false }) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 面板读取迁移状态前复核全部仓库记录（用户处理了冲突、跳过项但之后没再打开该仓库时，记录同样会更新）：
+ * 移除已解决的冲突与跳过项；待补写的排除尝试补写一次（排除文件位置已知时不起 git 子进程）。返回 { changed }
+ */
+export function reconcileRepoMigrationRecords(tiangongHome, { now = Date.now(), allowGit = false } = {}) {
+  const nowMs = Number(now) || Date.now();
+  let changed = 0;
+  try {
+    const follow = readFollowUps(tiangongHome);
+    const pendingEntries = isPlainObjectValue(follow?.pendingExcludes) ? Object.entries(follow.pendingExcludes) : [];
+    const coveredHashes = new Set();
+    for (const [key, entry] of pendingEntries) {
+      if (entry?.hash) coveredHashes.add(String(entry.hash));
+      if (retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit }).done) changed += 1;
+    }
+    const repos = readMigrationStatus(tiangongHome).repos || {};
+    for (const [hash, rec] of Object.entries(repos)) {
+      if (!isPlainObjectValue(rec) || typeof rec.workspaceRoot !== 'string' || !rec.workspaceRoot) continue;
+      // 记录里有待补排除、检查状态里却没有（写检查状态时中断）：按记录补一条再试
+      const recPending = Array.isArray(rec.excludePending) ? rec.excludePending.map(String).filter(isPendingRel) : [];
+      if (recPending.length > 0 && !coveredHashes.has(hash)) {
+        const key = repoKey(resolve(rec.workspaceRoot));
+        const entry = { root: rec.workspaceRoot, hash, paths: recPending, excludePath: '', since: nowMs, lastTryAt: 0, code: '' };
+        updateFollowUps(tiangongHome, (doc) => { doc.pendingExcludes[key] = entry; });
+        if (retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit }).done) changed += 1;
+      }
+      if (reconcileRepoRecord(hash, rec.workspaceRoot, tiangongHome, nowMs).changed) changed += 1;
+    }
+  } catch {
+    // 复核失败不影响读取状态
+  }
+  return { changed };
+}
+
+function rememberChecked(absRoot, value) {
+  if (!checkedRepos.has(absRoot) && checkedRepos.size >= MAX_CHECKED_REPOS) {
+    const oldest = checkedRepos.keys().next().value;
+    if (oldest !== undefined) checkedRepos.delete(oldest);
+  }
+  checkedRepos.set(absRoot, value);
+}
+
+/**
  * 读取前调用的轻量检查：仓库没有 .claude/ 目录或其中没有天工文件时只做几次 stat；
- * 有候选文件（含遗留的冲突、跳过项）时按「目录修改时间 + 候选文件」检查戳判断，戳没变就不再重跑迁移
- * （戳同时记在进程内与天工目录 state/repo-migrate-checks.json，钩子这类短命进程也不重复起 git 子进程、不重写迁移记录）
+ * 有候选文件（含遗留的冲突、跳过项）时按「.claude 目录修改时间 + 候选文件」检查戳判断，戳没变就不再重跑迁移
+ * （戳同时记在进程内与天工目录 state/repo-migrate-checks.json，钩子这类短命进程也不重复起 git 子进程、不重写迁移记录）；
+ * 因出错跳过的文件每 10 分钟重试一次。另外处理遗留项：
+ * - 写不进 .git/info/exclude 的待补条目每轮补写（.claude 已经移空删掉之后同样）
+ * - 候选文件没了（用户手工处理了冲突、跳过项）时复核迁移记录，移除已解决的遗留项
  */
 export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
   try {
     const root = String(workspaceRoot || '').trim();
     if (!root) return { ok: true, state: 'nothing' };
     const absRoot = resolve(root);
-    const legacyDir = join(absRoot, LEGACY_DIRNAME);
-    let st;
-    try {
-      st = statSync(legacyDir);
-    } catch {
+    const probe = probeLegacyDir(absRoot);
+    if (checkedRepos.get(absRoot) === probe.stamp) return { ok: true, state: 'nothing' };
+    const nowMs = Number(opts.now) || Date.now();
+    const key = repoKey(absRoot);
+    const follow = readFollowUps(opts.tiangongHome);
+    if (!follow && !probe.hasCandidate) {
+      rememberChecked(absRoot, probe.stamp);
       return { ok: true, state: 'nothing' };
     }
-    if (!st.isDirectory()) return { ok: true, state: 'nothing' };
-    const { stamp, hasCandidate } = legacyCheckStamp(legacyDir, st);
-    if (checkedRepos.get(absRoot) === stamp) return { ok: true, state: 'nothing' };
-    const remember = (value) => {
-      if (!checkedRepos.has(absRoot) && checkedRepos.size >= MAX_CHECKED_REPOS) {
-        const oldest = checkedRepos.keys().next().value;
-        if (oldest !== undefined) checkedRepos.delete(oldest);
+    // 待补写的排除：每轮补写，补上之前不缓存检查结论
+    const pending = isPlainObjectValue(follow?.pendingExcludes?.[key]) ? follow.pendingExcludes[key] : null;
+    const pendingLeft = pending ? !retryPendingExclude(opts.tiangongHome, key, pending, nowMs).done : false;
+    const persistedStamp = typeof follow?.repos?.[key] === 'string' ? follow.repos[key] : '';
+    const retryAt = Number(follow?.retryAt?.[key] || 0);
+    if (!probe.hasCandidate) {
+      // 候选文件没了：此前留有冲突或跳过项时复核迁移记录（用户手工处理了遗留项）
+      let reconciled = false;
+      if (persistedStamp || retryAt) {
+        const identity = repoIdentity(absRoot);
+        if (identity) reconciled = reconcileRepoRecord(identity.hash, identity.root, opts.tiangongHome, nowMs).changed;
+        updateFollowUps(opts.tiangongHome, (doc) => {
+          delete doc.repos[key];
+          delete doc.retryAt[key];
+        });
       }
-      checkedRepos.set(absRoot, value);
-    };
-    if (!hasCandidate) {
-      remember(stamp);
-      return { ok: true, state: 'nothing' };
+      if (!pendingLeft) rememberChecked(absRoot, probe.stamp);
+      return { ok: true, state: 'nothing', ...(reconciled ? { reconciled: true } : {}) };
     }
-    if (readPersistedCheck(opts.tiangongHome, absRoot) === stamp) {
-      remember(stamp);
+    const retryDue = retryAt > 0 && nowMs >= retryAt;
+    if (persistedStamp === probe.stamp && !retryDue) {
+      if (!pendingLeft && !retryAt) rememberChecked(absRoot, probe.stamp);
       return { ok: true, state: 'nothing', unchanged: true };
     }
-    const result = migrateRepoTiangongFiles(absRoot, opts);
+    const result = migrateRepoTiangongFiles(absRoot, { ...opts, now: nowMs });
     if (result.ok) {
-      // 迁移后（含仍有冲突或跳过项的 partial）记下新的检查戳：内容没变就不再重跑
-      try {
-        const after = statSync(legacyDir, { throwIfNoEntry: false });
-        if (after && after.isDirectory()) {
-          const next = legacyCheckStamp(legacyDir, after);
-          remember(next.stamp);
-          if (next.hasCandidate) persistCheck(opts.tiangongHome, absRoot, next.stamp);
-        }
-      } catch {
-        // 目录已被删除（全部移走）
-      }
+      // 迁移后（含仍有冲突或跳过项的 partial）记下新的检查戳：内容没变就不再重跑；因出错跳过的文件 10 分钟后重试
+      const after = probeLegacyDir(absRoot);
+      const errorSkips = (result.skipped || []).some((s) => s?.reason === 'error');
+      updateFollowUps(opts.tiangongHome, (doc) => {
+        if (after.hasCandidate) doc.repos[key] = after.stamp;
+        else delete doc.repos[key];
+        if (errorSkips) doc.retryAt[key] = nowMs + ERROR_SKIP_RETRY_MS;
+        else delete doc.retryAt[key];
+      });
+      if (!errorSkips && (result.excludePending || []).length === 0 && !pendingLeft) rememberChecked(absRoot, after.stamp);
     }
     return result;
   } catch (err) {

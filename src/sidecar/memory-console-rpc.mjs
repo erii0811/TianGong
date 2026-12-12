@@ -17,8 +17,8 @@ import {
 import { readMemoryFile } from '../core/memory-files.mjs';
 import { validateMemoryPatch } from '../core/memory-routing.mjs';
 import { acknowledgeRepoMigration, readMigrationStatus } from '../core/migration-status.mjs';
-import { resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
-import { resolveTiangongHomeForData } from '../core/tiangong-home.mjs';
+import { reconcileRepoMigrationRecords, resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
+import { describeTiangongConfig, resolveTiangongHomeForData } from '../core/tiangong-home.mjs';
 import {
   EXTERNAL_SOURCE_IDS,
   dismissExternalSourceHint,
@@ -217,7 +217,7 @@ export function createMemoryConsoleRpc(ctx) {
             throw createCodedError(`未检测到 ${status.label}，不能开启导入。`, 'SOURCE_NOT_FOUND', 409);
           }
         }
-        const res = setExternalSourceEnabled(sourceId, params.enabled, { dataDir, adapterOpts });
+        const res = failIfNotOk(setExternalSourceEnabled(sourceId, params.enabled, { dataDir, adapterOpts }));
         const sync = params.enabled ? await runSyncNow(sourceId) : null;
         broadcastEvolutionUpdated({ action: 'externalImport', sourceId, enabled: params.enabled });
         return { ok: true, enabled: res.enabled, sync, source: getExternalSourceStatus(sourceId, { dataDir, adapterOpts }) };
@@ -234,7 +234,7 @@ export function createMemoryConsoleRpc(ctx) {
       }
       case 'external.dismissHint': {
         const sourceId = requireSourceId(params);
-        dismissExternalSourceHint(sourceId, { dataDir });
+        failIfNotOk(dismissExternalSourceHint(sourceId, { dataDir }));
         return { ok: true };
       }
       case 'external.syncNow': {
@@ -315,7 +315,9 @@ export function createMemoryConsoleRpc(ctx) {
           return { ok: false, requiresConfirmation: true, note: CACHE_REBUILD_NOTE };
         }
         const sync = syncSkillLibrary({ ...hostOpts(), mode: 'now', ...(hosts ? { hosts } : {}), ...(names ? { names } : {}), force });
-        if (!sync.ok) throw createCodedError(sync.error || '生成技能失败', 'SKILL_SYNC_FAILED', 500);
+        if (!sync.ok) {
+          throw createCodedError(sync.error || '生成技能失败', sync.code || 'SKILL_SYNC_FAILED', sync.code === 'CONFIG_UNREADABLE' ? 409 : 500);
+        }
         broadcastEvolutionUpdated({ action: 'skillsUpdated' });
         return { ok: true, sync, status: getSkillLibraryStatus(hostOpts()) };
       }
@@ -551,6 +553,8 @@ export function createMemoryConsoleRpc(ctx) {
       }
       case 'migration.getStatus': {
         const home = resolveTiangongHomeForData(dataDir);
+        // 读取前复核仓库迁移记录：用户已手工处理的冲突与跳过项从记录移除，待补写的排除补写一次
+        reconcileRepoMigrationRecords(home, { allowGit: true });
         const status = readMigrationStatus(home);
         const workers = getServiceWorkers() || {};
         const maintainer = typeof workers.evolutionMaintainer?.getStatus === 'function' ? workers.evolutionMaintainer.getStatus() : null;
@@ -571,6 +575,8 @@ export function createMemoryConsoleRpc(ctx) {
           product: status.product,
           relocation: status.relocation,
           repos,
+          // 天工配置文件 config.json 读不出时由面板提示（天工不改写它，相关开关按读不到处理）
+          config: describeTiangongConfig(home),
           maintainer: maintainer ? { productMigration: maintainer.productMigration || null, relocation: maintainer.relocation || null } : null
         };
       }

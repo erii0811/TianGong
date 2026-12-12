@@ -980,6 +980,60 @@ test('friction-collector: 「天工演进」项目里的提炼会话及其子代
   assert.equal(state.sessions[normalId].evolveExcluded, false);
 });
 
+test('friction-collector: config.json 读不出时「天工演进」项目编号按读不到处理——属于项目的会话本轮不采、不缓存结论，配置恢复后照常排除', () => {
+  const dataDir = makeTempDir('tg-fc-cfg-data-');
+  const appDataDir = makeTempDir('tg-fc-cfg-app-');
+  const now = Date.parse('2026-12-11T09:00:00Z');
+  const mainId = 'aaaaaaaa-5555-2222-3333-444444444444';
+  const subId = 'bbbbbbbb-5555-2222-3333-444444444444';
+  const normalId = 'cccccccc-5555-2222-3333-444444444444';
+  const failSteps = (base) => [
+    { type: 'PLANNER_RESPONSE', created_at: new Date(base).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: '"node -e \\"[x]\\""' } }] },
+    { type: 'GENERIC', created_at: new Date(base + 1000).toISOString(), content: "Command exited with code 1.\nCommand output:\nParserError: Missing type name after '['." }
+  ];
+  writeEvolveProjectFixture(dataDir, appDataDir, [
+    { id: mainId, title: '天工语义提炼：Demo', projectId: 'evolve-project-0001' },
+    { id: normalId, title: '修构建', projectId: '' }
+  ]);
+  writeTranscriptLines(appDataDir, mainId, [
+    { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' },
+    ...failSteps(now - 50_000)
+  ]);
+  writeTranscriptLines(appDataDir, subId, [
+    { type: 'SYSTEM_MESSAGE', created_at: new Date(now - 40_000).toISOString(), content: `[Message] timestamp=x sender=${mainId} priority=MESSAGE_PRIORITY_HIGH content=请只读核实` },
+    ...failSteps(now - 30_000)
+  ]);
+  writeTranscriptLines(appDataDir, normalId, [
+    { type: 'USER_INPUT', created_at: new Date(now - 20_000).toISOString(), content: '修一下构建' },
+    ...failSteps(now - 15_000)
+  ]);
+  const cfgPath = join(resolveTiangongHomeForData(dataDir), 'config.json');
+  const good = readFileSync(cfgPath);
+  writeFileSync(cfgPath, Buffer.from(good.toString('utf8').replace(/\}\s*$/, ',}')));
+
+  const workspaceByConversation = { [mainId]: 'ws-e', [subId]: 'ws-e', [normalId]: 'ws-e' };
+  const r1 = collectFrictionSignalsOnce({ dataDir, appDataDir, now, workspaceByConversation });
+  assert.equal(r1.signalsByType.cmd_fail, 1, '只有不属于任何项目的普通会话被采集');
+  const s1 = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.equal(s1.sessions[mainId]?.evolveChecked === true, false, '判不了的会话不缓存「不是提炼会话」');
+  assert.equal(s1.sessions[subId]?.evolveChecked === true, false);
+
+  // 配置恢复：提炼会话及其子代理按项目排除，之前没采的失败命令不会回流
+  writeFileSync(cfgPath, good);
+  const r2 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 60_000, workspaceByConversation });
+  assert.equal(r2.signalsByType.cmd_fail, 0);
+  const s2 = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.equal(s2.sessions[mainId].evolveExcluded, true);
+  assert.equal(s2.sessions[subId].evolveExcluded, true);
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    const convs = db.prepare('SELECT DISTINCT conversation_id AS c FROM friction_signals').all().map((r) => r.c);
+    assert.deepEqual(convs, [normalId]);
+  } finally {
+    db.close();
+  }
+});
+
 test('friction-collector: 缺失工作区归属的历史信号按 transcript 工作目录回填，失败会话限频重试', () => {
   const dataDir = makeTempDir('tg-fc-bf-data-');
   const appDataDir = makeTempDir('tg-fc-bf-app-');

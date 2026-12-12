@@ -68,7 +68,8 @@ export function listProjectClaudeMdHints(workspaceRoots = [], opts = {}) {
 
 /**
  * 在 <仓库>/.agents/AGENTS.md 末尾追加 CLAUDE.md 引用（调用方已经过用户确认）。
- * 返回 { ok, path, created, excluded, alreadyReferenced }
+ * 返回 { ok, path, created, excluded, alreadyReferenced }；该文件未被 Git 跟踪而 .git/info/exclude 写不进时另带
+ * excludeFailed: true 与 excludeMessage（文件当前没有被忽略，会出现在待提交列表里，由面板提示手工处理）
  */
 export function addProjectClaudeMdReference(workspaceRoot, opts = {}) {
   const info = inspectProjectClaudeMd(workspaceRoot, opts);
@@ -94,7 +95,19 @@ export function addProjectClaudeMdReference(workspaceRoot, opts = {}) {
   }
   let excluded = [];
   if (!isGitTracked(info.workspaceRoot, AGENTS_RULE_REL)) {
-    excluded = appendGitInfoExclude(info.workspaceRoot, [AGENTS_RULE_REL], '天工：本机为 AG 接入项目 CLAUDE.md 的规则引用');
+    const ex = appendGitInfoExclude(info.workspaceRoot, [AGENTS_RULE_REL], '天工：本机为 AG 接入项目 CLAUDE.md 的规则引用');
+    if (!ex.ok) {
+      return {
+        ok: true,
+        path: target,
+        created,
+        excluded: [],
+        alreadyReferenced: false,
+        excludeFailed: true,
+        excludeMessage: `引用已加入，但 .git/info/exclude 写不进（${ex.code || 'ERROR'}）：${AGENTS_RULE_REL} 当前没有被 Git 忽略，会出现在待提交列表里，请手工把 /${AGENTS_RULE_REL} 加入 .git/info/exclude`
+      };
+    }
+    excluded = ex.added;
   }
   return { ok: true, path: target, created, excluded, alreadyReferenced: false };
 }

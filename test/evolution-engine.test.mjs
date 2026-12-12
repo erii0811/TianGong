@@ -47,7 +47,7 @@ import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/rep
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
-import { getEvolveProjectId, getEvolveRulesPath } from '../src/core/evolve-workspace.mjs';
+import { getEvolveRulesPath, readEvolveProjectId } from '../src/core/evolve-workspace.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
 
 const tempDirs = [];
@@ -1490,7 +1490,7 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   assert.equal(createCall.headers['x-antigravity-csrf-token'], 'secret-csrf');
   assert.equal(createCall.body.model, 'flash');
   assert.ok(createCall.body.tags.includes('tiangong-evolve'));
-  const projectId = getEvolveProjectId({ dataDir });
+  const projectId = readEvolveProjectId({ dataDir }).projectId;
   assert.ok(projectId, '项目编号先写入天工目录 config.json');
   assert.equal(createCall.body.projectId, projectId, '提炼会话归入「天工演进」项目');
   assert.equal(launchRes.projectId, projectId);
@@ -1583,6 +1583,32 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   });
   assert.equal(failRes.ok, false);
   assert.equal(failRes.code, 'EVOLVE_PROJECT_UNAVAILABLE');
+
+  // 8) config.json 损坏（尾逗号）：「天工演进」项目编号读不到，本次不拉起、不生成新编号、不新建项目，配置文件不被改写
+  resetSemanticEvolveLaunchState();
+  const cfgPath = join(resolveTiangongHomeForData(dataDir), 'config.json');
+  const brokenCfg = Buffer.from(`{ "dirVersion": 1, "evolve": { "projectId": "${projectId}" }, }`);
+  writeFileSync(cfgPath, brokenCfg);
+  knownProjects.clear();
+  const reqCountBefore = requests.length;
+  const brokenRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    dataDir,
+    now: now + 360_000,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: mockFetch,
+    exportRound: exportEvolveRound,
+    skipQuotaCheck: true
+  });
+  assert.equal(brokenRes.ok, false);
+  assert.equal(brokenRes.code, 'CONFIG_UNREADABLE');
+  assert.match(brokenRes.summary, /config\.json/);
+  assert.equal(
+    requests.slice(reqCountBefore).some((r) => /\/(ReadProjects|CreateProject|CreateConversation)$/.test(r.url)),
+    false,
+    '不查重、不新建项目、不拉起提炼会话'
+  );
+  assert.deepEqual(readFileSync(cfgPath), brokenCfg, '不写入新编号');
 });
 
 test('validateProposalInput & applyInboxProposalDecision: scopeReason 保留、4 类记忆跨范围切换与非记忆覆盖拦截', () => {

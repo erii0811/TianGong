@@ -610,7 +610,8 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         if (enable && !getExternalSourceStatus(sourceId, { ...base, detect: false }).available) {
           throw new Error(`未检测到 ${sourceId} 配置目录，不能开启导入`);
         }
-        setExternalSourceEnabled(sourceId, enable, base);
+        const switched = setExternalSourceEnabled(sourceId, enable, base);
+        if (!switched.ok) throw new Error(switched.message || '修改导入开关失败');
         const sync = enable ? syncExternalSource(sourceId, base) : null;
         emitJson(writeOut, { ok: true, enabled: enable, sync, source: getExternalSourceStatus(sourceId, base) });
         return EVOLUTION_CLI_EXIT_CODES.OK;

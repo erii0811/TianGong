@@ -2,13 +2,15 @@
  * 天工（TianGong）用户级目录契约（~/.tiangong，可用环境变量 TIANGONG_HOME 改位置）
  * - 跨宿主共享：记忆文件、常驻规则、技能库、演进数据库；各宿主插件数据目录只保留本宿主运行状态
  * - 项目记忆目录名为「工作区目录名-工作区哈希前 8 位」，内含 MEMORY.md 索引与 workspace.json
+ * - config.json 读取容忍 UTF-8 BOM；读不出（损坏、不是 UTF-8、超限）时不回退默认值、不写回，原文件备份到 backups/ 并返回错误
  * - 零第三方依赖、全链路 Fail-Open、所有写入 UTF-8 无 BOM
  */
 
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 
 export const TIANGONG_HOME_ENV = 'TIANGONG_HOME';
 /**
@@ -24,6 +26,19 @@ export const MAX_PROJECT_DIR_NAME_CHARS = 40;
 
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_WORKSPACE_JSON_BYTES = 16 * 1024;
+/** config.json 读不出时的错误码（调用方据此按「读不到」处理，不把默认值当真） */
+export const TIANGONG_CONFIG_UNREADABLE = 'CONFIG_UNREADABLE';
+const CONFIG_BACKUP_STATE_NAME = 'config-backup.json';
+const CONFIG_UNREADABLE_TEXT = Object.freeze({
+  not_file: '不是普通文件',
+  read_error: '读取失败',
+  too_large: '超过 256 KB',
+  encoding: '不是 UTF-8 文本',
+  empty: '是空文件',
+  parse_error: '不是合法的 JSON',
+  not_object: '顶层不是对象'
+});
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 // 进程内「工作区哈希 -> 项目记忆目录」解析缓存（键含天工目录，目录被删除时自动失效）
 const projectDirCache = new Map();
@@ -136,32 +151,160 @@ function mergeConfigDefaults(defaults, current) {
 }
 
 /**
- * 读取 config.json（缺失、BOM、超限或损坏时返回默认配置，不写盘）
+ * 读 config.json 的原始内容：{ ok, exists, raw, hadBom } 或 { ok: false, reason, buf, detail }
+ * 容忍 UTF-8 BOM；按严格 UTF-8 解码（GBK 等其他编码保存的文件按读不出处理，避免写回时把原字节换成替换字符）
  */
-export function readTiangongConfig(opts) {
-  const defaults = buildDefaultTiangongConfig();
+function loadConfigFile(cfgPath) {
+  let st;
   try {
-    const cfgPath = getTiangongConfigPath(opts);
-    if (!existsSync(cfgPath)) return defaults;
-    const buf = readFileSyncWithRetry(cfgPath, { encoding: null });
-    if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_CONFIG_BYTES) return defaults;
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return defaults;
-    const parsed = JSON.parse(buf.toString('utf8'));
-    return mergeConfigDefaults(defaults, parsed);
+    st = statSync(cfgPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { ok: true, exists: false, raw: null, hadBom: false };
+    return { ok: false, reason: 'read_error', buf: null, detail: String(err?.code || 'ERROR') };
+  }
+  if (!st.isFile()) return { ok: false, reason: 'not_file', buf: null };
+  let buf;
+  try {
+    buf = readFileSyncWithRetry(cfgPath, { encoding: null });
+  } catch (err) {
+    return { ok: false, reason: 'read_error', buf: null, detail: String(err?.code || 'ERROR') };
+  }
+  if (buf === null) return { ok: true, exists: false, raw: null, hadBom: false };
+  if (!Buffer.isBuffer(buf)) return { ok: false, reason: 'read_error', buf: null };
+  if (buf.length > MAX_CONFIG_BYTES) return { ok: false, reason: 'too_large', buf };
+  const hadBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  let text;
+  try {
+    text = STRICT_UTF8.decode(hadBom ? buf.subarray(3) : buf);
   } catch {
-    return defaults;
+    return { ok: false, reason: 'encoding', buf };
+  }
+  if (!text.trim()) return { ok: false, reason: 'empty', buf };
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: 'parse_error', buf };
+  }
+  if (!isPlainObject(parsed)) return { ok: false, reason: 'not_object', buf };
+  return { ok: true, exists: true, raw: parsed, hadBom };
+}
+
+function readSmallJsonFile(filePath) {
+  try {
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size > 64 * 1024) return null;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
 /**
- * 按浅层对象合并写入 config.json（原子落盘，无 BOM）
+ * 读不出的 config.json 原样备份到 <天工目录>/backups/<时间>/config.json：同一内容只备份一次（按内容哈希记在 state/config-backup.json），
+ * 返回备份路径；备份失败返回空串（Fail-Open，不影响「不写回」）
+ */
+function backupUnreadableConfig(home, buf, reason, nowMs = Date.now()) {
+  try {
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    const statePath = join(home, 'state', CONFIG_BACKUP_STATE_NAME);
+    const known = (doc) => (doc && doc.sha256 === sha256 && typeof doc.path === 'string' && existsSync(doc.path) ? doc.path : '');
+    const prior = known(readSmallJsonFile(statePath));
+    if (prior) return prior;
+    return withFileLockSync(`${statePath}.lock`, () => {
+      const again = known(readSmallJsonFile(statePath));
+      if (again) return again;
+      const stamp = new Date(Number(nowMs) || Date.now()).toISOString().replace(/[:.]/g, '-');
+      const dest = join(getTiangongBackupsDir(home), stamp, 'config.json');
+      atomicWriteFileSync(dest, buf);
+      atomicWriteFileSync(statePath, `${JSON.stringify({ sha256, path: dest, at: Number(nowMs) || Date.now(), reason })}\n`);
+      return dest;
+    }, { timeoutMs: 500, staleMs: 10000 });
+  } catch {
+    return '';
+  }
+}
+
+function unreadableConfigResult(cfgPath, reason, backupPath, detail = '') {
+  const what = CONFIG_UNREADABLE_TEXT[reason] || '读不出';
+  return {
+    ok: false,
+    code: TIANGONG_CONFIG_UNREADABLE,
+    reason,
+    path: cfgPath,
+    backupPath,
+    message: `天工配置文件 config.json ${what}${detail ? `（${detail}）` : ''}，天工不会改写它${backupPath ? `；原文件已备份到 ${backupPath}` : ''}`
+  };
+}
+
+/**
+ * 读取 config.json（不写 config.json）：
+ * - 文件不存在：{ ok: true, exists: false, config: 默认配置, raw: null }
+ * - 正常（容忍 UTF-8 BOM）：{ ok: true, exists: true, config: 默认值补齐后的配置, raw: 文件里的原对象, hadBom }
+ * - 读不出（JSON 损坏、不是 UTF-8、空文件、超过 256 KB、读失败）：不回退默认值，返回
+ *   { ok: false, code: 'CONFIG_UNREADABLE', reason, message, path, backupPath }，原文件按内容备份到天工目录 backups/（同一内容只备份一次）。
+ *   调用方一律按「读不到」处理：不把默认值当真，不据此删除、停用或新建任何东西
+ */
+export function readTiangongConfig(opts, { now = Date.now() } = {}) {
+  const home = resolveTiangongHome(opts);
+  const cfgPath = join(home, 'config.json');
+  const loaded = loadConfigFile(cfgPath);
+  if (!loaded.ok) {
+    const backupPath = loaded.buf ? backupUnreadableConfig(home, loaded.buf, loaded.reason, now) : '';
+    return unreadableConfigResult(cfgPath, loaded.reason, backupPath, loaded.detail || '');
+  }
+  const defaults = buildDefaultTiangongConfig();
+  return {
+    ok: true,
+    exists: loaded.exists,
+    path: cfgPath,
+    hadBom: loaded.hadBom,
+    raw: loaded.raw,
+    config: loaded.exists ? mergeConfigDefaults(defaults, loaded.raw) : defaults
+  };
+}
+
+/**
+ * 修改 config.json（在锁内读改写）：以文件里的原内容为底，只改补丁里出现的键（对象逐层合并，其余原样保留，不补默认值）；
+ * 文件不存在时以默认配置为底。patch 也可以是函数 (原内容) => 补丁 | null，返回 null 表示不改。
+ * 写回统一为 UTF-8 无 BOM（原文件带 BOM 时随这次写入去掉）；内容没变不写盘。
+ * 读不出时不写，返回 readTiangongConfig 的错误；写入失败返回 { ok: false, code: 'CONFIG_WRITE_FAILED' }。
+ * 成功返回 { ok: true, config, changed }
  */
 export function updateTiangongConfig(patch, opts) {
-  const current = readTiangongConfig(opts);
-  const next = mergeConfigDefaults(current, isPlainObject(patch) ? patch : {});
-  next.dirVersion = TIANGONG_DIR_VERSION;
-  atomicWriteFileSync(getTiangongConfigPath(opts), `${JSON.stringify(next, null, 2)}\n`);
-  return next;
+  const home = resolveTiangongHome(opts);
+  const cfgPath = join(home, 'config.json');
+  try {
+    return withFileLockSync(join(home, 'state', 'config.lock'), () => {
+      const read = readTiangongConfig(home);
+      if (!read.ok) return read;
+      const base = read.exists ? read.raw : buildDefaultTiangongConfig();
+      const patchObj = typeof patch === 'function' ? patch(base) : patch;
+      if (patchObj === null || patchObj === undefined) return { ok: true, config: read.config, changed: false };
+      const next = mergeConfigDefaults(base, isPlainObject(patchObj) ? patchObj : {});
+      if (next.dirVersion === undefined) next.dirVersion = TIANGONG_DIR_VERSION;
+      const changed = !read.exists || JSON.stringify(next) !== JSON.stringify(base);
+      if (changed) atomicWriteFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`);
+      return { ok: true, config: mergeConfigDefaults(buildDefaultTiangongConfig(), next), changed };
+    }, { timeoutMs: 3000, staleMs: 30000 });
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'CONFIG_WRITE_FAILED',
+      path: cfgPath,
+      message: `写入天工配置文件 config.json 失败：${String(err?.message || err)}`
+    };
+  }
+}
+
+/**
+ * 面板用的配置状态：{ ok, path, exists } 或读不出时的 { ok: false, reason, message, backupPath }
+ */
+export function describeTiangongConfig(opts) {
+  const read = readTiangongConfig(opts);
+  if (read.ok) return { ok: true, path: read.path, exists: read.exists, hadBom: read.hadBom };
+  return { ok: false, code: read.code, reason: read.reason, path: read.path, message: read.message, backupPath: read.backupPath };
 }
 
 /**
