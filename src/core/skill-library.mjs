@@ -28,6 +28,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   rmdirSync,
@@ -464,14 +465,18 @@ function listExtraFiles(dir, { excludeHosts = true } = {}) {
 
 function readDirHashes(dir) {
   try {
-    if (!statSync(dir).isDirectory()) return null;
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
   } catch {
     return null;
   }
   const out = {};
   const skill = join(dir, SKILL_FILENAME);
   try {
-    if (statSync(skill).isFile()) out[SKILL_FILENAME] = sha256(readFileSync(skill));
+    const st = lstatSync(skill);
+    // SKILL.md 被换成链接：记成对不上的哈希（按手动改过处理），不跟随链接去读
+    if (st.isSymbolicLink()) out[SKILL_FILENAME] = 'symlink';
+    else if (st.isFile()) out[SKILL_FILENAME] = sha256(readFileSync(skill));
   } catch {
     // 没有 SKILL.md
   }
@@ -483,6 +488,46 @@ function readDirHashes(dir) {
     return out;
   }
   return out;
+}
+
+/**
+ * 宿主技能目录下一层的技能目录是什么形态（只做 lstat 与 realpath，不跟随链接读内容）：
+ * - missing：不存在
+ * - dir：普通目录，且真实路径恰在宿主技能根目录（真实路径）的下一层
+ * - link / not_dir / outside / unreadable：符号链接或目录联接、不是目录、真实路径越出宿主技能根目录下一层、读不到——
+ *   一律按用户自管处理：不写、不删、不读哈希（W1 验收第 2 轮修复补齐，此前读哈希与删除都跟随链接，会删到链接目标里）
+ */
+function hostSkillDirKind(root, dir) {
+  let st;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? 'missing' : 'unreadable';
+  }
+  if (st.isSymbolicLink()) return 'link';
+  if (!st.isDirectory()) return 'not_dir';
+  try {
+    if (pathKey(dirname(realpathSync(dir))) !== pathKey(realpathSync(root))) return 'outside';
+  } catch {
+    return 'unreadable';
+  }
+  return 'dir';
+}
+
+const HOST_SKILL_DIR_KIND_TEXT = Object.freeze({
+  link: '是指向其他位置的链接（符号链接或目录联接）',
+  not_dir: '不是目录',
+  outside: '实际位置不在宿主技能目录下一层',
+  unreadable: '读不到'
+});
+
+function userManagedDirConflict(hctx, name, kind) {
+  return {
+    name,
+    kind: 'linked',
+    reason: kind,
+    message: `${hctx.label} 里的「${name}」${HOST_SKILL_DIR_KIND_TEXT[kind] || HOST_SKILL_DIR_KIND_TEXT.unreadable}，按用户自管处理：天工不写入、不删除、也不读取其中的文件；需要天工生成时请先把它换成普通目录或移走`
+  };
 }
 
 function sameHashes(a, b) {
@@ -762,6 +807,12 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
   const desiredNames = new Set(desired.map((s) => s.name));
   for (const skill of desired) {
     const dir = join(hctx.root, skill.name);
+    // 宿主里的技能目录是链接、不是目录或越出宿主技能目录下一层：按用户自管处理，强制覆盖也不动它
+    const dirKind = hostSkillDirKind(hctx.root, dir);
+    if (dirKind !== 'dir' && dirKind !== 'missing') {
+      conflicts.push(userManagedDirConflict(hctx, skill.name, dirKind));
+      continue;
+    }
     let files;
     try {
       files = renderSkillFiles(skill, hctx.hostId);
@@ -772,7 +823,7 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
     const hashes = hashFiles(files);
     const listingKey = skillListingKey(files.get(SKILL_FILENAME).toString('utf8'));
     const rec = hostManifest.skills[skill.name] || null;
-    const onDisk = readDirHashes(dir);
+    const onDisk = dirKind === 'dir' ? readDirHashes(dir) : null;
     if (!rec) {
       if (onDisk) {
         if (forceSet.has(skill.name)) {
@@ -807,6 +858,16 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
     for (const [name, rec] of Object.entries(hostManifest.skills)) {
       if (desiredNames.has(name)) continue;
       const dir = join(hctx.root, name);
+      const dirKind = hostSkillDirKind(hctx.root, dir);
+      if (dirKind === 'missing') {
+        released.push({ name, reason: 'missing' });
+        continue;
+      }
+      if (dirKind !== 'dir') {
+        // 生成副本被换成链接（或不是目录、越出宿主技能目录）：不删除、不读哈希，交还给用户自管
+        released.push({ name, reason: 'linked' });
+        continue;
+      }
       const onDisk = readDirHashes(dir);
       if (!onDisk) {
         released.push({ name, reason: 'missing' });
@@ -825,12 +886,30 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
 }
 
 /**
- * 技能目录里某个相对路径对应的文件；相对路径不合规或解析后越出技能目录时返回空串（不读不写不删）
+ * 技能目录里某个相对路径对应的文件；相对路径不合规、解析后越出技能目录，或途经的子目录被换成链接（不是普通目录）时
+ * 返回空串（不读不写不删，不跟随链接写到或删到链接目标里）
  */
 function skillFileTarget(dir, rel) {
   if (!isSafeSkillRelPath(rel)) return '';
   const target = join(dir, ...String(rel).split('/'));
-  return isInsideDir(dir, target) ? target : '';
+  if (!isInsideDir(dir, target)) return '';
+  for (let cur = dirname(target); isInsideDir(dir, cur); cur = dirname(cur)) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return '';
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return '';
+    }
+  }
+  return target;
+}
+
+function isSymlinkPath(p) {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function applyOp(op, hctx, home, nowMs) {
@@ -838,10 +917,16 @@ function applyOp(op, hctx, home, nowMs) {
   if (!isValidSkillName(op.name) || !isInsideDir(hctx.root, op.dir) || pathKey(dirname(op.dir)) !== pathKey(hctx.root)) {
     throw new Error(`技能目录越出宿主技能目录，已跳过：${op.name}`);
   }
+  // 规划之后技能目录被换成链接（或不是目录、越出宿主技能目录下一层）：写入与删除前再核对一次，按用户自管跳过
+  const dirKind = hostSkillDirKind(hctx.root, op.dir);
+  if (dirKind !== 'dir' && dirKind !== 'missing') {
+    throw new Error(userManagedDirConflict(hctx, op.name, dirKind).message);
+  }
   if (op.kind === 'remove') {
+    if (dirKind === 'missing') return { backup: '' };
     for (const rel of Object.keys(op.prevFiles || {})) {
       const target = skillFileTarget(op.dir, rel);
-      if (!target) continue;
+      if (!target || isSymlinkPath(target)) continue;
       try {
         unlinkSync(target);
       } catch {
@@ -857,7 +942,7 @@ function applyOp(op, hctx, home, nowMs) {
     return { backup: '' };
   }
   let backup = '';
-  if (op.kind === 'overwrite' && existsSync(op.dir)) {
+  if (op.kind === 'overwrite' && dirKind === 'dir') {
     backup = backupDir(op.dir, home, `skills/${hctx.hostId}/${op.name}`, nowMs);
     rmSync(op.dir, { recursive: true, force: true });
   }
@@ -870,7 +955,7 @@ function applyOp(op, hctx, home, nowMs) {
   for (const rel of Object.keys(op.prevFiles || {})) {
     if (op.files.has(rel)) continue;
     const target = skillFileTarget(op.dir, rel);
-    if (!target) continue;
+    if (!target || isSymlinkPath(target)) continue;
     try {
       unlinkSync(target);
       removeEmptyDirs(dirname(target), op.dir);
@@ -1004,13 +1089,17 @@ export function syncSkillLibrary(opts = {}) {
 function readHostSkillVersion(hostId, name, opts) {
   const root = resolveSkillHostRoot(hostId, opts);
   const dir = join(root, name);
+  // 宿主里的技能目录是链接、不是目录或越出宿主技能目录下一层：按用户自管处理，不读取、不收归
+  const dirKind = hostSkillDirKind(root, dir);
+  if (dirKind === 'missing') return null;
+  if (dirKind !== 'dir') return { error: `${HOST_SKILL_DIR_KIND_TEXT[dirKind] || HOST_SKILL_DIR_KIND_TEXT.unreadable}，按用户自管处理，天工不读取也不收归；需要收归时先把它换成普通目录`, code: 'LINKED_SKILL_DIR' };
   const text = readTextFileBounded(join(dir, SKILL_FILENAME));
   if (text === null) return null;
   let files;
   try {
     files = listExtraFiles(dir, { excludeHosts: false });
   } catch {
-    return { error: '附带文件超过数量或体积上限' };
+    return { error: '附带文件超过数量或体积上限', code: 'TOO_LARGE' };
   }
   const extra = new Map();
   for (const rel of files) extra.set(rel, readFileSync(join(dir, ...rel.split('/'))));
@@ -1040,7 +1129,7 @@ export function adoptHostSkill(input = {}, opts = {}) {
     if (!probeSkillHost(h, ctx).available) return fail('HOST_UNAVAILABLE', `未检测到 ${SKILL_HOST_LABELS[h]} 配置目录`);
     const v = readHostSkillVersion(h, name, ctx);
     if (!v) return fail('NOT_FOUND', `${SKILL_HOST_LABELS[h]} 里没有技能「${name}」或 SKILL.md 不是 UTF-8 文本`);
-    if (v.error) return fail('TOO_LARGE', `${SKILL_HOST_LABELS[h]} 里的「${name}」${v.error}`);
+    if (v.error) return fail(v.code || 'TOO_LARGE', `${SKILL_HOST_LABELS[h]} 里的「${name}」${v.error}`);
     versions[h] = v;
   }
   const primary = versions[primaryHost];
@@ -1138,7 +1227,10 @@ export function previewSkillForHost(input = {}, opts = {}) {
   if (skill.error) return fail('INVALID_SKILL', skill.error);
   const rendered = renderSkillForHost(skill.baseText, skill.overlays[hostId] ?? null);
   const available = probeSkillHost(hostId, ctx).available;
-  const hostText = available ? readTextFileBounded(join(resolveSkillHostRoot(hostId, ctx), name, SKILL_FILENAME)) : null;
+  const hostRoot = resolveSkillHostRoot(hostId, ctx);
+  const dirKind = available ? hostSkillDirKind(hostRoot, join(hostRoot, name)) : 'missing';
+  // 宿主里的技能目录是链接等用户自管形态时不跟随读取
+  const hostText = dirKind === 'dir' ? readTextFileBounded(join(hostRoot, name, SKILL_FILENAME)) : null;
   return {
     ok: true,
     name,
@@ -1148,6 +1240,7 @@ export function previewSkillForHost(input = {}, opts = {}) {
     files: skill.files,
     rendered,
     hostText,
+    ...(dirKind !== 'dir' && dirKind !== 'missing' ? { userManaged: dirKind } : {}),
     equal: hostText !== null && canonicalSkillText(hostText) === canonicalSkillText(rendered)
   };
 }

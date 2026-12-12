@@ -7,7 +7,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -573,6 +573,106 @@ test('生成清单被篡改时：技能名或文件相对路径越出宿主目�
   assert.ok(existsSync(join(env.agSkills, 'plan-run', 'SKILL.md')), '技能照常生成');
   const st = getSkillLibraryStatus(o);
   assert.equal(st.skills.find((s) => s.name === 'plan-run').hostStates.antigravity.state, 'generated');
+});
+
+function snapshotTree(dir) {
+  const out = {};
+  const walk = (cur, rel) => {
+    for (const ent of readdirSync(cur, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(join(cur, ent.name), r);
+      else out[r] = readFileSync(join(cur, ent.name), 'utf8');
+    }
+  };
+  walk(dir, '');
+  return out;
+}
+
+test('W1R2-13 宿主里的技能目录被换成指向宿主目录之外的目录联接：移出技能库、覆盖更新、备份后覆盖都按用户自管处理，不写、不删、不读其中的文件', () => {
+  const env = setupEnv('tg-skill-junction-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  const names = ['to-remove', 'to-update', 'to-force'];
+  for (const n of names) writeLibrarySkill(env, n, `---\nname: ${n}\ndescription: ${n} 描述\n---\n正文\n`, { files: { 'scripts/run.txt': `${n} 脚本\n` } });
+  assert.equal(syncSkillLibrary({ ...o, mode: 'now' }).written, 3);
+  // 把生成副本原样搬到宿主目录之外，宿主里换成指向它的目录联接（内容与清单哈希完全一致的最坏情况）
+  const outside = join(env.base, 'user-dotfiles');
+  mkdirSync(outside, { recursive: true });
+  for (const n of names) {
+    cpSync(join(env.agSkills, n), join(outside, n), { recursive: true });
+    rmSync(join(env.agSkills, n), { recursive: true, force: true });
+    symlinkSync(join(outside, n), join(env.agSkills, n), 'junction');
+  }
+  // 宿主里另有一个从没生成过的目录联接（收归、预览也不跟随读取）
+  mkdirSync(join(outside, 'user-linked'), { recursive: true });
+  writeFileSync(join(outside, 'user-linked', 'SKILL.md'), '---\nname: user-linked\ndescription: 用户的\n---\n用户正文\n');
+  symlinkSync(join(outside, 'user-linked'), join(env.agSkills, 'user-linked'), 'junction');
+  const before = snapshotTree(outside);
+  const linkPaths = [...names, 'user-linked'].map((n) => join(env.agSkills, n));
+  const childAccess = (calls) => calls.filter((c) => linkPaths.some((p) => c.path.replace(/\\/g, '/').toLowerCase().startsWith(`${p.replace(/\\/g, '/').toLowerCase()}/`)));
+  const nonLstatOnLink = (calls) => calls.filter((c) => c.fn !== 'lstatSync' && linkPaths.some((p) => c.path.replace(/\\/g, '/').toLowerCase() === p.replace(/\\/g, '/').toLowerCase()));
+
+  // 1. 移出技能库；2. 覆盖更新（技能库正文与附带文件都变了）
+  rmSync(join(getSkillLibraryDir(o), 'to-remove'), { recursive: true, force: true });
+  writeLibrarySkill(env, 'to-update', '---\nname: to-update\ndescription: to-update 描述\n---\n新正文\n', { files: { 'scripts/run.txt': '新脚本\n' } });
+  const spy1 = spyFsPaths(linkPaths);
+  let r1;
+  try {
+    r1 = syncSkillLibrary({ ...o, mode: 'now' });
+  } finally {
+    spy1.restore();
+  }
+  const h1 = r1.hosts.antigravity;
+  assert.equal(h1.removed.includes('to-remove'), false, '移出技能库时不删联接');
+  assert.ok(h1.released.some((x) => x.name === 'to-remove' && x.reason === 'linked'), '交还给用户自管');
+  assert.ok(h1.conflicts.some((c) => c.name === 'to-update' && c.kind === 'linked'), '覆盖更新：按用户自管记冲突');
+  assert.equal(h1.written.length, 0, '不往联接里写');
+  assert.deepEqual(childAccess(spy1.calls), [], '不读、不写、不删联接里的文件');
+  assert.deepEqual(nonLstatOnLink(spy1.calls), [], '对联接本身只做 lstat');
+
+  // 3. 备份后覆盖：强制覆盖也不动联接，不做备份
+  writeLibrarySkill(env, 'to-force', '---\nname: to-force\ndescription: to-force 描述\n---\n新正文\n');
+  const spy2 = spyFsPaths(linkPaths);
+  let r2;
+  try {
+    r2 = syncSkillLibrary({ ...o, mode: 'now', force: ['to-force', 'to-update'] });
+  } finally {
+    spy2.restore();
+  }
+  const h2 = r2.hosts.antigravity;
+  assert.ok(h2.conflicts.some((c) => c.name === 'to-force' && c.kind === 'linked'));
+  assert.ok(h2.conflicts.some((c) => c.name === 'to-update' && c.kind === 'linked'));
+  assert.equal(h2.backups.length, 0, '不备份、不覆盖');
+  assert.equal(h2.written.length, 0);
+  assert.deepEqual(childAccess(spy2.calls), []);
+  assert.deepEqual(nonLstatOnLink(spy2.calls), []);
+
+  // 联接目标里的文件原样保留，联接本身也都还在
+  assert.deepEqual(snapshotTree(outside), before, '宿主目录之外的文件一个不少、内容不变');
+  for (const p of linkPaths) assert.equal(lstatSync(p).isSymbolicLink(), true, `${p} 仍是联接`);
+
+  // 状态：按用户自管显示，不列待删除项、不列可收归项；收归与预览不跟随读取
+  const spy3 = spyFsPaths(linkPaths);
+  let st;
+  let adopt;
+  let preview;
+  try {
+    st = getSkillLibraryStatus(o);
+    adopt = adoptHostSkill({ name: 'user-linked', hosts: ['antigravity'] }, o);
+    preview = previewSkillForHost({ name: 'to-update', host: 'antigravity' }, o);
+  } finally {
+    spy3.restore();
+  }
+  assert.equal(st.skills.find((s) => s.name === 'to-update').hostStates.antigravity.state, 'conflict_linked');
+  assert.equal(st.skills.find((s) => s.name === 'to-force').hostStates.antigravity.state, 'conflict_linked');
+  assert.equal(st.pendingRemovals.length, 0);
+  assert.equal(st.adoptable.some((a) => a.name === 'user-linked'), false);
+  assert.equal(adopt.ok, false);
+  assert.equal(adopt.code, 'LINKED_SKILL_DIR');
+  assert.equal(preview.hostText, null);
+  assert.equal(preview.userManaged, 'link');
+  assert.deepEqual(childAccess(spy3.calls), []);
+  assert.equal(existsSync(join(getSkillLibraryDir(o), 'user-linked')), false, '不收归');
+  assert.deepEqual(snapshotTree(outside), before);
 });
 
 // =============================================================================

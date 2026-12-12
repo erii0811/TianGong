@@ -351,7 +351,8 @@ export function createMemoryConsoleRpc(ctx) {
             ok: false,
             requiresConfirmation: true,
             action,
-            targetPath: status.rulesFilePath,
+            // 规则文件是符号链接时实际改的是链接的最终目标
+            targetPath: status.writeTarget || status.rulesFilePath,
             line: status.referenceLine,
             note: CACHE_REBUILD_NOTE
           };

@@ -5630,6 +5630,90 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
   }
 });
 
+test('W1R2-12 / W1R2-13 面板：规则文件是链接而目标写不了时写明链接目标与手工处理办法、不给接入与撤销；宿主里的技能目录是链接时标为用户自管、不给「备份后覆盖」', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-links-'));
+  const linkTarget = 'C:/Users/someone/dotfiles/nowhere/AGENTS.md';
+  try {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.23.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.23.0' },
+            catalog: { models: [], effortLabels: {}, researchSubagentModels: [] }
+          };
+        }
+        if (method === 'migration.getStatus') return { ok: true, evolutionDb: null, product: null, relocation: null, repos: [] };
+        if (method === 'external.getStatus') return { ok: true, sources: [] };
+        if (method === 'external.listProjectRuleHints') return { ok: true, items: [] };
+        if (method === 'rules.getStatus') {
+          return {
+            ok: true,
+            rulesFilePath: 'C:/Users/someone/.gemini/config/AGENTS.md',
+            rulesFileExists: false,
+            rulesFileLink: { target: linkTarget, dangling: true },
+            linkBlocked: { reason: 'dir_missing', message: `宿主用户级规则文件是指向 ${linkTarget} 的符号链接，目标所在的目录不存在；天工不替换这个链接，也不替你创建目录，未接入。请先建好该目录或改正链接后重试，也可以手工在目标文件末尾加入引用行` },
+            globalPath: 'C:/tg/rules/global.md',
+            globalExists: false,
+            referenceLine: '@[天工常驻规则](~/.tiangong/rules/global.md)',
+            connected: false,
+            inlineOnly: false,
+            pending: null,
+            lastAction: null,
+            cacheNote: ''
+          };
+        }
+        if (method === 'skills.getStatus') {
+          return {
+            ok: true, libraryDir: 'C:/tg/skills', cacheNote: '',
+            hosts: [
+              { id: 'antigravity', label: 'Antigravity', enabled: true, available: true, probed: true, reason: '', root: 'C:/ag/skills' },
+              { id: 'claude', label: 'Claude', enabled: false, available: false, probed: false, reason: 'not_probed', root: 'C:/c/skills' }
+            ],
+            skills: [
+              { name: 'plan-run', description: '按计划执行', overlays: [], files: 0, origin: null, error: '', hostStates: { antigravity: { state: 'conflict_linked', message: 'Antigravity 里的「plan-run」是指向其他位置的链接（符号链接或目录联接），按用户自管处理：天工不写入、不删除、也不读取其中的文件；需要天工生成时请先把它换成普通目录或移走' }, claude: { state: 'disabled' } } },
+              { name: 'weekly', description: '周报', overlays: [], files: 0, origin: null, error: '', hostStates: { antigravity: { state: 'conflict_modified', message: '被改过' }, claude: { state: 'disabled' } } }
+            ],
+            adoptable: [], pendingRemovals: [], pending: {}, lastSync: null
+          };
+        }
+        return {};
+      }
+    });
+    const sr = session.shadowRoot;
+    try {
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-subtab-migration'));
+      sr.getElementById('evo-subtab-migration').click();
+      await waitFor(() => sr.getElementById('evo-mi-rules-link'));
+      const panelEl = sr.getElementById('evo-panel-migration');
+      assert.match(sr.getElementById('evo-mi-rules-link').textContent, /目标所在的目录不存在/);
+      assert.match(sr.getElementById('evo-mi-rules-link').textContent, /手工/);
+      assert.ok(panelEl.querySelector('[data-mi-field="rulesLinkTarget"]').textContent.includes(linkTarget), '写明链接目标');
+      assert.equal(sr.getElementById('btn-evo-rules-connect'), null, '目标写不了时不给接入');
+      assert.equal(sr.getElementById('btn-evo-rules-disconnect'), null, '也不给撤销');
+
+      sr.getElementById('evo-subtab-skills').click();
+      await waitFor(() => sr.getElementById('evo-panel-skills').querySelector('[data-skill-name="plan-run"]'));
+      const skillsEl = sr.getElementById('evo-panel-skills');
+      assert.ok(skillsEl.querySelector('[data-skill-host-state="antigravity:conflict_linked"]'));
+      assert.equal(skillsEl.querySelector('[data-skill-force="antigravity:plan-run"]'), null, '链接按用户自管处理，不给「备份后覆盖」');
+      assert.match(skillsEl.querySelector('[data-skill-linked-note="antigravity:plan-run"]').textContent, /按用户自管处理/);
+      assert.ok(skillsEl.querySelector('[data-skill-force="antigravity:weekly"]'), '普通冲突仍可备份后覆盖');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('迁移与导入、技能库：config.json 读不出时提示原因与备份位置并禁用开关；仓库迁移的跳过原因与「当前没有被忽略」的文件如实列出', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-cfg-repo-'));
   const now = Date.now();

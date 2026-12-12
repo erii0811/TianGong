@@ -1691,7 +1691,7 @@ export function normalizeTriggerInputs(input = {}) {
   return out;
 }
 
-function loadTriggersForIds(db, ids) {
+function loadTriggersForIds(db, ids, { full = false } = {}) {
   const map = new Map();
   const cleanIds = [...new Set((ids || []).map((id) => Math.trunc(Number(id))).filter((id) => Number.isInteger(id) && id > 0))];
   if (cleanIds.length === 0) return map;
@@ -1699,12 +1699,15 @@ function loadTriggersForIds(db, ids) {
   for (let i = 0; i < cleanIds.length; i += CHUNK) {
     const chunk = cleanIds.slice(i, i + CHUNK);
     const rows = db.prepare(
-      `SELECT memory_id, kind, value, evidence_json FROM memory_triggers WHERE memory_id IN (${chunk.map(() => '?').join(', ')}) ORDER BY id ASC`
+      `SELECT id, memory_id, kind, value, evidence_json, created_ms FROM memory_triggers WHERE memory_id IN (${chunk.map(() => '?').join(', ')}) ORDER BY id ASC`
     ).all(...chunk);
     for (const r of rows) {
       const memId = Number(r.memory_id);
       if (!map.has(memId)) map.set(memId, []);
-      map.get(memId).push({ kind: String(r.kind), value: String(r.value), evidence: safeParseJsonObject(r.evidence_json) });
+      const t = { kind: String(r.kind), value: String(r.value), evidence: safeParseJsonObject(r.evidence_json) };
+      // 修订快照带上触发器行的全部列（编号、证据来源、创建时间），撤销删除按原样写回
+      if (full) Object.assign(t, { rowId: Number(r.id), createdMs: Number(r.created_ms || 0) });
+      map.get(memId).push(t);
     }
   }
   return map;
@@ -1717,7 +1720,8 @@ function insertTriggersInTx(db, memoryId, triggers, nowMs) {
   );
   let inserted = 0;
   for (const t of triggers) {
-    const res = stmt.run(memoryId, t.kind, t.value, JSON.stringify(t.evidence || {}), nowMs);
+    // 证据来源写入前同样脱敏（来自模型提案或修订快照的证据也不留凭据原文）
+    const res = stmt.run(memoryId, t.kind, t.value, JSON.stringify(redactCredentialsDeep(t.evidence || {}).value), nowMs);
     inserted += Number(res?.changes || 0);
   }
   // 逐条识别之外，连同这条记忆的标题、正文合并识别一次（「-P 口令」这类单独看认不出的写法）：认得出的不作为触发器，
@@ -3356,7 +3360,14 @@ function snapshotMemoryRow(row, triggers) {
     why: String(row.why || ''),
     howToApply: String(row.how_to_apply || ''),
     hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
-    triggers: (Array.isArray(triggers) ? triggers : []).map((t) => ({ kind: t.kind, value: t.value })),
+    // 触发器带上行的全部列：证据来源（W2 自动补出触发器按它归因）、行编号与创建时间，撤销删除按原样写回
+    triggers: (Array.isArray(triggers) ? triggers : []).map((t) => ({
+      kind: t.kind,
+      value: t.value,
+      evidence: redactCredentialsDeep(t.evidence && typeof t.evidence === 'object' ? t.evidence : {}).value,
+      ...(Number(t.rowId) > 0 ? { rowId: Number(t.rowId) } : {}),
+      ...(Number(t.createdMs) > 0 ? { createdMs: Number(t.createdMs) } : {})
+    })),
     status: String(row.status || 'active'),
     tier: String(row.tier || DEFAULT_MEMORY_TIER),
     pinned: Number(row.pinned || 0) === 1,
@@ -3378,7 +3389,35 @@ function snapshotMemoryRow(row, triggers) {
 }
 
 /**
- * 在事务内把快照里新建行时没有覆盖的字段（排序分、与外部来源重复标注）写回（撤销删除按原编号恢复时使用）
+ * 唯一键（工作区、作用域、标题、外部来源）查重：按给定取值写入或改写后，会不会与另一条记忆撞键（含已归档的记忆）。
+ * 返回占用者 { id, title, status, scope, sourceType } 或 null。memoryId 给定时以该记忆当前的取值为底叠加给出的字段（改写），
+ * 并排除它自己；不给时给出的即完整取值（新建或按原编号恢复）。标题按改写时同一口径脱敏、去首尾空白后比较
+ */
+export function findMemoryUniqueKeyOwnerInTx(db, { memoryId = 0, workspaceHash, scope, title, externalRef } = {}) {
+  const id = Math.trunc(Number(memoryId)) || 0;
+  const cur = id > 0 ? db.prepare('SELECT workspace_hash, scope, title, external_ref FROM project_memories WHERE id = ?').get(id) : null;
+  if (id > 0 && !cur) return null;
+  const nextTitle = title !== undefined ? redactCredentials(String(title ?? '')).text.trim() : String(cur?.title ?? '');
+  if (!nextTitle) return null;
+  const nextScope = scope !== undefined && VALID_MEMORY_SCOPES.has(String(scope)) ? String(scope) : String(cur?.scope ?? scope ?? '');
+  const row = db.prepare(
+    'SELECT id, title, status, scope, source_type FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ? AND id <> ? LIMIT 1'
+  ).get(
+    workspaceHash !== undefined ? String(workspaceHash ?? '') : String(cur?.workspace_hash ?? ''),
+    nextScope,
+    nextTitle,
+    externalRef !== undefined ? String(externalRef ?? '') : String(cur?.external_ref ?? ''),
+    id
+  );
+  return row
+    ? { id: Number(row.id), title: String(row.title || ''), status: String(row.status || 'active'), scope: String(row.scope || ''), sourceType: String(row.source_type || 'native') }
+    : null;
+}
+
+/**
+ * 在事务内把快照里新建行时没有覆盖的字段写回（撤销删除按原编号恢复时使用）：排序分、与外部来源重复标注，
+ * 以及触发器行的编号、证据来源与创建时间（新建时触发器按快照取值写入，这里按取值对上后原样补回；写入时因含凭据被丢弃的
+ * 触发器不恢复；原行编号已被占用时保留新编号）
  */
 export function restoreSnapshotExtrasInTx(db, snap) {
   const id = Math.trunc(Number(snap?.id));
@@ -3386,7 +3425,30 @@ export function restoreSnapshotExtrasInTx(db, snap) {
   const dup = normalizeDuplicateOf(snap?.duplicateOf);
   db.prepare('UPDATE project_memories SET rank_score = ?, duplicate_of_json = ? WHERE id = ?')
     .run(Number(snap?.rankScore || 0), dup ? JSON.stringify(dup) : '', id);
+  restoreTriggerRowsInTx(db, id, snap?.triggers);
   refreshMemoryFtsInTx(db, id);
+}
+
+function restoreTriggerRowsInTx(db, memoryId, triggers) {
+  if (!Array.isArray(triggers) || triggers.length === 0) return;
+  const rows = db.prepare('SELECT id, kind, value FROM memory_triggers WHERE memory_id = ?').all(memoryId);
+  const byKey = new Map(rows.map((r) => [`${r.kind}\u0000${r.value}`, Number(r.id)]));
+  const taken = db.prepare('SELECT 1 AS x FROM memory_triggers WHERE id = ?');
+  const setEvidence = db.prepare('UPDATE memory_triggers SET evidence_json = ? WHERE id = ?');
+  const setCreated = db.prepare('UPDATE memory_triggers SET created_ms = ? WHERE id = ?');
+  const setId = db.prepare('UPDATE memory_triggers SET id = ? WHERE id = ?');
+  for (const t of triggers) {
+    if (!t || typeof t !== 'object') continue;
+    const rowId = byKey.get(`${String(t.kind || '')}\u0000${String(t.value ?? '')}`);
+    if (!rowId) continue;
+    if (t.evidence && typeof t.evidence === 'object' && !Array.isArray(t.evidence)) {
+      setEvidence.run(JSON.stringify(redactCredentialsDeep(sanitizePlainObject(t.evidence)).value), rowId);
+    }
+    const createdMs = Number(t.createdMs);
+    if (Number.isFinite(createdMs) && createdMs > 0) setCreated.run(Math.trunc(createdMs), rowId);
+    const origId = Math.trunc(Number(t.rowId));
+    if (Number.isInteger(origId) && origId > 0 && origId !== rowId && !taken.get(origId)) setId.run(origId, rowId);
+  }
 }
 
 /**
@@ -3449,7 +3511,7 @@ export function listMemoryFileHistory(ids, { dataDir } = {}) {
 function readSnapshotInTx(db, memoryId) {
   const row = db.prepare('SELECT * FROM project_memories WHERE id = ?').get(memoryId);
   if (!row) return null;
-  const triggers = loadTriggersForIds(db, [memoryId]).get(Number(memoryId)) || [];
+  const triggers = loadTriggersForIds(db, [memoryId], { full: true }).get(Number(memoryId)) || [];
   return snapshotMemoryRow(row, triggers);
 }
 

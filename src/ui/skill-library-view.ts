@@ -66,6 +66,7 @@ const HOST_STATE_LABELS: Record<string, { label: string; tone: string }> = {
   not_generated: { label: '未生成', tone: 'is-warn' },
   conflict_user_managed: { label: '冲突：用户自管同名技能', tone: 'is-danger' },
   conflict_modified: { label: '冲突：生成副本被手动改过', tone: 'is-danger' },
+  conflict_linked: { label: '用户自管：宿主里是链接或非普通目录', tone: 'is-danger' },
   conflict_render_failed: { label: '生成失败', tone: 'is-danger' },
   disabled: { label: '未开启', tone: 'is-muted' },
   unavailable: { label: '未检测到宿主', tone: 'is-muted' },
@@ -196,7 +197,14 @@ export function mountSkillLibrary(panel: HTMLElement, deps: SkillLibraryDeps): S
         pill.setAttribute('data-skill-host-state', `${h.id}:${hs.state}`);
         if (hs.message) pill.title = hs.message;
         stateRow.appendChild(pill);
-        if (hs.state.startsWith('conflict_') && hs.state !== 'conflict_render_failed') {
+        // 宿主里是链接或非普通目录的技能按用户自管处理，天工不覆盖，不给「备份后覆盖」，只在下面写明处理办法
+        if (hs.state === 'conflict_linked') {
+          if (hs.message) {
+            const note = createEl('p', 'hint', hs.message);
+            note.setAttribute('data-skill-linked-note', `${h.id}:${sk.name}`);
+            stateRow.appendChild(note);
+          }
+        } else if (hs.state.startsWith('conflict_') && hs.state !== 'conflict_render_failed') {
           const forceBtn = createButton('备份后覆盖', 'btn btn-sm btn-ghost');
           forceBtn.setAttribute('data-skill-force', `${h.id}:${sk.name}`);
           forceBtn.disabled = working;

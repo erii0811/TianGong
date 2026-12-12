@@ -1,6 +1,9 @@
 /**
  * 天工（TianGong）文本文件编码识别与按原编码的增删行（用户手写的规则文件只追加或删除天工的那一行）
- * - 识别：UTF-8（含 BOM）、UTF-16 LE / BE（含 BOM，无 BOM 时按零字节分布判断）、GBK；严格解码，解不开的一律视为无法识别
+ * - 识别：UTF-8（含 BOM）、UTF-16 LE / BE（含 BOM；无 BOM 时按零字节分布判断，不含 ASCII 的中日文文本按解码结果判断）、GBK；
+ *   严格解码，解不开的一律视为无法识别
+ * - 无 BOM 的判定顺序：零字节分布像 UTF-16 → 严格 UTF-8 → 无 BOM 的 UTF-16（解码结果全是中日文文本常用字符）→ GBK
+ *   （解码结果没有控制字符、以汉字为主）；同一份字节按 Shift-JIS 严格解码也像日文（含全角假名）时视为有歧义，一律拒绝
  * - GBK 编码表按 Node 内置的 GBK 解码器反推（零第三方依赖）；解码后再编码回来必须与原字节完全一致，否则视为无法识别
  * - 增删行在字节层面完成：只追加或删除那一行的字节，文件其余字节（含 BOM、换行风格）保持不变
  */
@@ -8,6 +11,9 @@
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const UTF16LE_BOM = Buffer.from([0xff, 0xfe]);
 const UTF16BE_BOM = Buffer.from([0xfe, 0xff]);
+// 无 BOM、零字节分布又不像 UTF-16 时，按解码结果认 UTF-16 至少要有这么多个字符（太短的字节串随机落进常用区段的概率不可忽略）
+const UTF16_TEXT_MIN_CHARS = 8;
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 export const SUPPORTED_TEXT_ENCODINGS = Object.freeze(['utf8', 'utf16le', 'utf16be', 'gbk']);
 
@@ -89,10 +95,96 @@ function decodeStrict(buf, encoding) {
     if (encoding === 'utf16le') return buf.length % 2 === 0 ? strictDecoder('utf-16le')?.decode(buf) ?? null : null;
     if (encoding === 'utf16be') return buf.length % 2 === 0 ? strictDecoder('utf-16be')?.decode(buf) ?? null : null;
     if (encoding === 'gbk') return strictDecoder('gbk')?.decode(buf) ?? null;
+    if (encoding === 'shift_jis') return strictDecoder('shift_jis')?.decode(buf) ?? null;
   } catch {
     return null;
   }
   return null;
+}
+
+function isHanCodePoint(cp) {
+  return (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0xf900 && cp <= 0xfaff);
+}
+
+function isKanaCodePoint(cp) {
+  return cp >= 0x3041 && cp <= 0x30ff;
+}
+
+// 中日文行文里与汉字相伴的标点：CJK 标点、全角字符、常用标点（破折号、引号、省略号、间隔号等）
+function isCjkPunctCodePoint(cp) {
+  return (cp >= 0x3000 && cp <= 0x303f) || (cp >= 0xff00 && cp <= 0xffef) ||
+    (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x2030 && cp <= 0x205e) || cp === 0x00b7;
+}
+
+// GBK 字符集里中文文档常用的符号：上面的标点之外，还有 Latin-1 符号、拼音字母、希腊与西里尔字母、数字形式、箭头、
+// 数学与技术符号、带圈数字、制表符、几何图形、杂项符号、CJK 兼容字符与竖排标点
+function isGbkDocumentSymbolCodePoint(cp) {
+  return isCjkPunctCodePoint(cp) ||
+    (cp >= 0x00a0 && cp <= 0x024f) || (cp >= 0x0370 && cp <= 0x04ff) || cp === 0x20ac ||
+    (cp >= 0x2100 && cp <= 0x23ff) || (cp >= 0x2460 && cp <= 0x26ff) ||
+    (cp >= 0x3200 && cp <= 0x33ff) || (cp >= 0xfe30 && cp <= 0xfe6f);
+}
+
+/**
+ * 无 BOM、零字节分布又不像 UTF-16 的字节按 UTF-16 解码后是否像中日文文本：每个字符都落在中日文文本的常用区段
+ * （制表换行与 ASCII 可打印字符、Latin-1 补充、常用标点、CJK 标点、假名、CJK 表意文字、全角字符），且汉字与假名过半。
+ * 返回字符数（不像时返回 0）。GBK 常用汉字的字节两两拼成的 UTF-16 码元落在谚文、彝文与私用区，过不了这一关
+ */
+function utf16CjkTextLength(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let total = 0;
+  let cjk = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    total += 1;
+    if (isHanCodePoint(cp) || isKanaCodePoint(cp)) {
+      cjk += 1;
+      continue;
+    }
+    if (cp === 0x09 || cp === 0x0a || cp === 0x0d || (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)) continue;
+    if (isCjkPunctCodePoint(cp)) continue;
+    return 0;
+  }
+  return cjk * 2 > total ? total : 0;
+}
+
+/**
+ * 按 GBK 解码的结果是否像中文文本（以汉字为主）：没有控制字符（制表、换行、回车除外），没有 GBK 用户自定义区
+ * （私用区）的字符；有汉字时，汉字不少于中文文档常用符号之外的其他非 ASCII 字符；没有汉字时，非 ASCII 字符须全是
+ * 中文文档常用符号（如只用了顿号、制表符的说明）。无 BOM 的 UTF-16 文本误按 GBK 解码时常夹着控制字符
+ */
+function looksLikeGbkChineseText(text) {
+  if (typeof text !== 'string' || CONTROL_CHAR_RE.test(text)) return false;
+  let han = 0;
+  let symbols = 0;
+  let other = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) continue;
+    if (cp >= 0xe000 && cp <= 0xf8ff) return false;
+    if (isHanCodePoint(cp)) han += 1;
+    else if (isGbkDocumentSymbolCodePoint(cp)) symbols += 1;
+    else other += 1;
+  }
+  return han > 0 ? han >= other : other === 0 && symbols > 0;
+}
+
+/**
+ * 同一份字节按 Shift-JIS 严格解码是否也像日文：解得开、没有控制字符、含全角假名且全角假名不少于半角片假名。
+ * 只用来认出歧义（天工不支持按 Shift-JIS 写入）：GBK 常用汉字的字节在 Shift-JIS 里多半落在半角片假名区，
+ * 严格解码成功本身不能说明是日文
+ */
+function looksLikeShiftJisJapanese(buf) {
+  const text = decodeStrict(buf, 'shift_jis');
+  if (text === null || CONTROL_CHAR_RE.test(text)) return false;
+  let fullKana = 0;
+  let halfKana = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (isKanaCodePoint(cp)) fullKana += 1;
+    else if (cp >= 0xff61 && cp <= 0xff9f) halfKana += 1;
+  }
+  return fullKana > 0 && fullKana >= halfKana;
 }
 
 function guessUtf16WithoutBom(buf) {
@@ -111,7 +203,8 @@ function guessUtf16WithoutBom(buf) {
 
 /**
  * 识别一段文件字节的编码并严格解码：返回 { ok, encoding, bom（BOM 字节，可能为空）, text } 或 { ok: false, reason }
- * 空文件按 UTF-8 无 BOM 处理
+ * reason：utf32（不支持）、ambiguous_encoding（同一份字节可按多种编码读成像样的文本，如 Shift-JIS 日文与 GBK）、
+ * unknown_encoding（都解不开或解出来不像文本）。空文件按 UTF-8 无 BOM 处理
  */
 export function decodeTextFile(buf) {
   const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
@@ -119,27 +212,55 @@ export function decodeTextFile(buf) {
   if (data.length >= 4 && ((data[0] === 0xff && data[1] === 0xfe && data[2] === 0 && data[3] === 0) || (data[0] === 0 && data[1] === 0 && data[2] === 0xfe && data[3] === 0xff))) {
     return { ok: false, reason: 'utf32' };
   }
-  const candidates = [];
-  if (data.subarray(0, 3).equals(UTF8_BOM)) candidates.push({ encoding: 'utf8', bom: UTF8_BOM });
-  else if (data.subarray(0, 2).equals(UTF16LE_BOM)) candidates.push({ encoding: 'utf16le', bom: UTF16LE_BOM });
-  else if (data.subarray(0, 2).equals(UTF16BE_BOM)) candidates.push({ encoding: 'utf16be', bom: UTF16BE_BOM });
-  else {
-    const utf16 = guessUtf16WithoutBom(data);
-    if (utf16) candidates.push({ encoding: utf16, bom: Buffer.alloc(0) });
-    candidates.push({ encoding: 'utf8', bom: Buffer.alloc(0) }, { encoding: 'gbk', bom: Buffer.alloc(0) });
+  const withBom = data.subarray(0, 3).equals(UTF8_BOM)
+    ? { encoding: 'utf8', bom: UTF8_BOM }
+    : data.subarray(0, 2).equals(UTF16LE_BOM)
+      ? { encoding: 'utf16le', bom: UTF16LE_BOM }
+      : data.subarray(0, 2).equals(UTF16BE_BOM) ? { encoding: 'utf16be', bom: UTF16BE_BOM } : null;
+  if (withBom) {
+    const accepted = acceptCandidate(data, withBom.encoding, withBom.bom);
+    return accepted || { ok: false, reason: 'unknown_encoding' };
   }
-  for (const c of candidates) {
-    const body = data.subarray(c.bom.length);
-    const text = decodeStrict(body, c.encoding);
-    if (text === null) continue;
-    if (c.encoding === 'gbk' || c.encoding === 'utf16le' || c.encoding === 'utf16be') {
-      // 解码后能原样编码回去才算识别成功（GBK 解码器也接受 GB18030 四字节序列，这类文件无法按原编码追加）
-      const back = encodeText(text, c.encoding);
-      if (!back || !back.equals(body)) continue;
-    }
-    return { ok: true, encoding: c.encoding, bom: c.bom, text };
+  const none = Buffer.alloc(0);
+  // 1. 零字节分布像 UTF-16（ASCII 为主的 UTF-16 文本）
+  const zeroGuess = guessUtf16WithoutBom(data);
+  if (zeroGuess) {
+    const accepted = acceptCandidate(data, zeroGuess, none);
+    if (accepted) return accepted;
   }
-  return { ok: false, reason: 'unknown_encoding' };
+  // 2. 严格 UTF-8
+  const utf8 = acceptCandidate(data, 'utf8', none);
+  if (utf8) return utf8;
+  // 3. 无 BOM 的 UTF-16（不含 ASCII 的中日文文本没有零字节）优先于 GBK；4. GBK 只认解码结果像中文的。
+  //    同一份字节按 Shift-JIS 也像日文、或两种 UTF-16 字节序都像、或太短而 UTF-16 与 GBK 都像时有歧义：一律拒绝，只给手工说明
+  const sjisJapanese = looksLikeShiftJisJapanese(data);
+  const utf16 = ['utf16le', 'utf16be']
+    .map((encoding) => ({ encoding, chars: utf16CjkTextLength(decodeStrict(data, encoding)) }))
+    .filter((c) => c.chars > 0);
+  if (utf16.length > 1 || (utf16.length === 1 && sjisJapanese)) return { ok: false, reason: 'ambiguous_encoding' };
+  if (utf16.length === 1 && utf16[0].chars >= UTF16_TEXT_MIN_CHARS) {
+    const accepted = acceptCandidate(data, utf16[0].encoding, none);
+    if (accepted) return accepted;
+  }
+  const gbk = acceptCandidate(data, 'gbk', none);
+  if (gbk && looksLikeGbkChineseText(gbk.text)) {
+    return sjisJapanese || utf16.length > 0 ? { ok: false, reason: 'ambiguous_encoding' } : gbk;
+  }
+  return { ok: false, reason: sjisJapanese || utf16.length > 0 ? 'ambiguous_encoding' : 'unknown_encoding' };
+}
+
+/**
+ * 按指定编码严格解码；UTF-16 与 GBK 要求解码后能原样编码回去（GBK 解码器也接受 GB18030 四字节序列，这类文件无法按原编码追加）
+ */
+function acceptCandidate(data, encoding, bom) {
+  const body = data.subarray(bom.length);
+  const text = decodeStrict(body, encoding);
+  if (text === null) return null;
+  if (encoding === 'gbk' || encoding === 'utf16le' || encoding === 'utf16be') {
+    const back = encodeText(text, encoding);
+    if (!back || !back.equals(body)) return null;
+  }
+  return { ok: true, encoding, bom, text };
 }
 
 function newlineUnit(encoding, ch) {
@@ -182,7 +303,7 @@ export function splitLinesWithByteRanges(buf, decoded) {
  * 编码的展示名（面板与报错提示用）
  */
 export function describeEncoding(decoded) {
-  if (!decoded?.ok) return '无法识别的编码';
+  if (!decoded?.ok) return decoded?.reason === 'ambiguous_encoding' ? '无法确定的编码（可能是 Shift-JIS 等）' : '无法识别的编码';
   const bom = decoded.bom && decoded.bom.length > 0 ? '（带 BOM）' : '';
   if (decoded.encoding === 'utf8') return `UTF-8${bom}`;
   if (decoded.encoding === 'utf16le') return `UTF-16 LE${bom}`;

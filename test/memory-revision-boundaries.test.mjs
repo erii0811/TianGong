@@ -4,6 +4,9 @@
  * - 撤销删除后写回同一路径的文件不被待删清单删掉；手工删文件后又放回来的仍按手工新增处理
  * - 撤销删除按原编号恢复时，创建时间、治理方式、命中、健康、置信度、排序分、来源证据、代码锚点原样写回
  * - 「已撤销」标记与恢复写入在同一个事务里：标记失败时整体不生效，重复撤销被拒；记忆已不在时不标记
+ * - W1R2-11：待删清单按原始字节比对，删除后被改过（含带 BOM 另存、超出解析上限）或读不出的文件不删；带 BOM 的手工修改照常对账
+ * - W1R2-25：撤销删除时触发器行逐列原样写回（编号、证据来源、创建时间）；撤销修订恢复的触发器带回原证据来源
+ * - W1R2-27：同名记忆已占唯一键时撤销删除、撤销修订、改标题都返回可读的冲突提示，不写任何数据；对账遇到重名不中断
  * - 全部为合成数据，使用独立临时目录
  */
 
@@ -12,7 +15,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { getMemoryRevision, listMemoryRevisions, listProjectMemories, openEvolutionDb } from '../src/core/evolution-store.mjs';
 import { forgetMemory, reconcileMemoryFiles, rollbackMemoryRevision, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
@@ -237,4 +240,219 @@ test('撤销修订时记忆已被删除：返回找不到，不把修订标成�
   assert.equal(rb.ok, false);
   assert.equal(rb.code, 'NOT_FOUND');
   assert.equal(getMemoryRevision(u.revisionId, { dataDir: env.dataDir }).rolledBackMs, null);
+});
+
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const eacces = () => Object.assign(new Error('EACCES: simulated'), { code: 'EACCES' });
+
+function forgetWhileBusy(env, s, { readFails = false } = {}) {
+  const spy = spyFsPaths([s.filePath], { throwFor: (fn) => (fn === 'unlinkSync' ? busy() : (readFails && fn === 'readFileSync' ? eacces() : null)) });
+  try {
+    assert.equal(forgetMemory({ id: s.id, reason: '用户要求删除' }, env.ctx).ok, true);
+  } finally {
+    spy.restore();
+  }
+  assert.ok(existsSync(s.filePath), '文件被占用没删掉');
+}
+
+const memoryByTitle = (env, title) => listProjectMemories({ dataDir: env.dataDir }).find((m) => m.title === title) || null;
+
+test('W1R2-11 待删清单按原始字节比对：删除后被改过并以带 BOM 保存、改得超出解析上限、记入清单时读不出、重试时读不出的文件都不删', () => {
+  const env = setup('tg-rev-rawhash-');
+  const home = resolveTiangongHomeForData(env.dataDir);
+
+  // 1. 删除后被用户改过、以带 BOM 的 UTF-8 保存：不删，移出清单，按手工新增入库（与不带 BOM 的对照组一致）
+  const a = saveMemory({ type: 'project', title: '删后带BOM改写', body: '原正文甲', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  forgetWhileBusy(env, a);
+  const edited = Buffer.concat([BOM, Buffer.from(readFileSync(a.filePath, 'utf8').replace('原正文甲', '用户后来改写的重要内容'), 'utf8')]);
+  writeFileSync(a.filePath, edited);
+  const rec1 = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec1.retriedDeletes, 0, '不删用户改过的文件');
+  assert.equal(rec1.purgedLeftovers, 0);
+  assert.ok(readFileSync(a.filePath).equals(edited), '用户改写的字节原样保留');
+  assert.equal(readPending(home).includes(basename(a.filePath)), false, '移出待删清单');
+  assert.equal(memoryByTitle(env, '删后带BOM改写')?.guidance, '用户后来改写的重要内容', '按手工新增入库');
+
+  // 2. 删除后被改得超出解析上限（256KB）：不删；解析不了也不入库
+  const b = saveMemory({ type: 'project', title: '删后改大', body: '原正文乙', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  forgetWhileBusy(env, b);
+  const big = `${readFileSync(b.filePath, 'utf8')}\n${'用户追加的大段笔记。'.repeat(30000)}\n`;
+  writeFileSync(b.filePath, big, 'utf8');
+  const rec2 = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec2.retriedDeletes, 0);
+  assert.equal(readFileSync(b.filePath, 'utf8'), big, '超出上限的用户文件不删');
+  assert.equal(readPending(home).includes(basename(b.filePath)), false);
+
+  // 3. 删除时读不出原始字节（记入清单的哈希为空），之后被用户改过：算不出就不删，按手工新增入库
+  const c = saveMemory({ type: 'project', title: '删时读不出', body: '原正文丙', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  forgetWhileBusy(env, c, { readFails: true });
+  assert.match(readPending(home), /"contentHash": ""/, '记入清单时没有哈希');
+  writeFileSync(c.filePath, readFileSync(c.filePath, 'utf8').replace('原正文丙', '用户改过的丙'), 'utf8');
+  const rec3 = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec3.retriedDeletes, 0);
+  assert.ok(existsSync(c.filePath));
+  assert.equal(memoryByTitle(env, '删时读不出')?.guidance, '用户改过的丙');
+
+  // 4. 重试时读不出：不删、移出清单；读得出之后内容仍是天工写过的版本，按修订历史补删，不以新编号复活
+  const d = saveMemory({ type: 'project', title: '重试时读不出', body: '原正文丁', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  forgetWhileBusy(env, d);
+  const unreadable = spyFsPaths([d.filePath], { throwFor: (fn) => (fn === 'readFileSync' ? eacces() : null) });
+  let rec4;
+  try {
+    rec4 = reconcileMemoryFiles(env.ctx);
+  } finally {
+    unreadable.restore();
+  }
+  assert.equal(rec4.retriedDeletes, 0, '读不出时不删');
+  assert.ok(existsSync(d.filePath));
+  assert.equal(readPending(home).includes(basename(d.filePath)), false);
+  const rec5 = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec5.added, 0, '不以新编号复活');
+  assert.equal(existsSync(d.filePath), false, '内容没被改过：按修订历史补删');
+  assert.equal(memoryByTitle(env, '重试时读不出'), null);
+});
+
+test('W1R2-11 同类：待删清单被别的进程锁着、本轮没能核对内容时，对账不删清单里的文件，也不当成手工新增', () => {
+  const env = setup('tg-rev-locked-');
+  const home = resolveTiangongHomeForData(env.dataDir);
+  const s = saveMemory({ type: 'project', title: '锁着时被改过', body: '原正文', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  forgetWhileBusy(env, s);
+  writeFileSync(s.filePath, readFileSync(s.filePath, 'utf8').replace('原正文', '用户改过的正文'), 'utf8');
+  const lockPath = join(home, 'state', 'pending-memory-file-deletes.json.lock');
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'other-process', at: Date.now() }));
+  let rec;
+  try {
+    rec = reconcileMemoryFiles(env.ctx);
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
+  assert.equal(rec.ok, true);
+  assert.ok(existsSync(s.filePath), '没核对内容时不删');
+  assert.equal(rec.added, 0, '仍在清单里：本轮不当成手工新增');
+  // 锁释放后：核对出被改过，移出清单，按手工新增入库
+  const rec2 = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec2.retriedDeletes, 0);
+  assert.ok(existsSync(s.filePath));
+  assert.equal(memoryByTitle(env, '锁着时被改过')?.guidance, '用户改过的正文');
+});
+
+test('W1R2-11 同类：手工以带 BOM 的 UTF-8 保存的记忆文件照常对账同步，之后被天工改写时用户的修改不丢；只是另存为带 BOM、内容没变时不记修订', () => {
+  const env = setup('tg-rev-bomlive-');
+  const s = saveMemory({ type: 'project', title: '带BOM编辑', body: '原正文', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+  const revisionsBefore = listMemoryRevisions(s.id, { dataDir: env.dataDir }).length;
+  // 只另存为带 BOM：只同步内容哈希，不记修订
+  writeFileSync(s.filePath, Buffer.concat([BOM, readFileSync(s.filePath)]));
+  const r1 = reconcileMemoryFiles(env.ctx);
+  assert.equal(r1.updated, 0);
+  assert.equal(listMemoryRevisions(s.id, { dataDir: env.dataDir }).length, revisionsBefore, '内容没变不记修订');
+  // 带 BOM 改正文：对账按文件内容修订（此前带 BOM 的文件被静默跳过）
+  const editedText = readFileSync(s.filePath, 'utf8').replace(/^\uFEFF/, '').replace('原正文', '用户用记事本改过的正文');
+  writeFileSync(s.filePath, Buffer.concat([BOM, Buffer.from(editedText, 'utf8')]));
+  const r2 = reconcileMemoryFiles(env.ctx);
+  assert.equal(r2.updated, 1);
+  assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [s.id] })[0].guidance, '用户用记事本改过的正文');
+  // 之后模型修订这条记忆：在用户改过的内容上修订，文件按 UTF-8 无 BOM 重写，用户的修改不丢
+  const u = updateMemory({ id: s.id, why: '补充的原因', reason: '补充原因' }, env.ctx);
+  assert.equal(u.ok, true);
+  const buf = readFileSync(s.filePath);
+  assert.notDeepEqual([...buf.subarray(0, 3)], [...BOM]);
+  assert.match(buf.toString('utf8'), /用户用记事本改过的正文/);
+  assert.match(buf.toString('utf8'), /补充的原因/);
+});
+
+test('W1R2-25 撤销删除按原编号恢复：触发器行逐列原样写回（行编号、类别、取值、证据来源、创建时间）；撤销修订恢复的触发器带回原证据来源', () => {
+  const env = setup('tg-rev-triggers-');
+  const s = saveMemory({
+    type: 'project', title: '接口约定', body: '统一返回 ok/data', why: '前端统一处理', howToApply: '新增接口时', workspaceRoot: env.ws,
+    triggers: { keywords: ['接口', '返回值'], commands: ['npm run api'] }
+  }, { ...env.ctx, conversationId: 'conv-abc', now: 1700000000000 });
+  assert.equal(s.ok, true);
+  const db = openEvolutionDb({ dataDir: env.dataDir });
+  // 各行的证据来源与创建时间各不相同（模拟不同时间、不同来源补上的触发器）
+  const ids = db.prepare('SELECT id FROM memory_triggers WHERE memory_id = ? ORDER BY id').all(s.id).map((r) => r.id);
+  assert.equal(ids.length, 3);
+  ids.forEach((id, i) => {
+    db.prepare('UPDATE memory_triggers SET evidence_json = ?, created_ms = ? WHERE id = ?')
+      .run(JSON.stringify({ from: i === 0 ? 'memory_save' : 'fingerprint_signal', conversationId: `conv-${i}`, categories: i === 2 ? ['pwsh_parser_error'] : [] }), 1700000000000 + i * 1000, id);
+  });
+  const pre = db.prepare('SELECT * FROM memory_triggers WHERE memory_id = ? ORDER BY id').all(s.id).map((r) => ({ ...r }));
+  db.close();
+  const f = forgetMemory({ id: s.id, reason: '测试删除' }, env.ctx);
+  assert.equal(f.ok, true);
+  const rb = rollbackMemoryRevision(f.revisionId, env.ctx);
+  assert.equal(rb.ok, true);
+  const db2 = openEvolutionDb({ dataDir: env.dataDir });
+  const post = db2.prepare('SELECT * FROM memory_triggers WHERE memory_id = ? ORDER BY id').all(s.id).map((r) => ({ ...r }));
+  db2.close();
+  assert.deepEqual(post, pre, '触发器行逐列一致（行编号、类别、取值、证据来源、创建时间）');
+
+  // 撤销修订：修订换掉了关键词，撤销后恢复的关键词带回原来的证据来源（不是空对象）
+  const u = updateMemory({ id: s.id, triggers: { keywords: ['新关键词'] }, reason: '换关键词' }, env.ctx);
+  assert.equal(u.ok, true);
+  assert.equal(rollbackMemoryRevision(u.revisionId, env.ctx).ok, true);
+  const db3 = openEvolutionDb({ dataDir: env.dataDir });
+  const rows = db3.prepare('SELECT kind, value, evidence_json FROM memory_triggers WHERE memory_id = ?').all(s.id);
+  db3.close();
+  const evidenceOf = new Map(rows.map((r) => [r.value, r.evidence_json]));
+  for (const v of ['接口', '返回值', 'npm run api']) {
+    assert.equal(evidenceOf.get(v), pre.find((r) => r.value === v).evidence_json, `${v} 的证据来源原样恢复`);
+  }
+  assert.equal(evidenceOf.has('新关键词'), false);
+});
+
+test('W1R2-27 同名记忆已占唯一键：撤销删除、撤销修订与改标题都返回可读的冲突提示（哪条记忆占用、怎么处理），不写任何数据；对账遇到重名不中断', () => {
+  const env = setup('tg-rev-conflict-');
+  const noSqlite = (msg) => assert.doesNotMatch(String(msg || ''), /UNIQUE|constraint|SQLITE/i, '不带 SQLite 原文');
+  const mem = (title, body) => saveMemory({ type: 'project', title, body, why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
+
+  // 1. 撤销删除：删掉之后又写了一条同名记忆
+  const s = mem('会撞名的记忆', '原来的记忆');
+  const f = forgetMemory({ id: s.id, reason: '删除' }, env.ctx);
+  const n = mem('会撞名的记忆', '新写的同名记忆');
+  assert.notEqual(n.id, s.id);
+  const rb1 = rollbackMemoryRevision(f.revisionId, env.ctx);
+  assert.equal(rb1.ok, false);
+  assert.equal(rb1.code, 'CONFLICT');
+  assert.equal(rb1.conflictMemoryId, n.id);
+  assert.match(rb1.message, new RegExp(`#${n.id}「会撞名的记忆」`), '说明哪条记忆占用');
+  assert.match(rb1.message, /改名或删除/, '说明怎么处理');
+  noSqlite(rb1.message);
+  assert.equal(getMemoryRevision(f.revisionId, { dataDir: env.dataDir }).rolledBackMs, null, '不标记已撤销');
+  assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [s.id] }).length, 0, '不恢复');
+  assert.match(readFileSync(n.filePath, 'utf8'), /新写的同名记忆/, '新记忆的文件完好');
+  // 腾出名字后再撤销：按原编号恢复
+  assert.equal(forgetMemory({ id: n.id, reason: '腾出名字' }, env.ctx).ok, true);
+  const rb2 = rollbackMemoryRevision(f.revisionId, env.ctx);
+  assert.equal(rb2.ok, true);
+  assert.equal(rb2.memoryId, s.id);
+
+  // 2. 撤销修订：改名前的标题已被另一条新记忆占用
+  const a = mem('甲方约定', '甲方正文');
+  const u = updateMemory({ id: a.id, title: '乙方约定', reason: '改名' }, env.ctx);
+  assert.equal(u.ok, true);
+  const b = mem('甲方约定', '另一条甲方约定');
+  const rb3 = rollbackMemoryRevision(u.revisionId, env.ctx);
+  assert.equal(rb3.ok, false);
+  assert.equal(rb3.code, 'CONFLICT');
+  assert.equal(rb3.conflictMemoryId, b.id);
+  noSqlite(rb3.message);
+  assert.equal(getMemoryRevision(u.revisionId, { dataDir: env.dataDir }).rolledBackMs, null, '不标记已撤销');
+  assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [a.id] })[0].title, '乙方约定', '内容不变');
+
+  // 3. memory_update 把标题改成另一条记忆的标题
+  const u2 = updateMemory({ id: a.id, title: '甲方约定', reason: '改回原名' }, env.ctx);
+  assert.equal(u2.ok, false);
+  assert.equal(u2.code, 'CONFLICT');
+  assert.equal(u2.conflictMemoryId, b.id);
+  noSqlite(u2.message);
+
+  // 4. 手工把记忆文件的标题改成同作用域另一条的标题：这一条本轮不回写，对账不中断，同一轮的手工新增照常入库
+  writeFileSync(a.filePath, readFileSync(a.filePath, 'utf8').replace('name: 乙方约定', 'name: 甲方约定'), 'utf8');
+  writeFileSync(join(dirname(a.filePath), 'hand-made.md'), '---\nname: 手工新增的记忆\ntype: project\n---\n\n手工写的正文\n', 'utf8');
+  const rec = reconcileMemoryFiles(env.ctx);
+  assert.equal(rec.ok, true, JSON.stringify(rec));
+  assert.equal(rec.titleConflicts, 1);
+  assert.equal(rec.added, 1, '同一轮的手工新增照常入库');
+  assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [a.id] })[0].title, '乙方约定');
+  assert.ok(memoryByTitle(env, '手工新增的记忆'));
 });

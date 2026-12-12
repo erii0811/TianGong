@@ -21,6 +21,8 @@ export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
 export const WHY_HEADING = '**为什么：**';
 export const HOW_HEADING = '**适用条件：**';
 const MAX_MEMORY_FILE_BYTES = 256 * 1024;
+// 按原始字节算哈希时最多读这么多（天工写出的记忆文件远小于此；更大的文件算不出哈希，按「对不上」处理：不删）
+const MAX_HASH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_SLUG_CHARS = 40;
 const INDEX_LINE_TITLE_CHARS = 40;
 const INDEX_LINE_HOW_CHARS = 60;
@@ -109,6 +111,20 @@ export function computeMemoryContentHash(text) {
 }
 
 /**
+ * 记忆文件原始字节的哈希（与 computeMemoryContentHash 同一算法：UTF-8 无 BOM 的文件两者相同；带 BOM、不是合法 UTF-8 的
+ * 文件按原始字节算，与天工写过的版本必然对不上）。不是普通文件、读失败或超过 4MB 时返回空串（算不出）
+ */
+export function hashMemoryFileBytes(filePath) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > MAX_HASH_FILE_BYTES) return '';
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 记忆 scope（库内取值）到文件头 scope 的映射
  */
 function fileScopeOf(scope) {
@@ -145,7 +161,7 @@ export function serializeMemoryFile(mem = {}) {
 }
 
 /**
- * 解析记忆文件（容忍手工编辑：缺失 YAML 头时整段视为正文；拒绝 BOM 由调用方处理）
+ * 解析记忆文件（容忍手工编辑：缺失 YAML 头时整段视为正文；开头的 BOM 去掉后再解析）
  */
 export function parseMemoryFile(text) {
   const raw = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
@@ -330,16 +346,19 @@ export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspa
 }
 
 /**
- * 读取并解析记忆文件（拒绝 BOM 与超限；失败返回 null）
+ * 读取并解析记忆文件（为空或超过 256KB、读失败返回 null）。带 UTF-8 BOM 的文件照常解析（手工以带 BOM 保存的修改也能被对账
+ * 同步，不会被静默跳过、之后被天工改写这条记忆时覆盖掉），hadBom 为 true；内容哈希按原始字节算（与 hashMemoryFileBytes 一致，
+ * UTF-8 无 BOM 的文件与此前相同），带 BOM 的文件与天工写过的版本对不上
  */
 export function readMemoryFile(filePath) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) return null;
     const buf = readFileSync(filePath);
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return null;
-    const text = buf.toString('utf8');
-    return { ...parseMemoryFile(text), contentHash: computeMemoryContentHash(text), filePath };
+    const hadBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+    const text = buf.subarray(hadBom ? 3 : 0).toString('utf8');
+    const contentHash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    return { ...parseMemoryFile(text), contentHash, filePath, ...(hadBom ? { hadBom: true } : {}) };
   } catch {
     return null;
   }

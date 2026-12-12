@@ -69,6 +69,8 @@ interface RulesStatus {
   rulesFileExists: boolean;
   rulesFileEncoding?: string;
   encodingSupported?: boolean;
+  rulesFileLink?: { target: string; dangling: boolean } | null;
+  linkBlocked?: { reason: string; message: string } | null;
   globalPath: string;
   globalExists: boolean;
   referenceLine: string;
@@ -299,15 +301,32 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     const pill = createEl('span', `status-pill ${rules.connected ? 'is-ok' : 'is-muted'}`, stateText);
     pill.id = 'evo-mi-rules-state';
     sec.appendChild(pill);
-    kv(sec, '宿主规则文件', `${rules.rulesFilePath}${rules.rulesFileExists ? '' : '（尚不存在，接入时创建）'}`, 'rulesFile');
+    const link = rules.rulesFileLink || null;
+    const fileNote = link
+      ? (rules.rulesFileExists ? '' : '（链接目标尚不存在）')
+      : (rules.rulesFileExists ? '' : '（尚不存在，接入时创建）');
+    kv(sec, '宿主规则文件', `${rules.rulesFilePath}${fileNote}`, 'rulesFile');
+    if (link) {
+      kv(sec, '链接目标', `${link.target}${rules.linkBlocked ? '' : (link.dangling ? '（不存在，接入时在这里创建）' : '（接入与撤销都写在这里，链接本身保留）')}`, 'rulesLinkTarget');
+    }
     if (rules.rulesFileExists && rules.rulesFileEncoding) kv(sec, '文件编码', rules.rulesFileEncoding, 'rulesEncoding');
     kv(sec, '引用行', rules.referenceLine, 'referenceLine');
     const encodingBlocked = rules.encodingSupported === false;
     if (encodingBlocked) {
-      const warn = createEl('p', 'hint', '规则文件的编码无法识别（支持 UTF-8、UTF-16、GBK），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行。');
+      const ambiguous = String(rules.rulesFileEncoding || '').startsWith('无法确定');
+      const warn = createEl('p', 'hint', ambiguous
+        ? '规则文件的编码无法确定（同一份内容按 GBK、UTF-16、Shift-JIS 等不止一种编码都读得通），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行，或把文件另存为 UTF-8 后重试。'
+        : '规则文件的编码无法识别（支持 UTF-8、UTF-16、GBK），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行。');
       warn.id = 'evo-mi-rules-encoding';
       sec.appendChild(warn);
     }
+    const linkBlocked = Boolean(rules.linkBlocked);
+    if (linkBlocked) {
+      const warn = createEl('p', 'hint', rules.linkBlocked?.message || '规则文件是符号链接，链接目标写不了；请手工处理。');
+      warn.id = 'evo-mi-rules-link';
+      sec.appendChild(warn);
+    }
+    const writeBlocked = encodingBlocked || linkBlocked;
     kv(sec, '天工常驻规则', `${rules.globalPath}${rules.globalExists ? '' : '（尚不存在，接入时创建）'}`, 'globalFile');
     if (rules.pending) {
       const p = createEl('p', 'evo-sk-pending', `排队中：${rules.pending.action === 'connect' ? '接入' : '撤销'}（${formatDateTime(rules.pending.requestedAt)} 提交，等待没有运行中的会话且缓存过期后写入）`);
@@ -315,13 +334,13 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       sec.appendChild(p);
     }
     const actions = createEl('div', 'evo-item-actions');
-    // 编码无法识别时不提供接入与撤销，只给上面的手工说明
-    if (!encodingBlocked && !rules.connected) {
+    // 编码无法识别或无法确定、规则文件链接的目标写不了时不提供接入与撤销，只给上面的手工说明
+    if (!writeBlocked && !rules.connected) {
       const btn = createButton('接入天工常驻规则', 'btn btn-sm btn-accent', 'btn-evo-rules-connect');
       btn.disabled = working;
       btn.addEventListener('click', () => { void changeRules('connect'); });
       actions.appendChild(btn);
-    } else if (!encodingBlocked && !rules.inlineOnly) {
+    } else if (!writeBlocked && !rules.inlineOnly) {
       const btn = createButton('撤销接入', 'btn btn-sm btn-ghost', 'btn-evo-rules-disconnect');
       btn.disabled = working;
       btn.addEventListener('click', () => { void changeRules('disconnect'); });
