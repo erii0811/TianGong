@@ -18,8 +18,11 @@ import {
   SUBSESSION_TITLE_CHARS,
   SUBSESSION_TOKEN_TARGET
 } from './evolution-contract.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 
 const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
+// 送给模型的文本先脱敏再截断：只保留截断长度加这么多字的余量再脱敏（超出部分本来就会被截掉，余量保证跨截断点的凭据完整识别）
+const REDACT_LOOKAHEAD_CHARS = 4096;
 
 /**
  * Shell 类经验的分类名（如 powershell_quoting、bash_heredoc）：产品迁移据此为旧经验标注宿主，补注据此识别命令写法经验
@@ -68,6 +71,15 @@ function oneLine(text) {
 }
 
 /**
+ * 送给模型的文本统一脱敏（与 memory_get 同一套凭据规则）：keepChars 为随后截断的长度，给定时只保留其后 4096 字余量再脱敏
+ */
+export function redactForDelivery(text, keepChars = Infinity) {
+  const raw = String(text ?? '');
+  const limit = Number.isFinite(keepChars) && keepChars >= 0 ? Math.trunc(keepChars) + REDACT_LOOKAHEAD_CHARS : Infinity;
+  return redactCredentialText(raw.length > limit ? raw.slice(0, limit) : raw);
+}
+
+/**
  * 按字符（码点）截断，超出时保留 maxChars 个字符并加省略号
  */
 export function truncateChars(text, maxChars) {
@@ -110,28 +122,30 @@ export function compareForSessionStart(a, b) {
 }
 
 /**
- * 索引行的「适用条件」：howToApply > description > 正文首句
+ * 索引行的「适用条件」：howToApply > description > 正文首句。
+ * redact 为 true 时（送给模型的索引行）各候选先脱敏再取首句与截断，keepChars 为随后截断的长度
  */
-export function applicabilityOf(entry) {
-  const how = oneLine(entry?.howToApply);
+export function applicabilityOf(entry, { redact = false, keepChars = Infinity } = {}) {
+  const clean = (v) => oneLine(redact ? redactForDelivery(v, keepChars) : v);
+  const how = clean(entry?.howToApply);
   if (how) return how;
-  const desc = oneLine(entry?.description);
+  const desc = clean(entry?.description);
   if (desc) return desc;
-  const body = oneLine(entry?.guidance || entry?.bodyFull || '');
+  const body = clean(entry?.guidance || entry?.bodyFull || '');
   if (!body) return '';
   const m = /^(.{4,}?)[。！？!?；;]/u.exec(body);
   return m ? m[1] : body;
 }
 
 /**
- * 格式化一行索引：#编号 [类型] 标题 — 适用条件（可选附记忆文件路径）
+ * 格式化一行索引：#编号 [类型] 标题 — 适用条件（可选附记忆文件路径）；标题与适用条件先脱敏再截断
  */
 export function formatIndexLine(entry, { titleChars = Infinity, conditionChars = Infinity, filePath = '' } = {}) {
-  const title = truncateChars(entry?.title || '', titleChars);
-  const cond = truncateChars(applicabilityOf(entry), conditionChars);
+  const title = truncateChars(redactForDelivery(entry?.title || '', titleChars), titleChars);
+  const cond = truncateChars(applicabilityOf(entry, { redact: true, keepChars: conditionChars }), conditionChars);
   const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${title}`;
   const line = cond ? `${head} — ${cond}` : head;
-  return filePath ? `${line}（文件：${String(filePath).replace(/\\/g, '/')}）` : line;
+  return filePath ? `${line}（文件：${redactForDelivery(String(filePath).replace(/\\/g, '/'))}）` : line;
 }
 
 /**
@@ -327,17 +341,18 @@ const TRIGGER_LABELS = Object.freeze({
 });
 
 /**
- * 情境提醒全文（§6.3）：标题行 + 正文 + 为什么 + 适用条件，按 maxChars 截断正文
+ * 情境提醒全文（§6.3）：标题行 + 正文 + 为什么 + 适用条件，按 maxChars 截断正文。
+ * 送给模型前各段先脱敏再截断（与 memory_get 同一套规则，兜住旧索引原文与手工写进记忆文件的凭据）
  */
 export function renderReminderBlock(entry, full = {}, { trigger = null, maxChars = DEFAULT_REMINDER_MAX_CHARS } = {}) {
   const triggerText = trigger?.kind
-    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.value ? ` ${truncateChars(trigger.value, 60)}` : ''}`
+    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.value ? ` ${truncateChars(redactForDelivery(trigger.value, 60), 60)}` : ''}`
     : '';
-  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${oneLine(entry?.title)}（${entry?.scope === 'project_private' || entry?.scope === 'project_shared' ? '项目' : '全局'}记忆${triggerText}）`;
-  const body = String(full.body ?? entry?.bodyFull ?? entry?.guidance ?? '').trim();
-  const why = oneLine(full.why ?? '');
-  const how = oneLine(full.howToApply ?? entry?.howToApply ?? '');
+  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${oneLine(redactForDelivery(entry?.title))}（${entry?.scope === 'project_private' || entry?.scope === 'project_shared' ? '项目' : '全局'}记忆${triggerText}）`;
   const budget = Math.max(120, Number(maxChars) || DEFAULT_REMINDER_MAX_CHARS);
+  const body = redactForDelivery(full.body ?? entry?.bodyFull ?? entry?.guidance ?? '', budget).trim();
+  const why = oneLine(redactForDelivery(full.why ?? '', 300));
+  const how = oneLine(redactForDelivery(full.howToApply ?? entry?.howToApply ?? '', 300));
   const bodyChars = Array.from(body);
   const clippedBody = bodyChars.length > budget ? `${bodyChars.slice(0, budget).join('').trimEnd()}…` : body;
   const lines = [head];

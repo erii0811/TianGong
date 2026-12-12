@@ -17,7 +17,7 @@ import {
   MEMORY_BEHAVIOR_CONDITIONS,
   MEMORY_TYPES
 } from './evolution-contract.mjs';
-import { detectCredentialLabel } from './privacy-redact.mjs';
+import { detectCredentialLabel, findContextualTriggerCredentials, redactCredentialText } from './privacy-redact.mjs';
 
 const VALID_TYPES = new Set(MEMORY_TYPES);
 const HOST_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -177,7 +177,7 @@ function validateStringList(raw, field, { maxItems = MAX_MEMORY_TRIGGER_VALUES, 
     const v = item.trim();
     if (!v) continue;
     if (charLength(v) > maxChars) return invalid('TOO_LONG', `${field} 单项不能超过 ${maxChars} 字`, field);
-    if (pattern && !pattern.test(v)) return invalid('INVALID_PARAMS', `${field} 含非法取值：${v.slice(0, 40)}`, field);
+    if (pattern && !pattern.test(v)) return invalid('INVALID_PARAMS', `${field} 含非法取值：${redactCredentialText(v).slice(0, 40)}`, field);
     const key = v.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -231,6 +231,23 @@ function scanSecrets(fields) {
     if (label) return { field: name, label };
   }
   return null;
+}
+
+const CONTEXT_TRIGGER_KIND_ORDER = Object.freeze({ command: 0, keyword: 1, path: 2 });
+
+/**
+ * 触发器在逐条校验之外，连同标题、正文合并校验一次（标题写着 sqlcmd、关键词是「-P 口令」这类单独看认不出的写法），
+ * 与记忆写入、库内扫描清洗同一口径。返回 { field, label } 或 null
+ */
+function scanTriggerContext(triggers, { title = '', body = '' } = {}) {
+  const items = (Array.isArray(triggers) ? triggers : [])
+    .filter((t) => t && t.kind in CONTEXT_TRIGGER_KIND_ORDER)
+    .map((t, i) => ({ ...t, order: i }))
+    .sort((a, b) => (CONTEXT_TRIGGER_KIND_ORDER[a.kind] - CONTEXT_TRIGGER_KIND_ORDER[b.kind]) || (a.order - b.order));
+  if (items.length === 0) return null;
+  const spans = findContextualTriggerCredentials({ title, body }, items.map((t) => String(t.value ?? '')));
+  const hit = spans.findIndex((s) => s.length > 0);
+  return hit >= 0 ? { field: `triggers.${items[hit].kind}`, label: spans[hit][0].label } : null;
 }
 
 /**
@@ -290,7 +307,7 @@ export function validateMemorySaveInput(raw = {}) {
     ['howToApply', howToApply],
     ['description', description],
     ...triggersRes.value.map((t) => [`triggers.${t.kind}`, t.value])
-  ]);
+  ]) || scanTriggerContext(triggersRes.value, { title, body });
   if (secret) {
     return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
   }
@@ -325,9 +342,10 @@ export function validateMemorySaveInput(raw = {}) {
 }
 
 /**
- * 校验 memory_update 的修订补丁（至少一项；与 memory_save 同样的长度、密钥与必填约束；reason 必填）
+ * 校验 memory_update 的修订补丁（至少一项；与 memory_save 同样的长度、密钥与必填约束；reason 必填）。
+ * currentTitle / currentBody 为修订前的标题与正文：补丁里的触发器连同（修订后的）标题、正文合并校验
  */
-export function validateMemoryPatch(raw = {}, { currentType = '' } = {}) {
+export function validateMemoryPatch(raw = {}, { currentType = '', currentTitle = '', currentBody = '' } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', '参数必须为对象');
   const reason = cleanText(raw.reason);
   if (charLength(reason) < MIN_REASON_CHARS) return invalid('MISSING_REASON', '修订必须写明原因 reason', 'reason');
@@ -394,7 +412,10 @@ export function validateMemoryPatch(raw = {}, { currentType = '' } = {}) {
     ...['title', 'body', 'why', 'howToApply', 'description'].filter((k) => patch[k] !== undefined).map((k) => [k, patch[k]]),
     ['reason', reason],
     ...(patch.triggers || []).map((t) => [`triggers.${t.kind}`, t.value])
-  ]);
+  ]) || scanTriggerContext(patch.triggers || [], {
+    title: patch.title !== undefined ? patch.title : String(currentTitle || ''),
+    body: patch.body !== undefined ? patch.body : String(currentBody || '')
+  });
   if (secret) {
     return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
   }

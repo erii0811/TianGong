@@ -42,6 +42,7 @@ import {
   deleteMemoryFile,
   MEMORY_INDEX_FILENAME,
   readMemoryFile,
+  redactMemoryTextFields,
   resolveMemoryFileDir,
   writeMemoryFile,
   writeMemoryIndexFile
@@ -57,7 +58,12 @@ import {
   listProjectMemoryDirs,
   resolveTiangongHomeForData
 } from './tiangong-home.mjs';
-import { detectCredentialLabel, findCredentials, redactCredentials } from './privacy-redact.mjs';
+import {
+  detectCredentialLabel,
+  findCredentials,
+  redactCredentials,
+  redactTriggerValuesInContext
+} from './privacy-redact.mjs';
 import { redactTextFile } from './secret-scan.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
@@ -146,7 +152,7 @@ export function findSimilarMemories({ title, body, workspaceHash = '', excludeId
     if (score >= RELATED_SIMILARITY) {
       scored.push({
         id: m.id,
-        title: m.title,
+        title: redactCredentials(m.title).text,
         memoryType: m.memoryType,
         scope: m.scope,
         score: Math.round(score * 100) / 100,
@@ -495,7 +501,7 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
   const proposal = createInboxProposal({
     targetKind: 'memory_update',
     workspaceHash: mem.workspaceHash || '',
-    title: `${action === 'forget' ? '删除' : '修订'}${scopeLabel(mem.scope)} #${mem.id}：${mem.title}`.slice(0, 120),
+    title: `${action === 'forget' ? '删除' : '修订'}${scopeLabel(mem.scope)} #${mem.id}：${redactCredentials(mem.title).text}`.slice(0, 120),
     rationale: reason,
     evidence: {
       source: String(ctx.source || `memory_${action}`),
@@ -736,7 +742,7 @@ export function updateMemory(input = {}, ctx = {}) {
     const loaded = loadMemoryOrFail(input.id, ctx);
     if (loaded.error) return loaded.error;
     const mem = loaded.mem;
-    const checked = validateMemoryPatch(input, { currentType: mem.memoryType });
+    const checked = validateMemoryPatch(input, { currentType: mem.memoryType, currentTitle: mem.title, currentBody: mem.guidance });
     if (!checked.ok) return checked;
     const { patch, reason } = checked.value;
     if (mem.scope !== 'project_private') {
@@ -800,6 +806,24 @@ export function forgetMemory(input = {}, ctx = {}) {
 // memory_get / memory_search
 // =============================================================================
 
+const CONTEXT_TRIGGER_KIND_ORDER = Object.freeze({ command: 0, keyword: 1, path: 2 });
+
+/**
+ * 返回给模型的触发器（不含精确指纹）：逐条脱敏，再连同标题、正文合并识别一次（与写入、扫描同一口径）
+ */
+function redactTriggersForModel(m) {
+  const list = (Array.isArray(m?.triggers) ? m.triggers : [])
+    .filter((t) => t.kind !== 'fingerprint')
+    .map((t) => ({ kind: t.kind, value: redactCredentials(String(t.value ?? '')).text }));
+  const order = list.map((t, i) => i).filter((i) => list[i].kind in CONTEXT_TRIGGER_KIND_ORDER)
+    .sort((a, b) => (CONTEXT_TRIGGER_KIND_ORDER[list[a].kind] - CONTEXT_TRIGGER_KIND_ORDER[list[b].kind]) || (a - b));
+  const redacted = redactTriggerValuesInContext({ title: m?.title, body: m?.guidance }, order.map((i) => list[i].value));
+  order.forEach((i, k) => {
+    list[i].value = redacted[k];
+  });
+  return list;
+}
+
 /**
  * memory_get：按编号取全文（记忆文件为准，文件不可读时退回索引内容），并记一条 memory_get 送达
  */
@@ -825,25 +849,26 @@ export function getMemories(input = {}, ctx = {}) {
       if (m.filePath && m.sourceType === 'native') {
         const file = readMemoryFile(m.filePath);
         if (file && file.body) {
-          // 记忆文件可能被手工写进凭据：返回给模型前同样脱敏
-          body = redactCredentials(file.body).text;
-          why = file.why ? redactCredentials(file.why).text : why;
-          howToApply = file.howToApply ? redactCredentials(file.howToApply).text : howToApply;
+          body = file.body;
+          why = file.why || why;
+          howToApply = file.howToApply || howToApply;
         }
       }
+      // 送给模型前统一脱敏（与 Hook 送达同一处理）：记忆文件可能被手工写进凭据，旧库行里也可能留有原文
+      const safe = redactMemoryTextFields({ title: m.title, description: m.description, body, why, howToApply });
       items.push({
         id: m.id,
-        title: m.title,
+        title: safe.title,
         memoryType: m.memoryType,
         scope: m.scope,
         status: m.status,
         tier: m.tier,
         hosts: m.hosts,
-        description: m.description,
-        body,
-        why,
-        howToApply,
-        triggers: m.triggers.filter((t) => t.kind !== 'fingerprint').map((t) => ({ kind: t.kind, value: t.value })),
+        description: safe.description,
+        body: safe.body,
+        why: safe.why,
+        howToApply: safe.howToApply,
+        triggers: redactTriggersForModel(m),
         filePath: m.filePath,
         sourceType: m.sourceType,
         ...(m.sourceType === 'external' ? { sourceRef: m.externalRef, sourceState: m.externalState || 'active' } : {}),
@@ -887,15 +912,19 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     return {
       ok: true,
       degradedLike: res.degradedLike,
-      items: res.items.map((m) => ({
-        id: m.id,
-        title: m.title,
-        memoryType: m.memoryType,
-        scope: m.scope,
-        sourceType: m.sourceType,
-        snippet: m.snippet,
-        howToApply: m.howToApply
-      }))
+      // 送给模型前统一脱敏（片段在取用时已先脱敏再截取）
+      items: res.items.map((m) => {
+        const safe = redactMemoryTextFields({ title: m.title, howToApply: m.howToApply });
+        return {
+          id: m.id,
+          title: safe.title,
+          memoryType: m.memoryType,
+          scope: m.scope,
+          sourceType: m.sourceType,
+          snippet: m.snippet,
+          howToApply: safe.howToApply
+        };
+      })
     };
   } catch (err) {
     return fail('INTERNAL_ERROR', `检索记忆失败：${String(err?.message || err)}`);

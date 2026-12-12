@@ -14,6 +14,7 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 
 export const MAX_EVENTS = 200;
 const COMPACT_TRIGGER_BYTES = 48 * 1024;
@@ -59,7 +60,8 @@ function atomicWriteLines(filePath, items) {
 }
 
 /**
- * 追加一条事件并在超阈值时滚动裁剪至最近 MAX_EVENTS 条
+ * 追加一条事件并在超阈值时滚动裁剪至最近 MAX_EVENTS 条。
+ * 目标与原因落盘前先脱敏再截断（拦截事件的目标常是命令原文，可能带口令或令牌）
  */
 export function appendEvent(entry, { dataDir } = {}) {
   try {
@@ -74,8 +76,8 @@ export function appendEvent(entry, { dataDir } = {}) {
       rule: String(entry?.rule || 'unknown'),
       action: String(entry?.action || 'info'),
       conversationId: String(entry?.conversationId || ''),
-      target: String(entry?.target || ''),
-      reason: String(entry?.reason || '').slice(0, 600),
+      target: redactCredentialText(String(entry?.target || '')),
+      reason: redactCredentialText(String(entry?.reason || '')).slice(0, 600),
       estimatedSavedUsd: Number.isFinite(Number(entry?.estimatedSavedUsd))
         ? Number(Number(entry.estimatedSavedUsd).toFixed(4))
         : 0

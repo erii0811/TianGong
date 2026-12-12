@@ -3,6 +3,7 @@
  * - scan：按报错类别把原始摩擦线索聚为主题，附命令/报错样本、涉及会话、已修复示例与已覆盖清单（只读）
  * - mark-reviewed：按 scan 返回的 untilId / cutoffTs 确定性重算同一批线索并标记已审阅（含窗口外过期线索）
  * - evidence：按聚类键定点抽取 transcript 上下文（失败输出与随后的处置步骤）
+ * - 输出里的样本、取证片段与时间线一律先脱敏再截断，整体再脱敏一次（经命令输出与「天工演进」本轮目录交给提炼会话）
  * - 零第三方依赖、Fail-Open、UTF-8 无 BOM
  */
 
@@ -30,6 +31,7 @@ import {
   isAgentScratchPath
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
@@ -98,8 +100,12 @@ function normalizeNowMs(now) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : Date.now();
 }
 
+/**
+ * 样本、取证片段与时间线的统一截断：先按统一凭据规则脱敏，再合并空白、截断（transcript 原文与旧库行里的凭据
+ * 不会以原文或残片形式进入 scan / evidence 输出与「天工演进」本轮目录）
+ */
 function clip(text, max) {
-  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const s = redactCredentialText(String(text ?? '')).replace(/\s+/g, ' ').trim();
   if (s.length <= max) return s;
   return `${s.slice(0, Math.max(0, max - 1))}…`;
 }
@@ -656,7 +662,8 @@ export function scanWorkspaceEvolution({
       }
     }
     result.staleAnchorCount = result.staleAnchors.length;
-    return result;
+    // 输出整体再脱敏一次：路径、覆盖清单与锚点标题等不经截断的字段同样不带凭据（经命令输出与本轮目录交给提炼会话）
+    return redactCredentialsDeep(result).value;
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
@@ -989,7 +996,8 @@ export function collectClusterEvidence({
   const transcriptCache = new Map();
   const items = pickSampleRows(cluster.rows, safeLimit)
     .map((item) => buildEvidenceItem(item, cluster, brainDir, transcriptCache, normRoot));
-  return {
+  // 取证片段逐段已先脱敏再截断；整体再脱敏一次，经命令输出或导出文件交给提炼会话的内容都不带凭据原文
+  return redactCredentialsDeep({
     workspaceHash: wsHash,
     cluster: key,
     found: true,
@@ -999,7 +1007,7 @@ export function collectClusterEvidence({
     sessions: cluster.convLast.size,
     hint: CATEGORY_HINTS[cluster.category] || CATEGORY_HINTS[cluster.type] || '',
     items
-  };
+  }).value;
 }
 
 // =============================================================================

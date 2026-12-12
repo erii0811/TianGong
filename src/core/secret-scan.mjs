@@ -1,7 +1,8 @@
 /**
  * 天工（TianGong）凭据扫描与清洗的底层工具（方案 §10：存量清洗一次、扫描只报位置与类别）
- * - 数据库：逐表逐文本列扫描与清洗（JSON 文本展开到字符串逐个判断）；扫描以只读连接进行，不迁移、不升级库结构
- * - 清洗只改写含凭据的单元格：含凭据的触发器整行删除（凭据片段不作为触发器）；记忆标题脱敏后撞唯一键时加编号后缀
+ * - 数据库：逐表逐文本列扫描与清洗（JSON 文本按逐个字符串 + 键名语境判断，与入库脱敏同一口径）；扫描以只读连接进行，不迁移、不升级库结构
+ * - 清洗只改写含凭据的单元格：含凭据的触发器整行删除（凭据片段不作为触发器；单独看不出、连同所属记忆的标题与正文才认得出的同样删除）；
+ *   记忆标题脱敏后撞唯一键时加编号后缀
  * - 清洗连接开启 secure_delete，清洗后整理全文检索段并 VACUUM、截断 WAL，避免原文留在空闲页或日志里
  * - 字节级扫描：直接按字节扫描数据库文件（含 -wal），发现逻辑清洗后仍残留在空闲页里的原文
  * - 文件：文本文件（记忆、备份里的技能与草案、宿主侧缓存）按文本扫描与清洗；只报位置、条数与类别，不回显凭据原文
@@ -11,8 +12,14 @@
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
-import { STRUCTURAL_CREDENTIAL_RULE_IDS, findCredentials, redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
+import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import {
+  STRUCTURAL_CREDENTIAL_RULE_IDS,
+  findContextualTriggerCredentials,
+  findCredentials,
+  redactCredentials,
+  redactCredentialsDeep
+} from './privacy-redact.mjs';
 
 const BYTE_SCAN_CHUNK = 4 * 1024 * 1024;
 const BYTE_SCAN_OVERLAP = 4096;
@@ -24,6 +31,7 @@ const DB_FILE_RE = /\.(?:db|sqlite|sqlite3)(?:-wal|-journal)?$/i;
 const DB_MAIN_FILE_RE = /\.(?:db|sqlite|sqlite3)$/i;
 const TEXT_FILE_EXTS = new Set(['.md', '.json', '.jsonl', '.txt', '.log', '.yaml', '.yml', '.toml', '.ini', '.ps1', '.psm1', '.sh', '.cmd', '.bat', '.mjs', '.js', '.cjs', '.ts', '.py', '.csv', '.xml', '.html', '.css', '.env']);
 const FTS_TABLE = 'memories_fts';
+const CONTEXT_TRIGGER_KINDS = Object.freeze({ command: 0, keyword: 1, path: 2 });
 
 function quoteIdent(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
@@ -34,29 +42,17 @@ function looksLikeJson(text) {
   return t.startsWith('{') || t.startsWith('[');
 }
 
-function labelsDeep(value, labels = new Set(), depth = 0) {
-  if (depth > 12) return labels;
-  if (typeof value === 'string') {
-    for (const f of findCredentials(value)) labels.add(f.label);
-  } else if (Array.isArray(value)) {
-    for (const v of value) labelsDeep(v, labels, depth + 1);
-  } else if (value && typeof value === 'object') {
-    for (const v of Object.values(value)) labelsDeep(v, labels, depth + 1);
-  }
-  return labels;
-}
-
 /**
- * 统计一个单元格里的凭据：JSON 文本展开到字符串逐个判断，其余按整段文本判断。返回 { count, labels }
+ * 统计一个单元格里的凭据：JSON 文本按「逐个字符串 + 键名语境 + 记忆形状的触发器语境」判断（与入库脱敏同一口径），
+ * 其余按整段文本判断。返回 { count, labels }
  */
 export function countCellSecrets(raw) {
   const text = String(raw ?? '');
   if (!text) return { count: 0, labels: [] };
   if (looksLikeJson(text)) {
     try {
-      const parsed = JSON.parse(text);
-      const res = redactCredentialsDeep(parsed);
-      return { count: res.count, labels: res.count > 0 ? [...labelsDeep(parsed)] : [] };
+      const res = redactCredentialsDeep(JSON.parse(text));
+      return { count: res.count, labels: res.count > 0 ? res.labels : [] };
     } catch {
       // 不是合法 JSON：按文本处理
     }
@@ -104,6 +100,59 @@ function tableHasColumn(db, table, column) {
 }
 
 /**
+ * 库里的触发器连同所属记忆的标题、正文合并识别（与记忆写入、MCP 拒收同一口径）：默认只返回单独看不含凭据、
+ * 合并后才认得出的触发器行（单独就含凭据的由逐单元格扫描处理）；includeIndividual 为 true 时两类都返回。
+ * memoryId 给定时只看这一条记忆。返回 [{ rowid, memoryId, count, labels }]
+ */
+export function findContextualTriggerRows(db, { memoryId = 0, includeIndividual = false } = {}) {
+  const out = [];
+  try {
+    if (!tableHasColumn(db, 'memory_triggers', 'value') || !tableHasColumn(db, 'project_memories', 'guidance')) return out;
+    const onlyId = Math.trunc(Number(memoryId) || 0);
+    const rows = db.prepare(`
+      SELECT t.rowid AS rid, t.memory_id AS mid, t.kind AS kind, t.value AS value, m.title AS title, m.guidance AS guidance
+      FROM memory_triggers t JOIN project_memories m ON m.id = t.memory_id
+      WHERE t.kind IN ('command', 'keyword', 'path')${onlyId > 0 ? ' AND t.memory_id = ?' : ''}
+      ORDER BY t.memory_id ASC, t.rowid ASC
+    `).all(...(onlyId > 0 ? [onlyId] : []));
+    const byMemory = new Map();
+    for (const r of rows) {
+      const mid = Number(r.mid);
+      if (!byMemory.has(mid)) byMemory.set(mid, { title: String(r.title || ''), body: String(r.guidance || ''), items: [] });
+      byMemory.get(mid).items.push({ rowid: Number(r.rid), kind: String(r.kind), value: String(r.value ?? '') });
+    }
+    for (const [memoryId, mem] of byMemory) {
+      const items = mem.items.slice().sort((a, b) => (CONTEXT_TRIGGER_KINDS[a.kind] - CONTEXT_TRIGGER_KINDS[b.kind]) || (a.rowid - b.rowid));
+      const spans = findContextualTriggerCredentials({ title: mem.title, body: mem.body }, items.map((i) => i.value));
+      items.forEach((item, k) => {
+        if (spans[k].length === 0) return;
+        if (!includeIndividual && findCredentials(item.value).length > 0) return;
+        out.push({ rowid: item.rowid, memoryId, count: spans[k].length, labels: [...new Set(spans[k].map((s) => s.label))] });
+      });
+    }
+  } catch {
+    // 合并识别失败不影响逐单元格扫描结论
+  }
+  return out;
+}
+
+/**
+ * 在调用方的写事务内删除一条记忆里含凭据的触发器（单独就认得出的与连同标题、正文才认得出的都删；记忆写入、修订、
+ * 恢复与库结构升级搬迁触发器后调用，与库内扫描清洗同一口径）。返回删除的行数
+ */
+export function dropContextualTriggerRows(db, { memoryId = 0 } = {}) {
+  let dropped = 0;
+  for (const hit of findContextualTriggerRows(db, { memoryId, includeIndividual: true })) {
+    try {
+      dropped += Number(db.prepare('DELETE FROM memory_triggers WHERE rowid = ?').run(hit.rowid)?.changes || 0);
+    } catch {
+      // 单行删除失败留给存量清洗处理
+    }
+  }
+  return dropped;
+}
+
+/**
  * 只读扫描一个已打开的库：返回 { total, byTable: { 表.列: 条数 }, findings: [{ table, column, rowid, count, labels }] }
  * 全文检索虚拟表是记忆正文的镜像，默认不重复计数（其中的残留由字节级扫描发现）
  */
@@ -139,6 +188,15 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = fa
       }
     } catch {
       // 单表读取失败跳过
+    }
+  }
+  // 触发器连同所属记忆的标题、正文合并识别（「-P 口令」一类单独看认不出的写法）
+  for (const hit of findContextualTriggerRows(db)) {
+    const key = 'memory_triggers.value';
+    result.byTable[key] = (result.byTable[key] || 0) + hit.count;
+    result.total += hit.count;
+    if (result.findings.length < maxFindings) {
+      result.findings.push({ table: 'memory_triggers', column: 'value', rowid: hit.rowid, count: hit.count, labels: hit.labels });
     }
   }
   return result;
@@ -206,6 +264,18 @@ export function redactDatabaseSecrets(db) {
       } catch (err) {
         out.failed.push({ table, rowid: Number(row.__rid), error: String(err?.message || err).slice(0, 200) });
       }
+    }
+  }
+  // 逐单元格清洗之后，再把连同标题、正文才认得出的凭据触发器整行删除（与写入时丢弃同一口径）
+  for (const hit of findContextualTriggerRows(db)) {
+    try {
+      db.prepare('DELETE FROM memory_triggers WHERE rowid = ?').run(hit.rowid);
+      out.droppedTriggers += 1;
+      out.redacted += hit.count;
+      out.byTable['memory_triggers.value'] = (out.byTable['memory_triggers.value'] || 0) + hit.count;
+      touched.add(hit.memoryId);
+    } catch (err) {
+      out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: String(err?.message || err).slice(0, 200) });
     }
   }
   out.touchedMemoryIds = [...touched].filter((id) => Number.isInteger(id) && id > 0);
@@ -348,7 +418,9 @@ export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {})
 }
 
 /**
- * JSON 与 JSONL 文件按解析后的字符串逐个判断（转义引号里的口令也能识别），其余按整段文本
+ * JSON 与 JSONL 文件按解析后的结构判断（逐个字符串 + 键名语境，与库内 JSON 单元格同一口径；转义引号里的口令也能识别），
+ * 解析不了的按整段文本。不再对能解析的 JSON 整段文本补扫：跨字段、跨条目拼出来的片段（前一条标题里的命令名 + 后一条的参数）
+ * 在库里逐条看不到，补扫会让文件与库的结论不一致，清洗后重建缓存又写回
  */
 function jsonKindOf(filePath) {
   const ext = extname(filePath).toLowerCase();
@@ -358,10 +430,8 @@ function jsonKindOf(filePath) {
 }
 
 function countTextSecrets(text, jsonKind) {
-  if (jsonKind === 'json') {
-    const res = countCellSecrets(text);
-    if (res.count > 0) return res;
-  } else if (jsonKind === 'jsonl') {
+  if (jsonKind === 'json') return countCellSecrets(text);
+  if (jsonKind === 'jsonl') {
     let count = 0;
     const labels = new Set();
     for (const line of text.split(/\r?\n/)) {
@@ -370,10 +440,21 @@ function countTextSecrets(text, jsonKind) {
       count += res.count;
       for (const l of res.labels) labels.add(l);
     }
-    if (count > 0) return { count, labels: [...labels] };
+    return { count, labels: [...labels] };
   }
   const found = findCredentials(text);
   return { count: found.length, labels: [...new Set(found.map((f) => f.label))] };
+}
+
+/**
+ * 重新序列化清洗后的 JSON 时沿用原文件的缩进与结尾换行
+ */
+function serializeLikeOriginal(original, value) {
+  const indentMatch = /^[[{]\r?\n([ \t]+)\S/.exec(original.trimStart());
+  const indent = indentMatch ? indentMatch[1] : '';
+  const text = indent ? JSON.stringify(value, null, indent) : JSON.stringify(value);
+  const eol = /\r\n$/.test(original) ? '\r\n' : (/\n$/.test(original) ? '\n' : '');
+  return `${text}${eol}`;
 }
 
 function redactTextContent(text, jsonKind) {
@@ -388,15 +469,14 @@ function redactTextContent(text, jsonKind) {
         count += res.count;
       }
     }
-    if (count > 0) {
-      const rest = redactCredentials(lines.join(''));
-      return { text: rest.text, count: count + rest.count };
-    }
-  } else if (jsonKind === 'json') {
-    const res = redactCell(text);
-    if (res.count > 0) {
-      const rest = redactCredentials(`${res.text}\n`);
-      return { text: rest.text, count: res.count + rest.count };
+    return { text: count > 0 ? lines.join('') : text, count };
+  }
+  if (jsonKind === 'json' && looksLikeJson(text)) {
+    try {
+      const res = redactCredentialsDeep(JSON.parse(text));
+      return res.count > 0 ? { text: serializeLikeOriginal(text, res.value), count: res.count } : { text, count: 0 };
+    } catch {
+      // 不是合法 JSON：按文本处理
     }
   }
   return redactCredentials(text);
@@ -416,21 +496,40 @@ export function scanTextFile(filePath) {
 }
 
 /**
- * 清洗一个文本文件（凭据本体替换为「[已脱敏:类别]」，其余字节不变；JSON / JSONL 按解析后的字符串清洗后重新序列化；BOM 原样保留）。
- * 返回 { changed, count }
+ * 清洗一个文本文件（凭据本体替换为「[已脱敏:类别]」，其余字节不变；JSON / JSONL 按解析后的结构清洗后重新序列化，沿用原缩进；BOM 原样保留）。
+ * lockPath 给定时在该文件锁内读改写（与写入方同一把锁，避免与钩子并发写互相覆盖）。返回 { changed, count }
  */
-export function redactTextFile(filePath) {
-  try {
+export function redactTextFile(filePath, { lockPath = '' } = {}) {
+  const run = () => {
+    // 列出之后被写入方清理掉的文件（如过期的会话状态）不算失败
+    if (!existsSync(filePath)) return { changed: false, count: 0 };
     const st = statSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_TEXT_FILE_BYTES) return { changed: false, count: 0 };
     const buf = readFileSync(filePath);
     const bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    const text = buf.subarray(bom ? 3 : 0).toString('utf8');
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(bom ? 3 : 0));
+    } catch {
+      // 不是 UTF-8 文本：整篇重写会损坏原有字节，不改写；里面认得出凭据时报失败，留给人工处理
+      const lossy = buf.subarray(bom ? 3 : 0).toString('utf8');
+      return countTextSecrets(lossy, jsonKindOf(filePath)).count > 0
+        ? { changed: false, count: 0, error: true, reason: 'encoding' }
+        : { changed: false, count: 0 };
+    }
     const res = redactTextContent(text, jsonKindOf(filePath));
     if (res.count <= 0) return { changed: false, count: 0 };
     const body = Buffer.from(res.text, 'utf8');
     atomicWriteFileSync(filePath, bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body);
     return { changed: true, count: res.count };
+  };
+  try {
+    if (!lockPath) return run();
+    let result = { changed: false, count: 0 };
+    withFileLockSync(lockPath, () => {
+      result = run();
+    }, { timeoutMs: 3000, staleMs: 30000 });
+    return result;
   } catch {
     return { changed: false, count: 0, error: true };
   }

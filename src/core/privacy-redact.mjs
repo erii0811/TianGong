@@ -891,16 +891,190 @@ export function redactCredentialText(text) {
   return redactCredentials(text).text;
 }
 
+// 预热样本：带上各条规则的锚点（私钥头、平台令牌与云厂商密钥前缀、Bearer / Basic、带凭据 URL、连接串、赋值、
+// 长短参数与命令名、明文 SecureString、中文标签），取值都是占位，只为让每条规则的正则都执行到。
+// V8 按目标字符串是单字节还是双字节分别编译正则，纯 ASCII 与含中文的样本各跑一遍
+const WARMUP_ASCII_SAMPLE = [
+  '-----BEGIN PRIVATE KEY-----', 'ghp_x github_pat_x xoxb-x eyJx.eyJx.x npm_x AIzaX sk-x AKIAX ASIAX AKIDX LTAIX',
+  'Authorization: Bearer x Basic y', 'redis://u:p@h', 'Server=h;User Id=u;Password=x;', 'password=x api_key: y token => z',
+  '--password x -Password x /p:x -pass pass:x', 'sqlcmd -P x; mysql -px; redis-cli -a x; docker login -p x; curl -u u:p h',
+  "ConvertTo-SecureString 'x' -AsPlainText"
+].join('\n');
+const WARMUP_SAMPLES = Object.freeze([WARMUP_ASCII_SAMPLE, `${WARMUP_ASCII_SAMPLE}\n密码是 x 口令：y`]);
+let credentialRulesWarm = false;
+
 /**
- * 深度克隆并对对象/数组中的全部字符串执行统一凭据脱敏（不修改入参，防循环引用）
- * 返回 { value, count }
+ * 预热统一凭据规则（每个进程一次）：规则里的正则在进程里首次执行时编译、再次执行时升级为本地代码，合计约 1–2 ms。
+ * 钩子在毫秒级预算里先调用一次，把这部分与模块加载同类的一次性开销与按条脱敏的耗时分开计；返回本次是否实际执行了预热
+ */
+export function warmUpCredentialRules() {
+  if (credentialRulesWarm) return false;
+  credentialRulesWarm = true;
+  try {
+    for (const sample of WARMUP_SAMPLES) {
+      for (let i = 0; i < 2; i += 1) collectCredentialSpans(sample);
+    }
+  } catch {
+    // 预热失败不影响之后的脱敏
+  }
+  return true;
+}
+
+/**
+ * 把一组片段（相对于原文的位置）替换为「[已脱敏:类别]」
+ */
+function applyCredentialSpans(raw, spans) {
+  if (!Array.isArray(spans) || spans.length === 0) return raw;
+  let out = '';
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    out += raw.slice(cursor, span.start) + `${REDACTED_MARK_PREFIX}:${span.label}]`;
+    cursor = span.end;
+  }
+  return out + raw.slice(cursor);
+}
+
+function mergeSpanList(spans) {
+  const sorted = spans.filter((s) => s && s.end > s.start).sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged = [];
+  for (const span of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && span.start < last.end) {
+      if (span.end > last.end) last.end = span.end;
+      continue;
+    }
+    merged.push({ ...span });
+  }
+  return merged;
+}
+
+const CONTEXT_TRIGGER_KIND_ORDER = Object.freeze({ command: 0, keyword: 1, path: 2 });
+
+/**
+ * 触发器连同所属记忆的标题、正文合并识别（「-P 口令」这类只有连同命令语境才认得出的写法）：
+ * 逐条单独识别之外，把标题、正文与各条触发器依次拼成一段（换行与制表符按空格算，同一条记忆视为同一段语境）再识别一次，
+ * 落在某条触发器上的片段算作该触发器的凭据。values 为触发器取值数组（调用方按命令、关键词、路径的顺序给出），
+ * 返回与 values 一一对应的片段数组（位置相对于各自取值，空数组表示没有凭据）。
+ * 线索入库、MCP 拒收、库内清洗与扫描共用这一口径
+ */
+export function findContextualTriggerCredentials({ title = '', body = '' } = {}, values = []) {
+  const list = (Array.isArray(values) ? values : []).map((v) => (typeof v === 'string' ? v : String(v ?? '')));
+  const out = list.map(() => []);
+  try {
+    list.forEach((v, i) => {
+      if (v) out[i] = collectCredentialSpans(v).map(({ start, end, label }) => ({ start, end, label }));
+    });
+    const flat = (s) => String(s ?? '').replace(/[\r\n\t\f\v]/g, ' ');
+    let text = [flat(title), flat(body)].filter((s) => s.trim()).join(' ');
+    if (!text.trim()) return out;
+    const regions = [];
+    list.forEach((v, i) => {
+      if (!v) return;
+      text += ' ';
+      regions.push({ i, start: text.length, end: text.length + v.length });
+      text += flat(v);
+    });
+    if (regions.length === 0) return out;
+    for (const span of collectCredentialSpans(text)) {
+      for (const r of regions) {
+        if (span.end > r.start && span.start < r.end) {
+          out[r.i].push({ start: Math.max(r.start, span.start) - r.start, end: Math.min(r.end, span.end) - r.start, label: span.label });
+        }
+      }
+    }
+    return out.map(mergeSpanList);
+  } catch {
+    return out;
+  }
+}
+
+/**
+ * 按合并口径脱敏一组触发器取值（返回与 values 一一对应的脱敏后取值；凭据本体替换为「[已脱敏:类别]」）
+ */
+export function redactTriggerValuesInContext(context = {}, values = []) {
+  const list = (Array.isArray(values) ? values : []).map((v) => (typeof v === 'string' ? v : String(v ?? '')));
+  const spans = findContextualTriggerCredentials(context, list);
+  return list.map((v, i) => applyCredentialSpans(v, spans[i]));
+}
+
+/**
+ * 记忆形状的对象（标题 + 正文 + 触发器，如修订快照、提案草案、提炼会话写回的提案）：按合并口径脱敏其中的触发器取值。
+ * 送达索引条目（带 bodyFull 字段）只带截断后的正文，其触发器在库里已按全文核对过，这里不重复按截断正文核对
+ * 返回 { node, count, labels }（没有改动时 node 为原对象）
+ */
+function redactMemoryLikeTriggers(node) {
+  const none = { node, count: 0, labels: [] };
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return none;
+  if (Object.prototype.hasOwnProperty.call(node, 'bodyFull')) return none;
+  const title = typeof node.title === 'string' ? node.title : '';
+  if (!title.trim()) return none;
+  const body = [node.body, node.guidance].find((v) => typeof v === 'string' && v.trim()) || '';
+  const refs = [];
+  if (Array.isArray(node.triggers)) {
+    node.triggers.forEach((t, i) => {
+      const kind = String(t?.kind || '');
+      if (t && typeof t === 'object' && kind in CONTEXT_TRIGGER_KIND_ORDER && typeof t.value === 'string') {
+        refs.push({ src: 'triggers', i, rank: CONTEXT_TRIGGER_KIND_ORDER[kind], value: t.value });
+      }
+    });
+  }
+  for (const [key, kind] of [['commands', 'command'], ['keywords', 'keyword'], ['pathGlobs', 'path'], ['paths', 'path']]) {
+    if (!Array.isArray(node[key])) continue;
+    node[key].forEach((v, i) => {
+      if (typeof v === 'string') refs.push({ src: key, i, rank: CONTEXT_TRIGGER_KIND_ORDER[kind], value: v });
+    });
+  }
+  if (refs.length === 0) return none;
+  refs.sort((a, b) => a.rank - b.rank);
+  const spans = findContextualTriggerCredentials({ title, body }, refs.map((r) => r.value));
+  let count = 0;
+  const labels = new Set();
+  let out = null;
+  refs.forEach((ref, k) => {
+    if (spans[k].length === 0) return;
+    if (!out) out = { ...node };
+    if (out[ref.src] === node[ref.src]) out[ref.src] = node[ref.src].slice();
+    const redacted = applyCredentialSpans(ref.value, spans[k]);
+    if (ref.src === 'triggers') out.triggers[ref.i] = { ...out.triggers[ref.i], value: redacted };
+    else out[ref.src][ref.i] = redacted;
+    count += spans[k].length;
+    for (const s of spans[k]) labels.add(s.label);
+  });
+  return out ? { node: out, count, labels: [...labels] } : none;
+}
+
+/**
+ * 键名像口令、密钥、令牌（与 secret_assignment 同一套键名判断）时，取值按凭据判断：与「"键": "值"」写法的口径一致
+ * （带引号的取值不含引号、反斜杠与换行，最长 256 字；口令类键名的纯数字取值也算）。返回类别标签或空串
+ */
+function keyedCredentialLabel(key, value) {
+  let text;
+  if (typeof value === 'string') text = value;
+  else if (typeof value === 'number' && Number.isFinite(value)) text = String(value);
+  else return '';
+  if (!text || text.length > 256 || /[\r\n"'`\\]/.test(text)) return '';
+  const kind = credentialKeyKind(key);
+  if (!kind) return '';
+  return looksLikeSecretValue(text, { kind }) ? '口令' : '';
+}
+
+/**
+ * 深度克隆并对对象/数组执行统一凭据脱敏（不修改入参，防循环引用）：
+ * - 全部字符串按统一规则逐个脱敏；
+ * - 键名像口令、密钥、令牌（DB_PASSWORD、apiToken、client_secret 等）时取值整体按凭据判断，与文本里「"键": "值"」的口径一致；
+ * - 键名本身含凭据的同样脱敏（撞名时加「#序号」后缀，不丢取值）；
+ * - 记忆形状的对象（标题 + 正文 + 触发器）里的触发器连同标题、正文合并识别。
+ * 线索、提案入库与库、文件的扫描清洗共用这一口径。返回 { value, count, labels }
  */
 export function redactCredentialsDeep(value) {
   let count = 0;
+  const labels = new Set();
   const walk = (node, depth, ancestors) => {
     if (typeof node === 'string') {
       const res = redactCredentials(node);
       count += res.count;
+      for (const l of res.labels) labels.add(l);
       return res.text;
     }
     if (node === null || node === undefined || typeof node !== 'object') return node;
@@ -908,10 +1082,31 @@ export function redactCredentialsDeep(value) {
     ancestors.add(node);
     try {
       if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1, ancestors));
+      const ctx = redactMemoryLikeTriggers(node);
+      count += ctx.count;
+      for (const l of ctx.labels) labels.add(l);
+      const src = ctx.node;
       const out = {};
-      for (const [key, val] of Object.entries(node)) {
+      for (const [key, val] of Object.entries(src)) {
         if (FORBIDDEN_CLONE_KEYS.has(key)) continue;
-        out[key] = walk(val, depth + 1, ancestors);
+        let outKey = key;
+        const keyRes = redactCredentials(key);
+        if (keyRes.count > 0) {
+          count += keyRes.count;
+          for (const l of keyRes.labels) labels.add(l);
+          outKey = keyRes.text;
+          for (let n = 2; Object.prototype.hasOwnProperty.call(out, outKey) || FORBIDDEN_CLONE_KEYS.has(outKey); n += 1) {
+            outKey = `${keyRes.text}#${n}`;
+          }
+        }
+        const keyedLabel = keyedCredentialLabel(key, val);
+        if (keyedLabel) {
+          count += 1;
+          labels.add(keyedLabel);
+          out[outKey] = `${REDACTED_MARK_PREFIX}:${keyedLabel}]`;
+          continue;
+        }
+        out[outKey] = walk(val, depth + 1, ancestors);
       }
       return out;
     } finally {
@@ -919,9 +1114,10 @@ export function redactCredentialsDeep(value) {
     }
   };
   try {
-    return { value: walk(value, 0, new Set()), count };
+    const out = walk(value, 0, new Set());
+    return { value: out, count, labels: [...labels] };
   } catch {
-    return { value, count: 0 };
+    return { value, count: 0, labels: [] };
   }
 }
 

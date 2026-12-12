@@ -20,6 +20,7 @@ import {
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
 
@@ -45,7 +46,7 @@ function safeTruncateChars(text, maxChars) {
   return raw.slice(0, end).trimEnd();
 }
 
-function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash = false } = {}) {
+function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash = false, onSecret = 'keep' } = {}) {
   if (!Array.isArray(list)) return [];
   const out = [];
   const seen = new Set();
@@ -54,13 +55,26 @@ function sanitizeStringList(list, maxItems, maxItemChars = 120, { normalizeSlash
     let val = item.trim();
     if (!val) continue;
     if (normalizeSlash) val = val.replace(/\\/g, '/').replace(/^\.\/+/, '');
-    val = safeTruncateChars(val, maxItemChars);
+    // 含凭据的条目不截断（截断会留下认不出的残片）：触发器类原样交给入库时按「凭据片段不作为触发器」整体丢弃
+    // （报错原文只保留由它归出的报错类别），其余直接丢弃
+    if (findCredentials(val).length > 0) {
+      if (onSecret === 'drop') continue;
+    } else {
+      val = safeTruncateChars(val, maxItemChars);
+    }
     if (!val || seen.has(val)) continue;
     seen.add(val);
     out.push(val);
     if (out.length >= maxItems) break;
   }
   return out;
+}
+
+/**
+ * 文本字段先脱敏再截断（仓库文件可被手工编辑，凭据跨截断点时不留残片）
+ */
+function safeText(value, maxChars) {
+  return safeTruncateChars(redactCredentialText(String(value ?? '')).trim(), maxChars);
 }
 
 /**
@@ -98,18 +112,18 @@ export function parseRepoMemoryFile(buf) {
   const entries = [];
   for (const raw of parsed.entries) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const title = safeTruncateChars(String(raw.title || '').replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
-    const guidance = safeTruncateChars(String(raw.guidance || '').trim(), MAX_MEMORY_BODY_CHARS);
+    const title = safeTruncateChars(redactCredentialText(String(raw.title || '')).replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
+    const guidance = safeText(raw.guidance, MAX_MEMORY_BODY_CHARS);
     if (!title || !guidance) continue;
-    const category = safeTruncateChars(String(raw.category || 'general').trim(), 64) || 'general';
+    const category = safeText(raw.category || 'general', 64) || 'general';
     const codeAnchors = Array.isArray(raw.codeAnchors)
       ? raw.codeAnchors
           .filter((a) => a && typeof a === 'object' && !Array.isArray(a) && typeof a.file === 'string')
           .slice(0, 10)
           .map((a) => ({
-            file: safeTruncateChars(a.file.trim().replace(/\\/g, '/'), 200),
+            file: safeTruncateChars(redactCredentialText(a.file).trim().replace(/\\/g, '/'), 200),
             line: Number.isInteger(Number(a.line)) && Number(a.line) > 0 ? Math.trunc(Number(a.line)) : 1,
-            snippet: safeTruncateChars(String(a.snippet || '').trim(), 80)
+            snippet: safeText(a.snippet, 80)
           }))
       : [];
     const memoryType = MEMORY_TYPES.includes(String(raw.memoryType || raw.type || ''))
@@ -119,7 +133,8 @@ export function parseRepoMemoryFile(buf) {
       ? raw.triggers
           .filter((tr) => tr && typeof tr === 'object' && typeof tr.kind === 'string' && typeof tr.value === 'string')
           .slice(0, 50)
-          .map((tr) => ({ kind: tr.kind.trim(), value: safeTruncateChars(tr.value.trim(), 160) }))
+          // 含凭据的取值不截断，入库时整条丢弃
+          .map((tr) => ({ kind: tr.kind.trim(), value: findCredentials(tr.value).length > 0 ? tr.value.trim() : safeTruncateChars(tr.value.trim(), 160) }))
       : [];
     entries.push({
       scope: 'project_shared',
@@ -128,10 +143,10 @@ export function parseRepoMemoryFile(buf) {
       memoryType,
       title,
       guidance,
-      ...(typeof raw.description === 'string' && raw.description.trim() ? { description: safeTruncateChars(raw.description.trim(), 200) } : {}),
-      ...(typeof raw.why === 'string' && raw.why.trim() ? { why: safeTruncateChars(raw.why.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
-      ...(typeof raw.howToApply === 'string' && raw.howToApply.trim() ? { howToApply: safeTruncateChars(raw.howToApply.trim(), MAX_MEMORY_BODY_CHARS) } : {}),
-      ...(Array.isArray(raw.hosts) ? { hosts: sanitizeStringList(raw.hosts, 4, 32) } : {}),
+      ...(typeof raw.description === 'string' && raw.description.trim() ? { description: safeText(raw.description, 200) } : {}),
+      ...(typeof raw.why === 'string' && raw.why.trim() ? { why: safeText(raw.why, MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(typeof raw.howToApply === 'string' && raw.howToApply.trim() ? { howToApply: safeText(raw.howToApply, MAX_MEMORY_BODY_CHARS) } : {}),
+      ...(Array.isArray(raw.hosts) ? { hosts: sanitizeStringList(raw.hosts, 4, 32, { onSecret: 'drop' }) } : {}),
       ...(triggers.length > 0 ? { triggers } : {}),
       pathGlobs: sanitizeStringList(raw.pathGlobs, MAX_MEMORY_GLOBS, 120, { normalizeSlash: true }),
       errorSignatures: sanitizeStringList(raw.errorSignatures, MAX_MEMORY_ERROR_SIGNATURES, 64),

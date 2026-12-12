@@ -3,7 +3,7 @@
  * - Sidecar 在拉起「天工演进」提炼会话前，把目标工作区本轮的 scan 结果与各主题 evidence 导出到
  *   <天工目录>/evolve-runs/<时间>-<工作区哈希前 8 位>/（即「天工演进」项目自己的工作区内），提炼会话只读这个目录，
  *   不依赖读取其他工作区的权限设置
- * - 只保留最近 MAX_EVOLVE_RUN_DIRS 轮；UTF-8 无 BOM、原子写；全链路 Fail-Open
+ * - 只保留最近 MAX_EVOLVE_RUN_DIRS 轮；UTF-8 无 BOM、原子写；落盘前整体脱敏；全链路 Fail-Open
  */
 
 import { readdirSync, rmSync, statSync } from 'node:fs';
@@ -12,6 +12,7 @@ import { atomicWriteFileSync } from './atomic-fs.mjs';
 import { MAX_EVOLVE_RUN_DIRS } from './evolution-contract.mjs';
 import { collectClusterEvidence, scanWorkspaceEvolution } from './evolution-scan.mjs';
 import { getEvolveRunsRoot } from './evolve-workspace.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const EVIDENCE_ITEMS_PER_CLUSTER = 4;
 const MAX_EVIDENCE_CLUSTERS = 80;
@@ -87,15 +88,18 @@ export function exportEvolveRound({
         });
         evidence[key] = { found: Boolean(ev.found), items: Array.isArray(ev.items) ? ev.items : [] };
       } catch (err) {
-        evidence[key] = { found: false, items: [], error: String(err?.message || err).slice(0, 200) };
+        evidence[key] = { found: false, items: [], error: redactCredentialText(String(err?.message || err)).slice(0, 200) };
       }
     }
     const scanFile = join(runDir, 'scan.json');
     const evidenceFile = join(runDir, 'evidence.json');
-    atomicWriteFileSync(scanFile, JSON.stringify({ ok: true, exportedAt: nowMs, ...scan, review }, null, 2) + '\n');
-    atomicWriteFileSync(evidenceFile, JSON.stringify({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidence }, null, 2) + '\n');
+    // 落盘前整体脱敏（天工目录可查看、可备份、可纳入 Git）：scan 与 evidence 已逐段先脱敏再截断，这里兜住其余字段
+    const scanDoc = redactCredentialsDeep({ ok: true, exportedAt: nowMs, ...scan, review }).value;
+    const evidenceDoc = redactCredentialsDeep({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidence }).value;
+    atomicWriteFileSync(scanFile, JSON.stringify(scanDoc, null, 2) + '\n');
+    atomicWriteFileSync(evidenceFile, JSON.stringify(evidenceDoc, null, 2) + '\n');
     pruneOldRuns(root, MAX_EVOLVE_RUN_DIRS);
-    return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, review };
+    return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, review: scanDoc.review ?? review };
   } catch (err) {
     return { ok: false, runDir: '', clusters: 0, error: String(err?.message || err) };
   }

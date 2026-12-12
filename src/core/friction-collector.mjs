@@ -708,7 +708,7 @@ export function extractTranscriptFrictionSignals(
 
     if (nextCount >= repeatThreshold && !emittedSet.has(key)) {
       emittedSet.add(key);
-      const displayPath = String(rawFilePath || '').trim().replace(/\\/g, '/').slice(0, 240);
+      const displayPath = redactCredentialText(String(rawFilePath || '').trim()).replace(/\\/g, '/').slice(0, 240);
       const fp = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16);
       signals.push({
         uid: computeSignalUid({
@@ -1110,10 +1110,11 @@ export function classifyEventRecord(ev, { convWorkspaceMap = null, fallbackTs = 
   if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
 
   const action = String(ev.action ?? '').trim().toLowerCase();
-  const rule = String(ev.rule ?? '').trim();
-  const eventName = String(ev.event ?? '').trim();
-  const reason = String(ev.reason ?? '');
-  const target = String(ev.target ?? '');
+  // 规则名、事件名、目标与原因先脱敏再截断（旧版本写下的事件目标可能是带口令或令牌的命令原文）
+  const rule = redactCredentialText(String(ev.rule ?? '')).trim();
+  const eventName = redactCredentialText(String(ev.event ?? '')).trim();
+  const reason = redactCredentialText(String(ev.reason ?? ''));
+  const target = redactCredentialText(String(ev.target ?? ''));
   const conversationId = String(ev.conversationId ?? '').trim();
   const ts = Number.isFinite(Number(ev.ts)) && Number(ev.ts) > 0 ? Math.trunc(Number(ev.ts)) : fallbackTs;
   const workspaceHash = String(ev.workspaceHash ?? '').trim() ||

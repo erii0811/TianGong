@@ -24,7 +24,7 @@ import {
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { parseMemoryFile } from './memory-files.mjs';
-import { findCredentials } from './privacy-redact.mjs';
+import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 
 export const CLAUDE_SOURCE_ID = 'claude';
 export const CLAUDE_CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR';
@@ -462,11 +462,15 @@ export function parseClaudeMemoryFile(content, { filePath = '', maxBytes = MAX_C
   const stem = filePath ? basename(filePath, extname(filePath)).trim() : '';
   const heading = /^#{1,6}\s+(.+)$/m.exec(mainBody);
   const rawTitle = String(meta.name || (heading ? heading[1].replace(/\*\*/g, '').trim() : '') || stem || 'unnamed-memory');
-  const title = safeTruncateChars(rawTitle.replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
+  // 各文本字段先脱敏再截断（跨截断边界的凭据不留残片）；触发器仍从原文抽取，含凭据的片段在抽取时丢弃
+  const safeField = (text, max) => safeTruncateChars(redactCredentialText(String(text || '')), max);
+  const title = safeTruncateChars(redactCredentialText(rawTitle).replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
   const type = String(meta.type || '').trim().toLowerCase();
   const memoryType = MEMORY_TYPES.includes(type) && type !== 'lesson' ? type : 'reference';
-  const description = safeTruncateChars(String(meta.description || '').replace(/\s+/g, ' ').trim(), MAX_MEMORY_DESCRIPTION_CHARS);
-  const artifactSource = description ? `${description}\n${body}` : body;
+  const rawDescription = String(meta.description || '').replace(/\s+/g, ' ').trim();
+  const description = safeTruncateChars(redactCredentialText(String(meta.description || '')).replace(/\s+/g, ' ').trim(), MAX_MEMORY_DESCRIPTION_CHARS);
+  const triggerDescription = safeTruncateChars(rawDescription, MAX_MEMORY_DESCRIPTION_CHARS);
+  const artifactSource = triggerDescription ? `${triggerDescription}\n${body}` : body;
   const { pathGlobs, keywords } = extractBacktickTriggers(artifactSource);
   return {
     ok: true,
@@ -475,9 +479,9 @@ export function parseClaudeMemoryFile(content, { filePath = '', maxBytes = MAX_C
       title,
       description,
       memoryType,
-      body: safeTruncateChars(mainBody || description, MAX_MEMORY_BODY_CHARS),
-      why: safeTruncateChars(sections.why, MAX_MEMORY_WHY_CHARS),
-      howToApply: safeTruncateChars(sections.howToApply, MAX_MEMORY_HOW_CHARS),
+      body: mainBody ? safeField(mainBody, MAX_MEMORY_BODY_CHARS) : description,
+      why: safeField(sections.why, MAX_MEMORY_WHY_CHARS),
+      howToApply: safeField(sections.howToApply, MAX_MEMORY_HOW_CHARS),
       keywords,
       pathGlobs,
       errorSignatures: extractErrorFingerprints(artifactSource)

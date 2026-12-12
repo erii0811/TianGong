@@ -5,6 +5,8 @@
  * - 情境提醒（§6.3）：报错类别（执行后，读 transcript 上一步输出）、命令（执行前，同会话同一条首次拦截）、行为条件
  *   （先回答再动手）、路径、任意一轮的关键词；非阻断提醒由 PreToolUse 记下、下一次 PreInvocation 注入；同会话同一条只提醒一次
  * - 送达即记账（§6.6）：每次补注、提醒、拦截都追加 memory_delivery 待归并线索，由 Sidecar 归并写入证据账本
+ * - 脱敏：送给模型的记忆文本（补注、提醒、拦截理由，含记忆文件全文）与落进会话状态的任务文本，都先按与 memory_get
+ *   同一套规则脱敏再截断
  * - 硬边界：零第三方依赖，不引用演进数据库与 settings 模块；按宿主过滤（hosts）；已常驻规则里的内容不重复送达；
  *   情境提醒每次调用有 8ms 预算，开局补注每个会话只算一次；全链路 Fail-Open，任何异常都不阻断宿主
  */
@@ -27,7 +29,8 @@ import {
   MEMORY_TYPES
 } from '../../core/evolution-contract.mjs';
 import { appendPendingSignal, resolvePluginDataDir } from '../../core/friction-log.mjs';
-import { readMemoryFile } from '../../core/memory-files.mjs';
+import { readMemoryFileForModel, redactMemoryTextFields } from '../../core/memory-files.mjs';
+import { warmUpCredentialRules } from '../../core/privacy-redact.mjs';
 import {
   DISPATCH_BRIEF_MARKER,
   REMINDER_HEADER,
@@ -37,6 +40,7 @@ import {
   isLikelyMutatingCommand,
   isQuestionMessage,
   matchCommandPattern,
+  redactForDelivery,
   renderReminderBlock,
   renderSessionStartIndex,
   renderSubSessionIndex,
@@ -674,12 +678,20 @@ export function scoreKeywordHit(entry, userText) {
   return hits >= 2 ? 10 + 5 * hits : 0;
 }
 
-function readFullMemoryText(entry) {
+/**
+ * 情境提醒、命令提醒与行为条件要注入的全文：记忆文件为准，读不到时退回索引携带的正文。
+ * 送给模型前与 memory_get 同一处理统一脱敏（兜住手工写进记忆文件的凭据与旧索引里的原文）；
+ * keepChars 为随后截断的长度，只对其后留出余量的部分脱敏，超长或病态文本不拖慢钩子
+ */
+function readFullMemoryText(entry, keepChars) {
+  const fields = ['body', 'why', 'howToApply'];
   if (entry.filePath && entry.sourceType === 'native') {
-    const file = readMemoryFile(entry.filePath);
-    if (file && file.body) return { body: file.body, why: file.why, howToApply: file.howToApply || entry.howToApply };
+    const file = readMemoryFileForModel(entry.filePath, { keepChars, fields });
+    if (file && file.body) {
+      return { body: file.body, why: file.why, howToApply: file.howToApply || redactMemoryTextFields({ howToApply: entry.howToApply }, { keepChars, fields }).howToApply };
+    }
   }
-  return { body: entry.bodyFull || entry.guidance, why: '', howToApply: entry.howToApply };
+  return redactMemoryTextFields({ body: entry.bodyFull || entry.guidance, why: '', howToApply: entry.howToApply }, { keepChars, fields });
 }
 
 function reminderSettings(ctx) {
@@ -692,11 +704,18 @@ function reminderSettings(ctx) {
   };
 }
 
+/**
+ * 情境提醒各段随后截断的最长长度（正文按 maxChars，为什么与适用条件按 300 字）
+ */
+function reminderKeepChars(maxChars) {
+  return Math.max(300, Number(maxChars) || DEFAULT_REMINDER_MAX_CHARS);
+}
+
 function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
   const nowPerf = typeof opts?.nowPerf === 'function' ? opts.nowPerf : () => performance.now();
   const budgetRaw = Number(opts?.budgetMs);
   const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
-  const t0 = Number.isFinite(Number(opts?.startedAt)) ? Number(opts.startedAt) : nowPerf();
+  let t0 = Number.isFinite(Number(opts?.startedAt)) ? Number(opts.startedAt) : nowPerf();
   const overBudget = () => {
     const elapsed = nowPerf() - t0;
     return !Number.isFinite(elapsed) || elapsed > budgetMs;
@@ -778,7 +797,11 @@ function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
   );
   const { maxChars, maxPerTurn } = reminderSettings(ctx);
   const picked = ranked.slice(0, maxPerTurn);
-  const blocks = picked.map((p) => renderReminderBlock(p.entry, readFullMemoryText(p.entry), { trigger: p.trigger, maxChars }));
+  // 渲染前先脱敏：凭据规则的正则在进程里首次使用要编译（与模块加载同类的一次性开销），预热耗时不计入预算，
+  // 之后按条脱敏与渲染照常计入
+  const warmStart = nowPerf();
+  if (warmUpCredentialRules()) t0 += nowPerf() - warmStart;
+  const blocks = picked.map((p) => renderReminderBlock(p.entry, readFullMemoryText(p.entry, reminderKeepChars(maxChars)), { trigger: p.trigger, maxChars }));
   if (overBudget()) return null;
   return {
     text: [REMINDER_HEADER, ...blocks].join('\n\n'),
@@ -962,7 +985,8 @@ function handleInvokeSubagentDelivery(payload, ctx, identity, scope) {
     ? identity.rootConversationId
     : (String(payload?.rootConversationId || '').trim() || callerState.root || identity.conversationId);
   pushSubagentBrief(rootId, {
-    taskText: Array.from(prompt).slice(0, MAX_SUBAGENT_TASK_CHARS).join(''),
+    // 任务文本落进会话状态（30 分钟队列）前先脱敏再截断：只用于选条，不需要凭据原文
+    taskText: Array.from(redactForDelivery(prompt, MAX_SUBAGENT_TASK_CHARS)).slice(0, MAX_SUBAGENT_TASK_CHARS).join(''),
     typeName,
     callerId: identity.conversationId,
     ts: nowOf(ctx)
@@ -991,7 +1015,7 @@ function evaluateBehaviorReminder(payload, ctx, base, identity, scope) {
   if (transcriptAnsweredSinceLastUser(payload, ctx)) return base;
   const { maxChars } = reminderSettings(ctx);
   const picked = hits.slice(0, 2);
-  const reason = buildBehaviorDenyReason(picked.map((e) => renderReminderBlock(e, readFullMemoryText(e), {
+  const reason = buildBehaviorDenyReason(picked.map((e) => renderReminderBlock(e, readFullMemoryText(e, reminderKeepChars(maxChars)), {
     trigger: { kind: 'behavior', value: 'answer_before_act' },
     maxChars
   })));
@@ -1028,7 +1052,7 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const { maxChars, maxPerTurn } = reminderSettings(ctx);
     const blocking = silent ? [] : matched.filter((m) => BLOCKING_TYPES.has(m.entry.memoryType)).slice(0, maxPerTurn);
     const nonBlocking = matched.filter((m) => !blocking.includes(m)).slice(0, maxPerTurn);
-    const render = (m) => renderReminderBlock(m.entry, readFullMemoryText(m.entry), { trigger: { kind: 'command', value: m.pattern }, maxChars });
+    const render = (m) => renderReminderBlock(m.entry, readFullMemoryText(m.entry, reminderKeepChars(maxChars)), { trigger: { kind: 'command', value: m.pattern }, maxChars });
     const delivered = [...blocking, ...nonBlocking];
     const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
       s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));

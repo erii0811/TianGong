@@ -64,6 +64,7 @@ import { extractCommandProgram, isSafeConversationId } from './insights-contract
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import { applyMemoryForget, applyMemoryPatch, materializeMemoryFile } from './memory-service.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
+import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
 import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
 import { resolveSafeLsOrigin } from './quota-sampler.mjs';
@@ -547,7 +548,7 @@ function validateCodeAnchorsField(raw) {
         return { ok: false, reason: `codeAnchors[${i}].line 必须为正整数` };
       }
       const snippet = typeof item.snippet === 'string'
-        ? safeTruncateChars(item.snippet.trim(), MAX_ANCHOR_SNIPPET_CHARS)
+        ? safeTruncateChars(redactCredentialText(item.snippet).trim(), MAX_ANCHOR_SNIPPET_CHARS)
         : '';
       out.push({
         file: item.file.trim().replace(/\\/g, '/').replace(/^\.\/+/, ''),
@@ -648,6 +649,8 @@ function validateMemoryUpdatePatch(rawPatch) {
   if (Array.isArray(rawPatch.triggers)) {
     out.triggers = rawPatch.triggers
       .filter((t) => isPlainObject(t) && typeof t.kind === 'string' && typeof t.value === 'string')
+      // 含凭据的取值不作为触发器：截断前整条丢弃，不留截断后认不出的残片
+      .filter((t) => findCredentials(t.value).length === 0)
       .slice(0, 50)
       .map((t) => ({
         kind: t.kind,
@@ -741,7 +744,7 @@ export function validateProposalInput(raw) {
       if (typeof draft.category !== 'string' || !draft.category.trim()) {
         return { ok: false, reason: 'draftPayload.category 必须为非空字符串' };
       }
-      category = draft.category.trim().slice(0, 64);
+      category = redactCredentialText(draft.category).trim().slice(0, 64);
     }
 
     const globsCheck = validateStringArrayField(draft.pathGlobs, 'draftPayload.pathGlobs', MAX_MEMORY_GLOBS, {
@@ -782,7 +785,7 @@ export function validateProposalInput(raw) {
     if (rawScopeReason !== '' && typeof rawScopeReason !== 'string') {
       return { ok: false, reason: 'draftPayload.scopeReason 必须为字符串' };
     }
-    const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
+    const scopeReason = safeTruncateChars(redactCredentialText(String(rawScopeReason || '')).trim(), MAX_SCOPE_REASON_CHARS);
 
     const memFields = validateMemoryDraftExtras(draft);
     if (!memFields.ok) return memFields;
@@ -817,7 +820,7 @@ export function validateProposalInput(raw) {
     validatedDraft = {
       memoryId,
       action,
-      reason: safeTruncateChars(reasonText, MAX_PROPOSAL_RATIONALE_CHARS),
+      reason: safeTruncateChars(redactCredentialText(reasonText), MAX_PROPOSAL_RATIONALE_CHARS),
       patch: patchCheck.value
     };
   } else if (targetKind === 'hygiene_rule') {
@@ -906,7 +909,7 @@ export function validateProposalInput(raw) {
       settingPath: draft.settingPath.trim().slice(0, 160),
       ...(draft.currentValue !== undefined ? { currentValue: draft.currentValue } : {}),
       ...(draft.suggestedValue !== undefined ? { suggestedValue: draft.suggestedValue } : {}),
-      reason: draft.reason.trim().slice(0, 400)
+      reason: redactCredentialText(draft.reason.trim()).slice(0, 400)
     };
   } else if (targetKind === 'stale_cleanup') {
     if (!Array.isArray(draft.memoryIds) || draft.memoryIds.length === 0) {

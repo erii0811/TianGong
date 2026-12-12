@@ -19,6 +19,7 @@ import { dirname, isAbsolute, posix, relative, resolve } from 'node:path';
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { matchGlob, matchSegmentWildcard, normalizeSlashes } from '../../core/path-glob.mjs';
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { loadProjectHygieneConfig } from '../../core/repo-hygiene-audit.mjs';
 import { updateStateKey } from '../../core/state.mjs';
 import { hasEscapeHatch } from './escape-hatch.mjs';
@@ -2172,8 +2173,11 @@ function checkGitRule(cmd) {
 // 汇总裁决、限流与审计记录
 // ============================================================================
 
+/**
+ * 事件日志里的命令摘要：先脱敏（命令原文可能带口令或令牌）再合并空白、截断
+ */
 function summarizeCommandTarget(rawCmd, maxLen = MAX_TARGET_SUMMARY_CHARS) {
-  const singleLine = String(rawCmd || '').replace(/\s+/g, ' ').trim();
+  const singleLine = redactCredentialText(String(rawCmd || '')).replace(/\s+/g, ' ').trim();
   if (!singleLine) return '(empty)';
   if (singleLine.length <= maxLen) return singleLine;
   return `${singleLine.slice(0, Math.max(1, maxLen - 3))}...`;

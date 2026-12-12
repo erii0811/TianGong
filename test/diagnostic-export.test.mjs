@@ -8,6 +8,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -93,29 +94,36 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
   const posixLinuxPath = '/home/member_one/repos/app.py';
 
   for (let i = 0; i < 55; i += 1) {
-    appendEvent(
-      {
-        ts: Date.now() - (55 - i) * 1000,
-        event: 'PreToolUse',
-        rule: i === 54 ? 'diag_redact_probe' : `noise_rule_${i}`,
-        action: 'warn',
-        conversationId: '9f8e7d6c-5b4a-4321-8765-abcdef012345',
-        target: i === 54 ? winUserPath : `target_${i}`,
-        reason: i === 54
-          ? [
-              `win=${winUserPath}`,
-              `mac=${posixMacPath}`,
-              `linux=${posixLinuxPath}`,
-              `openai=${secretOpenAi}`,
-              `google=${secretGoogle}`,
-              `github=${secretGitHub}`,
-              `auth=Authorization: Bearer ${secretBearer}`,
-              `conv=${secretConvUri}`
-            ].join(' | ')
-          : `常规审计事件 ${i}`
-      },
-      { dataDir }
-    );
+    const event = {
+      ts: Date.now() - (55 - i) * 1000,
+      event: 'PreToolUse',
+      rule: i === 54 ? 'diag_redact_probe' : `noise_rule_${i}`,
+      action: 'warn',
+      conversationId: '9f8e7d6c-5b4a-4321-8765-abcdef012345',
+      target: i === 54 ? winUserPath : `target_${i}`,
+      reason: i === 54
+        ? [
+            `win=${winUserPath}`,
+            `mac=${posixMacPath}`,
+            `linux=${posixLinuxPath}`,
+            `openai=${secretOpenAi}`,
+            `google=${secretGoogle}`,
+            `github=${secretGitHub}`,
+            `auth=Authorization: Bearer ${secretBearer}`,
+            `conv=${secretConvUri}`
+          ].join(' | ')
+        : `常规审计事件 ${i}`
+    };
+    if (i === 54) {
+      // appendEvent 写入前已先脱敏凭据；探针按旧版本写下的原样行直接追加，检验诊断导出自身的全量脱敏
+      appendFileSync(
+        join(dataDir, 'events.jsonl'),
+        `${JSON.stringify({ id: `${event.ts}-probe`, iso: new Date(event.ts).toISOString(), ...event, estimatedSavedUsd: 0 })}\n`,
+        'utf8'
+      );
+    } else {
+      appendEvent(event, { dataDir });
+    }
   }
 
   // 预置动态模型目录缓存，检验 panel.getState.catalog.source 与 fetchedAt

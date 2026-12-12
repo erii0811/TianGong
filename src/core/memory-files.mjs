@@ -24,6 +24,8 @@ const MAX_MEMORY_FILE_BYTES = 256 * 1024;
 const MAX_SLUG_CHARS = 40;
 const INDEX_LINE_TITLE_CHARS = 40;
 const INDEX_LINE_HOW_CHARS = 60;
+const REDACT_LOOKAHEAD_CHARS = 4096;
+const MEMORY_TEXT_FIELDS = Object.freeze(['title', 'description', 'body', 'guidance', 'why', 'howToApply']);
 const WHY_HEADING_RE = /^\s*\*\*(?:为什么|Why)\s*[:：]\s*\*\*\s*/i;
 const HOW_HEADING_RE = /^\s*\*\*(?:适用条件|How to apply)\s*[:：]\s*\*\*\s*/i;
 const FRONTMATTER_KEYS = ['id', 'name', 'description', 'type', 'scope', 'stack', 'hosts', 'created', 'updated', 'source'];
@@ -269,14 +271,29 @@ export function isInsideMemoryDir(filePath, tiangongHome) {
 }
 
 /**
- * 记忆的文本字段（标题、摘要、正文、为什么、适用条件）统一脱敏后的副本
+ * 送给模型或写盘前，记忆的文本字段（标题、摘要、正文、为什么、适用条件）统一脱敏后的副本。
+ * memory_get、情境提醒、命令提醒、行为条件与记忆文件写盘共用这一处理，兜住旧库原文与手工写进文件的凭据。
+ * keepChars 给定时只保留每个字段的前 keepChars + 4096 字再脱敏（调用方随后会截断到 keepChars 字以内；
+ * 4096 字余量保证跨截断点的凭据完整识别），Hook 在毫秒级预算内不会因超长或病态文本阻塞；
+ * fields 给定时只处理这些字段（其余字段原样保留，调用方不会送出）
  */
-export function redactMemoryTextFields(mem = {}) {
+export function redactMemoryTextFields(mem = {}, { keepChars = 0, fields = MEMORY_TEXT_FIELDS } = {}) {
   const out = { ...mem };
-  for (const key of ['title', 'description', 'body', 'guidance', 'why', 'howToApply']) {
-    if (typeof out[key] === 'string' && out[key]) out[key] = redactCredentials(out[key]).text;
+  const limit = Number.isFinite(Number(keepChars)) && Number(keepChars) > 0 ? Math.trunc(Number(keepChars)) + REDACT_LOOKAHEAD_CHARS : 0;
+  for (const key of fields) {
+    if (typeof out[key] !== 'string' || !out[key]) continue;
+    const raw = limit > 0 && out[key].length > limit ? out[key].slice(0, limit) : out[key];
+    out[key] = redactCredentials(raw).text;
   }
   return out;
+}
+
+/**
+ * 读取记忆文件并对文本字段统一脱敏（送给模型前使用；读不到返回 null）
+ */
+export function readMemoryFileForModel(filePath, opts = {}) {
+  const file = readMemoryFile(filePath);
+  return file ? redactMemoryTextFields(file, opts) : null;
 }
 
 /**

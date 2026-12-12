@@ -69,6 +69,7 @@ import {
 import { findCredentials, redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
 import {
   compactDatabase,
+  dropContextualTriggerRows,
   optimizeFtsTable,
   redactDatabaseSecrets,
   scanDatabaseFile,
@@ -969,7 +970,7 @@ export function splitErrorSignatureTriggers(rawSignature, evidence = {}) {
 }
 
 function upgradeMemoriesToV2(db, nowMs) {
-  const report = { memories: 0, signaturesToKeywords: 0, fingerprints: 0, categoriesFromText: 0 };
+  const report = { memories: 0, signaturesToKeywords: 0, fingerprints: 0, categoriesFromText: 0, droppedContextualTriggers: 0 };
   const columns = listTableColumns(db, 'project_memories');
   for (const [name, def] of MEMORY_V2_COLUMNS) {
     if (!columns.has(name)) {
@@ -1015,6 +1016,8 @@ function upgradeMemoriesToV2(db, nowMs) {
       const memoryType = VALID_MEMORY_TYPES.has(category) ? category : 'lesson';
       setType.run(memoryType, memId);
     }
+    // 搬迁后的触发器连同所属记忆的标题、正文再合并识别一次：认得出凭据的同样不搬迁（与新写入同一口径）
+    report.droppedContextualTriggers = dropContextualTriggerRows(db);
     for (const col of LEGACY_TRIGGER_COLUMNS) {
       db.exec(`ALTER TABLE project_memories DROP COLUMN ${col};`);
     }
@@ -1555,12 +1558,12 @@ export function mergePendingSignalsFile({
 export function normalizeDuplicateOf(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const memoryId = Math.trunc(Number(raw.memoryId));
-  const filePath = typeof raw.filePath === 'string' ? raw.filePath.trim().slice(0, 400) : '';
+  const filePath = typeof raw.filePath === 'string' ? redactCredentials(raw.filePath.trim()).text.slice(0, 400) : '';
   if (!(Number.isInteger(memoryId) && memoryId > 0) && !filePath) return null;
   const out = {};
   if (Number.isInteger(memoryId) && memoryId > 0) out.memoryId = memoryId;
   if (filePath) out.filePath = filePath;
-  const section = typeof raw.section === 'string' ? raw.section.trim().slice(0, 120) : '';
+  const section = typeof raw.section === 'string' ? redactCredentials(raw.section.trim()).text.slice(0, 120) : '';
   if (section) out.section = section;
   const note = typeof raw.note === 'string' ? redactCredentials(raw.note.trim()).text.slice(0, 300) : '';
   if (note) out.note = note;
@@ -1717,7 +1720,10 @@ function insertTriggersInTx(db, memoryId, triggers, nowMs) {
     const res = stmt.run(memoryId, t.kind, t.value, JSON.stringify(t.evidence || {}), nowMs);
     inserted += Number(res?.changes || 0);
   }
-  return inserted;
+  // 逐条识别之外，连同这条记忆的标题、正文合并识别一次（「-P 口令」这类单独看认不出的写法）：认得出的不作为触发器，
+  // 与库内扫描清洗同一口径
+  inserted -= dropContextualTriggerRows(db, { memoryId });
+  return Math.max(0, inserted);
 }
 
 /**
@@ -1912,6 +1918,8 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
       } else {
         insertTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
       }
+      // 标题或正文改了之后，原有触发器连同新的标题、正文再合并识别一次
+      dropContextualTriggerRows(db, { memoryId: Number(existing.id) });
       refreshMemoryFtsInTx(db, Number(existing.id));
       return { id: Number(existing.id), created: false, updated: true };
     });
@@ -2566,11 +2574,12 @@ export function consumeMemoryFeedbackSignals({
           const channel = String(payload.channel || row.target || '').trim();
           const isHit = channel === 'context_reminder' || channel === 'guard';
           const detail = {};
-          if (payload.workerName) detail.workerName = String(payload.workerName).slice(0, 120);
+          if (payload.workerName) detail.workerName = redactCredentials(String(payload.workerName)).text.slice(0, 120);
           if (payload.trigger && typeof payload.trigger === 'object') {
             detail.trigger = {
               kind: String(payload.trigger.kind || '').slice(0, 40),
-              value: String(payload.trigger.value || '').slice(0, 160)
+              // 先脱敏再截断：触发器取值截断后的残片不会再被识别
+              value: redactCredentials(String(payload.trigger.value || '')).text.slice(0, 160)
             };
           }
           if (Number.isFinite(Number(payload.tokens)) && Number(payload.tokens) > 0) detail.tokens = Math.trunc(Number(payload.tokens));
@@ -3170,6 +3179,8 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       : (sourceType === 'external'
           ? String(row.external_ref || '').replace(/\\/g, '/')
           : (scope === 'project_shared' ? repoMemoryFileFor(String(row.workspace_hash || '')) : ''));
+    // 送达索引是插件数据目录里的缓存、内容会送给模型：各文本字段先脱敏再截断（兜住旧库行里没清洗到的原文）
+    const safeText = (v, max) => safeTruncateChars(redactCredentials(String(v || '')).text, max);
     filtered.push({
       id: Number(row.id),
       scope,
@@ -3178,11 +3189,11 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       category: String(row.category || ''),
       tier: String(row.tier || DEFAULT_MEMORY_TIER),
       pinned: Number(row.pinned || 0) === 1,
-      title: String(row.title || ''),
-      description: safeTruncateChars(String(row.description || ''), MAX_INDEX_GUIDANCE_CHARS),
-      guidance: safeTruncateChars(String(row.guidance || ''), MAX_INDEX_GUIDANCE_CHARS),
-      bodyFull: filePath ? '' : safeTruncateChars(String(row.guidance || ''), MAX_INDEX_BODY_CHARS),
-      howToApply: safeTruncateChars(String(row.how_to_apply || ''), MAX_INDEX_GUIDANCE_CHARS),
+      title: redactCredentials(String(row.title || '')).text,
+      description: safeText(row.description, MAX_INDEX_GUIDANCE_CHARS),
+      guidance: safeText(row.guidance, MAX_INDEX_GUIDANCE_CHARS),
+      bodyFull: filePath ? '' : safeText(row.guidance, MAX_INDEX_BODY_CHARS),
+      howToApply: safeText(row.how_to_apply, MAX_INDEX_GUIDANCE_CHARS),
       hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
       filePath,
       sourceRef,
@@ -3890,6 +3901,8 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
       db.prepare("UPDATE project_memories SET tier = 'T2' WHERE id = ?").run(id);
     }
   }
+  // 标题或正文改了之后，原有触发器连同新的标题、正文再合并识别一次
+  dropContextualTriggerRows(db, { memoryId: id });
   refreshMemoryFtsInTx(db, id);
   return { before, after: readSnapshotInTx(db, id) };
 }
@@ -4212,7 +4225,8 @@ function escapeLikePattern(text) {
 }
 
 function buildSearchSnippet(row, query) {
-  const fields = [row.description, row.guidance, row.why, row.how_to_apply].map((f) => String(f || ''));
+  // 先脱敏再定位、截取片段：旧库行里留下的原文不会以残片形式出现在检索结果里
+  const fields = [row.description, row.guidance, row.why, row.how_to_apply].map((f) => redactCredentials(String(f || '')).text);
   const lowerQ = String(query || '').toLowerCase();
   for (const f of fields) {
     const idx = lowerQ ? f.toLowerCase().indexOf(lowerQ) : -1;
