@@ -6,9 +6,11 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   OVERLAY_FULL_REPLACE,
   OVERLAY_OMIT_SECTION,
@@ -501,6 +503,76 @@ test('没有热缓存判定：没有会话库为冷；有运行中的会话或�
   assert.equal(evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => { throw new Error('x'); } }).reason, 'read_failed');
   assert.equal(resolveCacheExpiryMinutes({ modules: { quotaGuard: { cacheProtection: { coldStartIdleMinutes: 30 } } } }), 30);
   assert.equal(resolveCacheExpiryMinutes(null), 60);
+});
+
+test('没有热缓存判定：会话库读不到（打不开、表结构对不上、最后活动时间读不出）时按有热缓存处理，不因「没有运行中的会话」判成冷', () => {
+  const base = makeTempDir('tg-cache-unreadable-');
+  const dbPath = join(base, 'conversation_summaries.db');
+  const now = 10_000_000_000;
+  // 会话库打不开、而「是否有运行中会话」恰好返回 false
+  writeFileSync(dbPath, 'not a sqlite database at all, just bytes');
+  const garbage = evaluateHostCacheState({ appDataDir: base, now, hasRunningFn: () => false });
+  assert.equal(garbage.cold, false, '会话库打不开时不判成没有热缓存');
+  assert.equal(garbage.reason, 'read_failed');
+
+  // 表结构对不上（宿主升级后没有最后修改时间列），用真实的判定函数
+  rmSync(dbPath);
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, killed INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '', not_fully_idle INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO conversation_summaries (conversation_id) VALUES ('conv-1');`);
+  db.close();
+  const noTime = evaluateHostCacheState({ appDataDir: base, now });
+  assert.equal(noTime.cold, false, '有会话但读不出最后活动时间时不判成冷');
+  assert.equal(noTime.reason, 'read_failed');
+
+  // 会话库正常、确实没有会话：没有热缓存
+  const db2 = new DatabaseSync(dbPath);
+  db2.exec('DELETE FROM conversation_summaries;');
+  db2.close();
+  const empty = evaluateHostCacheState({ appDataDir: base, now });
+  assert.equal(empty.cold, true);
+  assert.equal(empty.reason, '');
+});
+
+test('生成清单被篡改时：技能名或文件相对路径越出宿主目录的条目不予采信，删除与覆盖都不越界', () => {
+  const env = setupEnv('tg-skill-manifest-');
+  const o = { ...env.opts, configRoot: env.configRoot };
+  const sha = (t) => createHash('sha256').update(Buffer.from(t)).digest('hex');
+  // 宿主技能目录之外的用户文件
+  const victimDir = join(env.configRoot, 'victim');
+  mkdirSync(victimDir, { recursive: true });
+  writeFileSync(join(victimDir, 'important.txt'), 'keep');
+  const victimFile = join(env.configRoot, 'victim2.txt');
+  writeFileSync(victimFile, 'keep too');
+
+  // 技能名越界：清单里 '../victim' 的文件哈希与目标目录完全一致，看起来像「未被改动的生成副本」
+  mkdirSync(env.agSkills, { recursive: true });
+  mkdirSync(dirname(getSkillManifestPath(o)), { recursive: true });
+  writeFileSync(getSkillManifestPath(o), JSON.stringify({
+    version: 1,
+    hosts: { antigravity: { root: env.agSkills, skills: { '../victim': { files: { 'important.txt': sha('keep') }, listingKey: '', generatedAt: 1 } } } },
+    library: {},
+    pending: {}
+  }));
+  const r1 = syncSkillLibrary({ ...o, mode: 'now' });
+  assert.equal(r1.ok, true);
+  assert.ok(existsSync(join(victimDir, 'important.txt')), '技能名越界的条目不删除宿主目录之外的文件');
+  assert.equal(r1.manifestDropped, 1, '不予采信的条目计数');
+  assert.equal(Object.keys(readSkillManifest(o).hosts.antigravity?.skills || {}).includes('../victim'), false, '写回清单时去掉越界条目');
+
+  // 文件相对路径越界：正常生成后篡改清单，再「备份后覆盖」
+  writeLibrarySkill(env, 'plan-run', BASE);
+  syncSkillLibrary({ ...o, mode: 'now' });
+  const manifest = JSON.parse(readFileSync(getSkillManifestPath(o), 'utf8'));
+  manifest.hosts.antigravity.skills['plan-run'].files['../../victim2.txt'] = sha('keep too');
+  writeFileSync(getSkillManifestPath(o), JSON.stringify(manifest));
+  const r2 = syncSkillLibrary({ ...o, mode: 'now', force: ['plan-run'] });
+  assert.equal(r2.ok, true);
+  assert.ok(existsSync(victimFile), '文件相对路径越界时不删除宿主目录之外的文件');
+  assert.ok(existsSync(join(env.agSkills, 'plan-run', 'SKILL.md')), '技能照常生成');
+  const st = getSkillLibraryStatus(o);
+  assert.equal(st.skills.find((s) => s.name === 'plan-run').hostStates.antigravity.state, 'generated');
 });
 
 // =============================================================================

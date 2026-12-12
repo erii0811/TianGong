@@ -304,3 +304,30 @@ test('未证实项核查：迁移中途崩溃留下的临时副本被清理；�
   assert.deepEqual(third.report.evolutionDb.tables, ['evolution_inbox']);
   assert.ok(existsSync(diverging), '有其他表新增时旧库留在原地，等人工处理');
 });
+
+test('未证实项核查：归位时主库已移走而 -wal 移不走也删不掉，下一轮只删这个残留，不拆到另一个时间戳的备份目录', () => {
+  resetEvolutionDbLocationCache();
+  const dataDir = join(makeTempDir('tg-mig-walleft-'), 'plugin-data');
+  const legacy = seedLegacyDb(dataDir);
+  assert.equal(migrateLegacyEvolutionDb({ dataDir }).state, 'migrated');
+  writeFileSync(`${legacy}-wal`, '');
+  const spy = spyFsPaths([`${legacy}-wal`], { throwFor: (fn) => (/^(renameSync|copyFileSync|unlinkSync)$/.test(fn) ? simulated('EBUSY') : null) });
+  let first;
+  try {
+    first = relocateTiangongData({ dataDir, now: Date.parse('2026-12-12T08:00:00Z') });
+  } finally {
+    spy.restore();
+  }
+  assert.equal(first.report.evolutionDb.state, 'moved', JSON.stringify(first.report.evolutionDb));
+  assert.equal(existsSync(legacy), false, '主库已移入备份');
+  assert.ok(existsSync(`${legacy}-wal`), '-wal 移不走也删不掉，留在原地');
+  const backupsRoot = join(resolveTiangongHomeForData(dataDir), 'backups');
+  const stampsBefore = readdirSync(backupsRoot).sort();
+  assert.equal(stampsBefore.length, 1);
+
+  const second = relocateTiangongData({ dataDir, now: Date.parse('2026-12-12T09:00:00Z') });
+  assert.equal(second.report.evolutionDb.state, 'nothing', JSON.stringify(second.report.evolutionDb));
+  assert.equal(existsSync(`${legacy}-wal`), false, '下一轮删掉残留');
+  assert.deepEqual(readdirSync(backupsRoot).sort(), stampsBefore, '没有拆出第二个备份目录');
+  assert.equal(countRows(join(first.report.evolutionDb.backupDir, 'evolution.db'), 'project_memories'), 3, '备份里的主库完整');
+});

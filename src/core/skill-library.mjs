@@ -98,6 +98,22 @@ export function isValidSkillName(name) {
   return !/[\\/:*?"<>|\u0000-\u001f]/.test(n);
 }
 
+/**
+ * 生成清单里的文件相对路径：正斜杠分隔的普通相对路径，没有空段、. 与 ..，不是绝对路径、盘符或反斜杠路径
+ */
+export function isSafeSkillRelPath(rel) {
+  const s = String(rel ?? '');
+  if (!s || s.length > 1024 || s.includes('\\') || s.includes('\u0000') || s.startsWith('/') || /^[A-Za-z]:/.test(s)) return false;
+  return s.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..');
+}
+
+/**
+ * target 是否在 base 目录之内（不含 base 本身）
+ */
+function isInsideDir(base, target) {
+  return pathKey(target).startsWith(`${pathKey(base)}/`);
+}
+
 export function getSkillLibraryDir(opts) {
   return join(homeOf(opts), 'skills');
 }
@@ -505,25 +521,55 @@ function emptyManifest() {
   return { version: MANIFEST_VERSION, hosts: {}, library: {}, pending: {}, lastSync: null };
 }
 
-export function readSkillManifest(opts = {}) {
+/**
+ * 只采信合规的生成记录：技能名不合法、没有文件表或文件相对路径越界的条目整条丢弃（清单被篡改或损坏时，
+ * 删除与覆盖都不会越出宿主技能目录；丢弃后该目录按用户自管处理，不删不覆盖）。返回 { hosts, dropped }
+ */
+function sanitizeManifestHosts(rawHosts) {
+  const hosts = {};
+  let dropped = 0;
+  for (const [hostId, rec] of Object.entries(isPlainObject(rawHosts) ? rawHosts : {})) {
+    if (!isPlainObject(rec)) continue;
+    const skills = {};
+    for (const [name, srec] of Object.entries(isPlainObject(rec.skills) ? rec.skills : {})) {
+      if (!isValidSkillName(name) || !isPlainObject(srec) || !isPlainObject(srec.files) || !Object.keys(srec.files).every(isSafeSkillRelPath)) {
+        dropped += 1;
+        continue;
+      }
+      skills[name] = srec;
+    }
+    hosts[hostId] = { ...rec, skills };
+  }
+  return { hosts, dropped };
+}
+
+function readSkillManifestReport(opts = {}) {
   try {
     const p = getSkillManifestPath(opts);
     const st = statSync(p, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MANIFEST_BYTES) return emptyManifest();
+    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MANIFEST_BYTES) return { manifest: emptyManifest(), dropped: 0 };
     const buf = readFileSyncWithRetry(p, { encoding: null });
-    if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return emptyManifest();
+    if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { manifest: emptyManifest(), dropped: 0 };
     const parsed = JSON.parse(buf.toString('utf8'));
-    if (!isPlainObject(parsed)) return emptyManifest();
+    if (!isPlainObject(parsed)) return { manifest: emptyManifest(), dropped: 0 };
+    const { hosts, dropped } = sanitizeManifestHosts(parsed.hosts);
     return {
-      ...emptyManifest(),
-      ...parsed,
-      hosts: isPlainObject(parsed.hosts) ? parsed.hosts : {},
-      library: isPlainObject(parsed.library) ? parsed.library : {},
-      pending: isPlainObject(parsed.pending) ? parsed.pending : {}
+      manifest: {
+        ...emptyManifest(),
+        ...parsed,
+        hosts,
+        library: isPlainObject(parsed.library) ? parsed.library : {},
+        pending: isPlainObject(parsed.pending) ? parsed.pending : {}
+      },
+      dropped
     };
   } catch {
-    return emptyManifest();
+    return { manifest: emptyManifest(), dropped: 0 };
   }
+}
+
+export function readSkillManifest(opts = {}) {
+  return readSkillManifestReport(opts).manifest;
 }
 
 function writeSkillManifest(manifest, opts = {}) {
@@ -769,15 +815,30 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
   return { ops, conflicts, upToDate, released };
 }
 
+/**
+ * 技能目录里某个相对路径对应的文件；相对路径不合规或解析后越出技能目录时返回空串（不读不写不删）
+ */
+function skillFileTarget(dir, rel) {
+  if (!isSafeSkillRelPath(rel)) return '';
+  const target = join(dir, ...String(rel).split('/'));
+  return isInsideDir(dir, target) ? target : '';
+}
+
 function applyOp(op, hctx, home, nowMs) {
+  // 只动宿主技能目录下一层的技能目录（清单读入时已去掉越界条目，这里再兜一层）
+  if (!isValidSkillName(op.name) || !isInsideDir(hctx.root, op.dir) || pathKey(dirname(op.dir)) !== pathKey(hctx.root)) {
+    throw new Error(`技能目录越出宿主技能目录，已跳过：${op.name}`);
+  }
   if (op.kind === 'remove') {
     for (const rel of Object.keys(op.prevFiles || {})) {
+      const target = skillFileTarget(op.dir, rel);
+      if (!target) continue;
       try {
-        unlinkSync(join(op.dir, ...rel.split('/')));
+        unlinkSync(target);
       } catch {
         // 已不存在
       }
-      removeEmptyDirs(dirname(join(op.dir, ...rel.split('/'))), op.dir);
+      removeEmptyDirs(dirname(target), op.dir);
     }
     try {
       if (readdirSync(op.dir).length === 0) rmdirSync(op.dir);
@@ -793,13 +854,17 @@ function applyOp(op, hctx, home, nowMs) {
   }
   mkdirSync(op.dir, { recursive: true });
   for (const [rel, buf] of op.files) {
-    atomicWriteFileSync(join(op.dir, ...rel.split('/')), buf);
+    const target = skillFileTarget(op.dir, rel);
+    if (!target) throw new Error(`技能文件路径越出技能目录：${rel}`);
+    atomicWriteFileSync(target, buf);
   }
   for (const rel of Object.keys(op.prevFiles || {})) {
     if (op.files.has(rel)) continue;
+    const target = skillFileTarget(op.dir, rel);
+    if (!target) continue;
     try {
-      unlinkSync(join(op.dir, ...rel.split('/')));
-      removeEmptyDirs(dirname(join(op.dir, ...rel.split('/'))), op.dir);
+      unlinkSync(target);
+      removeEmptyDirs(dirname(target), op.dir);
     } catch {
       // 已不存在
     }
@@ -827,7 +892,7 @@ export function syncSkillLibrary(opts = {}) {
   const ctx = { ...opts, tiangongHome: home };
   const library = listLibrarySkills(ctx);
   const hostCfg = readSkillHostConfig(ctx);
-  const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0 };
+  const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0, manifestDropped: 0 };
   let cache = null;
   const cacheState = () => {
     if (!cache) {
@@ -843,7 +908,9 @@ export function syncSkillLibrary(opts = {}) {
   }
   try {
     withManifestLock(ctx, () => {
-      const manifest = readSkillManifest(ctx);
+      // 不合规的生成记录（技能名或文件路径越界）读入时已丢弃，本轮写回清单时一并去掉
+      const { manifest, dropped } = readSkillManifestReport(ctx);
+      result.manifestDropped = dropped;
       const before = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending });
       const hostsFilter = Array.isArray(opts.hosts) && opts.hosts.length > 0 ? opts.hosts : null;
       for (const hostId of SKILL_HOST_IDS) {
@@ -903,7 +970,7 @@ export function syncSkillLibrary(opts = {}) {
         result.conflicts += hr.conflicts.length;
         result.hosts[hostId] = hr;
       }
-      const changed = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending }) !== before;
+      const changed = dropped > 0 || JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending }) !== before;
       if (changed || mode === 'now') {
         manifest.lastSync = { at: nowMs, mode, written: result.written, removed: result.removed, deferred: result.deferred, conflicts: result.conflicts };
         writeSkillManifest(manifest, ctx);
