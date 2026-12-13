@@ -67,7 +67,7 @@ const TARGET_KIND_META: Record<EvolutionTargetKind, { label: string; tone: strin
   checklist_item: { label: '审改检查项', tone: 'is-warn', sharedPath: '.tiangong/review-checklist.md' },
   skill_draft: { label: '技能草案', tone: 'is-info' },
   tiangong_calibration: { label: '天工参数校准', tone: 'is-info' },
-  stale_cleanup: { label: '过期记忆清理', tone: 'is-muted' }
+  stale_cleanup: { label: '记忆维护', tone: 'is-muted' }
 };
 
 const MEMORY_TARGET_KINDS = new Set<EvolutionTargetKind>([
@@ -206,7 +206,7 @@ function resolveProposalSharedPath(
   return TARGET_KIND_META[target]?.sharedPath || '.tiangong/';
 }
 
-function getApproveButtonMeta(kind: EvolutionTargetKind): {
+function getApproveButtonMeta(kind: EvolutionTargetKind, draft?: EvolutionInboxItem['draftPayload']): {
   label: string;
   action: 'approve_private' | 'approve_shared';
 } {
@@ -227,6 +227,7 @@ function getApproveButtonMeta(kind: EvolutionTargetKind): {
     case 'tiangong_calibration':
       return { label: '确认校准建议', action: 'approve_private' };
     case 'stale_cleanup':
+      if (draft?.action === 'downgrade') return { label: '改为按需检索', action: 'approve_private' };
       return { label: '确认归档清理', action: 'approve_private' };
     default:
       return { label: '采纳提案', action: 'approve_private' };
@@ -301,6 +302,12 @@ function buildRecommendationInfo(
     }
     case 'stale_cleanup': {
       const memIds = Array.isArray(draft.memoryIds) ? draft.memoryIds.length : 0;
+      if (draft.action === 'downgrade') {
+        return { summary: '改为按需检索。保留正文和编号，停止主动提醒。', reason: rawReason };
+      }
+      if (draft.reason === 'health_archive') {
+        return { summary: '归档长期闲置的记忆。归档后仍可从修订记录恢复。', reason: rawReason };
+      }
       const countText = memIds > 0 ? `归档 ${memIds} 条休眠或失效记忆` : '归档清理过期记忆';
       return {
         summary: `过期记忆清理（${countText} · 仅更新本机记忆库）`,
@@ -1241,7 +1248,7 @@ export function mountEvolutionView(
 
           actions.append(pickerWrap, btnApprove, btnReject);
         } else {
-          const approveMeta = getApproveButtonMeta(item.targetKind);
+          const approveMeta = getApproveButtonMeta(item.targetKind, item.draftPayload);
           const btnApprove = createEl('button', 'btn btn-sm btn-accent', approveMeta.label) as HTMLButtonElement;
           btnApprove.type = 'button';
           btnApprove.setAttribute('data-evo-action', approveMeta.action);
@@ -1390,7 +1397,7 @@ export function mountEvolutionView(
         REPO_SHARED_WRITE_KINDS.has(effectiveKind) ||
         (effectiveKind === 'memory_update' && item.memoryBefore?.scope === 'project_shared')
       );
-      const meta = getApproveButtonMeta(effectiveKind);
+      const meta = getApproveButtonMeta(effectiveKind, item.draftPayload);
       return {
         item,
         effectiveKind,

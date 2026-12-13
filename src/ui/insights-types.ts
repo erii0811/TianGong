@@ -1303,6 +1303,8 @@ export interface EvolutionMemoryItem {
   status: EvolutionMemoryStatus;
   hitCount: number;
   lastHitMs: number | null;
+  lastUsedMs?: number;
+  rankScore?: number;
   createdMs: number;
   updatedMs: number;
   memoryType?: string;

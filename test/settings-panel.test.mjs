@@ -5321,7 +5321,9 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
       category: 'feedback', title: '先回答再动手', guidance: '用户提问时先回答。', description: '', why: '多次纠正', howToApply: '用户最后一条是提问时',
       pathGlobs: [], errorSignatures: [], keywords: [], codeAnchors: [], sourceEvidence: { conversationId: 'conv-origin-1', quote: '先回答我的问题' },
       status: 'active', hitCount: 3, lastHitMs: now - 3600000, createdMs: now - 86400000, updatedMs: now - 3600000,
-      tier: 'T1', pinned: false, health: 'observing', triggers: [], filePath: 'C:/tg/memory/projects/TianGong-hash/701.md'
+      tier: 'T1', pinned: false, health: 'under_delivered',
+      triggers: [{ kind: 'behavior', value: 'answer_before_act', evidence: { from: 'missed', signalIds: [211, 212] } }],
+      filePath: 'C:/tg/memory/projects/TianGong-hash/701.md'
     },
     {
       id: 702, scope: 'project_private', workspaceHash: 'hash-tg', stackTag: '', sourceType: 'external', memoryType: 'reference',
@@ -5348,6 +5350,11 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
     {
       id: 802, createdMs: now - 2000, workspaceHash: 'hash-tg', targetKind: 'memory_global', title: '跨项目偏好', rationale: '多次出现',
       evidence: {}, draftPayload: { title: '跨项目偏好', guidance: '默认完整方案' }, dedupeKey: 'k802', estimatedTokenTax: null, status: 'pending', decidedMs: null
+    },
+    {
+      id: 803, createdMs: now - 3000, workspaceHash: 'hash-tg', targetKind: 'stale_cleanup', title: '长期未使用', rationale: '闲置',
+      evidence: { source: 'memory_health' }, draftPayload: { memoryIds: [704], reason: 'health_idle', action: 'downgrade' },
+      dedupeKey: 'k803', estimatedTokenTax: null, status: 'pending', decidedMs: null
     }
   ];
   try {
@@ -5397,7 +5404,10 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
             memory: m,
             file: m.sourceType === 'external' ? null : { exists: true, path: m.filePath || '', body: m.guidance, why: m.why, howToApply: m.howToApply },
             revisions: [{ id: 93, ts: now - 5000, action: 'update', actor: 'panel', reason: '面板编辑', rolledBackMs: null, before: { body: '旧' }, after: { body: m.guidance } }],
-            events: [{ id: 1, ts: now - 4000, eventType: 'delivered', channel: 'session_start', conversationId: 'conv-deliv-2', isSubsession: false, detail: {} }],
+            events: [
+              { id: 2, ts: now - 3000, eventType: 'health_adjusted', channel: 'memory_health', detail: { conditions: ['under_delivered'] } },
+              { id: 1, ts: now - 4000, eventType: 'delivered', channel: 'session_start', conversationId: 'conv-deliv-2', isSubsession: false, detail: {} }
+            ],
             duplicateTarget: null,
             external: m.sourceType === 'external' ? { importer: 'claude', state: 'deleted', sourceFile: 'claude/projects/x/memory/a.md', path: m.externalRef, projectKey: 'x' } : null
           };
@@ -5459,16 +5469,17 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
       assert.match(evi.textContent, /汇报也要中文/);
       evi.querySelector('[data-conversation-id="conv-evi-9"]').click();
       assert.deepEqual(navigated, ['conv-evi-9']);
+      assert.match(sr.getElementById('evo-panel-inbox').textContent, /改为按需检索/);
 
       // 批量审批：全选后批量驳回（先弹确认）
       const selAll = sr.getElementById('evo-batch-select-all');
       selAll.checked = true;
       selAll.dispatch('change');
-      await waitFor(() => sr.getElementById('evo-batch-count').textContent.includes('已选 2 条'));
+      await waitFor(() => sr.getElementById('evo-batch-count').textContent.includes('已选 3 条'));
       sr.getElementById('btn-evo-batch-reject').click();
       await waitFor(() => sr.getElementById('evo-choice-dialog').open === true);
       sr.getElementById('evo-choice-ok').click();
-      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'evolution.decideProposal' && c.params.action === 'reject').length === 2);
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'evolution.decideProposal' && c.params.action === 'reject').length === 3);
 
       // 记忆台：顶部开关、外部一次性提示、最近记下与最近自动调整
       sr.getElementById('evo-subtab-memories').click();
@@ -5504,6 +5515,8 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
       const det = sr.getElementById('evo-mc-detail-701');
       assert.equal(det.querySelector('[data-detail-field="howToApply"]').textContent, '用户最后一条是提问时');
       assert.match(det.querySelector('[data-detail-field="origin"]').textContent, /先回答我的问题/);
+      assert.match(det.textContent, /从漏送记录补充 · 线索 #211、#212/);
+      assert.match(det.textContent, /健康状态调整 · 送达策略 · 漏送/);
       det.querySelector('[data-conversation-id="conv-deliv-2"]').click();
       assert.deepEqual(navigated, ['conv-evi-9', 'conv-deliv-2']);
       const tierSel = sr.getElementById('evo-mc-tier-701');

@@ -97,6 +97,8 @@ export const REVISION_ACTION_LABELS: Record<string, string> = {
   retire: '退役',
   supersede: '被取代',
   restore: '恢复',
+  health_adjust: '调整送达',
+  health_rollback: '还原送达',
   migrate: '自动调整',
   convert: '转为天工记忆'
 };
@@ -129,6 +131,8 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
   guard_false_block: '守卫误拦',
   anchor_verified: '锚点核实',
   anchor_broken: '锚点失效',
+  health_adjusted: '健康状态调整',
+  related: '关联线索',
   source_deleted: '来源已删除',
   source_state: '来源状态',
   converted: '转为天工记忆'
@@ -141,6 +145,7 @@ export const CHANNEL_LABELS: Record<string, string> = {
   guard: '命令守卫',
   memory_get: '读取全文',
   memory_search: '检索',
+  memory_health: '送达策略',
   memory_save: '即时记忆',
   memory_update: '即时修订',
   memory_forget: '即时删除',

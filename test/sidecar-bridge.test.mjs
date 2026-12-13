@@ -3574,7 +3574,7 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
   }
 });
 
-test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags 且归档裁剪联动重建索引', async () => {
+test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags，索引超额不自动归档用户内容', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-m3-m2-'));
   const dataDir = join(root, 'data');
   const appDataDir = join(root, 'antigravity');
@@ -3652,8 +3652,15 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
       }
     });
 
+    // 启动定时任务前先点立即挖掘，也必须完成产品迁移和归因。随后轮询不得重复调整。
+    const first = await handle.evolutionMaintainer.runMiningNow({ now: baseTs + 100, workspaceRoot: wsDirA });
+    assert.equal(first.attribution?.ok, true, first.reason);
+    assert.equal(first.health?.skipped, false);
     // 首轮运行触发 Task 2 为 wsDirA / wsDirB 生成索引（wsDirA 含 M1 + M2）
-    await handle.runEvolutionMaintenanceOnce();
+    const refresh = await handle.runEvolutionMaintenanceOnce({ now: baseTs + 500 });
+    assert.equal(refresh.task1.attribution.ok, true);
+    assert.equal(refresh.task1.health.reason, 'daily_limit');
+    assert.equal(handle.getEvolutionStatus().lastHealthAdjustmentAt, baseTs + 100);
     const idxInitA = readMemoryIndex(wsHashA, { dataDir });
     assert.ok(idxInitA);
     assert.equal(idxInitA.entries.some((e) => e.id === memStack.id), true);
@@ -3709,7 +3716,7 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
           code_anchors_json, source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
         ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '{}', 'active', 0, NULL, ?, ?)
       `);
-      // victim：最早 created_ms（将被归档），但拥有最高 updated_ms（此前排序排第一）
+      // 最早创建但最近更新的有效记忆不能因超出索引条数而被归档。
       const vRes = stmt.run(wsHashA, 'prune-victim-high-updated', '待归档记忆', baseTs - 100_000, baseTs + 50_000);
       victimId = Number(vRes.lastInsertRowid);
       for (let i = 0; i < 200; i++) {
@@ -3727,11 +3734,10 @@ test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags �
 
     await handle.runEvolutionMaintenanceOnce({ forcePrune: true, forceBridge: false, forceCollect: false });
     const idxAfterPrune = readMemoryIndex(wsHashA, { dataDir });
-    assert.equal(
-      idxAfterPrune.entries.some((e) => e.id === victimId),
-      false,
-      'm2：pruneEvolutionStore 归档超限记忆后必须立即联动重建索引并将其剔除'
-    );
+    assert.ok(idxAfterPrune.entries.some(e => e.id === victimId));
+    assert.ok(idxAfterPrune.entries.length <= 200);
+    const live = listProjectMemories({ dataDir, workspaceHash: wsHashA, status: 'active' });
+    assert.equal(live.filter(m => m.id === victimId || m.title.startsWith('prune-keep-')).length, 201);
   } finally {
     if (handle) {
       await handle.shutdown('finally');

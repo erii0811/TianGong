@@ -159,6 +159,7 @@ const TRIGGER_KIND_LABELS: Record<string, string> = {
 };
 
 const TRIGGER_FROM_LABELS: Record<string, string> = {
+  missed: '从漏送记录补充',
   memory_save: '即时记忆',
   fingerprint_signal: '命令失败线索补出',
   error_signature: '旧版报错签名',
@@ -171,7 +172,7 @@ const TRIGGER_FROM_LABELS: Record<string, string> = {
 const TIMELINE_EVENT_TYPES = new Set([
   'delivered', 'used', 'held', 'failed', 'missed', 'misdelivered', 'corrected',
   'guard_block', 'guard_pass', 'guard_false_block', 'anchor_verified', 'anchor_broken',
-  'source_deleted', 'source_state'
+  'source_deleted', 'source_state', 'health_adjusted', 'related'
 ]);
 
 const CONTENT_KEYS = ['title', 'body', 'why', 'howToApply', 'description', 'memoryType'];
@@ -761,8 +762,10 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     const tb = MEMORY_TYPE_ORDER.indexOf(typeOf(b));
     if (ta !== tb) return ta - tb;
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    const la = Number(a.lastHitMs || 0);
-    const lb = Number(b.lastHitMs || 0);
+    const rank = Number(b.rankScore || 0) - Number(a.rankScore || 0);
+    if (rank) return rank;
+    const la = Number(a.lastUsedMs ?? a.lastHitMs ?? 0);
+    const lb = Number(b.lastUsedMs ?? b.lastHitMs ?? 0);
     if (la !== lb) return lb - la;
     return Number(b.updatedMs || 0) - Number(a.updatedMs || 0) || a.id - b.id;
   }
@@ -924,7 +927,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     const summary = mem.snippet || mem.description || mem.howToApply || mem.guidance || '';
     if (summary) card.appendChild(createEl('p', 'evo-item-rationale evo-mc-summary', summary));
     const foot = createEl('div', 'evo-item-foot');
-    foot.appendChild(createEl('span', 'hint evo-tabular', `${formatLastUsed(mem.lastHitMs)} · 更新于 ${formatDateTime(mem.updatedMs)}`));
+    foot.appendChild(createEl('span', 'hint evo-tabular', `${formatLastUsed(mem.lastUsedMs ?? mem.lastHitMs)} · 更新于 ${formatDateTime(mem.updatedMs)}`));
     card.appendChild(foot);
 
     if (isOpen) card.appendChild(renderDetail(mem));
@@ -1040,7 +1043,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       addField('来源原话与会话', wrap, 'origin');
     }
     addField('健康状态', (HEALTH_LABELS[String(m.health || 'observing')] || { label: String(m.health || '') }).label, 'health');
-    addField('最近用到', `${formatLastUsed(m.lastHitMs)}（累计命中 ${m.hitCount ?? 0} 次）`, 'lastUsed');
+    addField('最近用到', `${formatLastUsed(m.lastUsedMs ?? m.lastHitMs)}（累计命中 ${m.hitCount ?? 0} 次）`, 'lastUsed');
     if (m.duplicateOf) {
       const dup = m.duplicateOf;
       const text = dup.memoryId
@@ -1083,8 +1086,12 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     } else {
       const ul = createEl('ul', 'evo-mc-trigger-list');
       for (const tr of triggers.slice(0, 60)) {
-        const from = String((tr.evidence as Record<string, unknown> | undefined)?.from || '');
-        ul.appendChild(createEl('li', '', `${TRIGGER_KIND_LABELS[tr.kind] || tr.kind}：${tr.value}${from ? `（${TRIGGER_FROM_LABELS[from] || from}）` : ''}`));
+        const evidence = tr.evidence as Record<string, unknown> | undefined;
+        const from = String(evidence?.from || '');
+        const signals = Array.isArray(evidence?.signalIds) ? evidence.signalIds.filter(Number.isSafeInteger) : [];
+        const origins = signals.slice(0, 5).map(id => `#${id}`).join('、');
+        const source = [TRIGGER_FROM_LABELS[from] || from, origins ? `线索 ${origins}${signals.length > 5 ? ' 等' : ''}` : ''].filter(Boolean);
+        ul.appendChild(createEl('li', '', `${TRIGGER_KIND_LABELS[tr.kind] || tr.kind} · ${tr.value}${source.length ? `（${source.join(' · ')}）` : ''}`));
       }
       trigBox.appendChild(ul);
     }
@@ -1191,7 +1198,17 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         const trigger = ev.detail && typeof ev.detail === 'object' ? (ev.detail as Record<string, unknown>).trigger as Record<string, unknown> | undefined : undefined;
         const triggerText = trigger && trigger.kind ? ` · 命中${TRIGGER_KIND_LABELS[String(trigger.kind)] || trigger.kind}「${String(trigger.value || '')}」` : '';
         const stateText = ev.eventType === 'source_state' && ev.detail ? ` · ${String((ev.detail as Record<string, unknown>).state || '')}` : '';
-        li.appendChild(createEl('span', 'evo-mc-timeline-text', `${EVENT_TYPE_LABELS[ev.eventType] || ev.eventType}${ev.channel ? ` · ${CHANNEL_LABELS[ev.channel] || ev.channel}` : ''}${ev.isSubsession ? ' · 子会话' : ''}${triggerText}${stateText}`));
+        const detail = ev.detail || {};
+        const cause = ev.eventType === 'health_adjusted' && Array.isArray(detail.conditions)
+          ? detail.conditions.map(key => HEALTH_LABELS[String(key)]?.label).filter(Boolean).join('、')
+          : '';
+        const proof = Number.isSafeInteger(detail.signalId) ? `线索 #${detail.signalId}` : '';
+        const activity = [
+          EVENT_TYPE_LABELS[ev.eventType] || ev.eventType,
+          ev.channel ? CHANNEL_LABELS[ev.channel] || ev.channel : '',
+          ev.isSubsession ? '子会话' : '', cause, proof
+        ].filter(Boolean).join(' · ');
+        li.appendChild(createEl('span', 'evo-mc-timeline-text', activity + triggerText + stateText));
         if (ev.conversationId) li.appendChild(renderConversationLink(ev.conversationId));
       }
       ol.appendChild(li);

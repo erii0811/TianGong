@@ -51,6 +51,7 @@ import {
   mergePendingSignalsFile,
   rankWorkspacesByEvolvePending,
   readMemoryIndex,
+  memoryIndexStackTags,
   rebuildMemoryIndex,
   recordWorkspaceMeta,
   searchMemories,
@@ -1061,9 +1062,7 @@ export function createCdpBridge(options = {}) {
         }
       } else {
         const prevIdx = readMemoryIndex(targetHash, { dataDir });
-        if (Array.isArray(prevIdx?.entries)) {
-          stackTags = [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))];
-        }
+        stackTags = memoryIndexStackTags(prevIdx);
       }
       rebuildMemoryIndex(targetHash, { dataDir, stackTags, now });
       rebuilt.push(targetHash);

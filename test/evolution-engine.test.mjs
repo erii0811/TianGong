@@ -1,6 +1,6 @@
 /**
  * 天工（TianGong）主动演进引擎单元测试（D2 / D3 / D4 / D5 / D6）
- * 覆盖：R1 黄金命令对、D6+R2 门禁校准、R3 僵尸清理、D5 代码/依赖锚点防腐、D4 全 7 类落盘（含 BOM/损坏拒绝）、独占锁让步与提案校验
+ * 覆盖：R1 黄金命令对、D6+R2 门禁校准、闲置策略隔离、D5 代码/依赖锚点防腐、D4 提案落盘、独占锁让步与提案校验
  */
 
 import './helpers/isolate-tiangong-home.mjs';
@@ -46,6 +46,7 @@ import {
 import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/repo-hygiene-audit.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
+import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
 import { getEvolveRulesPath, readEvolveProjectId } from '../src/core/evolve-workspace.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
@@ -411,7 +412,7 @@ test('D6+R2 门禁校准：UI Craft 无编辑 >=5 与 skip-review >=5 生成校�
   assert.equal(existsSync(join(dataDir, 'settings.json')), false, 'R2 绝不自动改写 settings.json');
 });
 
-test('R3 60 天僵尸清理：合并为每工作区 1 条 stale_cleanup 提案且不新增重复行', () => {
+test('确定性挖掘不再按 60 天未命中批量清理，闲置由每日健康调整统一处理', () => {
   const dataDir = makeTempDir('tg-r3-data-');
   const now = Date.parse('2026-12-10T12:00:00Z');
   const wsHash = 'ws-r3-001';
@@ -429,23 +430,42 @@ test('R3 60 天僵尸清理：合并为每工作区 1 条 stale_cleanup 提案�
     { dataDir, now: now - 70 * DAY_MS }
   );
 
-  const r1 = runDeterministicMining({ dataDir, workspaceHash: wsHash, now });
-  assert.equal(r1.r3.candidateMemories, 2);
-  assert.equal(r1.r3.proposalsCreated, 1);
-
-  const inbox = listInboxProposals({ dataDir, workspaceHash: wsHash, targetKind: 'stale_cleanup', status: 'pending' });
-  assert.equal(inbox.length, 1);
-  assert.equal(inbox[0].estimatedTokenTax, 0);
-  assert.equal(inbox[0].draftPayload.reason, 'inactive_60d');
-  assert.deepEqual([...inbox[0].draftPayload.memoryIds].sort((a, b) => a - b), [mOldHit.id, mOldNeverHit.id].sort((a, b) => a - b));
-
-  // 重复执行去重不新增行
-  const r2 = runDeterministicMining({ dataDir, workspaceHash: wsHash, now: now + 1000 });
-  assert.equal(r2.r3.deduplicated, 1);
-  assert.equal(listInboxProposals({ dataDir, workspaceHash: wsHash, targetKind: 'stale_cleanup', status: 'pending' }).length, 1);
+  for (const time of [now, now + 1000]) {
+    const mining = runDeterministicMining({ dataDir, workspaceHash: wsHash, now: time });
+    assert.equal(mining.ok, true);
+    assert.equal(Object.hasOwn(mining, 'r3'), false);
+    assert.equal(listInboxProposals({ dataDir, workspaceHash: wsHash, targetKind: 'stale_cleanup', status: 'pending' }).length, 0);
+    const active = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
+    assert.equal(active.length, 3);
+    for (const old of [mOldHit, mOldNeverHit]) assert.ok(active.some(m => m.id === old.id));
+  }
 });
 
-test('D5 代码锚点防腐：行号漂移自愈、文件缺失/内容变迁与依赖缺失判 stale 并立即移出索引、10 分钟节流', () => {
+test('闲置审批只处理原版，篡改理由和动作不能绕过健康调整直接归档', () => {
+  const dataDir = makeTempDir('tg-idle-decision-');
+  const now = Date.now();
+  const { id } = upsertProjectMemory({
+    workspaceHash: 'ws-idle', scope: 'project_private', category: 'cmd_pattern',
+    title: '记录依赖', guidance: '保留依赖清单', tier: 'T1'
+  }, { dataDir, now: now - 31 * DAY_MS });
+  const [item] = runMemoryHealthAdjustment({ dataDir, now }).proposals;
+  assert.equal(item.draftPayload.action, 'downgrade');
+  const decide = () => applyInboxProposalDecision({ dataDir, proposalId: item.id, decision: 'approved', now: now + 1 });
+  const edit = draft => {
+    const db = openEvolutionDb({ dataDir });
+    try { db.prepare('UPDATE evolution_inbox SET draft_payload_json=? WHERE id=?').run(JSON.stringify(draft), item.id); }
+    finally { db.close(); }
+  };
+  edit({ memoryIds: [id], reason: 'inactive_60d', action: 'archive' });
+  assert.equal(decide().ok, false);
+  edit(item.draftPayload);
+  assert.equal(decide().memoryId, id);
+  const [m] = listProjectMemories({ dataDir, workspaceHash: 'ws-idle', status: 'active' });
+  assert.equal(m.tier, 'T0');
+  assert.equal(decide().ok, false);
+});
+
+test('D5 代码锚点防腐：行号自愈、失效写核验事件，待复核时保留索引并遵守节流', () => {
   const dataDir = makeTempDir('tg-d5-data-');
   const wsRoot = makeTempDir('tg-d5-ws-');
   const wsHash = computeWorkspaceHash(wsRoot);
@@ -546,25 +566,22 @@ test('D5 代码锚点防腐：行号漂移自愈、文件缺失/内容变迁与�
   assert.equal(audit1.staled, 3);
   assert.deepEqual([...audit1.staledIds].sort((a, b) => a - b), [memChanged.id, memMissingFile.id, memMissingPkg.id].sort((a, b) => a - b));
 
-  // 验证行号已自愈更新为 5，失效记忆已置 stale
+  // 失效只记事实，待每日健康调整标记，不改写用户或审批内容。
   const activeAfter = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
-  assert.equal(activeAfter.length, 2);
+  assert.equal(activeAfter.length, 5);
   const healed = activeAfter.find((m) => m.id === memShifted.id);
   assert.equal(healed.codeAnchors[0].line, 5);
   assert.ok(activeAfter.some((m) => m.id === memKeptPkg.id));
 
-  // 验证 memory-index.json 已立即移除 stale 记忆
   const indexAfter = readMemoryIndex(wsHash, { dataDir });
-  assert.equal(indexAfter.entries.length, 2);
+  assert.equal(indexAfter.entries.length, 5);
   const indexIds = new Set(indexAfter.entries.map((e) => e.id));
   assert.ok(indexIds.has(memShifted.id));
   assert.ok(indexIds.has(memKeptPkg.id));
-  assert.equal(indexIds.has(memChanged.id), false);
+  assert.equal(indexIds.has(memChanged.id), true);
 
-  // 验证生成了 stale_cleanup 提案
   const cleanupInbox = listInboxProposals({ dataDir, workspaceHash: wsHash, targetKind: 'stale_cleanup', status: 'pending' });
-  assert.equal(cleanupInbox.length, 1);
-  assert.equal(cleanupInbox[0].draftPayload.memoryIds.length, 3);
+  assert.equal(cleanupInbox.length, 0);
 
   // 验证 10 分钟节流 + force=true 绕过节流
   const throttled = auditMemoryAnchors({ dataDir, workspaceRoot: wsRoot, now: now + 5 * 60 * 1000 });
@@ -573,8 +590,22 @@ test('D5 代码锚点防腐：行号漂移自愈、文件缺失/内容变迁与�
 
   const forced = auditMemoryAnchors({ dataDir, workspaceRoot: wsRoot, now: now + 5 * 60 * 1000, force: true });
   assert.equal(forced.skipped, false);
+  const checks = () => {
+    const db = openEvolutionDb({ dataDir, readOnly: true });
+    try {
+      return db.prepare("SELECT memory_id,event_type FROM memory_events WHERE json_extract(detail_json,'$.anchorKey')='code' ORDER BY id").all();
+    } finally { db.close(); }
+  };
+  assert.equal(checks().length, 5, '未变化的状态不重复写入');
+  assert.deepEqual(checks().filter(e => e.event_type === 'anchor_broken').map(e => e.memory_id).sort((a, b) => a - b),
+    [memChanged.id, memMissingFile.id, memMissingPkg.id].sort((a, b) => a - b));
+  writeFileSync(join(wsRoot, 'src', 'removed.mjs'), 'const x = 1;\n');
+  const recovered = auditMemoryAnchors({ dataDir, workspaceRoot: wsRoot, now: now + 6 * 60 * 1000, force: true });
+  assert.equal(recovered.staled, 2);
+  assert.equal(checks().length, 6);
+  assert.deepEqual({ ...checks().at(-1) }, { memory_id: memMissingFile.id, event_type: 'anchor_verified' });
 
-  // 验证路径穿越锚点判 stale + .git/HEAD mtimeMs 变化检测
+  // 验证越界锚点判失效 + .git/HEAD mtimeMs 变化检测
   const gitWs = makeTempDir('tg-d5-git-');
   const gitDir = join(gitWs, '.git');
   mkdirSync(gitDir, { recursive: true });
@@ -591,7 +622,7 @@ test('D5 代码锚点防腐：行号漂移自愈、文件缺失/内容变迁与�
       workspaceHash: gitWsHash,
       scope: 'project_private',
       category: 'arch',
-      title: '越界锚点必须判 stale',
+      title: '越界锚点必须判失效',
       guidance: 'g',
       codeAnchors: [{ file: '../secret.mjs', line: 1, snippet: 'export const secret = 1;' }]
     },

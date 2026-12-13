@@ -19,6 +19,7 @@ import {
 } from './atomic-fs.mjs';
 import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
+import { applyMemoryHealthProposal } from './memory-health.mjs';
 import { installSkillFromDraft } from './skill-library.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
@@ -44,10 +45,14 @@ import {
 import {
   checkExclusiveLockSkip,
   createInboxProposal,
+  insertMemoryEventInTx,
+  insertMemoryRevisionInTx,
+  readMemorySnapshotInTx,
   decideInboxProposal,
   getEvolutionDbPath,
   isExclusiveLockActive,
   listProjectMemories,
+  memoryIndexStackTags,
   mergeTriggerUpdate,
   openEvolutionDb,
   readMemoryIndex,
@@ -92,11 +97,9 @@ export const R1_BLACKLIST_RE =
 
 export const INJECT_OUTCOME_WINDOW_MS = 30 * 60 * 1000;
 export const DEFAULT_ANCHOR_THROTTLE_MS = 10 * 60 * 1000;
-export const INACTIVE_MEMORY_DAYS = 60;
 
 const DAY_MS = 24 * 3600 * 1000;
 const SEVEN_DAYS_MS = 7 * DAY_MS;
-const SIXTY_DAYS_MS = INACTIVE_MEMORY_DAYS * DAY_MS;
 const D6_BATCH_LIMIT = 50;
 const R1_MIN_OCCURRENCES = 3;
 const R1_MIN_UNIQUE_SESSIONS = 2;
@@ -402,9 +405,7 @@ function inferStackTagsForWorkspace(wsHash, workspaceRoot, { dataDir, settings, 
   }
   if (wsHash) {
     const prevIdx = readMemoryIndex(wsHash, { dataDir });
-    if (Array.isArray(prevIdx?.entries)) {
-      return [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))];
-    }
+    return memoryIndexStackTags(prevIdx);
   }
   return [];
 }
@@ -931,6 +932,11 @@ export function validateProposalInput(raw) {
       reason: redactCredentialText(draft.reason.trim()).slice(0, 400)
     };
   } else if (targetKind === 'stale_cleanup') {
+    // 每日健康调整在库内生成带版本校验的提案。外部草稿不能冒充此来源或将降级改作归档。
+    if (['health_idle', 'health_archive'].includes(draft.reason) ||
+        (draft.action !== undefined && !['archive', 'prune_anchors'].includes(draft.action))) {
+      return { ok: false, reason: '仅允许从记忆健康调整记录批准闲置提案。' };
+    }
     if (!Array.isArray(draft.memoryIds) || draft.memoryIds.length === 0) {
       return { ok: false, reason: 'stale_cleanup.memoryIds 必须为非空整数数组' };
     }
@@ -975,98 +981,6 @@ export function validateProposalInput(raw) {
 // =============================================================================
 // 2. D2 / D6 确定性挖掘
 // =============================================================================
-
-function mergePendingStaleCleanupProposal({
-  dataDir,
-  workspaceHash = '',
-  title,
-  rationale,
-  memoryIds,
-  titles,
-  reason,
-  evidence,
-  inboxSoftCap = 100,
-  now = Date.now()
-}) {
-  const cleanIds = [];
-  const idSeen = new Set();
-  for (const rawId of Array.isArray(memoryIds) ? memoryIds : []) {
-    const id = Math.trunc(Number(rawId));
-    if (Number.isInteger(id) && id > 0 && !idSeen.has(id)) {
-      idSeen.add(id);
-      cleanIds.push(id);
-    }
-  }
-  if (cleanIds.length === 0) {
-    return { rejected: false, deduplicated: false, id: null };
-  }
-
-  const cleanTitles = mergeStringArraysUnique([], titles);
-  const wsHash = String(workspaceHash || '').trim();
-  const dedupeKey = computeProposalDedupeKey(wsHash, 'stale_cleanup', title);
-
-  const createRes = createInboxProposal(
-    {
-      workspaceHash: wsHash,
-      targetKind: 'stale_cleanup',
-      title,
-      rationale,
-      dedupeKey,
-      evidence: evidence || { count: cleanIds.length, memoryIds: cleanIds.map(String) },
-      draftPayload: {
-        memoryIds: cleanIds,
-        titles: cleanTitles,
-        action: 'archive',
-        reason
-      },
-      estimatedTokenTax: 0
-    },
-    { dataDir, inboxSoftCap, skipIfLocked: false, now }
-  );
-
-  // 若命中已有 pending 提案，同步把新记忆 ID 与标题并集写回 draft_payload_json
-  if (!createRes.rejected && createRes.deduplicated && createRes.id) {
-    const db = openEvolutionDb({ dataDir });
-    try {
-      runBusyRetry(() => {
-        db.exec('BEGIN IMMEDIATE;');
-        try {
-          const row = db.prepare('SELECT draft_payload_json FROM evolution_inbox WHERE id = ?').get(createRes.id);
-          const prevDraft = safeParseJsonObject(row?.draft_payload_json);
-          const mergedIds = [];
-          const seenMerged = new Set();
-          for (const id of [...(Array.isArray(prevDraft.memoryIds) ? prevDraft.memoryIds : []), ...cleanIds]) {
-            const num = Math.trunc(Number(id));
-            if (Number.isInteger(num) && num > 0 && !seenMerged.has(num)) {
-              seenMerged.add(num);
-              mergedIds.push(num);
-            }
-          }
-          const mergedTitles = mergeStringArraysUnique(prevDraft.titles, cleanTitles);
-          const nextDraft = {
-            ...prevDraft,
-            memoryIds: mergedIds,
-            titles: mergedTitles,
-            action: prevDraft.action || 'archive',
-            reason: prevDraft.reason || reason
-          };
-          db.prepare('UPDATE evolution_inbox SET draft_payload_json = ? WHERE id = ?').run(
-            JSON.stringify(redactCredentialsDeep(nextDraft).value),
-            createRes.id
-          );
-          db.exec('COMMIT;');
-        } catch (err) {
-          try { db.exec('ROLLBACK;'); } catch { /* noop */ }
-          throw err;
-        }
-      });
-    } finally {
-      db.close();
-    }
-  }
-
-  return createRes;
-}
 
 function hasWriteOperationInTranscriptEntries(entries, fromTs, toTs, { enforceWindow = true } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return false;
@@ -1372,7 +1286,7 @@ function buildCommandPairProposal({ wsHash, fingerprint, rows }) {
 }
 
 /**
- * 执行一次确定性双环挖掘（D6 注入效果回采 -> R1 黄金命令对 -> R2 门禁校准 -> R3 60 天僵尸清理）
+ * 执行一次确定性双环挖掘（D6 注入效果回采 -> R1 黄金命令对 -> R2 门禁校准）
  */
 export function runDeterministicMining({
   dataDir,
@@ -1398,8 +1312,7 @@ export function runDeterministicMining({
       blacklisted: 0,
       consumedSignals: 0
     },
-    r2: { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 },
-    r3: { proposalsCreated: 0, deduplicated: 0, candidateMemories: 0 }
+    r2: { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 }
   };
 
   if (miningRunning) {
@@ -1448,11 +1361,10 @@ export function runDeterministicMining({
       dbD6.close();
     }
 
-    // 2) 读取 R1、R2 与 R3 候选数据（只读快照，随后释放连接再独立调用 createInboxProposal）
+    // 2) 读取 R1、R2 候选数据（只读快照，随后释放连接再独立调用 createInboxProposal）
     let cmdPairRows = [];
     let injectOutcomeRows = [];
     let escapeRows = [];
-    let staleCandidates = [];
 
     const dbRead = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
     try {
@@ -1468,24 +1380,6 @@ export function runDeterministicMining({
         escapeRows = wsFilter
           ? dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'escape_hatch' AND processed = 0 AND workspace_hash = ? ORDER BY ts ASC, id ASC").all(wsFilter)
           : dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'escape_hatch' AND processed = 0 ORDER BY ts ASC, id ASC").all();
-
-        const cutoff60d = nowMs - SIXTY_DAYS_MS;
-        staleCandidates = wsFilter
-          ? dbRead.prepare(`
-              SELECT id, workspace_hash, scope, title, last_hit_ms, created_ms
-              FROM project_memories
-              WHERE status = 'active'
-                AND workspace_hash = ?
-                AND ((last_hit_ms IS NOT NULL AND last_hit_ms < ?) OR (last_hit_ms IS NULL AND created_ms < ?))
-              ORDER BY id ASC
-            `).all(wsFilter, cutoff60d, cutoff60d)
-          : dbRead.prepare(`
-              SELECT id, workspace_hash, scope, title, last_hit_ms, created_ms
-              FROM project_memories
-              WHERE status = 'active'
-                AND ((last_hit_ms IS NOT NULL AND last_hit_ms < ?) OR (last_hit_ms IS NULL AND created_ms < ?))
-              ORDER BY id ASC
-            `).all(cutoff60d, cutoff60d);
       }
     } finally {
       try { dbRead?.close(); } catch { /* noop */ }
@@ -1755,56 +1649,13 @@ export function runDeterministicMining({
       r2Stats.consumedSignals = r2ConsumedIds.length;
     }
 
-    // 5) R3 60 天僵尸记忆清理提案（按工作区合并为 1 条）
-    const r3Stats = { proposalsCreated: 0, deduplicated: 0, candidateMemories: staleCandidates.length };
-    if (shouldYieldForLock()) {
-      return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats, r3: r3Stats };
-    }
-    const staleByWs = new Map();
-    for (const mem of staleCandidates) {
-      const ws = String(mem.workspace_hash || '').trim();
-      if (!staleByWs.has(ws)) staleByWs.set(ws, []);
-      staleByWs.get(ws).push(mem);
-    }
-
-    for (const [ws, mems] of staleByWs.entries()) {
-      if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats, r3: r3Stats };
-      }
-      const memoryIds = mems.map((m) => Number(m.id));
-      const titles = mems.map((m) => String(m.title || ''));
-      const res = mergePendingStaleCleanupProposal({
-        dataDir: resolvedDataDir,
-        workspaceHash: ws,
-        title: '清理 60 天未命中休眠记忆',
-        rationale: safeTruncateChars(
-          `发现 ${mems.length} 条超过 ${INACTIVE_MEMORY_DAYS} 天未命中的活跃记忆，建议归档以保持索引高信噪比。`,
-          MAX_PROPOSAL_RATIONALE_CHARS
-        ),
-        memoryIds,
-        titles,
-        reason: 'inactive_60d',
-        evidence: {
-          count: mems.length,
-          memoryIds: memoryIds.map(String)
-        },
-        inboxSoftCap,
-        now: nowMs
-      });
-      if (!res.rejected && !res.skipped && res.id) {
-        if (res.deduplicated) r3Stats.deduplicated += 1;
-        else r3Stats.proposalsCreated += 1;
-      }
-    }
-
     return {
       ok: true,
       skipped: false,
       reason: '',
       d6: d6Res,
       r1: r1Stats,
-      r2: r2Stats,
-      r3: r3Stats
+      r2: r2Stats
     };
   } catch (err) {
     return {
@@ -1836,17 +1687,14 @@ export function formatDeterministicMiningSummary({ mining = null, anchorAudit = 
 
   const r1 = mining?.r1 || {};
   const r2 = mining?.r2 || {};
-  const r3 = mining?.r3 || {};
   const d6 = mining?.d6 || {};
 
   const createdCount =
     Number(r1.proposalsCreated || 0) +
-    Number(r2.proposalsCreated || 0) +
-    Number(r3.proposalsCreated || 0);
+    Number(r2.proposalsCreated || 0);
   const deduplicatedCount =
     Number(r1.deduplicated || 0) +
-    Number(r2.deduplicated || 0) +
-    Number(r3.deduplicated || 0);
+    Number(r2.deduplicated || 0);
 
   const audits = Array.isArray(anchorAudit) ? anchorAudit : [];
   let anchorStaled = 0;
@@ -2080,7 +1928,7 @@ function readGitHeadMtimeMs(absRoot) {
 }
 
 /**
- * 审计工作区记忆代码锚点（文件行偏移自愈 + 缺失/内容变更/依赖缺失判 stale + 重建索引 + 收件箱清理提案）
+ * 审计代码锚点。行号漂移记录可撤销修订，失效或恢复记入证据账本，由每日健康调整处理。
  */
 export function auditMemoryAnchors({
   dataDir,
@@ -2172,94 +2020,60 @@ export function auditMemoryAnchors({
     }
 
     const pkgDepsCache = { value: undefined };
-    const lineUpdates = [];
-    const staledMemories = [];
-
-    for (const mem of activeMemories) {
-      const evalRes = evaluateSingleMemoryAnchors(mem, absRoot, pkgDepsCache);
-      if (evalRes.stale) {
-        staledMemories.push({ id: mem.id, title: mem.title, reasons: evalRes.reasons });
-      } else if (evalRes.updatedAnchors) {
-        lineUpdates.push({ id: mem.id, codeAnchors: evalRes.updatedAnchors });
-      }
-    }
-
-    if (lineUpdates.length > 0 || staledMemories.length > 0) {
-      if (shouldYieldForLock()) {
-        return { ...empty, skipped: true, reason: 'exclusive_lock', workspaceHash: wsHash };
-      }
-      const db = openEvolutionDb({ dataDir: resolvedDataDir });
-      try {
-        runBusyRetry(() => {
-          db.exec('BEGIN IMMEDIATE;');
-          try {
-            const stmtUpdateAnchors = db.prepare(
-              'UPDATE project_memories SET code_anchors_json = ?, updated_ms = ? WHERE id = ?'
-            );
-            for (const upd of lineUpdates) {
-              stmtUpdateAnchors.run(JSON.stringify(upd.codeAnchors), nowMs, upd.id);
+    // 文件读取在事务外，入库前按归属、状态和完整锚点复核，防止覆盖刚刚发生的修改。
+    const checked = activeMemories.map((mem) => ({
+      mem, result: evaluateSingleMemoryAnchors(mem, absRoot, pkgDepsCache)
+    }));
+    if (shouldYieldForLock()) return { ...empty, skipped: true, reason: 'exclusive_lock', workspaceHash: wsHash };
+    let updatedLines = 0;
+    const staledIds = [];
+    const db = openEvolutionDb({ dataDir: resolvedDataDir });
+    try {
+      runBusyRetry(() => {
+        updatedLines = 0;
+        staledIds.length = 0;
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const previous = db.prepare(`
+            SELECT event_type, detail_json FROM memory_events
+            WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken')
+              AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.anchorKey')='code' END
+            ORDER BY ts DESC, id DESC LIMIT 1`);
+          const current = db.prepare(`
+            SELECT code_anchors_json FROM project_memories
+            WHERE id=? AND status='active' AND workspace_hash=? AND source_type <> 'external'`);
+          const shift = db.prepare('UPDATE project_memories SET code_anchors_json=?,updated_ms=? WHERE id=?');
+          for (const { mem, result } of checked) {
+            const row = current.get(mem.id, wsHash);
+            if (!row || JSON.stringify(JSON.parse(row.code_anchors_json)) !== JSON.stringify(mem.codeAnchors)) continue;
+            if (result.updatedAnchors) {
+              const before = readMemorySnapshotInTx(db, mem.id);
+              shift.run(JSON.stringify(result.updatedAnchors), nowMs, mem.id);
+              insertMemoryRevisionInTx(db, {
+                memoryId: mem.id, action: 'update', actor: 'auto', now: nowMs, before,
+                after: readMemorySnapshotInTx(db, mem.id), reason: '代码片段未变，按当前位置校正锚点行号'
+              });
+              updatedLines++;
             }
-            const stmtMarkStale = db.prepare(
-              "UPDATE project_memories SET status = 'stale', updated_ms = ? WHERE id = ?"
-            );
-            for (const stMem of staledMemories) {
-              stmtMarkStale.run(nowMs, stMem.id);
-            }
-            db.exec('COMMIT;');
-          } catch (err) {
-            try { db.exec('ROLLBACK;'); } catch { /* noop */ }
-            throw err;
+            if (result.stale) staledIds.push(mem.id);
+            const eventType = result.stale ? 'anchor_broken' : 'anchor_verified';
+            // 只保存失效类型，不把文件内容或配置值复制到账本。
+            const reasons = [...new Set(result.reasons.map(r => r.split(':', 1)[0]))].sort();
+            const last = previous.get(mem.id);
+            if (last?.event_type === eventType &&
+                JSON.stringify(safeParseJsonObject(last.detail_json).reasons) === JSON.stringify(reasons)) continue;
+            insertMemoryEventInTx(db, {
+              memoryId: mem.id, workspaceHash: wsHash, eventType,
+              detail: { anchorKey: 'code', source: 'auto', reasons }
+            }, { now: nowMs });
           }
-        });
-      } finally {
-        db.close();
-      }
-    }
-
-    let proposalId = null;
-    if (staledMemories.length > 0) {
-      if (shouldYieldForLock()) {
-        return {
-          ...empty,
-          skipped: true,
-          reason: 'exclusive_lock',
-          workspaceHash: wsHash,
-          checked: activeMemories.length,
-          updatedLines: lineUpdates.length,
-          staled: staledMemories.length,
-          staledIds: staledMemories.map((m) => m.id)
-        };
-      }
-      const stackTags = inferStackTagsForWorkspace(wsHash, absRoot, { dataDir: resolvedDataDir, settings, now: nowMs });
-      rebuildMemoryIndex(wsHash, { dataDir: resolvedDataDir, stackTags, now: nowMs });
-
-      const effectiveSettings = settings || loadSettings({ dataDir: resolvedDataDir });
-      const inboxSoftCap = Number(effectiveSettings?.modules?.quotaGuard?.evolution?.inboxSoftCap) || 100;
-      const staledIds = staledMemories.map((m) => m.id);
-      const staledTitles = staledMemories.map((m) => m.title);
-      const propRes = mergePendingStaleCleanupProposal({
-        dataDir: resolvedDataDir,
-        workspaceHash: wsHash,
-        title: '清理代码锚点失效记忆',
-        rationale: safeTruncateChars(
-          `检测到 ${staledMemories.length} 条记忆的代码或依赖锚点已失效，已立即移出召回索引，建议归档清理。`,
-          MAX_PROPOSAL_RATIONALE_CHARS
-        ),
-        memoryIds: staledIds,
-        titles: staledTitles,
-        reason: 'anchor_stale',
-        evidence: {
-          count: staledMemories.length,
-          memoryIds: staledIds.map(String),
-          reasons: staledMemories.flatMap((m) => m.reasons).slice(0, 10)
-        },
-        inboxSoftCap,
-        now: nowMs
+          db.exec('COMMIT;');
+        } catch (err) {
+          try { db.exec('ROLLBACK;'); } catch { /* 保留原异常 */ }
+          throw err;
+        }
       });
-      if (propRes?.id) {
-        proposalId = propRes.id;
-      }
-    }
+    } finally { db.close(); }
 
     anchorAuditThrottleMap.set(throttleKey, { lastAuditAt: nowMs, gitHeadMtimeMs: currentHeadMtime });
 
@@ -2269,10 +2083,10 @@ export function auditMemoryAnchors({
       reason: '',
       workspaceHash: wsHash,
       checked: activeMemories.length,
-      updatedLines: lineUpdates.length,
-      staled: staledMemories.length,
-      staledIds: staledMemories.map((m) => m.id),
-      proposalId
+      updatedLines,
+      staled: staledIds.length,
+      staledIds,
+      proposalId: null
     };
   } catch (err) {
     return {
@@ -3212,6 +3026,26 @@ export function applyInboxProposalDecision({
   }
 
   if (effectiveKind === 'stale_cleanup') {
+    // 休眠提案只能按创建时的对象和预期动作执行，禁止把未知动作回退为归档。
+    if (proposal.evidence?.source === 'memory_health' || proposal.dedupeKey.startsWith('memory_health:') ||
+        draft.reason === 'health_idle' || draft.reason === 'health_archive') {
+      if (proposal.status !== 'pending' ||
+          !['health_idle', 'health_archive'].includes(draft.reason) ||
+          draft.action !== (draft.reason === 'health_idle' ? 'downgrade' : 'archive')) {
+        return { ok: false, skipped: false, reason: 'proposal_changed', error: '提案已变化，请刷新后核实。' };
+      }
+      const res = applyMemoryHealthProposal(rawDraft, {
+        dataDir: resolvedDataDir, now: nowMs, skipIfLocked, proposalId: proposal.id
+      });
+      if (!res.ok) return { ...res, error: '记忆状态或使用记录已变化，暂未执行，请刷新后核实。' };
+      return {
+        ok: true, skipped: false, decision: 'approved', proposalId: proposal.id,
+        targetKind: effectiveKind, memoryId: res.memoryId, revisionId: res.revisionId
+      };
+    }
+    if (draft.action && !['archive', 'prune_anchors'].includes(draft.action)) {
+      return { ok: false, skipped: false, reason: 'invalid_action', error: '不支持的清理动作。' };
+    }
     const rawIds = Array.isArray(draft.memoryIds) ? draft.memoryIds : [];
     const action = draft.action === 'prune_anchors' ? 'prune_anchors' : 'archive';
     const cleanIds = [];

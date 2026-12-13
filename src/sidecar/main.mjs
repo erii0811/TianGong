@@ -22,7 +22,6 @@ import {
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
   getEvolutionSummary,
-  getMemoryIndexPath,
   mergePendingSignalsFile,
   pruneEvolutionStore,
   readMemoryIndex,
@@ -33,6 +32,8 @@ import {
 } from '../core/evolution-store.mjs';
 import { GLOBAL_MEMORY_INDEX_KEY } from '../core/evolution-contract.mjs';
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
+import { runMemoryAttribution } from '../core/memory-attribution.mjs';
+import { runMemoryHealthAdjustment } from '../core/memory-health.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
 import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
 import { processPendingResidentRuleChange } from '../core/resident-rule-link.mjs';
@@ -196,6 +197,9 @@ function createEvolutionMaintainer({
   let lastOkAt = 0;
   let lastMergeAt = 0;
   let lastCollectAt = 0;
+  let lastAttributionAt = 0;
+  let lastHealthAdjustmentAt = 0;
+  let lastMemoryCycle = null;
   let lastMiningAt = 0;
   let lastAnchorAuditAt = 0;
   let lastPruneAt = 0;
@@ -534,6 +538,64 @@ function createEvolutionMaintainer({
     return { skipped: false, reason: '', anchorAudits };
   }
 
+  function ensureProductMigration(now) {
+    if (!productMigrationDone) {
+      // 产品迁移（§2.6）：幂等、跨进程加锁，完成后本进程不再检查
+      try {
+        lastProductMigration = runProductMigration({ dataDir, now });
+        if (lastProductMigration?.ok) productMigrationDone = true;
+        if (lastProductMigration?.state === 'migrated') {
+          // 迁移会退役与转换记忆：立即重建全部送达索引（含无工作区会话用的全局索引），避免 Hook 读到旧条目
+          rebuildAllMemoryIndexes({ dataDir, now, resolveStackTags: (wsHash) => resolveWorkspaceStackTags(wsHash, safeGetSettings(), now) });
+          globalIndexReady = true;
+        }
+      } catch (err) {
+        lastProductMigration = { ok: false, error: String(err?.message || err) };
+      }
+    }
+  }
+
+  // 后台与手动触发共用同一条路径。只对确认采集成功的快照归因，归因失败时
+  // 不以缺少证据推断闲置，也不把应归给旧记忆的反例继续当成新提案处理。
+  function attributeCollected(friction, now, roots) {
+    if (!friction) return null;
+    if (stopped || !productMigrationDone || friction.skipped || friction.ok === false) {
+      return { ok: false, skipped: true, reason: 'collection_incomplete' };
+    }
+    collectObservedWorkspaces(roots, { now });
+    let result;
+    try {
+      result = runMemoryAttribution({
+        dataDir, appDataDir, workspaceRoots: new Map(observedWorkspaces), now, skipIfLocked: true
+      });
+    } catch { result = { ok: false, reason: 'attribution_failed' }; }
+    if (result?.ok && !result.skipped) lastAttributionAt = now;
+    lastMemoryCycle = {
+      at: now, attributed: Boolean(result?.ok && !result.skipped),
+      recorded: Number(result?.inserted || 0), adjusted: 0, proposals: 0
+    };
+    return result;
+  }
+
+  function adjustAfterAudit(attribution, now) {
+    if (!attribution?.ok || attribution.skipped || stopped) return null;
+    // 每天调度一次的水位随调整事务一起保存，进程重启、面板立即挖掘均不越过该水位。
+    let result;
+    try {
+      result = runMemoryHealthAdjustment({
+        dataDir, appDataDir, workspaceRoots: new Map(observedWorkspaces), now, skipIfLocked: true
+      });
+    } catch { result = { ok: false, reason: 'adjustment_failed' }; }
+    if (result?.ok && !result.skipped) lastHealthAdjustmentAt = now;
+    const adjusted = result?.adjustments?.length || 0;
+    const proposals = Array.isArray(result?.proposals) ? result.proposals.length : Number(result?.proposals || 0);
+    lastMemoryCycle = { ...lastMemoryCycle, adjusted, proposals, healthOk: Boolean(result?.ok) };
+    if (adjusted || proposals || lastMemoryCycle.recorded) {
+      emitUpdated({ action: 'memoryHealth', adjusted, proposalsCreated: proposals });
+    }
+    return result;
+  }
+
   async function executeTask1({
     now,
     forceCollect = false,
@@ -550,20 +612,7 @@ function createEvolutionMaintainer({
       return { ok: true, skipped: true, reason: 'exclusive_lock' };
     }
 
-    if (!productMigrationDone) {
-      // 产品迁移（§2.6）：幂等、跨进程加锁，完成后本进程不再检查
-      try {
-        lastProductMigration = runProductMigration({ dataDir, now });
-        if (lastProductMigration?.ok) productMigrationDone = true;
-        if (lastProductMigration?.state === 'migrated') {
-          // 迁移会退役与转换记忆：立即重建全部送达索引（含无工作区会话用的全局索引），避免 Hook 读到旧条目
-          rebuildAllMemoryIndexes({ dataDir, now, resolveStackTags: (wsHash) => resolveWorkspaceStackTags(wsHash, safeGetSettings(), now) });
-          globalIndexReady = true;
-        }
-      } catch (err) {
-        lastProductMigration = { ok: false, error: String(err?.message || err) };
-      }
-    }
+    ensureProductMigration(now);
 
     if (productMigrationDone && (lastRelocationAttemptAt === 0 || Math.abs(now - lastRelocationAttemptAt) >= 10 * 60 * 1000)) {
       lastRelocationAttemptAt = now;
@@ -631,48 +680,16 @@ function createEvolutionMaintainer({
       }
     }
 
+    const attribution = attributeCollected(friction, now, targetWorkspaces);
+    if (attribution?.skipped || attribution?.ok === false) {
+      return { ok: attribution?.ok !== false, skipped: true, reason: attribution.reason, merge, feedback, friction, attribution };
+    }
     let prune = null;
     const pruneDue = forcePrune || lastPruneAt === 0 || Math.abs(now - lastPruneAt) >= safePruneIntervalMs;
     if (pruneDue) {
       prune = pruneEvolutionStore({ dataDir, now, skipIfLocked: true });
       if (prune?.skipped && prune.reason === 'exclusive_lock') {
         return { ok: true, skipped: true, reason: 'exclusive_lock', merge, feedback, friction, prune };
-      }
-      if (Number(prune?.archivedMemories || 0) > 0 && Array.isArray(prune.archivedWorkspaces)) {
-        const rebuildTargets = new Set();
-        for (const rawWs of prune.archivedWorkspaces) {
-          if (!rawWs) {
-            for (const knownWsHash of observedWorkspaces.keys()) {
-              rebuildTargets.add(knownWsHash);
-            }
-            const projectsDir = join(dataDir, 'projects');
-            if (existsSync(projectsDir)) {
-              try {
-                for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
-                  if (entry.isDirectory() && existsSync(getMemoryIndexPath(entry.name, dataDir))) {
-                    rebuildTargets.add(entry.name);
-                  }
-                }
-              } catch {
-                // 忽略扫描异常
-              }
-            }
-          } else {
-            rebuildTargets.add(rawWs);
-          }
-        }
-        for (const wsHash of rebuildTargets) {
-          if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })) break;
-          if (!observedWorkspaces.has(wsHash) && !existsSync(getMemoryIndexPath(wsHash, dataDir))) continue;
-          let stackTags = resolveTags(wsHash);
-          if (stackTags === null) {
-            const prevIdx = readMemoryIndex(wsHash, { dataDir });
-            stackTags = Array.isArray(prevIdx?.entries)
-              ? [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))]
-              : [];
-          }
-          rebuildMemoryIndex(wsHash, { dataDir, stackTags, now });
-        }
       }
       lastPruneAt = now;
     }
@@ -711,10 +728,10 @@ function createEvolutionMaintainer({
       anchorAudits = anchorRes.anchorAudits;
     }
 
+    const health = adjustAfterAudit(attribution, now);
     const miningCreated =
       Number(mining?.r1?.proposalsCreated || 0) +
-      Number(mining?.r2?.proposalsCreated || 0) +
-      Number(mining?.r3?.proposalsCreated || 0);
+      Number(mining?.r2?.proposalsCreated || 0);
     const feedbackStaled = Number(feedback?.staledMemories || 0);
     const anchorStaled = Array.isArray(anchorAudits)
       ? anchorAudits.reduce((sum, item) => sum + Number(item?.staled || 0), 0)
@@ -733,6 +750,8 @@ function createEvolutionMaintainer({
       merge,
       feedback,
       friction,
+      attribution,
+      health,
       prune,
       mining,
       anchorAudits
@@ -1126,6 +1145,7 @@ function createEvolutionMaintainer({
         return { ok: true, skipped: true, reason: 'exclusive_lock' };
       }
 
+      ensureProductMigration(now);
       const merge = mergePendingSignalsFile({ dataDir, now, skipIfLocked: true });
       if (merge?.skipped && merge.reason === 'exclusive_lock') {
         return { ok: true, skipped: true, reason: 'exclusive_lock', merge };
@@ -1161,6 +1181,10 @@ function createEvolutionMaintainer({
       }
 
       const miningInterval = resolveMiningIntervalMs(settings);
+      const attribution = attributeCollected(friction, now, workspaceRoot);
+      if (attribution?.skipped || attribution?.ok === false) {
+        return { ok: attribution.ok !== false, skipped: true, reason: attribution.reason, merge, feedback, friction, attribution };
+      }
       const miningDue = force !== false || lastMiningAt === 0 || Math.abs(now - lastMiningAt) >= miningInterval;
       let mining = null;
       if (miningDue) {
@@ -1194,6 +1218,7 @@ function createEvolutionMaintainer({
         return { ok: true, skipped: true, reason: 'exclusive_lock', merge, feedback, friction, mining };
       }
 
+      const health = adjustAfterAudit(attribution, now);
       let summaryWsHash = typeof workspaceHash === 'string' ? workspaceHash.trim() : '';
       if (!summaryWsHash && cleanWsRoot) {
         try {
@@ -1216,6 +1241,8 @@ function createEvolutionMaintainer({
         merge,
         feedback,
         friction,
+        attribution,
+        health,
         mining,
         anchorAudit: anchorRes.anchorAudits
       };
@@ -1404,6 +1431,9 @@ function createEvolutionMaintainer({
       lastOkAt,
       lastMergeAt,
       lastCollectAt,
+      lastAttributionAt,
+      lastHealthAdjustmentAt,
+      lastMemoryCycle: lastMemoryCycle && { ...lastMemoryCycle },
       lastMiningAt,
       lastAnchorAuditAt,
       lastPruneAt,
