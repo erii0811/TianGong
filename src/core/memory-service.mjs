@@ -496,6 +496,25 @@ function idleArchiveInTx(db, memory) {
   return archive;
 }
 
+// 即时保存、面板新增、提案批准和「恢复生效」共用同一判定，按合并后的有效触发器恢复。
+function reactivateIdleArchiveInTx(db, before, after, now, triggersChanged) {
+  if (before?.status !== 'archived' || after.status !== 'active') return null;
+  const archive = idleArchiveInTx(db, before);
+  if (!archive) return null;
+  const tier = archive.tier === 'T0' || !triggersChanged ? archive.tier : (after.triggers.length ? 'T2' : 'T1');
+  const due = computeMemoryReviewDueMs(after.memoryType, now);
+  if (due !== after.reviewDueMs) db.prepare('UPDATE project_memories SET review_due_ms = ? WHERE id = ?').run(due, after.id);
+  writeMemoryHealthInTx(db, after, { ...after, tier, health: 'observing' }, { now });
+  return archive;
+}
+
+// 在写事务结束前核实终态。抛错让记忆、修订和账本一并回滚，延后提交的正文文件也不会落盘。
+function approvePendingInTx(db, proposalId, now) {
+  const marked = db.prepare("UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ? AND status = 'pending'")
+    .run(now, proposalId);
+  if (marked.changes !== 1) throw fileGuardError('CONFLICT', '提案已处理或不存在，本次修改未生效');
+}
+
 /**
  * 即时记忆写入（§5.1）：校验 -> 路由 -> 项目记忆当场写入（文件 + 索引 + 修订）或生成收件箱提案
  * ctx：{ dataDir, tiangongHome?, now?, actor?, conversationId?, source? }
@@ -590,12 +609,7 @@ export function saveMemory(input = {}, ctx = {}) {
           ...(value.triggerKinds.length > 0 ? { triggers: value.triggers, triggerKinds: value.triggerKinds } : {})
         }, { now: nowMs });
         before = applied.before;
-        archive = idleArchiveInTx(db, before);
-        if (archive) {
-          const tier = archive.tier === 'T0' || !value.triggerKinds.length ? archive.tier :
-            (applied.after.triggers.length ? 'T2' : 'T1');
-          writeMemoryHealthInTx(db, applied.after, { ...applied.after, tier, health: 'observing' }, { now: nowMs });
-        }
+        archive = reactivateIdleArchiveInTx(db, before, applied.after, nowMs, value.triggerKinds.length > 0);
       } else {
         action = 'create';
         memoryId = insertMemoryRowInTx(db, {
@@ -761,7 +775,7 @@ function withReviewDue(db, memoryId, patch, nowMs) {
 }
 
 export function applyMemoryPatch(memoryId, patch, {
-  reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0, reactivation = null
+  reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0, reactivation = null, approvalId = 0
 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
@@ -797,9 +811,16 @@ export function applyMemoryPatch(memoryId, patch, {
     }
     const applied = applyMemoryPatchInTx(db, memoryId, withReviewDue(db, memoryId, effectivePatch, nowMs), { now: nowMs });
     if (!applied) return { ok: false, code: 'NOT_FOUND' };
+    const archive = rollbackOf ? null :
+      reactivateIdleArchiveInTx(db, applied.before, applied.after, nowMs, Array.isArray(patch.triggers));
     if (reactivation) {
       writeMemoryHealthInTx(db, applied.after, reactivation.before, { now: nowMs });
       restoreSnapshotExtrasInTx(db, reactivation.before);
+      // 同名新增和审批还会合并代码锚点。已在锁内核对完整快照，恢复时不能留下提案引入的锚点。
+      if (!isDeepStrictEqual(applied.after.codeAnchors, reactivation.before.codeAnchors)) {
+        db.prepare('UPDATE project_memories SET code_anchors_json = ? WHERE id = ?')
+          .run(JSON.stringify(reactivation.before.codeAnchors), memoryId);
+      }
     }
     scope = applied.after.scope;
     wsHash = applied.after.workspaceHash;
@@ -814,6 +835,8 @@ export function applyMemoryPatch(memoryId, patch, {
       after,
       evidence: {
         source: source || 'memory_update', ...(conversationId ? { conversationId } : {}),
+        ...(approvalId ? { proposalId: approvalId } : {}),
+        ...(archive ? { reactivatedArchiveId: archive.id } : {}),
         ...(reactivation ? { rollbackOf, reactivatedArchiveId: reactivation.evidence.reactivatedArchiveId } : {})
       },
       now: nowMs
@@ -826,12 +849,13 @@ export function applyMemoryPatch(memoryId, patch, {
       channel: source || 'memory_update',
       detail: { revisionId, reason }
     }, { now: nowMs });
-    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash };
+    if (approvalId) approvePendingInTx(db, approvalId, nowMs);
+    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash, archive };
   }, { dataDir: ctx.dataDir, now: nowMs });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
   if (!res.ok) return res.owner ? titleConflictFailure(res.owner) : fail(res.code || 'UPDATE_FAILED', res.message || '修订失败');
-  if (reactivation) {
+  if (reactivation || res.archive) {
     if (res.after.status === 'archived') finishMemoryHealthArchive(res.before, ctx);
     flushMemoryHealthIndexes({ ...ctx, now: nowMs });
     return { ok: true, revisionId: res.revisionId, filePath: res.filePath };
@@ -846,7 +870,9 @@ export function applyMemoryPatch(memoryId, patch, {
 /**
  * 删除一条记忆（事务内：快照 -> 删行 -> 修订记录；提交后删文件并刷新索引），供即时删除与审批落地共用
  */
-export function applyMemoryForget(memoryId, { reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0 } = {}, ctx = {}) {
+export function applyMemoryForget(memoryId, {
+  reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0, approvalId = 0
+} = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
   const outcome = withMemoryTransaction((db) => {
@@ -862,7 +888,10 @@ export function applyMemoryForget(memoryId, { reason = '', actor = 'model', sour
       reason,
       before,
       after: null,
-      evidence: { source: source || 'memory_forget', ...(conversationId ? { conversationId } : {}) },
+      evidence: {
+        source: source || 'memory_forget', ...(conversationId ? { conversationId } : {}),
+        ...(approvalId ? { proposalId: approvalId } : {})
+      },
       now: nowMs
     });
     insertMemoryEventInTx(db, {
@@ -873,6 +902,7 @@ export function applyMemoryForget(memoryId, { reason = '', actor = 'model', sour
       channel: source || 'memory_forget',
       detail: { revisionId, reason }
     }, { now: nowMs });
+    if (approvalId) approvePendingInTx(db, approvalId, nowMs);
     return { ok: true, revisionId, before, contentHash: original?.contentHash };
   }, { dataDir: ctx.dataDir, now: nowMs });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
@@ -1238,27 +1268,28 @@ export function materializeMemoryFile(id, {
         if (before && before.title !== input.title) {
           throw fileGuardError('CONFLICT', '这条记忆已手工改名，请先同步，再决定是否创建新记忆');
         }
+        // 提案带触发器会附带推断的 T2，但不能据此解除手工 T0 或冲突暂停。
+        if (before?.tier === 'T0') input.has.tier = false;
         memoryId = upsertNormalizedMemoryInTx(db, input, upsert.replaceTriggers, nowMs).id;
-        if (proposalId) {
-          const marked = db.prepare("UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ?").run(nowMs, proposalId);
-          if (!marked.changes) throw fileGuardError('CONFLICT', '提案已不存在，本次修改未生效');
-        }
       }
       const snap = readMemorySnapshotInTx(db, memoryId);
       if (!snap) return { ok: false };
+      const archive = input && reactivateIdleArchiveInTx(db, before, snap, nowMs, input.triggers.length > 0 || upsert.replaceTriggers);
       scope = snap.scope;
       wsHash = snap.workspaceHash;
       const prevRevision = db.prepare('SELECT COUNT(*) AS c FROM memory_revisions WHERE memory_id = ?').get(memoryId);
       const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot, original, defer });
       const isUpdate = input ? Boolean(before) : Number(prevRevision?.c || 0) > 0;
-      insertMemoryRevisionInTx(db, {
+      const revisionId = insertMemoryRevisionInTx(db, {
         memoryId,
         action: isUpdate ? 'update' : 'create',
         actor,
         reason: reason || (actor === 'panel' ? (isUpdate ? '面板编辑记忆' : '面板新增记忆') : proposalId ? `收件箱提案 #${proposalId} 已批准` : '审批通过'),
         before: isUpdate ? before : null,
         after,
-        evidence: proposalId ? { proposalId } : {},
+        evidence: {
+          ...(proposalId ? { proposalId } : {}), ...(archive ? { reactivatedArchiveId: archive.id } : {})
+        },
         now: nowMs
       });
       insertMemoryEventInTx(db, {
@@ -1266,14 +1297,17 @@ export function materializeMemoryFile(id, {
         eventType: isUpdate ? 'updated' : 'created',
         workspaceHash: wsHash,
         channel: actor,
-        detail: proposalId ? { proposalId } : {}
+        detail: { revisionId, ...(proposalId ? { proposalId } : {}) }
       }, { now: nowMs });
-      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate };
+      if (proposalId) approvePendingInTx(db, proposalId, nowMs);
+      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, archive };
     }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false });
     if (outcome.skipped) return { ...outcome, ok: false };
     if (!outcome.value?.ok) return outcome.value;
-    refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
-    return outcome.value;
+    const { archive, ...result } = outcome.value;
+    if (archive) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
+    else refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
+    return result;
   } catch {
     return { ok: false };
   }
@@ -1509,6 +1543,9 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         hosts: b.hosts,
         triggers: b.triggers,
         reviewDueMs: b.reviewDueMs,
+        ...(rev.evidence.reactivatedArchiveId ? {
+          category: b.category, stackTag: b.stackTag, governance: b.governance, sourceEvidence: b.sourceEvidence
+        } : {}),
         duplicateOf: b.duplicateOf || null
       }, {
         reason, actor, source: 'rollback', rollbackOf: rev.id,

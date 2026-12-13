@@ -5,13 +5,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spyFsPaths } from './helpers/fs-spy.mjs';
-import { auditMemoryAnchors } from '../src/core/evolution-engine.mjs';
+import { applyInboxProposalDecision, auditMemoryAnchors } from '../src/core/evolution-engine.mjs';
 import {
-  getMemoryRevision, getProjectMemoryById, listMemoryEvents, listRecentMemoryRevisions,
-  openEvolutionDb, readMemoryIndex, recordMemoryEvents, upsertProjectMemory
+  createInboxProposal, getMemoryRevision, getProjectMemoryById, listInboxProposals, listMemoryEvents,
+  listMemoryRevisions, listRecentMemoryRevisions, openEvolutionDb, readMemoryIndex, recordMemoryEvents, upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
 import { applyMemoryHealthProposal, runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
-import { applyMemoryPatch, rollbackMemoryRevision, saveMemory } from '../src/core/memory-service.mjs';
+import {
+  applyMemoryForget, applyMemoryPatch, materializeMemoryFile, rollbackMemoryRevision, saveMemory
+} from '../src/core/memory-service.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
 function fixture(t) {
@@ -292,3 +294,171 @@ test('经审批降档与归档的项目记忆重记后仍按审批治理', t => 
   assert.equal(daily(91).proposals[0].draftPayload.action, 'downgrade');
   assert.equal(get(id).tier, 'T1');
 });
+
+function restoreArchived(route, { at, workspaceRoot, get }, id, extra = {}) {
+  const { title, workspaceHash, scope, guidance, why, howToApply, memoryType } = get(id);
+  if (route === '恢复生效') return applyMemoryPatch(id, { status: 'active' }, { actor: 'panel', source: 'panel' }, at(61));
+  const draft = { guidance, why, howToApply, memoryType, ...extra };
+  if (route === '面板新增') return materializeMemoryFile(null, {
+    actor: 'panel', workspaceRoot, upsert: { scope, workspaceHash, title, status: 'active', ...draft }
+  }, at(61));
+  const proposal = createInboxProposal({
+    targetKind: 'memory_private', title, workspaceHash, draftPayload: { ...draft, guidance: '已批准的新正文' }
+  }, at(61));
+  return applyInboxProposalDecision({ ...at(61), proposalId: proposal.id, decision: 'approved' });
+}
+
+for (const route of ['恢复生效', '面板新增', '同名审批']) {
+  test(route + '后按原编号恢复送达并按治理方式开始新观察期', t => {
+    const env = fixture(t);
+    const { at, save, daily, get, index } = env;
+    const { id } = save(0);
+    const original = get(id);
+    daily(30);
+    const [archive] = daily(60).adjustments;
+    const result = restoreArchived(route, env, id);
+    assert.equal(result.ok, true, result.error || result.message);
+    const restored = get(id);
+    assert.equal(restored.status, 'active');
+    assert.equal(restored.health, 'observing');
+    assert.equal(restored.tier, 'T1');
+    assert.equal(restored.governance, route === '同名审批' ? 'approved' : original.governance);
+    assert.equal(restored.guidance, route === '同名审批' ? '已批准的新正文' : original.guidance);
+    assert.equal(restored.createdMs, original.createdMs);
+    assert.equal(restored.sourceEvidence.conversationId, original.sourceEvidence.conversationId);
+    assert.equal(restored.sourceEvidence.proposalId, result.proposalId);
+    assert.equal(listMemoryRevisions(id, at(61))[0].evidence.reactivatedArchiveId, archive.revisionId);
+    assert.deepEqual(index().map(m => m.id), [id]);
+    daily(62);
+    daily(90);
+    assert.deepEqual(get(id), restored);
+    assert.ok(readFileSync(restored.filePath, 'utf8').includes(restored.guidance));
+    const phase = daily(91);
+    if (route === '同名审批') {
+      assert.equal(phase.proposals[0].draftPayload.action, 'downgrade');
+      assert.equal(get(id).tier, 'T1');
+    } else {
+      assert.equal(get(id).tier, 'T0');
+      assert.equal(get(id).status, 'active');
+      daily(121);
+      assert.equal(get(id).status, 'archived');
+    }
+  });
+
+  test(route + '后撤销再重做，档位、锚点、来源和审批治理随原修订恢复', t => {
+    const env = fixture(t);
+    const { at, get, save, daily, index } = env;
+    const { id } = save(0, { triggers: { keywords: ['运行'] } });
+    daily(30);
+    daily(60);
+    const archived = get(id);
+    const result = restoreArchived(route, env, id, {
+      codeAnchors: [{ file: 'sample.mjs', line: 1, snippet: 'const n = 1' }], keywords: ['依赖']
+    });
+    assert.equal(result.ok, true);
+    const [rev] = listMemoryRevisions(id, at(61));
+    const active = get(id);
+    assert.equal(active.tier, 'T2');
+    const undo = rollbackMemoryRevision(rev.id, at(62));
+    assert.equal(undo.ok, true, undo.message);
+    assert.deepEqual(get(id), { ...archived, updatedMs: at(62).now });
+    assert.equal(existsSync(active.filePath), false);
+    assert.deepEqual(index(), []);
+    assert.equal(rollbackMemoryRevision(undo.revisionId, at(63)).ok, true);
+    const after = get(id);
+    assert.deepEqual(after, { ...active, updatedMs: at(63).now, contentHash: after.contentHash });
+    assert.ok(readFileSync(after.filePath, 'utf8').includes(active.guidance));
+    assert.equal(index()[0].tier, 'T2');
+    daily(64);
+    assert.equal(get(id).status, 'active');
+  });
+}
+
+test('批准带情境触发器的同名提案，保留此前手工设置的 T0', t => {
+  const env = fixture(t);
+  const { at, get, save, daily, index } = env;
+  const { id } = save(0);
+  assert.equal(applyMemoryPatch(id, { tier: 'T0' }, { actor: 'panel' }, at(1)).ok, true);
+  daily(31);
+  daily(61);
+  assert.equal(get(id).status, 'archived');
+  const result = restoreArchived('同名审批', env, id, { triggers: [{ kind: 'keyword', value: '新依赖' }] });
+  assert.equal(result.ok, true);
+  daily(62);
+  assert.equal(get(id).status, 'active');
+  assert.equal(get(id).tier, 'T0');
+  assert.equal(get(id).health, 'observing');
+  assert.deepEqual(index(), []);
+});
+
+function prepareApproval(action, env) {
+  const { at, get, save } = env;
+  const { id } = save(0);
+  const before = get(id), bytes = readFileSync(before.filePath);
+  const body = '待审的新内容';
+  const proposal = createInboxProposal({
+    targetKind: action === 'memory_private' ? action : 'memory_update',
+    workspaceHash: before.workspaceHash, title: before.title,
+    draftPayload: action === 'memory_private' ? { guidance: body } :
+      { action, memoryId: id, reason: '修订约定', patch: { body } }
+  }, at(1));
+  assert.ok(proposal.id > 0);
+  return { id, before, bytes, proposal, body };
+}
+
+for (const action of ['memory_private', 'update', 'forget']) {
+  test('驳回先提交时，迟到的 ' + action + ' 批准不得改变正文、账本、索引或终态', t => {
+    const env = fixture(t);
+    const { at, get, index, workspaceRoot } = env;
+    const { id, before, bytes, proposal, body } = prepareApproval(action, env);
+    assert.equal(applyInboxProposalDecision({ ...at(2), proposalId: proposal.id, decision: 'rejected' }).ok, true);
+    const inbox = listInboxProposals(at(2));
+    const revisions = listMemoryRevisions(id, at(2)), events = listMemoryEvents(id, at(2)), entries = index();
+    const options = { approvalId: proposal.id, source: 'approval', actor: 'approval' };
+    const result = action === 'memory_private'
+      ? materializeMemoryFile(null, {
+          proposalId: proposal.id, workspaceRoot, upsert: {
+            title: before.title, scope: before.scope, workspaceHash: before.workspaceHash, guidance: body, status: 'active'
+          }
+        }, at(3))
+      : action === 'update' ? applyMemoryPatch(id, { body }, options, at(3)) : applyMemoryForget(id, options, at(3));
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CONFLICT');
+    assert.deepEqual(listInboxProposals(at(3)), inbox);
+    assert.deepEqual(get(id), before);
+    assert.deepEqual(readFileSync(before.filePath), bytes);
+    assert.deepEqual(listMemoryRevisions(id, at(3)), revisions);
+    assert.deepEqual(listMemoryEvents(id, at(3)), events);
+    assert.deepEqual(index(), entries);
+  });
+
+  test(action + ' 批准写入受阻时整体回滚，障碍解除后只提交一次', t => {
+    const env = fixture(t);
+    const { at, get, sql } = env;
+    const { id, before, bytes, proposal, body } = prepareApproval(action, env);
+    const approve = day => applyInboxProposalDecision({ ...at(day), proposalId: proposal.id, decision: 'approved' });
+    sql(db => db.exec(`CREATE TRIGGER deny_approval BEFORE UPDATE OF status ON evolution_inbox
+      WHEN NEW.status='approved' BEGIN SELECT RAISE(IGNORE); END;`));
+    assert.equal(approve(2).ok, false);
+    assert.equal(listInboxProposals(at(2))[0].status, 'pending');
+    assert.deepEqual(get(id), before);
+    assert.deepEqual(readFileSync(before.filePath), bytes);
+    assert.equal(listMemoryRevisions(id, at(2)).length, 1);
+    assert.equal(listMemoryEvents(id, at(2)).length, 1);
+    sql(db => db.exec('DROP TRIGGER deny_approval'));
+    assert.equal(approve(3).ok, true);
+    assert.equal(approve(4).skipped, true);
+    const [decided] = listInboxProposals(at(4));
+    assert.equal(decided.status, 'approved');
+    assert.equal(decided.decidedMs, at(3).now);
+    assert.equal(listMemoryRevisions(id, at(4)).length, 2);
+    assert.equal(listMemoryEvents(id, at(4)).length, 2);
+    if (action === 'forget') {
+      assert.equal(get(id), null);
+      assert.equal(existsSync(before.filePath), false);
+    } else {
+      assert.equal(get(id).guidance, body);
+      assert.ok(readFileSync(before.filePath, 'utf8').includes(body));
+    }
+  });
+}

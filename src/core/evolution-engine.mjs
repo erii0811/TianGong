@@ -2450,6 +2450,7 @@ function archiveSupersededMemories(ids, newId, { dataDir, now }) {
 export function applyMemoryChangeDirect({
   dataDir,
   memoryId,
+  approvalId = 0,
   action = 'update',
   patch = {},
   reason = '',
@@ -2515,8 +2516,8 @@ export function applyMemoryChangeDirect({
 
   const ctx = { dataDir: resolvedDataDir, now: nowMs };
   const res = action === 'forget'
-    ? applyMemoryForget(mem.id, { reason, actor, source: actor }, ctx)
-    : applyMemoryPatch(mem.id, patch, { reason, actor, source: actor }, ctx);
+    ? applyMemoryForget(mem.id, { reason, actor, source: actor, approvalId }, ctx)
+    : applyMemoryPatch(mem.id, patch, { reason, actor, source: actor, approvalId }, ctx);
   if (!res.ok) {
     if (fileRes?.ok && fileRes.snapshot) rollbackSharedMemoryMirror(fileRes.filePath, fileRes.snapshot);
     return { ok: false, reason: 'memory_update_failed', error: res.message || '记忆修订失败' };
@@ -2549,6 +2550,7 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
   const res = applyMemoryChangeDirect({
     dataDir: resolvedDataDir,
     memoryId: vd.memoryId,
+    approvalId: proposal.id,
     action: vd.action === 'forget' ? 'forget' : 'update',
     patch: vd.patch || {},
     reason: vd.reason,
@@ -2558,9 +2560,6 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
     now: nowMs
   });
   if (!res.ok) return { ok: false, skipped: false, reason: res.reason, error: res.error };
-  if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-    return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
-  }
   return {
     ok: true,
     skipped: false,
