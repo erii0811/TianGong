@@ -4,6 +4,7 @@
  *   0=干净(ok) / 1=异常(error) / 2=参数错误(usage) / 3=仅告警(warn) / 4=存在阻塞项(blocked)
  */
 
+import { auditDisplayText } from '../core/audit-display.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,8 +15,7 @@ import {
 import {
   CLI_EXIT_CODES,
   CLI_OUTCOMES,
-  formatDoneLine,
-  sanitizeTerminalText
+  formatDoneLine
 } from '../core/cli-contract.mjs';
 
 const KNOWN_VALUE_FLAGS = new Set(['files', 'workspace', 'max-items']);
@@ -86,7 +86,7 @@ function parseCliArgs(argv) {
 function printUsage(errorMsg = '') {
   const lines = [];
   if (errorMsg) {
-    lines.push(`参数提示：${sanitizeTerminalText(errorMsg, { singleLine: true })}`, '');
+    lines.push(`参数提示：${auditDisplayText(errorMsg, { singleLine: true })}`, '');
   }
   lines.push(
     '天工（TianGong）确定性仓库卫生扫描 CLI',
@@ -168,7 +168,7 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
     formatted = formatHygieneFindings(report, { maxItems, includeWarnings: true });
   } catch (err) {
     scanFailed = true;
-    scanError = sanitizeTerminalText(err?.message || String(err), { singleLine: true });
+    scanError = auditDisplayText(err?.message || String(err), { singleLine: true });
     report = {
       scannedFiles: [],
       findings: [],
@@ -219,7 +219,7 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
       exitCode,
       outcome,
       ...(scanError ? { error: scanError } : {}),
-      workspaceRoot,
+      workspaceRoot: auditDisplayText(workspaceRoot),
       hasRemote: report.hasRemote,
       projectConfigLoaded: report.projectConfigLoaded,
       scannedFiles: report.scannedFiles,
@@ -248,7 +248,7 @@ if (isDirectEntry) {
   runHygieneAuditCli().then((code) => {
     process.exitCode = code;
   }).catch((err) => {
-    process.stderr.write(`${err?.message || String(err)}\n`);
+    process.stderr.write(`${auditDisplayText(err?.message || String(err))}\n`);
     process.exitCode = CLI_EXIT_CODES.ERROR;
   });
 }

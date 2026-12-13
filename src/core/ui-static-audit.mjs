@@ -7,7 +7,8 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { isFrontendUiPath } from '../modules/quota-guard/helpers.mjs';
-import { normalizePositiveInt, sanitizeTerminalText } from './cli-contract.mjs';
+import { normalizePositiveInt } from './cli-contract.mjs';
+import { auditDisplayText, displayFinding } from './audit-display.mjs';
 
 const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_FINDINGS_PER_FILE = 12;
@@ -1192,13 +1193,13 @@ function scanMarkupTags({
  * @returns {{ filePath: string, findings: Array<{ ruleId: string, severity: 'high'|'medium'|'low', file: string, line: number, message: string, hint: string }> }}
  */
 export function auditFrontendSource(source, filePath = '') {
-  const displayFile = String(filePath || '');
+  const displayFile = auditDisplayText(filePath);
   if (typeof source !== 'string' || !source) {
     return { filePath: displayFile, findings: [] };
   }
 
   try {
-    const ext = extname(displayFile).toLowerCase();
+    const ext = extname(String(filePath || '')).toLowerCase();
     const unknownExt = !ext;
     const isCssOnly = CSS_ONLY_EXTS.has(ext);
     const isJsx = ext === '.tsx' || ext === '.jsx';
@@ -1362,7 +1363,7 @@ export function auditFrontendSource(source, filePath = '') {
     }
 
     findings.sort((a, b) => a.line - b.line || a.ruleId.localeCompare(b.ruleId));
-    return { filePath: displayFile, findings };
+    return { filePath: displayFile, findings: findings.map(displayFinding) };
   } catch {
     return { filePath: displayFile, findings: [] };
   }
@@ -1453,7 +1454,7 @@ export function auditFrontendFiles(filePaths, opts = {}) {
       const st = statSync(absPath);
       if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) continue;
       const source = readFileSync(absPath, 'utf8');
-      scannedFiles.push(cleanPath);
+      scannedFiles.push(auditDisplayText(cleanPath));
       const res = auditFrontendSource(source, cleanPath);
       if (Array.isArray(res.findings) && res.findings.length > 0) {
         findings.push(...res.findings.slice(0, maxFindingsPerFile));
@@ -1514,12 +1515,12 @@ export function formatUiAuditFindings(report, opts = {}) {
   }
 
   const lines = shown.map((f) => {
-    const sev = sanitizeTerminalText(f?.severity || 'low', { singleLine: true });
-    const file = sanitizeTerminalText(f?.file || '', { singleLine: true });
+    const sev = auditDisplayText(f?.severity || 'low', { singleLine: true });
+    const file = auditDisplayText(f?.file || '', { singleLine: true });
     const lineNo = Number.isFinite(f?.line) ? f.line : 0;
-    const ruleId = sanitizeTerminalText(f?.ruleId || '', { singleLine: true });
-    const msg = sanitizeTerminalText(f?.message || '', { singleLine: true });
-    const hint = sanitizeTerminalText(f?.hint || '', { singleLine: true });
+    const ruleId = auditDisplayText(f?.ruleId || '', { singleLine: true });
+    const msg = auditDisplayText(f?.message || '', { singleLine: true });
+    const hint = auditDisplayText(f?.hint || '', { singleLine: true });
     return `- [${sev}] ${file}:${lineNo} (${ruleId}) ${msg}${hint ? `；建议：${hint}` : ''}`;
   });
 

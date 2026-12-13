@@ -8,7 +8,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
-import { sanitizeTerminalText, normalizePositiveInt } from './cli-contract.mjs';
+import { normalizePositiveInt } from './cli-contract.mjs';
+import { auditDisplayText, displayFinding } from './audit-display.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 import {
   matchGlob,
@@ -96,11 +97,11 @@ function formatBidiSnippet(line) {
     BIDI_CONTROL_RE,
     (ch) => `[U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`
   );
-  return sanitizeTerminalText(escaped, { singleLine: true, maxChars: 120 });
+  return auditDisplayText(escaped, { singleLine: true, maxChars: 120 });
 }
 
 function makeSnippet(text) {
-  return sanitizeTerminalText(text, { singleLine: true, maxChars: 120 });
+  return auditDisplayText(text, { singleLine: true, maxChars: 120 });
 }
 
 function isPlainObject(val) {
@@ -175,7 +176,7 @@ function normalizeCustomRules(rawRules, { compileRegex = false } = {}) {
     if (!fileCheck.valid) continue;
 
     const rawMessage = typeof item.message === 'string' ? item.message.trim() : '';
-    const message = (rawMessage || `命中自定义卫生规则：${pattern.slice(0, 60)}`).slice(0, MAX_HYGIENE_RULE_MESSAGE_CHARS);
+    const message = (auditDisplayText(rawMessage) || `命中自定义卫生规则：${auditDisplayText(pattern).slice(0, 60)}`).slice(0, MAX_HYGIENE_RULE_MESSAGE_CHARS);
     const sevRaw = String(item.severity || '').trim().toLowerCase();
     const severity = sevRaw === HYGIENE_SEVERITIES.BLOCK
       ? HYGIENE_SEVERITIES.BLOCK
@@ -1284,8 +1285,8 @@ export function auditWorkspaceHygiene(files, opts = {}) {
   }
 
   return {
-    scannedFiles,
-    findings,
+    scannedFiles: scannedFiles.map((file) => auditDisplayText(file)),
+    findings: findings.map(displayFinding),
     blockCount,
     warnCount,
     hasRemote,
@@ -1325,12 +1326,12 @@ export function formatHygieneFindings(report, { maxItems = DEFAULT_MAX_FORMAT_IT
   }
 
   const lines = shown.map((f) => {
-    const sev = sanitizeTerminalText(f?.severity || 'warn', { singleLine: true });
-    const file = sanitizeTerminalText(f?.file || '', { singleLine: true });
+    const sev = auditDisplayText(f?.severity || 'warn', { singleLine: true });
+    const file = auditDisplayText(f?.file || '', { singleLine: true });
     const lineNo = Number.isFinite(f?.line) && f.line > 0 ? f.line : 1;
-    const code = sanitizeTerminalText(f?.code || '', { singleLine: true });
-    const msg = sanitizeTerminalText(f?.message || '', { singleLine: true });
-    const snippet = sanitizeTerminalText(f?.snippet || '', { singleLine: true, maxChars: 60 });
+    const code = auditDisplayText(f?.code || '', { singleLine: true });
+    const msg = auditDisplayText(f?.message || '', { singleLine: true });
+    const snippet = auditDisplayText(f?.snippet || '', { singleLine: true, maxChars: 60 });
     return `- [${sev}] ${file}:${lineNo} (${code}) ${msg}${snippet ? ` [${snippet}]` : ''}`;
   });
 

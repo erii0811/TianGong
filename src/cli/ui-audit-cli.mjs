@@ -4,14 +4,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { auditDisplayText } from '../core/audit-display.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { auditFrontendFiles, formatUiAuditFindings } from '../core/ui-static-audit.mjs';
 import {
   CLI_EXIT_CODES,
   CLI_OUTCOMES,
-  formatDoneLine,
-  sanitizeTerminalText
+  formatDoneLine
 } from '../core/cli-contract.mjs';
 
 const KNOWN_VALUE_FLAGS = new Set(['files', 'workspace', 'max-items']);
@@ -136,7 +136,7 @@ function collectGitDiffFiles(workspaceRoot) {
 function printUsage(errorMsg = '') {
   const lines = [];
   if (errorMsg) {
-    lines.push(`参数提示：${sanitizeTerminalText(errorMsg, { singleLine: true })}`, '');
+    lines.push(`参数提示：${auditDisplayText(errorMsg, { singleLine: true })}`, '');
   }
   lines.push(
     '天工（TianGong）前端交互确定性静态扫描 CLI',
@@ -227,7 +227,7 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
     formatted = formatUiAuditFindings(report, { maxItems });
   } catch (err) {
     scanFailed = true;
-    scanError = sanitizeTerminalText(err?.message || String(err), { singleLine: true });
+    scanError = auditDisplayText(err?.message || String(err), { singleLine: true });
     report = {
       scannedFiles: [],
       findings: [],
@@ -283,7 +283,7 @@ if (isDirectEntry) {
   runUiAuditCli().then((code) => {
     process.exitCode = code;
   }).catch((err) => {
-    process.stderr.write(`${err?.message || String(err)}\n`);
+    process.stderr.write(`${auditDisplayText(err?.message || String(err))}\n`);
     process.exitCode = 0;
   });
 }
