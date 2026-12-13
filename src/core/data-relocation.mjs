@@ -15,16 +15,17 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  readSync, renameSync, rmdirSync, statSync, unlinkSync
+  readSync, renameSync, rmdirSync, unlinkSync
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { atomicWriteFileSync, isPidAlive } from './atomic-fs.mjs';
+import { atomicWriteFileSync, isPidAlive, withFileLockSync } from './atomic-fs.mjs';
 import { parseCheckedJson } from './checked-json.mjs';
 import {
-  ensureLegacyDbId,
+  ensureLegacyDbId, LEGACY_DB_CLAIM_NAME as CLAIM_NAME,
   getHomeEvolutionDbPath,
   getLegacyEvolutionDbPath,
   getLegacyMigrationMarkerPath,
@@ -44,14 +45,12 @@ import { readMigrationStatus, setMigrationSection } from './migration-status.mjs
 import { getRepoMemorySyncStatePath } from './repo-memory-sync.mjs';
 import { checkDatabasePaths, redactDatabaseFile, requirePlainPath, scanDatabaseFile, scanFileBytes } from './secret-scan.mjs';
 import { migrateLegacySkillDrafts } from './skill-library.mjs';
-import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { getTiangongBackupsDir, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 export const LEGACY_SKILL_DRAFTS_DIRNAME = 'evolution-drafts';
 export const LEGACY_BRIDGE_STATE_FILENAME = 'bridge-state.json';
 // 旧库备份的暂存目录（<天工目录>/backups/ 下）：旧库先进这里，清洗整理后才落入时间戳目录
 export const LEGACY_DB_STAGING_DIRNAME = '.relocating';
-// 必须与旧库在同一目录。旧版只会在 evolution.db 重建，不能再按原名改到已认领的副本。
-const CLAIM_NAME = 'evolution.relocating.db';
 const DB_SIDE_SUFFIXES = Object.freeze(['', '-wal', '-shm', '-journal']);
 const BUSY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 // 数据归位取迁移锁的等待上限：取不到就本次跳过（Sidecar 每 10 分钟重试），不让维护循环久等
@@ -67,22 +66,6 @@ function nowOf(now) {
 
 function stampOf(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, '-');
-}
-
-/**
- * 移动单个文件：同盘改名；跨盘时复制、核对大小后删除源文件（审阅票据等小文件用；旧库主文件走暂存流程）
- */
-function moveFile(src, dest) {
-  mkdirSync(dirname(dest), { recursive: true });
-  try {
-    renameSync(src, dest);
-    return;
-  } catch (err) {
-    if (err?.code !== 'EXDEV') throw err;
-  }
-  copyFileSync(src, dest);
-  if (statSync(src).size !== statSync(dest).size) throw new Error(`复制后大小不一致：${src}`);
-  unlinkSync(src);
 }
 
 function readJsonSafe(p) {
@@ -326,6 +309,10 @@ function hasDataJournal(path) {
 
 function familyPresent(path) {
   return DB_SIDE_SUFFIXES.some((suffix) => lstatSync(path + suffix, { throwIfNoEntry: false }));
+}
+
+export function hasLegacyDbClaim(dataDir) {
+  return familyPresent(join(dirname(getLegacyEvolutionDbPath({ dataDir })), CLAIM_NAME));
 }
 
 // 整库流式核对，避免大库一次性读入内存。
@@ -678,83 +665,131 @@ export function hasLegacyDataToRelocate({ dataDir } = {}) {
     if (legacyPath === getHomeEvolutionDbPath({ dataDir })) return false;
     if (familyPresent(legacyPath) || familyPresent(join(dirname(legacyPath), CLAIM_NAME))) return true;
     if (existsSync(join(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)), LEGACY_DB_STAGING_DIRNAME))) return true;
-    return existsSync(join(resolvePluginDataDir({ dataDir }), LEGACY_SKILL_DRAFTS_DIRNAME));
+    const root = resolvePluginDataDir({ dataDir });
+    if (existsSync(join(root, LEGACY_SKILL_DRAFTS_DIRNAME)) ||
+        lstatSync(join(root, LEGACY_REVIEW_TICKET_DIR), { throwIfNoEntry: false })) return true;
+    let incomplete = false;
+    return legacyProjectFiles(root, () => { incomplete = true; }).length > 0 || incomplete;
   } catch {
-    return false;
+    return true;
   }
 }
 
-/**
- * 旧桥接增量状态：仓库共享经验的水位转写为 repo-memory-sync.json，其余条目（旧版 Claude 桥接、审查清单）丢弃；转写后删除
- * bridge-state.json。返回 { converted, removed }
- * - 0.22.3 的键是仓库共享记忆镜像 .claude/tiangong-memory.json 的真实路径（仓库迁移只改名成 .tiangong/memory.json，
- *   修改时间与大小不变，可直接沿用）；W1 开发期还写过 .tiangong/memory.json 键，同样识别（两者都有时取后者）
- * - 转写的水位带「核对索引」标记：同步第一次见到它时只补库里缺的条目，不改写已有条目
- */
-export function convertLegacyBridgeStates({ dataDir } = {}) {
-  const out = { converted: 0, removed: 0 };
-  const projectsDir = join(resolvePluginDataDir({ dataDir }), 'projects');
-  let ents = [];
-  try {
-    ents = readdirSync(projectsDir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const ent of ents) {
-    if (!ent.isDirectory()) continue;
-    const legacy = join(projectsDir, ent.name, LEGACY_BRIDGE_STATE_FILENAME);
-    if (!existsSync(legacy)) continue;
-    const state = readJsonSafe(legacy) || {};
-    const entries = Object.entries(state).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v));
-    const keyOf = (k) => String(k).replace(/\\/g, '/');
-    const entry = entries.find(([k]) => REPO_MEMORY_KEY_RE.test(keyOf(k))) || entries.find(([k]) => LEGACY_REPO_MEMORY_KEY_RE.test(keyOf(k)));
-    try {
-      const target = getRepoMemorySyncStatePath(ent.name, dataDir);
-      if (entry && !existsSync(target)) {
-        const v = entry[1];
-        if (Number.isFinite(Number(v.mtimeMs)) && Number.isFinite(Number(v.size)) && typeof v.hash === 'string' && v.hash) {
-          atomicWriteFileSync(target, `${JSON.stringify({ mtimeMs: Number(v.mtimeMs), size: Number(v.size), hash: v.hash, verifyIndex: true }, null, 2)}\n`);
-          out.converted += 1;
-        }
-      }
-      unlinkSync(legacy);
-      out.removed += 1;
-    } catch {
-      // 单个工作区失败不影响其余，下次重试
+// 只接受完整、无重复键且不含凭据的 JSON 原件。快照和解析共用同一批字节。
+function loadRecord(path) {
+  if (unsafeMemoryPath(path)) throw new Error('敏感路径');
+  const st = requirePlainPath(path);
+  if (st.size > 4 * 1024 * 1024) throw new Error('文件过大');
+  const bytes = readFileSync(path);
+  if (bytes.length !== st.size) throw new Error('文件读取不完整');
+  const value = parseCheckedJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('内容格式错误');
+  return { value, bytes };
+}
+
+function verifyBytes(path, expected) {
+  const st = requirePlainPath(path);
+  if (st.size !== expected.length || !readFileSync(path).equals(expected)) throw new Error('原件已变化');
+}
+
+// 先发布并复核新记录，再删旧件。中断在两步之间时，重试只合并内容等价的记录。
+function publishRecord(source, original, dest, value) {
+  if (unsafeMemoryPath(dest)) throw new Error('敏感路径');
+  const lock = dest + '.lock';
+  requirePlainPath(lock, { optional: true });
+  withFileLockSync(lock, () => {
+    const check = () => {
+      verifyBytes(source, original);
+      if (requirePlainPath(dest, { optional: true })) throw new Error('目标已存在');
+    };
+    let saved;
+    if (requirePlainPath(dest, { optional: true })) {
+      const existing = loadRecord(dest);
+      if (!isDeepStrictEqual(value, existing.value)) throw new Error('记录冲突');
+      saved = existing.bytes;
+    } else {
+      saved = Buffer.from(JSON.stringify(value) + '\n');
+      check();
+      atomicWriteFileSync(dest, saved, { beforeReplace: check });
     }
+    verifyBytes(dest, saved);
+    verifyBytes(source, original);
+    unlinkSync(source);
+  }, { timeoutMs: 250 });
+}
+
+function legacyProjectFiles(root, onFailure) {
+  const dir = join(root, 'projects');
+  const files = [];
+  try {
+    if (!requirePlainPath(dir, { directory: true, optional: true })) return files;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      try {
+        const path = join(dir, ent.name, LEGACY_BRIDGE_STATE_FILENAME);
+        if (requirePlainPath(path, { optional: true })) files.push({ path, hash: ent.name });
+      } catch { onFailure(); }
+    }
+  } catch { onFailure(); }
+  return files;
+}
+
+/** 仅沿用旧版共享经验镜像的 SHA-256 水位。其他已退役的桥接条目不复制。 */
+export function convertLegacyBridgeStates({ dataDir } = {}) {
+  const out = { converted: 0, removed: 0, pending: 0 };
+  const files = legacyProjectFiles(resolvePluginDataDir({ dataDir }), () => { out.pending++; });
+  for (const { path, hash } of files) {
+    try {
+      const { value, bytes } = loadRecord(path);
+      const entries = Object.entries(value);
+      const pick = re => entries.find(([key]) => re.test(key.replace(/\\/g, '/')));
+      const entry = pick(REPO_MEMORY_KEY_RE) || pick(LEGACY_REPO_MEMORY_KEY_RE);
+      if (entry) {
+        const v = entry[1];
+        if (!/^[a-f0-9]{16}$/i.test(hash) || !Number.isFinite(v?.mtimeMs) || v.mtimeMs < 0 ||
+            !Number.isSafeInteger(v.size) || v.size < 0 || typeof v.hash !== 'string' || !/^[a-f0-9]{64}$/i.test(v.hash)) {
+          throw new Error('水位无效');
+        }
+        publishRecord(path, bytes, getRepoMemorySyncStatePath(hash, dataDir), {
+          mtimeMs: v.mtimeMs, size: v.size, hash: v.hash, verifyIndex: true
+        });
+        out.converted++;
+      } else {
+        verifyBytes(path, bytes);
+        unlinkSync(path);
+      }
+      out.removed++;
+    } catch { out.pending++; }
   }
   return out;
 }
 
-/**
- * 旧审阅票据目录 <插件数据目录>/evolve-review/ 移到 <天工目录>/state/evolve-review/
- */
+function validReviewTicket(name, t) {
+  return t.schemaVersion === 1 && typeof t.workspaceHash === 'string' && /^[a-f0-9]{16}$/i.test(t.workspaceHash) &&
+    [t.untilId, t.cutoffTs, t.createdMs, t.truncatedClusters].every(n => Number.isSafeInteger(n) && n >= 0) &&
+    name === t.workspaceHash + '-' + t.untilId + '-' + t.cutoffTs + '.json' &&
+    [t.presentedIds, t.noiseIds, t.expiredIds].every(ids =>
+      Array.isArray(ids) && ids.every(id => Number.isSafeInteger(id) && id > 0 && id <= t.untilId));
+}
+
+/** 旧审阅票据与目标同名时，必须逐字段核对，不能只凭名称或水位删源。 */
 export function relocateLegacyReviewTickets({ dataDir } = {}) {
-  const out = { moved: 0 };
-  const legacyDir = join(resolvePluginDataDir({ dataDir }), LEGACY_REVIEW_TICKET_DIR);
-  let names = [];
-  try {
-    names = readdirSync(legacyDir);
-  } catch {
-    return out;
-  }
+  const out = { moved: 0, pending: 0 };
+  const dir = join(resolvePluginDataDir({ dataDir }), LEGACY_REVIEW_TICKET_DIR);
   const target = getReviewTicketDir(dataDir);
-  for (const name of names) {
-    try {
-      const src = join(legacyDir, name);
-      if (!statSync(src).isFile()) continue;
-      if (!existsSync(join(target, name))) moveFile(src, join(target, name));
-      else unlinkSync(src);
-      out.moved += 1;
-    } catch {
-      // 下次重试
-    }
-  }
   try {
-    if (readdirSync(legacyDir).length === 0) rmdirSync(legacyDir);
-  } catch {
-    // 目录非空或已不存在
-  }
+    if (!requirePlainPath(dir, { directory: true, optional: true })) return out;
+    for (const name of readdirSync(dir)) {
+      try {
+        const path = join(dir, name);
+        const { value, bytes } = loadRecord(path);
+        if (!validReviewTicket(name, value)) throw new Error('票据格式错误');
+        publishRecord(path, bytes, join(target, name), value);
+        out.moved++;
+      } catch { out.pending++; }
+    }
+    if (!out.pending && requirePlainPath(dir, { directory: true }) && !readdirSync(dir).length) rmdirSync(dir);
+  } catch { out.pending++; }
   return out;
 }
 
@@ -789,7 +824,8 @@ export function relocateTiangongData({ dataDir, now } = {}) {
     report.reviewTickets = { error: String(err?.message || err) };
   }
   const dbState = report.evolutionDb?.state;
-  const pending = ['busy', 'locked', 'failed', 'unverified', 'not_migrated', 'diverged'].includes(dbState) ||
+  const recordsPending = [report.bridgeStates, report.reviewTickets].some(r => r?.pending || r?.error);
+  const pending = recordsPending || ['busy', 'locked', 'failed', 'unverified', 'not_migrated', 'diverged'].includes(dbState) ||
     Number(report.skillDrafts?.failed || 0) > 0 ||
     existsSync(draftsDir);
   const changed = dbState === 'moved' ||
@@ -801,6 +837,8 @@ export function relocateTiangongData({ dataDir, now } = {}) {
   // 旧库分歧按提示由用户手动解除时，没有文件移动也要把上一轮的 pending 收尾，之后恢复幂等。
   const statusChanged = pending
     ? prev?.status !== 'pending' || prev?.evolutionDb?.state !== dbState ||
+      prev?.bridgeStates?.pending !== report.bridgeStates?.pending ||
+      prev?.reviewTickets?.pending !== report.reviewTickets?.pending ||
       prev?.evolutionDb?.legacyPath !== report.evolutionDb?.legacyPath ||
       JSON.stringify(prev?.evolutionDb?.rows || null) !== JSON.stringify(report.evolutionDb?.rows || null)
     : prev?.status === 'pending';
@@ -816,5 +854,5 @@ export function relocateTiangongData({ dataDir, now } = {}) {
       return { ok: false, done: false, report, error: 'relocation_status_failed' };
     }
   }
-  return { ok: dbState !== 'failed', done: !pending, report };
+  return { ok: dbState !== 'failed' && !recordsPending, done: !pending, report };
 }

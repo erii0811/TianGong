@@ -12,7 +12,7 @@
 
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath } from './evolution-db-location.mjs';
+import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, LEGACY_DB_CLAIM_NAME } from './evolution-db-location.mjs';
 import { redactCredentials } from './privacy-redact.mjs';
 import { LEGACY_REPO_FILE_MOVES, REPO_FILE_NAMES } from './repo-tiangong.mjs';
 import { EVOLVE_RUNS_DIRNAME } from './evolution-contract.mjs';
@@ -72,7 +72,7 @@ export function listHostCacheEntries(dataDir, {
   each(join(root, 'projects'), (p) => {
     if (!requirePlainPath(p, { directory: true })) return;
     file(join(p, 'memory-index.json'));
-    for (const name of ['policy.json', 'workspace-meta.json', 'bridge-state.json']) file(join(p, name), true);
+    for (const name of ['policy.json', 'workspace-meta.json', 'bridge-state.json', 'repo-memory-sync.json']) file(join(p, name), true);
   });
   let n = 0;
   each(join(root, 'state'), (p, name) => {
@@ -89,6 +89,7 @@ export function listHostCacheEntries(dataDir, {
   tree(join(root, 'diagnostics'), false, (p) => /\.jsonl?$/i.test(p));
   tree(join(root, 'servers'), true);
   tree(join(root, 'evolution-drafts'), true);
+  tree(join(root, 'evolve-review'), true);
   tree(join(home, 'skills'), true);
   tree(join(home, 'state'), true, (p) => /\.jsonl?$/i.test(p));
   if (workspaceRoot) {
@@ -143,7 +144,15 @@ function maintainHostDatabases(dataDir, write) {
   const dir = join(resolvePluginDataDir(dataDir), 'db');
   try {
     if (!requirePlainPath(dir, { directory: true, optional: true })) return out;
-    const names = new Set(readdirSync(dir)
+    const files = readdirSync(dir);
+    // 认领件只由归位流程持锁处理。普通清洗不得改写、删日志或把中断现场报为干净。
+    if (files.some(n => n.replace(/-(?:wal|journal|shm)$/, '') === LEGACY_DB_CLAIM_NAME)) {
+      const check = scanDatabaseFamily(join(dir, LEGACY_DB_CLAIM_NAME));
+      out.ok = false;
+      out.total += databaseCount(check);
+      out.files.push({ file: LEGACY_DB_CLAIM_NAME, total: databaseCount(check), ok: false, reason: 'relocation_pending' });
+    }
+    const names = new Set(files
       .filter((n) => /^(?:search-fts|quota(?:-archive-\d{4})?)\.db(?:-wal|-journal|-shm)?$/.test(n))
       .map((n) => n.replace(/-(?:wal|journal|shm)$/, '')));
     for (const name of names) {

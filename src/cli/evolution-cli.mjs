@@ -562,14 +562,19 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     if (command === 'migrate') {
       const res = runProductMigration({ dataDir, now: nowMs, force: Boolean(flags.force) });
       const relocation = res.ok !== false ? relocateTiangongData({ dataDir, now: nowMs }) : null;
-      emitJson(writeOut, { ...res, ok: res.ok !== false, relocation });
-      return res.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
+      // 产品标记不代表所有旧件已安全归位，独立复扫后才对外报告完成。
+      const finalScan = relocation?.done ? scanAllSecrets({ dataDir }) : null;
+      const verification = finalScan ? { ok: finalScan.ok, clean: finalScan.clean, total: finalScan.total } : null;
+      const ok = res.ok !== false && relocation?.ok === true && verification?.clean === true;
+      emitJson(writeOut, { ...res, ok, relocation, verification });
+      return ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
 
     if (command === 'relocate') {
       const res = relocateTiangongData({ dataDir, now: nowMs });
-      emitJson(writeOut, res);
-      return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+      const ok = res.ok && res.done;
+      emitJson(writeOut, { ...res, ok });
+      return ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
 
     if (command === 'migration-status') {

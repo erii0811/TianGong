@@ -18,6 +18,7 @@ import { setMigrationSection } from './migration-status.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 export const LEGACY_DB_MIGRATED_MARKER = 'evolution.db.migrated.json';
+export const LEGACY_DB_CLAIM_NAME = 'evolution.relocating.db';
 // 旧库 schema_meta 里的身份记号键；新库 schema_meta 里的迁移来源键
 export const LEGACY_DB_ID_KEY = 'tiangong_legacy_db_id';
 export const MIGRATED_FROM_KEY = 'tiangong_migrated_from';

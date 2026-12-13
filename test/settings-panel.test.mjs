@@ -5595,6 +5595,7 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
             product: null,
             relocation: {
               status: 'pending',
+              bridgeStates: { pending: 1 }, reviewTickets: { pending: 2 },
               evolutionDb: { state: 'diverged', reason: 'legacy_recreated', tables: ['evolution_inbox', 'project_memories'], rows: { evolution_inbox: 2, project_memories: 1 }, legacyPath }
             },
             repos: []
@@ -5616,6 +5617,7 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
       await waitFor(() => sr.getElementById('evo-panel-migration')?.querySelector('[data-mi-field="relocationDiverged"]'));
       const panelEl = sr.getElementById('evo-panel-migration');
       assert.match(panelEl.querySelector('[data-mi-field="relocation"]').textContent, /待完成 · 旧库：旧库里有迁移后新增的内容，未归位，需要你处理/);
+      assert.match(panelEl.querySelector('[data-mi-field="relocationRecords"]')?.textContent || '', /共享状态 1 项、审阅票据 2 项.*保留/);
       const note = panelEl.querySelector('[data-mi-field="relocationDiverged"]').textContent;
       assert.match(note, /旧版本进程又在原位置建了一个新库/);
       assert.match(note, /收件箱提案 2 条、记忆 1 条没有并入新库/);

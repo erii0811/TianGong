@@ -716,7 +716,11 @@ function directoryInventory(root, options, result) {
     result.failed++;
     if (result.failures.length < 200) result.failures.push({ file: display(file), reason });
   };
-  const files = walkFiles(root, { ...options, onFailure: fail });
+  const files = walkFiles(root, { ...options, onFailure: fail }).filter(file => {
+    if (display(file) === relative(root, file).replace(/\\/g, '/')) return true;
+    fail(file, 'sensitive_path');
+    return false;
+  });
   return { files, fail, display };
 }
 
@@ -763,10 +767,6 @@ export function redactDirectorySecrets(root, options = {}) {
   const hits = new Set(before.files.map((f) => f.file));
   for (const file of files) {
     const name = display(file);
-    if (name !== relative(root, file).replace(/\\/g, '/')) {
-      fail(file, 'sensitive_path');
-      continue;
-    }
     if (DB_MAIN_FILE_RE.test(file)) {
       if (![name, name + '-wal', name + '-journal'].some((n) => hits.has(n))) continue;
       const res = redactDatabaseFile(file);

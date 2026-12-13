@@ -29,7 +29,7 @@ import {
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { HOST_SHELL_CATEGORY_RE } from './memory-delivery-format.mjs';
 import { applyMemoryForget, materializeMemoryFile } from './memory-service.mjs';
-import { backupLegacyEvolutionDb, LEGACY_DB_STAGING_DIRNAME } from './data-relocation.mjs';
+import { backupLegacyEvolutionDb, hasLegacyDbClaim, LEGACY_DB_STAGING_DIRNAME } from './data-relocation.mjs';
 import { redactAllSecrets } from './secret-maintenance.mjs';
 import { checkDatabasePaths, requirePlainPath, scanDatabaseFamily, scanTextFile } from './secret-scan.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
@@ -146,6 +146,12 @@ export function runProductMigration({ dataDir, now = Date.now(), force = false }
 function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   const legacyDbPath = getLegacyEvolutionDbPath(dataDir);
   checkDatabasePaths(getHomeEvolutionDbPath(dataDir), { optional: true });
+  // 可能在同目录改名后中断，旧位置还留有空日志。先交还归位锁复核，再检查残留和完成标记。
+  const recovered = hasLegacyDbClaim(dataDir) ? backupLegacyEvolutionDb({ dataDir, now: nowMs }) : null;
+  if (recovered && !['moved', 'nothing'].includes(recovered.state)) {
+    setMigrationSection('product', { status: 'pending', at: nowMs, reason: '旧库归位仍待处理' }, tiangongHome);
+    return { ok: false, state: 'deferred', reason: 'relocation_pending', legacyBackup: recovered };
+  }
   const hadLegacyDb = Boolean(checkDatabasePaths(legacyDbPath, { optional: true }));
   const dbPath = getEvolutionDbPath(dataDir);
   if (resolveEvolutionDbLocation(dataDir).state === 'legacy_fallback') {
@@ -154,7 +160,7 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
     return { ok: false, state: 'deferred', reason: 'legacy_fallback' };
   }
   if (!force && existsSync(dbPath) && readEvolutionMeta(PRODUCT_MIGRATION_KEY, { dataDir }) === PRODUCT_MIGRATION_VERSION) {
-    return { ok: true, state: 'already' };
+    return { ok: true, state: 'already', ...(recovered ? { legacyBackup: recovered } : {}) };
   }
   // 打开一次写连接：确保新库就位且库结构已升级到 v2
   try {
@@ -168,6 +174,7 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
     return { ok: false, state: 'failed', error: '无法登记重新迁移' };
   }
   const report = {
+    ...(recovered ? { legacyBackup: recovered } : {}),
     status: 'done',
     at: nowMs,
     evolutionDb: {

@@ -432,6 +432,11 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       const evo = (reloc.evolutionDb || {}) as Record<string, unknown>;
       const dbState = String(evo.state || '');
       kv(sec, '数据归位', `${reloc.status === 'done' ? '已完成' : '待完成'} · 旧库：${RELOCATION_DB_LABELS[dbState] || dbState || '-'}`, 'relocation');
+      const shared = Number((reloc.bridgeStates as Record<string, unknown> | undefined)?.pending) || 0;
+      const tickets = Number((reloc.reviewTickets as Record<string, unknown> | undefined)?.pending) || 0;
+      if (shared || tickets) {
+        kv(sec, '待核对', `共享状态 ${shared} 项、审阅票据 ${tickets} 项。已保留原件，请核对文件是否可读、格式是否正确或与目标冲突，再重试归位。`, 'relocationRecords');
+      }
       if (dbState === 'diverged') {
         const rows = (evo.rows || {}) as Record<string, number>;
         const parts = Object.keys(rows).map((t) => `${LEGACY_TABLE_LABELS[t] || t} ${Number(rows[t]) || 0} 条`);
