@@ -38,6 +38,7 @@ import {
   applyInboxProposalDecision,
   auditMemoryAnchors,
   getRecentSemanticEvolveLaunchMs,
+  formatEvolveAppDirArgument,
   formatDeterministicMiningSummary,
   resetSemanticEvolveLaunchState,
   runDeterministicMining,
@@ -441,6 +442,14 @@ test('确定性挖掘不再按 60 天未命中批量清理，闲置由每日健�
     assert.equal(active.length, 3);
     for (const old of [mOldHit, mOldNeverHit]) assert.ok(active.some(m => m.id === old.id));
   }
+});
+
+test('审阅命令只携带安全的会话目录，变量名和空格按字面量传递', () => {
+  assert.equal(formatEvolveAppDirArgument(), '');
+  const name = join(tmpdir(), 'audit $sample');
+  assert.equal(formatEvolveAppDirArgument(name), ` --app-data-dir '${name.replaceAll('\\', '/')}'`);
+  assert.throws(() => formatEvolveAppDirArgument('目录\n另一行'));
+  assert.throws(() => formatEvolveAppDirArgument('[已脱敏:测试]'));
 });
 
 test('闲置审批只处理原版，篡改理由和动作不能绕过健康调整直接归档', () => {
@@ -1530,9 +1539,12 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
     return { ok: false, status: 404, text: async () => 'not found' };
   };
 
+  const summariesDir = makeTempDir('tg-summaries-dir-');
+  openEvolutionDb({ dataDir }).close();
   const launchRes = await triggerSemanticEvolveSession({
     workspaceRoot: wsDir,
     workspaceName: 'DemoRepo',
+    appDataDir: summariesDir,
     dataDir,
     now,
     env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
@@ -1567,6 +1579,8 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   assert.match(rulesText, /skills\/evolve\/SKILL\.md/);
   assert.match(rulesText, /scan\.json/);
   assert.ok(existsSync(join(launchRes.runDir, 'scan.json')), '本轮证据预先导出到天工目录');
+  const summary = JSON.parse(readFileSync(join(launchRes.runDir, 'scan.json'), 'utf8'));
+  assert.ok(summary.review.command.includes(`--app-data-dir "${summariesDir.replaceAll('\\', '/')}"`));
   assert.ok(existsSync(join(launchRes.runDir, 'evidence.json')));
   assert.ok(launchRes.runDir.replace(/\\/g, '/').startsWith(resolveTiangongHomeForData(dataDir).replace(/\\/g, '/')));
   const promptText = createCall.body.prompt?.[0]?.text || '';

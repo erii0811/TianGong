@@ -2090,6 +2090,16 @@ export function recentlyChangedMemoryIds(dataDir, sinceMs) {
   return ids;
 }
 
+/** 审阅时沿用扫描阶段的宿主目录。含变量替换字符的目录在 PowerShell 或 POSIX shell 中按字面量传递。 */
+export function formatEvolveAppDirArgument(appDataDir) {
+  if (typeof appDataDir !== 'string' || !appDataDir.trim()) return '';
+  const path = resolve(appDataDir.trim()).replace(/\\/g, '/');
+  if (unsafeMemoryPath(path) || /[\r\n\0]/.test(path)) throw new Error('会话目录无法安全用于审阅命令');
+  if (!/["$`]/.test(path)) return ` --app-data-dir "${path}"`;
+  const escaped = path.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''");
+  return ` --app-data-dir '${escaped}'`;
+}
+
 function getProposalById(dataDir, proposalId) {
   const idNum = Math.trunc(Number(proposalId));
   if (!Number.isInteger(idNum) || idNum <= 0) return null;
@@ -3217,7 +3227,7 @@ export async function triggerSemanticEvolveSession({
   const pluginRoot = resolvePluginRootForEvolve(env);
   const rulesPath = getEvolveRulesPath({ dataDir: resolvedDataDir, tiangongHome });
   const unsafeLaunch = { ok: false, skipped: true, code: 'SECRET_DETECTED', summary: '提炼参数含疑似凭据，已取消启动，请检查目录与名称' };
-  if ([rawRoot, absRoot, workspaceName, resolvedDataDir, pluginRoot, rulesPath].some(unsafeMemoryPath)) return unsafeLaunch;
+  if ([rawRoot, absRoot, workspaceName, resolvedDataDir, appDataDir, pluginRoot, rulesPath].some(unsafeMemoryPath)) return unsafeLaunch;
   const wsLabel = String(workspaceName || '').trim() || basename(absRoot) || wsHash.slice(0, 8);
   const wsTag = `ws:${wsHash.slice(0, 12)}`;
 
@@ -3409,7 +3419,7 @@ export async function triggerSemanticEvolveSession({
           workspaceRoot: absRoot,
           sinceDays,
           now: nowMs,
-          reviewCommandFor: (scan) => `node "${cliPath}" mark-reviewed --workspace "${scan.workspaceRoot}" --until-id ${scan.review.untilId} --cutoff-ts ${scan.review.cutoffTs} --batch-id ${scan.review.batchId} --data-dir "${dataDirArg}" --json`
+          reviewCommandFor: (scan) => `node "${cliPath}" mark-reviewed --workspace "${scan.workspaceRoot}" --until-id ${scan.review.untilId} --cutoff-ts ${scan.review.cutoffTs} --batch-id ${scan.review.batchId}${formatEvolveAppDirArgument(appDataDir)} --data-dir "${dataDirArg}" --json`
         })
       : { ok: false, error: '缺少本轮证据导出器' };
     if (!round?.ok) {

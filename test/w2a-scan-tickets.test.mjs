@@ -15,6 +15,7 @@ import {
   insertFrictionSignals, openEvolutionDb, readWorkspaceMeta
 } from '../src/core/evolution-store.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
+import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 
 const now = Date.parse('2026-10-03T10:00:00Z');
 
@@ -37,6 +38,40 @@ function fixture(t) {
   });
   return { ctx, ws, tickets, scan, mark, insert, edit, dir };
 }
+
+test('显式会话目录贯穿扫描和审阅确认，后来确认属于提炼的记录不得被标为已审', async t => {
+  const { ctx, insert, dir } = fixture(t);
+  const appDataDir = dir('separate summaries');
+  const home = resolveTiangongHomeForData(ctx.dataDir);
+  assert.equal(updateTiangongConfig({ evolve: { projectId: 'evolve-only' } }, home).ok, true);
+  const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+  try {
+    db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,workspace_uris TEXT,project_id TEXT)');
+    for (const id of ['one', 'two']) {
+      db.prepare("INSERT INTO conversation_summaries VALUES (?, '', ?, 'normal')")
+        .run(id, JSON.stringify([pathToFileURL(ctx.workspaceRoot).href]));
+    }
+    assert.equal(insert({ uid: 'sample-one' }, { uid: 'sample-two', conversationId: 'two' }).inserted, 2);
+    const call = async args => {
+      let text = '';
+      const status = await runEvolutionCli(args, { now, stdout: s => { text += s; } });
+      assert.equal(status, 0, text);
+      return JSON.parse(text);
+    };
+    const result = await call(['scan', '--workspace', ctx.workspaceRoot, '--app-data-dir', appDataDir,
+      '--data-dir', ctx.dataDir, '--json']);
+    assert.equal(result.totals.presentedSignals, 2);
+    assert.ok(result.review.command.includes(`--app-data-dir "${appDataDir.replaceAll('\\', '/')}"`));
+    db.exec("UPDATE conversation_summaries SET project_id='evolve-only' WHERE conversation_id='one'");
+    const args = [...result.review.command.matchAll(/"([^"]*)"|(\S+)/g)].slice(2).map(m => m[1] ?? m[2]);
+    assert.equal((await call(args)).marked, 1);
+    assert.equal((await call(args)).marked, 0);
+    const read = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true });
+    try {
+      assert.deepEqual(read.prepare('SELECT processed FROM friction_signals ORDER BY id').all().map(r => r.processed), [0, 1]);
+    } finally { read.close(); }
+  } finally { db.close(); }
+});
 
 test('同批确认重试不消费后来升级的编辑、未来线索，也不刷新最后审阅时间', t => {
   const { ctx, ws, tickets, scan, mark, insert, edit } = fixture(t);

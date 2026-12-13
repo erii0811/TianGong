@@ -13,7 +13,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
 import { INBOX_STATUSES } from '../core/evolution-contract.mjs';
-import { validateProposalInput } from '../core/evolution-engine.mjs';
+import { formatEvolveAppDirArgument, validateProposalInput } from '../core/evolution-engine.mjs';
 import {
   collectClusterEvidence,
   markWorkspaceEvolveReviewed,
@@ -236,7 +236,7 @@ function emitUsage(writeOut) {
     '  scan              --workspace <abs> [--since-days 7] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  evidence          --workspace <abs> --cluster <聚类键> [--signal-id <线索编号>] [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  import-proposals  --workspace <abs> --file <proposals.json> [--data-dir <dir>] [--json]',
-    '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--data-dir <dir>] [--json]',
+    '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
     '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
@@ -364,7 +364,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     if (unsafeMemoryPath(dataDir)) throw new Error('数据目录含疑似凭据，已取消操作');
     const appRoot = flags['app-data-dir'] || opts?.appDataDir;
     const appDataDir = typeof appRoot === 'string' && appRoot.trim() ? resolve(appRoot.trim()) : undefined;
-    if ((command === 'scan' || command === 'evidence') && appDataDir && unsafeMemoryPath(appDataDir)) {
+    if (['scan', 'evidence', 'mark-reviewed'].includes(command) && appDataDir && unsafeMemoryPath(appDataDir)) {
       throw new Error('会话目录含疑似凭据，已取消操作');
     }
     if (command === 'scan') {
@@ -382,11 +382,11 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const dataDirArg = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim()
         ? ` --data-dir "${dataDir.replace(/\\/g, '/')}"`
         : '';
-      const appArg = flags['app-data-dir'] ? ` --app-data-dir "${appDataDir.replace(/\\/g, '/')}"` : '';
+      const appArg = formatEvolveAppDirArgument(appDataDir);
       const review = scanRes.review
         ? {
             ...scanRes.review,
-            command: `node "${cliPath}" mark-reviewed --workspace "${scanRes.workspaceRoot}" --until-id ${scanRes.review.untilId} --cutoff-ts ${scanRes.review.cutoffTs} --batch-id ${scanRes.review.batchId}${dataDirArg} --json`
+            command: `node "${cliPath}" mark-reviewed --workspace "${scanRes.workspaceRoot}" --until-id ${scanRes.review.untilId} --cutoff-ts ${scanRes.review.cutoffTs} --batch-id ${scanRes.review.batchId}${appArg}${dataDirArg} --json`
           }
         : null;
       emitJsonCompactArrays(
@@ -440,6 +440,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const summary = withExclusiveLock(
         () => markWorkspaceEvolveReviewed({
           dataDir,
+          appDataDir,
           workspaceRoot: normRoot,
           untilId,
           cutoffTs,
