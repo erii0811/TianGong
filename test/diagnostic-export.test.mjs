@@ -24,6 +24,7 @@ import {
   acquireExclusiveLock,
   createInboxProposal,
   listInboxProposals,
+  listMemoryEvents,
   listProjectMemories,
   readMemoryIndex,
   rebuildMemoryIndex,
@@ -734,17 +735,25 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     }
     assert.equal(handle.cdpBridge.getStatus().attachedWindows, 1);
 
-    // 2a. Minor-4 + Minor-3：运行一次后台维护，验证 wsA（活跃）锚点标 stale 且广播顶层含 summary 字段的 evolution-updated，而 wsStale（>7天）被跳过
+    // 2a. Minor-4 + Minor-3：仅审计活跃工作区，失效锚点在调整后带待核实标记，保留送达及广播。
     capturedEvents.length = 0;
     await handle.runEvolutionMaintenanceOnce({ now: Date.now(), forceCollect: false, forceBridge: false });
     await new Promise((r) => setTimeout(r, 30));
     const wsAMemsAfterAudit = listProjectMemories({ dataDir, workspaceHash: hashA });
     const wsStaleMemsAfterAudit = listProjectMemories({ dataDir, workspaceHash: hashStale });
-    assert.equal(wsAMemsAfterAudit.find((m) => m.title === 'wsA 失效锚点')?.status, 'stale');
-    assert.equal(wsStaleMemsAfterAudit.find((m) => m.title === 'wsStale 失效锚点')?.status, 'active');
+    const audited = wsAMemsAfterAudit.find((m) => m.title === 'wsA 失效锚点');
+    const untouched = wsStaleMemsAfterAudit.find((m) => m.title === 'wsStale 失效锚点');
+    assert.equal(audited.status, 'active');
+    assert.equal(audited.health, 'outdated');
+    assert.equal(readMemoryIndex(hashA, { dataDir }).entries.find(m => m.id === audited.id)?.health, 'outdated');
+    const broken = m => listMemoryEvents(m.id, { dataDir }).filter(e => e.eventType === 'anchor_broken');
+    assert.equal(broken(audited).length, 1);
+    assert.equal(untouched.status, 'active');
+    assert.equal(untouched.health, 'observing');
+    assert.equal(broken(untouched).length, 0);
 
     const bgEvoEvent = capturedEvents.find((e) => e.event === 'evolution-updated');
-    assert.ok(bgEvoEvent, '后台维护标 stale 后应广播 evolution-updated');
+    assert.ok(bgEvoEvent, '后台维护发现失效后应广播 evolution-updated');
     assert.equal(typeof bgEvoEvent.payload.inboxByStatus?.pending, 'number');
     assert.equal(bgEvoEvent.payload.inboxByStatus.pending, bgEvoEvent.payload.summary.inboxByStatus.pending);
 
