@@ -8,6 +8,7 @@
  * - 零第三方运行时依赖，全链路 Fail-Open
  */
 
+import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
@@ -21,7 +22,8 @@ import {
   readMemoryIndex,
   rebuildMemoryIndex
 } from './evolution-store.mjs';
-import { readTiangongConfig, resolveTiangongHomeForData, updateTiangongConfig } from './tiangong-home.mjs';
+import { redactCredentialsDeep } from './privacy-redact.mjs';
+import { readTiangongConfig, resolveTiangongHomeForData, updateTiangongConfig, unsafeMemoryPath } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -38,11 +40,12 @@ export const EXTERNAL_DETECT_INTERVAL_MS = DAY_MS;
 /** 每轮最多读取正文的文件数（其余留到下一轮） */
 export const DEFAULT_EXTERNAL_MAX_FILES_PER_ROUND = 200;
 
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_LIST_ITEMS = 500;
 
 const SKIP_REASON_TEXT = Object.freeze({
+  sensitive_path: '来源路径含疑似凭据，未读取或关联',
   too_large: '超出大小上限',
   encoding: '编码不对（不是 UTF-8 文本）',
   format: '格式错误（没有可用的正文）',
@@ -87,6 +90,7 @@ export function readExternalSourceConfig(sourceId, opts = {}) {
   const links = {};
   if (isPlainObject(raw.links)) {
     for (const [k, v] of Object.entries(raw.links)) {
+      if (unsafeMemoryPath(k) || unsafeMemoryPath(v)) continue;
       if (typeof v === 'string' && v.trim() && !['__proto__', 'constructor', 'prototype'].includes(k)) links[k] = v.trim();
     }
   }
@@ -130,6 +134,9 @@ export function linkExternalProject(sourceId, projectKey, workspaceRoot, opts = 
     return { ok: false, code: 'INVALID_PARAMS', message: '无效的来源项目目录名' };
   }
   const raw = String(workspaceRoot || '').trim();
+  if (unsafeMemoryPath(key) || unsafeMemoryPath(raw)) {
+    return { ok: false, code: 'SECRET_DETECTED', message: '关联路径含疑似凭据，请检查来源和工作区目录名' };
+  }
   if (!raw) {
     const cleared = patchExternalSourceConfig(sourceId, { links: { [key]: '' } }, opts);
     if (!cleared.ok) return configFailure(cleared);
@@ -182,8 +189,15 @@ export function readExternalImportState(sourceId, opts = {}) {
     if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_STATE_BYTES) return empty;
     const buf = readFileSyncWithRetry(p, { encoding: null });
     if (!Buffer.isBuffer(buf) || (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) return empty;
-    const parsed = JSON.parse(buf.toString('utf8'));
+    // 状态是可重建缓存。命中时清掉旧文件映射，不能把脱敏后的路径继续用作增量或删除依据。
+    const checked = redactCredentialsDeep(JSON.parse(buf.toString('utf8')));
+    const parsed = checked.value;
     if (!isPlainObject(parsed)) return empty;
+    if (checked.count || checked.failed || parsed.version !== STATE_VERSION) {
+      parsed.files = {};
+      parsed.projects = {};
+      parsed.failures = {};
+    }
     return {
       ...empty,
       ...parsed,
@@ -289,13 +303,14 @@ export function collectKnownWorkspaceRoots({ dataDir, extraRoots = [] } = {}) {
   const out = [];
   const seen = new Set();
   const push = (raw) => {
-    if (typeof raw !== 'string' || !raw.trim() || !isAbsolute(raw.trim())) return;
+    if (typeof raw !== 'string' || !raw.trim() || !isAbsolute(raw.trim()) || unsafeMemoryPath(raw)) return;
     let norm = '';
     try {
       norm = normalizeWorkspaceRoot(raw.trim(), { collapseWorktree: true, requireExists: false });
     } catch {
       return;
     }
+    if (unsafeMemoryPath(norm)) return;
     const key = norm.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -492,9 +507,20 @@ export function syncExternalSource(sourceId, opts = {}) {
   const nextProjects = {};
   const listedProjectKeys = new Set();
   let readBudget = maxFiles;
+  const skipSource = (path, prior) => {
+    const key = 'skipped-' + createHash('sha256').update(path).digest('hex').slice(0, 24);
+    counts.skipped += 1;
+    nextFiles[key] = { displayPath: key, status: 'skipped', reason: 'sensitive_path', at: nowMs };
+    for (const row of prior) seenRefKeys.add(normalizeExternalRefKey(row.externalRef));
+    ops.push(...stateOpsForRows(prior, 'paused', 'sensitive_path'));
+  };
 
   for (const project of listed.projects) {
     const projectKey = project.projectKey;
+    if (unsafeMemoryPath(projectKey) || unsafeMemoryPath(project.memoryDir)) {
+      skipSource(project.memoryDir, rowsForProject(rows, projectKey));
+      continue;
+    }
     listedProjectKeys.add(projectKey);
     const link = resolveProjectLink(adapter, projectKey, cfg.links, knownRoots);
     const failureKey = `project:${projectKey}`;
@@ -521,6 +547,10 @@ export function syncExternalSource(sourceId, opts = {}) {
       counts.files += 1;
       const filePath = join(project.memoryDir, fileName);
       const refKey = normalizeExternalRefKey(filePath);
+      if (unsafeMemoryPath(fileName) || unsafeMemoryPath(filePath)) {
+        skipSource(filePath, rows.has(refKey) ? [rows.get(refKey)] : []);
+        continue;
+      }
       seenRefKeys.add(refKey);
       const stateKey = `${projectKey}/${fileName}`;
       const prev = isPlainObject(state.files[stateKey]) ? state.files[stateKey] : null;
@@ -553,7 +583,7 @@ export function syncExternalSource(sourceId, opts = {}) {
         nextFiles[stateKey] = { ...base, status: 'skipped', reason: 'too_large', size, mtimeMs, at: nowMs, memoryId: row?.id || 0 };
         continue;
       }
-      const sameStat = prev && Number(prev.mtimeMs) === mtimeMs && Number(prev.size) === size;
+      const sameStat = !row?.needsTriggerRefresh && prev && Number(prev.mtimeMs) === mtimeMs && Number(prev.size) === size;
       if (sameStat && (row || prev.status === 'skipped')) {
         // 修改时间与大小都没变：不读正文
         if (row) {
@@ -587,7 +617,9 @@ export function syncExternalSource(sourceId, opts = {}) {
         nextFiles[stateKey] = { ...base, status: 'skipped', reason: parsed.reason, size, mtimeMs, at: nowMs, memoryId: row?.id || 0 };
         continue;
       }
-      if (row && row.contentHash === parsed.hash) {
+      // 旧版本曾从未脱敏原文中取词，即使文件哈希没变也要按源重建。
+      const refreshTriggers = row && (row.needsTriggerRefresh || !prev);
+      if (row && !refreshTriggers && row.contentHash === parsed.hash) {
         if (row.externalState !== 'active') ops.push({ op: 'state', ids: [row.id], state: 'active', reason: 'source_available' });
         if (row.workspaceHash !== link.workspaceHash) ops.push({ op: 'relink', ids: [row.id], workspaceHash: link.workspaceHash });
         counts.unchanged += 1;
@@ -600,6 +632,7 @@ export function syncExternalSource(sourceId, opts = {}) {
         reason: row ? '来源文件已修改' : `导入 ${label} 记忆`,
         record: {
           ...parsed.memory,
+          refreshTriggers,
           externalRef: filePath,
           contentHash: parsed.hash,
           workspaceHash: link.workspaceHash,
@@ -777,7 +810,7 @@ export function getExternalSourceStatus(sourceId, opts = {}) {
     label: adapter.label,
     enabled: cfg.enabled,
     available: probe.exists,
-    configDir: probe.path,
+    configDir: unsafeMemoryPath(probe.path) ? '' : probe.path,
     probeCode: probe.code || '',
     probeMs: probe.elapsedMs,
     hasProjectMemories: projectsWithMemory > 0,

@@ -5,8 +5,9 @@
  * - 纠正：按 §5.3 的纠正类别粗分（召回优先；精调与误报控制在 W2 按标注样本完成）
  */
 
+import { createHash } from 'node:crypto';
 import { claudeSourceAdapter } from './claude-source.mjs';
-import { redactCredentialText } from './privacy-redact.mjs';
+import { findCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 
 /**
  * 只看清洗后不超过该长度的用户消息：更长的消息多为任务说明，其中的同类词通常是任务要求
@@ -221,7 +222,7 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
   if (writeList.length > 0) {
     lines.push(`本轮模型把相关内容写进了：${writeList.join('、')}（大段资料留在文档，记忆里保留指向文档的指针）`);
   }
-  const titleSeed = Array.from(subject.replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
+  const titleSeed = Array.from(redactCredentialText(subject).replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
   const located = locateIntentWrites(writes, workspaceRoot, { workspaceHash, knownWorkspaces });
   const writesAt = located.at;
   const routePending = writesAt === 'other_workspace';
@@ -248,7 +249,11 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
   } else if (global && workspaceHash) {
     rationale = '用户明确要求记下，本轮没有调用 memory_save；相关内容写在了工作区之外，按跨项目或本机内容提为全局记忆（需要时可改为项目记忆）';
   }
-  return {
+  // 路由依据真实路径判断，只在输出边界处理证据和去重标识。
+  if (findCredentials(conversationId).length) {
+    conversationId = createHash('sha256').update(String(conversationId)).digest('hex').slice(0, 24);
+  }
+  return redactCredentialsDeep({
     targetKind: global ? 'memory_global' : 'memory_private',
     workspaceHash: onlyCandidateHash || workspaceHash,
     title: `待补记：${titleSeed || '用户要求记下的内容'}`,
@@ -275,7 +280,7 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
       howToApply: global ? '跨项目做相关工作时' : '在本项目里做相关工作时'
     },
     dedupeKey: `memory_intent:${conversationId}:${ts}`
-  };
+  }).value;
 }
 
 /**
@@ -283,7 +288,7 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
  */
 export function buildCorrectionProposal({ conversationId = '', workspaceHash = '', ts = 0, category = '', quote = '', contextSummary = '' }) {
   const label = correctionLabel(category);
-  return {
+  return redactCredentialsDeep({
     targetKind: workspaceHash ? 'memory_private' : 'memory_global',
     workspaceHash,
     title: `用户纠正：${label}`,
@@ -305,5 +310,5 @@ export function buildCorrectionProposal({ conversationId = '', workspaceHash = '
       howToApply: '待补充：在什么情况下按纠正后的做法执行'
     },
     dedupeKey: `correction:${workspaceHash || 'global'}:${category}`
-  };
+  }).value;
 }

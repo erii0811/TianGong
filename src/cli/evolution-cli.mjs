@@ -34,6 +34,8 @@ import {
   reconcileMemoryFiles
 } from '../core/memory-service.mjs';
 import { redactAllSecrets, scanAllSecrets } from '../core/secret-maintenance.mjs';
+import { redactCredentialsDeep, redactCredentialText } from '../core/privacy-redact.mjs';
+import { unsafeMemoryPath } from '../core/tiangong-home.mjs';
 import {
   EXTERNAL_SOURCE_IDS,
   getExternalSourceStatus,
@@ -175,13 +177,14 @@ function createWriters(opts = {}) {
 }
 
 function emitJson(writeOut, payload) {
-  writeOut(`${JSON.stringify(payload, null, 2)}\n`);
+  writeOut(`${JSON.stringify(redactCredentialsDeep(payload).value, null, 2)}\n`);
 }
 
 /**
  * 输出顶层缩进、指定数组逐项单行的 JSON（控制体积，同时保证逐行可读、不产生超长单行）
  */
-function emitJsonCompactArrays(writeOut, payload, compactKeys) {
+function emitJsonCompactArrays(writeOut, raw, compactKeys) {
+  const payload = redactCredentialsDeep(raw).value;
   const keys = Object.keys(payload);
   const lines = ['{'];
   keys.forEach((key, idx) => {
@@ -234,8 +237,8 @@ function emitUsage(writeOut) {
     '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
     '  migration-status  [--data-dir <dir>] [--json]                  查看迁移结果',
     '  relocate          [--data-dir <dir>] [--json]                  数据归位：旧库与旧技能草案移入天工目录备份（migrate 已包含）',
-    '  scan-secrets      [--data-dir <dir>] [--json]                  只读扫描存量库（含字节级残留）、记忆文件、备份与宿主缓存中的凭据（有命中时退出码 2）',
-    '  redact-secrets    [--data-dir <dir>] [--json]                  清洗上述全部位置的凭据并重建索引（独占锁）',
+    '  scan-secrets      [--workspace <abs>] [--data-dir <dir>] [--json] 只读扫描存量库、记忆文件、备份、宿主缓存和显式指定的仓库（未扫全退出码 1，有命中退出码 2）',
+    '  redact-secrets    [--workspace <abs>] [--data-dir <dir>] [--json] 清洗凭据并重建索引（独占锁），指定仓库的文件仅报告',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
     '  import-status     [--source claude] [--data-dir <dir>] [--json]  外部来源导入状态（已导入、已跳过、未关联、读取失败）',
     '  import-enable     [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  开启导入并立即同步一轮',
@@ -276,6 +279,7 @@ function resolveRequiredWorkspace(flags) {
     throw new Error('缺少必需参数：--workspace <abs>');
   }
   const normRoot = normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: true });
+  if (unsafeMemoryPath(raw) || unsafeMemoryPath(normRoot)) throw new Error('工作区路径含疑似凭据，已取消操作');
   const wsHash = computeWorkspaceHash(normRoot, { requireExists: false });
   return { normRoot, wsHash };
 }
@@ -352,6 +356,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     : Date.now();
 
   try {
+    if (unsafeMemoryPath(dataDir)) throw new Error('数据目录含疑似凭据，已取消操作');
     if (command === 'scan') {
       const { normRoot } = resolveRequiredWorkspace(flags);
       const sinceDays = parseSinceDaysFlag(flags);
@@ -362,6 +367,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         now: nowMs
       });
       const cliPath = resolveSelfCliPath();
+      if (unsafeMemoryPath(cliPath)) throw new Error('命令路径含疑似凭据，已取消操作');
       const dataDirArg = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim()
         ? ` --data-dir "${dataDir.replace(/\\/g, '/')}"`
         : '';
@@ -573,14 +579,20 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
 
     if (command === 'scan-secrets') {
       // 严格只读：不迁移旧库、不升级库结构；范围含数据库（含字节级残留）、记忆文件、备份与宿主缓存
-      const res = scanAllSecrets({ dataDir });
+      const workspaceRoot = flags.workspace === undefined ? '' : resolveRequiredWorkspace(flags).normRoot;
+      const res = scanAllSecrets({ dataDir, workspaceRoot });
+      if (!res.ok || res.database?.error || res.memoryFiles?.failed) {
+        emitJson(writeOut, { ...res, ok: false, clean: false });
+        return EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
       emitJson(writeOut, res);
-      return res.total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
+      return res.clean && res.total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
     }
 
     if (command === 'redact-secrets') {
+      const workspaceRoot = flags.workspace === undefined ? '' : resolveRequiredWorkspace(flags).normRoot;
       const res = withExclusiveLock(
-        () => redactAllSecrets({ dataDir, skipIfLocked: false, now: nowMs }),
+        () => redactAllSecrets({ dataDir, workspaceRoot, skipIfLocked: false, now: nowMs }),
         { dataDir, now: nowMs }
       );
       emitJson(writeOut, { ...res, ok: res.ok !== false });
@@ -749,7 +761,7 @@ if (isDirectEntry) {
   runEvolutionCli().then((code) => {
     process.exitCode = code;
   }).catch((err) => {
-    process.stderr.write(`${err?.message || String(err)}\n`);
+    process.stderr.write(`${redactCredentialText(err?.message || String(err))}\n`);
     process.exitCode = EVOLUTION_CLI_EXIT_CODES.ERROR;
   });
 }

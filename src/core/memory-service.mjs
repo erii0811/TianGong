@@ -63,17 +63,19 @@ import {
 import {
   getGlobalMemoryDir,
   getProjectsMemoryRoot,
+  getTiangongMemoryDir,
   isManagedHomePath,
   listProjectMemoryDirs,
-  resolveTiangongHomeForData
+  resolveTiangongHomeForData,
+  unsafeMemoryPath
 } from './tiangong-home.mjs';
 import {
   detectCredentialLabel,
-  findCredentials,
   redactCredentials,
+  redactCredentialsDeep,
   redactTriggerValuesInContext
 } from './privacy-redact.mjs';
-import { redactTextFile } from './secret-scan.mjs';
+import { redactTextFile, scanTextFile, walkFiles } from './secret-scan.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
@@ -91,7 +93,7 @@ function nowOf(now) {
 }
 
 function fail(code, message, extra = {}) {
-  return { ok: false, code, message, ...extra };
+  return { ok: false, code, message: redactCredentials(message).text, ...redactCredentialsDeep(extra).value };
 }
 
 function homeOf(ctx = {}) {
@@ -971,8 +973,9 @@ export function getMemories(input = {}, ctx = {}) {
       let body = m.guidance;
       let why = m.why;
       let howToApply = m.howToApply;
-      if (m.filePath && m.sourceType === 'native') {
-        const file = readMemoryFile(m.filePath);
+      const filePath = unsafeMemoryPath(m.filePath) ? '' : m.filePath;
+      if (filePath && m.sourceType === 'native' && isInsideMemoryDir(filePath, homeOf(ctx))) {
+        const file = readMemoryFile(filePath);
         if (file && file.body) {
           body = file.body;
           why = file.why || why;
@@ -994,9 +997,9 @@ export function getMemories(input = {}, ctx = {}) {
         why: safe.why,
         howToApply: safe.howToApply,
         triggers: redactTriggersForModel(m),
-        filePath: m.filePath,
+        filePath,
         sourceType: m.sourceType,
-        ...(m.sourceType === 'external' ? { sourceRef: m.externalRef, sourceState: m.externalState || 'active' } : {}),
+        ...(m.sourceType === 'external' ? { sourceRef: unsafeMemoryPath(m.externalRef) ? '' : m.externalRef, sourceState: m.externalState || 'active' } : {}),
         updatedMs: m.updatedMs
       });
     }
@@ -1009,7 +1012,7 @@ export function getMemories(input = {}, ctx = {}) {
         workspaceHash: byId.get(it.id)?.workspaceHash || ''
       })), { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
     }
-    return { ok: true, items, missing };
+    return { ok: true, items: redactCredentialsDeep(items).value, missing };
   } catch (err) {
     return fail('INTERNAL_ERROR', `读取记忆失败：${String(err?.message || err)}`);
   }
@@ -1038,7 +1041,7 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
       ok: true,
       degradedLike: res.degradedLike,
       // 送给模型前统一脱敏（片段在取用时已先脱敏再截取）
-      items: res.items.map((m) => {
+      items: redactCredentialsDeep(res.items.map((m) => {
         const safe = redactMemoryTextFields({ title: m.title, howToApply: m.howToApply });
         return {
           id: m.id,
@@ -1049,7 +1052,7 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
           snippet: m.snippet,
           howToApply: safe.howToApply
         };
-      })
+      })).value
     };
   } catch (err) {
     return fail('INTERNAL_ERROR', `检索记忆失败：${String(err?.message || err)}`);
@@ -1479,10 +1482,17 @@ export function reconcileMemoryFiles(ctx = {}) {
     const queuedDeletes = retry.ran ? retry.queuedKeys : pendingDeleteKeys(tiangongHome);
     const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
     const unreferenced = [];
+    const unsafeRenameDirs = new Set();
     for (const dir of dirs) {
       if (!isManagedHomePath(tiangongHome, dir, { directory: true })) continue;
       for (const file of listMemoryMdFiles(dir)) {
         stats.scanned += 1;
+        // 手工改名后暂时无法安全地回写映射。保留原文件与旧行，不把旧路径缺失当成手工删除。
+        if (unsafeMemoryPath(file)) {
+          unsafeRenameDirs.add(pathKey(dir));
+          stats.skipped += 1;
+          continue;
+        }
         if (!referenced.has(pathKey(file)) && isInsideMemoryDir(file, tiangongHome)) unreferenced.push(file);
       }
     }
@@ -1533,7 +1543,7 @@ export function reconcileMemoryFiles(ctx = {}) {
           touch(m.scope, m.workspaceHash);
           continue;
         }
-        if (!existsSync(dirname(m.filePath))) {
+        if (unsafeRenameDirs.has(pathKey(dirname(m.filePath))) || !existsSync(dirname(m.filePath))) {
           stats.skipped += 1;
           continue;
         }
@@ -1701,106 +1711,106 @@ function applyFileEditInTx(db, before, parsed, nowMs, reason) {
 }
 
 
-/**
- * 清洗天工记忆目录里的凭据（全局与各项目目录的 .md / .json，按文本替换，其余内容不变）：
- * 与索引同步的记忆文件同时更新索引里的内容哈希；文件曾被手工修改（哈希本就对不上）的保持原哈希，由对账按清洗后的内容回写索引。
- * 识别出错或编码不对、改写不了的文件不改写，计入 failed。返回 { files, redacted, failed, items: [{ file, count }] }
- */
-export function redactMemoryFileSecrets(ctx = {}) {
-  const out = { files: 0, redacted: 0, failed: 0, items: [] };
+// 与手工编辑对账的 256 KiB 解析上限无关。扫描和清洗共用文件清单、字节预算和失败口径。
+function visitMemoryFiles(ctx, result, visit, { readOnly = false } = {}) {
+  const home = homeOf(ctx);
+  const root = getTiangongMemoryDir(home);
+  const globalDir = getGlobalMemoryDir(home);
+  const projects = getProjectsMemoryRoot(home);
+  const failFile = (file, reason) => {
+    result.ok = false;
+    result.failed += 1;
+    if (result.failures.length < 200) result.failures.push({ file: redactCredentials(file).text, reason });
+  };
   try {
-    const tiangongHome = homeOf(ctx);
-    const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
+    const files = walkFiles(root, { onFailure: failFile, maxFiles: ctx.maxFiles, maxDepth: ctx.maxDepth });
+    for (const file of files) {
+      if (!/\.(?:md|json)$/i.test(file)) continue;
+      try {
+        if (!isInsideMemoryDir(file, home)) {
+          failFile(file, unsafeMemoryPath(file) ? 'sensitive_path' : 'linked_or_special');
+          continue;
+        }
+        const st = lstatSync(file);
+        if (st.size > (ctx.maxBytes ?? 32 * 1024 * 1024)) {
+          failFile(file, 'text_limit');
+          continue;
+        }
+        // 天工记忆只接受严格 UTF-8，不能根据其他编码猜测结果宣称已检查或改写成功。
+        const bytes = readFileSync(file);
+        if (bytes.length !== st.size) {
+          failFile(file, 'changed');
+          continue;
+        }
+        let text;
+        try {
+          text = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes);
+          if (text.includes('\0')) throw new Error('NUL');
+        } catch {
+          failFile(file, 'encoding');
+          continue;
+        }
+        const dir = dirname(file);
+        // 只改写自管的记忆正文与目录索引，工作区元数据含可操作路径，不能用脱敏后的值替代。
+        const writable = /\.md$/i.test(file) && (dir === globalDir || dirname(dir) === projects);
+        const scan = writable ? redactCredentials(text) : scanTextFile(file, { maxBytes: ctx.maxBytes });
+        if (scan.failed || scan.ok === false) {
+          failFile(file, scan.reason || 'redaction_error');
+          if (!readOnly) continue;
+        }
+        if (scan.count) visit({ file, text, scan, writable, failFile });
+      } catch {
+        failFile(file, 'read_failed');
+      }
+    }
+  } catch {
+    failFile(root, 'enumeration_failed');
+  }
+}
+
+/** 清洗记忆文件。只有原始字节和数据库内容哈希一致才更新哈希，手改由后续对账同步。 */
+export function redactMemoryFileSecrets(ctx = {}) {
+  const out = { ok: true, files: 0, redacted: 0, failed: 0, failures: [], items: [] };
+  try {
     const rowsByPath = new Map(
       listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
         .filter((m) => m.filePath)
         .map((m) => [pathKey(m.filePath), m])
     );
     const hashUpdates = [];
-    for (const dir of dirs) {
-      if (!isManagedHomePath(tiangongHome, dir, { directory: true })) continue;
-      let names = [];
-      try {
-        names = readdirSync(dir).filter((n) => /\.(?:md|json)$/i.test(n));
-      } catch {
-        continue;
+    visitMemoryFiles(ctx, out, ({ file, text, scan, writable, failFile }) => {
+      if (!writable) return failFile(file, 'manual_review');
+      const res = redactTextFile(file, { maxBytes: ctx.maxBytes });
+      if (!res.changed) return failFile(file, res.reason || 'changed');
+      out.files += 1;
+      out.redacted += res.count;
+      out.items.push({ file, count: res.count });
+      const row = rowsByPath.get(pathKey(file));
+      if (row && row.contentHash === computeMemoryContentHash(text) && readFileSync(file, 'utf8') === scan.text) {
+        hashUpdates.push({ id: row.id, before: row.contentHash, hash: computeMemoryContentHash(scan.text) });
       }
-      for (const name of names) {
-        const file = join(dir, name);
-        if (!isInsideMemoryDir(file, tiangongHome)) continue;
-        let before = '';
-        try {
-          before = readFileSync(file, 'utf8');
-          if (before.includes('\0')) {
-            if (findCredentials(before).length) out.failed += 1;
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        if (findCredentials(before).length === 0) continue;
-        const res = redactTextFile(file);
-        if (!res.changed) {
-          if (res.error) out.failed += 1;
-          continue;
-        }
-        out.files += 1;
-        out.redacted += res.count;
-        out.items.push({ file, count: res.count });
-        const row = rowsByPath.get(pathKey(file));
-        if (row && row.contentHash === computeMemoryContentHash(before)) {
-          try {
-            hashUpdates.push({ id: row.id, before: row.contentHash, hash: computeMemoryContentHash(readFileSync(file, 'utf8')) });
-          } catch {
-            // 读不到新内容时保留原哈希，由对账处理
-          }
-        }
-      }
-    }
+    });
     if (hashUpdates.length > 0) {
-      withEvolutionWriteTransaction((db) => {
+      const result = withEvolutionWriteTransaction((db) => {
         const stmt = db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ? AND content_hash = ?');
         for (const u of hashUpdates) stmt.run(u.hash, u.id, u.before);
       }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowOf(ctx.now) });
+      if (result.skipped) throw new Error('索引哈希未同步');
     }
   } catch {
-    // Fail-Open
+    out.ok = false;
+    out.failed += 1;
+    out.failures.push({ file: '', reason: 'hash_update_failed' });
   }
   return out;
 }
 
-/**
- * 只读扫描天工记忆目录（全局与各项目目录的 .md / workspace.json）中的凭据：只报文件与类别，不回显原文
- */
+/** 只读扫描，只报告文件位置与类别。检查不完整时即使没有命中也不报告干净。 */
 export function scanMemoryFileSecrets(ctx = {}) {
-  const result = { total: 0, files: [] };
-  try {
-    const tiangongHome = homeOf(ctx);
-    const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
-    for (const dir of dirs) {
-      let names = [];
-      try {
-        names = readdirSync(dir).filter((n) => /\.(?:md|json)$/i.test(n));
-      } catch {
-        continue;
-      }
-      for (const name of names) {
-        const file = join(dir, name);
-        try {
-          const st = statSync(file);
-          if (!st.isFile() || st.size > 1024 * 1024) continue;
-          const found = findCredentials(readFileSync(file, 'utf8'));
-          if (found.length > 0) {
-            result.total += found.length;
-            result.files.push({ file, count: found.length, labels: [...new Set(found.map((f) => f.label))] });
-          }
-        } catch {
-          // 单文件读取失败跳过
-        }
-      }
-    }
-  } catch {
-    // Fail-Open
-  }
-  return result;
+  const result = { ok: true, total: 0, failed: 0, failures: [], files: [] };
+  visitMemoryFiles(ctx, result, ({ file, scan }) => {
+    result.total += scan.count;
+    result.files.push({ file, count: scan.count, labels: scan.labels });
+  }, { readOnly: true });
+  return { ...result, clean: result.ok && result.total === 0 };
 }

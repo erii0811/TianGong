@@ -16,7 +16,8 @@ import {
   getTiangongMemoryDir,
   isManagedHomePath,
   resolveProjectMemoryDir,
-  resolveTiangongHome
+  resolveTiangongHome,
+  unsafeMemoryPath
 } from './tiangong-home.mjs';
 
 export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
@@ -144,14 +145,14 @@ export function serializeMemoryFile(mem = {}) {
   if (Number.isInteger(Number(mem.id)) && Number(mem.id) > 0) lines.push(`id: ${Math.trunc(Number(mem.id))}`);
   lines.push(`name: ${yamlScalar(String(mem.title ?? '').trim())}`);
   if (String(mem.description ?? '').trim()) lines.push(`description: ${yamlScalar(String(mem.description).trim())}`);
-  lines.push(`type: ${yamlScalar(String(mem.memoryType ?? 'lesson'))}`);
+  lines.push(`type: ${yamlScalar(redactCredentials(String(mem.memoryType ?? 'lesson')).text)}`);
   lines.push(`scope: ${fileScopeOf(String(mem.scope ?? 'project_private'))}`);
-  if (mem.scope === 'stack' && String(mem.stackTag ?? '').trim()) lines.push(`stack: ${yamlScalar(String(mem.stackTag).trim())}`);
-  const hosts = Array.isArray(mem.hosts) ? mem.hosts.map((h) => String(h).trim()).filter(Boolean) : [];
+  if (mem.scope === 'stack' && String(mem.stackTag ?? '').trim()) lines.push(`stack: ${yamlScalar(redactCredentials(String(mem.stackTag)).text.trim())}`);
+  const hosts = Array.isArray(mem.hosts) ? mem.hosts.map((h) => String(h).trim()).filter((h) => h && !unsafeMemoryPath(h)) : [];
   if (hosts.length > 0) lines.push(`hosts: [${hosts.map((h) => JSON.stringify(h)).join(', ')}]`);
   lines.push(`created: ${toIsoDate(mem.createdMs)}`);
   lines.push(`updated: ${toIsoDate(mem.updatedMs ?? mem.createdMs)}`);
-  lines.push(`source: ${yamlScalar(String(mem.source ?? 'tiangong'))}`);
+  lines.push(`source: ${yamlScalar(redactCredentials(String(mem.source ?? 'tiangong')).text)}`);
   lines.push('---', '');
   const body = String(mem.body ?? mem.guidance ?? '').replace(/\r\n?/g, '\n').trim();
   if (body) lines.push(body, '');
@@ -250,7 +251,7 @@ export function parseMemoryFile(text) {
  * 由标题生成文件名片段（保留中英文与数字，其余替换为短横线，限长）
  */
 export function slugifyMemoryTitle(title) {
-  const cleaned = String(title ?? '')
+  const cleaned = redactCredentials(String(title ?? '')).text
     .normalize('NFKC')
     .replace(/[^\p{L}\p{N}]+/gu, '-')
     .replace(/-{2,}/g, '-')
@@ -280,6 +281,7 @@ export function resolveMemoryFileDir({ scope, workspaceHash = '', workspaceRoot 
  */
 export function isInsideMemoryDir(filePath, tiangongHome) {
   try {
+    if (unsafeMemoryPath(filePath)) return false;
     const root = resolve(getTiangongMemoryDir({ tiangongHome }));
     const target = resolve(String(filePath || ''));
     const rel = relative(root, target);
@@ -351,13 +353,14 @@ export function writeMemoryFile(mem, {
       });
       if (!dir) return { ok: false, reason: 'no_memory_dir' };
       const idPart = Number.isInteger(Number(mem?.id)) && Number(mem.id) > 0 ? `${Math.trunc(Number(mem.id))}-` : '';
-      const stem = `${idPart}${slugifyMemoryTitle(redactCredentials(String(mem?.title || '')).text)}`;
+      const stem = `${idPart}${slugifyMemoryTitle(mem?.title)}`;
       target = join(dir, `${stem}.md`);
       for (let i = 1; lstatSync(target, { throwIfNoEntry: false }) || isReserved?.(target); i += 1) {
         if (i > 1000) return { ok: false, reason: 'CONFLICT' };
         target = join(dir, `${stem}-restored${i === 1 ? '' : '-' + i}.md`);
       }
     }
+    if (unsafeMemoryPath(target)) return { ok: false, reason: 'SECRET_DETECTED' };
     mkdirSync(dir, { recursive: true });
     // 写文件前统一脱敏（入库已脱敏；这里兜住旧库原文、手工或外部来源带进来的凭据）
     const text = serializeMemoryFile(redactMemoryTextFields(mem));
@@ -444,15 +447,15 @@ export function renderMemoryIndex(entries, { heading = '记忆索引' } = {}) {
     '<!-- 由天工自动生成：编辑记忆请改对应文件或用 memory_update，不要手工改本索引 -->',
     ''
   ];
-  const list = (Array.isArray(entries) ? entries : []).filter((e) => e && e.filePath);
+  const list = (Array.isArray(entries) ? entries : []).filter((e) => e && e.filePath && !unsafeMemoryPath(e.filePath));
   if (list.length === 0) {
     lines.push('（暂无记忆）');
   }
   for (const e of list) {
-    const rel = redactCredentials(basename(String(e.filePath))).text;
+    const rel = basename(String(e.filePath));
     const title = truncateChars(redactCredentials(String(e.title ?? '')).text, INDEX_LINE_TITLE_CHARS);
     const how = truncateChars(redactCredentials(String(e.howToApply || e.description || '')).text, INDEX_LINE_HOW_CHARS);
-    const typeTag = String(e.memoryType || 'lesson');
+    const typeTag = redactCredentials(String(e.memoryType || 'lesson')).text;
     lines.push(`- [#${e.id} [${typeTag}] ${title}](${rel.replace(/ /g, '%20')})${how ? ` — ${how}` : ''}`);
   }
   return `${lines.join('\n')}\n`;

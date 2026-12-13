@@ -24,7 +24,7 @@ import {
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { parseMemoryFile } from './memory-files.mjs';
-import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
+import { findTriggerCredentials, redactCredentialText, redactTriggerValuesInContext } from './privacy-redact.mjs';
 
 export const CLAUDE_SOURCE_ID = 'claude';
 export const CLAUDE_CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR';
@@ -379,7 +379,8 @@ function isValidKeywordSnippet(snippet) {
  * 从正文反引号片段提取路径 glob 与词频前 N 的关键词（情境提醒触发器）
  */
 export function extractBacktickTriggers(text, maxKeywords = MAX_CLAUDE_KEYWORDS, maxGlobs = MAX_MEMORY_GLOBS) {
-  const clean = stripFencedCodeBlocks(text);
+  // 先在完整语句里识别。脱离「密码：」或命令的反引号取值，单独看可能只是普通词。
+  const clean = stripFencedCodeBlocks(redactCredentialText(String(text || '')));
   const pathGlobs = [];
   const globSeen = new Set();
   const kwStats = new Map();
@@ -390,7 +391,7 @@ export function extractBacktickTriggers(text, maxKeywords = MAX_CLAUDE_KEYWORDS,
     const snippet = m[1].trim();
     if (!snippet) continue;
     // 含凭据的片段不作为触发器（正文入库时另行脱敏）
-    if (findCredentials(snippet).length > 0) continue;
+    if (snippet.includes('[已脱敏:') || findTriggerCredentials(snippet).length > 0) continue;
     if (looksLikePathOrGlob(snippet)) {
       const norm = snippet.replace(/\\/g, '/').replace(/^\.\/+/, '');
       const key = norm.toLowerCase();
@@ -463,7 +464,10 @@ export function parseClaudeMemoryFile(content, { filePath = '', maxBytes = MAX_C
     hashSource = Buffer.from(text, 'utf8');
   }
   if (text.includes('\u0000')) return { ok: false, reason: 'encoding' };
-  const { meta, body } = parseClaudeFrontmatter(text);
+  const { meta, body: rawBody } = parseClaudeFrontmatter(text);
+  // 标题、描述可能给出命令或口令标签，取值在下一字段。合并识别后仍按原字段边界解析。
+  const [safeDescription] = redactTriggerValuesInContext({ title: meta.name }, [meta.description]);
+  const [body] = redactTriggerValuesInContext({ title: meta.name, body: meta.description }, [rawBody]);
   const sections = parseMemoryFile(body);
   const mainBody = sections.body.trim();
   if (!mainBody && !sections.why && !sections.howToApply) return { ok: false, reason: 'format' };
@@ -471,15 +475,13 @@ export function parseClaudeMemoryFile(content, { filePath = '', maxBytes = MAX_C
   const stem = filePath ? basename(filePath, extname(filePath)).trim() : '';
   const heading = /^#{1,6}\s+(.+)$/m.exec(mainBody);
   const rawTitle = String(meta.name || (heading ? heading[1].replace(/\*\*/g, '').trim() : '') || stem || 'unnamed-memory');
-  // 各文本字段先脱敏再截断（跨截断边界的凭据不留残片）；触发器仍从原文抽取，含凭据的片段在抽取时丢弃
+  // 各文本字段先脱敏再截断（跨截断边界的凭据不留残片）。
   const safeField = (text, max) => safeTruncateChars(redactCredentialText(String(text || '')), max);
   const title = safeTruncateChars(redactCredentialText(rawTitle).replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
   const type = String(meta.type || '').trim().toLowerCase();
   const memoryType = MEMORY_TYPES.includes(type) && type !== 'lesson' ? type : 'reference';
-  const rawDescription = String(meta.description || '').replace(/\s+/g, ' ').trim();
-  const description = safeTruncateChars(redactCredentialText(String(meta.description || '')).replace(/\s+/g, ' ').trim(), MAX_MEMORY_DESCRIPTION_CHARS);
-  const triggerDescription = safeTruncateChars(rawDescription, MAX_MEMORY_DESCRIPTION_CHARS);
-  const artifactSource = triggerDescription ? `${triggerDescription}\n${body}` : body;
+  const description = safeTruncateChars(safeDescription.replace(/\s+/g, ' ').trim(), MAX_MEMORY_DESCRIPTION_CHARS);
+  const artifactSource = description ? `${description}\n${body}` : body;
   const { pathGlobs, keywords } = extractBacktickTriggers(artifactSource);
   return {
     ok: true,

@@ -543,6 +543,11 @@ test('触发器连同标题、正文合并校验：MCP 写入与修订拒收，�
   assert.equal(scanEvolutionSecrets({ dataDir }).total, 1, '库扫描按同一口径看得到');
   rebuildAllMemoryIndexes({ dataDir, now: Date.now() });
   const globalIndex = getMemoryIndexPathForHook('_global', { dataDir });
+  const legacyIndex = JSON.parse(readFileSync(globalIndex, 'utf8'));
+  assert.equal(JSON.stringify(legacyIndex).includes(PW2), false, '新版本在清洗前重建索引也不得复制旧触发器');
+  // 旧版已写入的索引仍须验证清洗。先显式构造旧缓存，再确认清洗和重建不会留下原文。
+  legacyIndex.entries.find((entry) => entry.id === internal.id).keywords.push(`-P ${PW2}`);
+  writeFileSync(globalIndex, JSON.stringify(legacyIndex));
   assert.ok(readFileSync(globalIndex, 'utf8').includes(PW2), '清洗前送达索引里有这条触发器');
   const cleaned = redactAllSecrets({ dataDir, now: Date.now() });
   assert.equal(cleaned.ok, true);

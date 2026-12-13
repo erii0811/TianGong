@@ -64,7 +64,8 @@ import { extractCommandProgram, isSafeConversationId } from './insights-contract
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import { applyMemoryForget, applyMemoryPatch, materializeMemoryFile } from './memory-service.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
-import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
+import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
+import { unsafeMemoryPath } from './tiangong-home.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
 import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
 import { resolveSafeLsOrigin } from './quota-sampler.mjs';
@@ -207,7 +208,7 @@ function safeParseJsonArray(raw) {
 }
 
 function safeTruncateChars(text, maxChars) {
-  const str = String(text ?? '');
+  const str = redactCredentialText(String(text ?? ''));
   if (!Number.isFinite(maxChars) || maxChars <= 0) return '';
   if (str.length <= maxChars) return str;
   let end = maxChars;
@@ -254,7 +255,7 @@ function isInsideDir(rootDir, targetAbs) {
 function isSafeRelativeWorkspacePattern(rawPath) {
   if (typeof rawPath !== 'string') return false;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 512 || trimmed.includes('\0')) return false;
+  if (!trimmed || trimmed.length > 512 || trimmed.includes('\0') || unsafeMemoryPath(trimmed)) return false;
   const norm = trimmed.replace(/\\/g, '/').replace(/^\.\/+/, '');
   if (!norm) return false;
   if (
@@ -542,7 +543,10 @@ function validateCodeAnchorsField(raw) {
       return { ok: false, reason: `codeAnchors[${i}] 必须为对象` };
     }
     if (typeof item.pkg === 'string' && item.pkg.trim()) {
-      out.push({ pkg: item.pkg.trim().slice(0, 128) });
+      if (unsafeMemoryPath(item.pkg) || item.pkg.trim().length > 128) {
+        return { ok: false, reason: `codeAnchors[${i}].pkg 含疑似凭据或超过 128 字` };
+      }
+      out.push({ pkg: item.pkg.trim() });
       continue;
     }
     if (typeof item.file === 'string' && item.file.trim()) {
@@ -554,7 +558,7 @@ function validateCodeAnchorsField(raw) {
         return { ok: false, reason: `codeAnchors[${i}].line 必须为正整数` };
       }
       const snippet = typeof item.snippet === 'string'
-        ? safeTruncateChars(redactCredentialText(item.snippet).trim(), MAX_ANCHOR_SNIPPET_CHARS)
+        ? safeTruncateChars(item.snippet.trim(), MAX_ANCHOR_SNIPPET_CHARS)
         : '';
       out.push({
         file: item.file.trim().replace(/\\/g, '/').replace(/^\.\/+/, ''),
@@ -611,7 +615,9 @@ function validateMemoryDraftExtras(draft) {
     const kindToField = { error_category: 'errorCategories', command: 'commands', path: 'paths', keyword: 'keywords', behavior: 'behaviors' };
     for (const t of draft.triggers) {
       const field = kindToField[String(t?.kind || '')];
-      if (field && typeof t.value === 'string') grouped[field].push(t.value);
+      if (Array.isArray(grouped[field]) && typeof t.value === 'string' && !findTriggerCredentials(t.value).length) {
+        grouped[field].push(t.value);
+      }
     }
     const trigCheck = validateTriggerParams(grouped);
     if (!trigCheck.ok) return { ok: false, reason: trigCheck.message };
@@ -622,7 +628,10 @@ function validateMemoryDraftExtras(draft) {
     if (ids.length > 0) out.supersedes = ids;
   }
   if (typeof draft.routeKind === 'string' && draft.routeKind.trim()) {
-    out.routeKind = draft.routeKind.trim().slice(0, 40);
+    if (unsafeMemoryPath(draft.routeKind) || draft.routeKind.trim().length > 40) {
+      return { ok: false, reason: 'draftPayload.routeKind 含疑似凭据或超过 40 字' };
+    }
+    out.routeKind = draft.routeKind.trim();
   }
   return { ok: true, value: out };
 }
@@ -656,12 +665,12 @@ function validateMemoryUpdatePatch(rawPatch) {
     out.triggers = rawPatch.triggers
       .filter((t) => isPlainObject(t) && typeof t.kind === 'string' && typeof t.value === 'string')
       // 含凭据的取值不作为触发器：截断前整条丢弃，不留截断后认不出的残片
-      .filter((t) => findCredentials(t.value).length === 0)
+      .filter((t) => findTriggerCredentials(t.value).length === 0)
       .slice(0, 50)
       .map((t) => ({
         kind: t.kind,
         value: t.value.slice(0, 160),
-        ...(isPlainObject(t.evidence) ? { evidence: { from: safeTruncateChars(redactCredentialText(String(t.evidence.from || '')), 40) } } : {})
+        ...(isPlainObject(t.evidence) ? { evidence: { from: safeTruncateChars(t.evidence.from || '', 40) } } : {})
       }));
     // 只替换列出的触发器类别（缺省为整体替换）；精确指纹等未列出的类别在落地时保留
     if (Array.isArray(rawPatch.triggerKinds)) {
@@ -681,7 +690,7 @@ export function validateProposalInput(raw) {
 
   const targetKind = String(raw.targetKind ?? raw.target_kind ?? '').trim();
   if (!VALID_INBOX_TARGET_SET.has(targetKind)) {
-    return { ok: false, reason: `非法 targetKind：${targetKind || '(空)'}` };
+    return { ok: false, reason: '非法 targetKind' };
   }
 
   const rawTitle = raw.title;
@@ -791,7 +800,7 @@ export function validateProposalInput(raw) {
     if (rawScopeReason !== '' && typeof rawScopeReason !== 'string') {
       return { ok: false, reason: 'draftPayload.scopeReason 必须为字符串' };
     }
-    const scopeReason = safeTruncateChars(redactCredentialText(String(rawScopeReason || '')).trim(), MAX_SCOPE_REASON_CHARS);
+    const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
 
     const memFields = validateMemoryDraftExtras(draft);
     if (!memFields.ok) return memFields;
@@ -826,7 +835,7 @@ export function validateProposalInput(raw) {
     validatedDraft = {
       memoryId,
       action,
-      reason: safeTruncateChars(redactCredentialText(reasonText), MAX_PROPOSAL_RATIONALE_CHARS),
+      reason: safeTruncateChars(reasonText, MAX_PROPOSAL_RATIONALE_CHARS),
       patch: patchCheck.value
     };
   } else if (targetKind === 'hygiene_rule') {
@@ -911,8 +920,11 @@ export function validateProposalInput(raw) {
     if (typeof draft.reason !== 'string' || !draft.reason.trim()) {
       return { ok: false, reason: 'tiangong_calibration.reason 不能为空' };
     }
+    if (unsafeMemoryPath(draft.settingPath) || draft.settingPath.trim().length > 160) {
+      return { ok: false, reason: 'tiangong_calibration.settingPath 含疑似凭据或超过 160 字' };
+    }
     validatedDraft = {
-      settingPath: draft.settingPath.trim().slice(0, 160),
+      settingPath: draft.settingPath.trim(),
       ...(draft.currentValue !== undefined ? { currentValue: draft.currentValue } : {}),
       ...(draft.suggestedValue !== undefined ? { suggestedValue: draft.suggestedValue } : {}),
       reason: redactCredentialText(draft.reason.trim()).slice(0, 400)
@@ -1038,7 +1050,7 @@ function mergePendingStaleCleanupProposal({
             reason: prevDraft.reason || reason
           };
           db.prepare('UPDATE evolution_inbox SET draft_payload_json = ? WHERE id = ?').run(
-            JSON.stringify(nextDraft),
+            JSON.stringify(redactCredentialsDeep(nextDraft).value),
             createRes.id
           );
           db.exec('COMMIT;');
@@ -1323,7 +1335,7 @@ function buildCommandPairProposal({ wsHash, fingerprint, rows }) {
   }
 
   const cmdLabel = sampleProgram || sampleFailedCmd.split(/\s+/)[0] || 'command';
-  const fpTag = fingerprint ? fingerprint.slice(0, 8) : 'pattern';
+  const fpTag = fingerprint ? safeTruncateChars(fingerprint, 8) : 'pattern';
   const title = safeTruncateChars(`命令避坑：${cmdLabel} (${fpTag})`, MAX_MEMORY_TITLE_CHARS);
   const rationale = safeTruncateChars(
     `在 ${sessions.length} 个会话中累计出现 ${rows.length} 次失败后修复模式（指纹 ${fingerprint || fpTag}），建议沉淀为项目私有避坑记忆。`,
@@ -1934,6 +1946,10 @@ export function evaluateSingleMemoryAnchors(mem, absRoot, pkgDepsCache) {
       continue;
     }
 
+    if (unsafeMemoryPath(anchor.pkg) || unsafeMemoryPath(anchor.file)) {
+      brokenReasons.push('invalid_anchor');
+      continue;
+    }
     if (typeof anchor.pkg === 'string' && anchor.pkg.trim()) {
       const pkgName = anchor.pkg.trim();
       if (pkgDepsCache.value === undefined) {
@@ -2302,6 +2318,14 @@ function getProposalById(dataDir, proposalId) {
   }
 }
 
+function rejectUnsafeDocument(doc) {
+  const check = redactCredentialsDeep(doc);
+  if (check.count || check.failed) {
+    return { ok: false, reason: 'secret_detected', error: '文件含疑似凭据或检查失败，已保留原件，请手工检查后重试' };
+  }
+  return null;
+}
+
 function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
   ensureRepoTiangongMigrated(workspaceRoot);
   const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, REPO_REL.memory, {
@@ -2336,6 +2360,8 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         if (!isPlainObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
           return { ok: false, reason: 'invalid_schema', error: '.tiangong/memory.json Schema 非法（需 version:1 与 entries 数组），拒绝写入' };
         }
+        const refused = rejectUnsafeDocument(parsed);
+        if (refused) return refused;
         existedBefore = true;
         prevBuf = Buffer.from(rawBuf);
         doc = {
@@ -2370,6 +2396,8 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         doc.entries.push(cleanEntry);
       }
 
+      const refused = rejectUnsafeDocument(doc);
+      if (refused) return refused;
       atomicWriteFileSync(targetPath, `${JSON.stringify(doc, null, 2)}\n`);
       return { ok: true, filePath: targetPath, snapshot: { existedBefore, prevBuf } };
     });
@@ -2437,6 +2465,8 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
         if (parsed.customRules !== undefined && !Array.isArray(parsed.customRules)) {
           return { ok: false, reason: 'invalid_schema', error: '.tiangong/hygiene.json 的 customRules 必须为数组，拒绝写入' };
         }
+        const refused = rejectUnsafeDocument(parsed);
+        if (refused) return refused;
         doc = {
           ...sanitizePlainObject(parsed),
           customRules: Array.isArray(parsed.customRules) ? [...parsed.customRules] : []
@@ -2456,6 +2486,8 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
         doc.customRules.push(nextRule);
       }
 
+      const refused = rejectUnsafeDocument(doc);
+      if (refused) return refused;
       atomicWriteFileSync(targetPath, `${JSON.stringify(doc, null, 2)}\n`);
       return { ok: true, filePath: targetPath };
     });
@@ -2495,6 +2527,8 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
       if (!decoded.ok) {
         return { ok: false, reason: 'invalid_encoding', error: `审查清单使用${describeEncoding(decoded)}，请另存为 UTF-8 或手工添加条目` };
       }
+      const refused = rejectUnsafeDocument([decoded.text, cleanHeading, cleanBody]);
+      if (refused) return refused;
       const ranges = splitLinesWithByteRanges(existingRaw, decoded);
       const lines = ranges.map((r) => r.text);
 
@@ -3116,6 +3150,9 @@ export function applyInboxProposalDecision({
     if (!rawContent.trim() || Buffer.byteLength(rawContent, 'utf8') > MAX_SKILL_DRAFT_BYTES) {
       return { ok: false, skipped: false, reason: 'invalid_proposal', error: 'skill_draft 内容为空或超出 64KB 上限' };
     }
+    if (unsafeMemoryPath(draft.name)) {
+      return { ok: false, skipped: false, reason: 'secret_detected', error: '技能名含疑似凭据，已取消安装' };
+    }
     const rawName = String(draft.name || '').trim().toLowerCase();
     const sanitizedName = rawName.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
     if (!sanitizedName) {
@@ -3155,8 +3192,8 @@ export function applyInboxProposalDecision({
         event: 'Evolution',
         rule: 'calibration_acknowledged',
         action: 'approve',
-        target: String(draft.settingPath || proposal.title).slice(0, 80),
-        reason: String(draft.reason || proposal.rationale || '用户已确认校准建议').slice(0, 300)
+        target: safeTruncateChars(draft.settingPath || proposal.title, 80),
+        reason: safeTruncateChars(draft.reason || proposal.rationale || '用户已确认校准建议', 300)
       },
       { dataDir: resolvedDataDir }
     );
@@ -3342,13 +3379,13 @@ async function callLocalConversationService(origin, csrfToken, method, body, {
     } catch {
       // 保留原始文本供报错诊断
     }
-    return { ok: res.ok, status: res.status, text, json };
+    return { ok: res.ok, status: res.status, text: redactCredentialText(text), json };
   } catch (err) {
     const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
       status: 0,
-      text: isAbort ? 'timeout' : String(err?.message || 'fetch_error'),
+      text: isAbort ? 'timeout' : redactCredentialText(String(err?.message || 'fetch_error')),
       json: null,
       networkError: true
     };
@@ -3438,6 +3475,10 @@ export async function triggerSemanticEvolveSession({
     };
   }
 
+  const pluginRoot = resolvePluginRootForEvolve(env);
+  const rulesPath = getEvolveRulesPath({ dataDir: resolvedDataDir, tiangongHome });
+  const unsafeLaunch = { ok: false, skipped: true, code: 'SECRET_DETECTED', summary: '提炼参数含疑似凭据，已取消启动，请检查目录与名称' };
+  if ([rawRoot, absRoot, workspaceName, resolvedDataDir, pluginRoot, rulesPath].some(unsafeMemoryPath)) return unsafeLaunch;
   const wsLabel = String(workspaceName || '').trim() || basename(absRoot) || wsHash.slice(0, 8);
   const wsTag = `ws:${wsHash.slice(0, 12)}`;
 
@@ -3593,7 +3634,6 @@ export async function triggerSemanticEvolveSession({
     }
 
     // 2) 确保「天工演进」专用工作区（AG 项目 + 工作区规则里的提炼协议），提炼会话归入该项目
-    const pluginRoot = resolvePluginRootForEvolve(env);
     const cliPath = `${pluginRoot}/dist/evolution-cli.mjs`;
     const project = await ensureEvolveProject({
       dataDir: resolvedDataDir,
@@ -3652,8 +3692,9 @@ export async function triggerSemanticEvolveSession({
       cliPath,
       dataDir: dataDirArg,
       sinceDays,
-      rulesPath: getEvolveRulesPath({ dataDir: resolvedDataDir, tiangongHome })
+      rulesPath
     });
+    if (!promptText) return unsafeLaunch;
     const createBody = {
       title: `${EVOLVE_CONVERSATION_TITLE_PREFIX}${wsLabel}`,
       model: 'flash',

@@ -8,7 +8,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { findCredentials, redactCredentials } from './privacy-redact.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
-import { getTiangongMemoryDir, isManagedHomePath } from './tiangong-home.mjs';
+import { getTiangongMemoryDir, isManagedHomePath, unsafeMemoryPath, unsafeToBackupBytes } from './tiangong-home.mjs';
 
 const ISSUES = 'memory-encoding-blocked.json';
 const BACKUPS = 'memory-file-backups.json';
@@ -78,23 +78,12 @@ function isBackup(home, path, digest) {
   }
 }
 
-// 非 UTF-8 不能安全地做文本替换。常用编码任一解码结果含疑似凭据，就只保留原件，禁用覆盖。
-function unsafeToCopy(bytes) {
-  for (const encoding of ['utf-8', 'utf-16le', 'utf-16be', 'gbk', 'big5', 'euc-kr', 'shift_jis', 'windows-1252']) {
-    try {
-      if (findCredentials(new TextDecoder(encoding).decode(bytes)).length) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function backupMemoryEdit(home, parsed, now) {
   const { filePath, bytes, encodingBlocked } = parsed;
+  if (unsafeMemoryPath(home)) throw fileGuardError('FILE_BUSY', '备份路径含疑似凭据，已保留原件');
   let copy = bytes;
   if (encodingBlocked) {
-    if (unsafeToCopy(bytes)) return '';
+    if (unsafeToBackupBytes(bytes)) return '';
   } else {
     const clean = redactCredentials(bytes.toString('utf8'));
     if (clean.failed) throw fileGuardError('FILE_BUSY', '文件脱敏失败，已保留原件，请稍后重试');

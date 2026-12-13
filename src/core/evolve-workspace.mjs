@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 import {
   EVOLVE_PROJECT_NAME,
   EVOLVE_RULES_FILENAME,
@@ -23,7 +24,8 @@ import {
   ensureTiangongHome,
   readTiangongConfig,
   resolveTiangongHomeForData,
-  updateTiangongConfig
+  updateTiangongConfig,
+  unsafeMemoryPath
 } from './tiangong-home.mjs';
 
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
@@ -114,9 +116,9 @@ export async function callLanguageServer(origin, csrfToken, method, body, {
     } catch {
       json = null;
     }
-    return { ok: Boolean(res.ok), status: Number(res.status || 0), json, text: json ? '' : String(text || '').slice(0, 300) };
+    return { ok: Boolean(res.ok), status: Number(res.status || 0), json, text: json ? '' : redactCredentialText(String(text || '')).slice(0, 300) };
   } catch (err) {
-    return { ok: false, status: 0, json: null, text: err?.name === 'AbortError' ? 'timeout' : String(err?.message || 'fetch_error').slice(0, 300) };
+    return { ok: false, status: 0, json: null, text: err?.name === 'AbortError' ? 'timeout' : redactCredentialText(String(err?.message || 'fetch_error')).slice(0, 300) };
   } finally {
     clearTimeout(timer);
   }
@@ -126,6 +128,7 @@ export async function callLanguageServer(origin, csrfToken, method, body, {
  * 「天工演进」工作区规则正文（提炼协议；启动提示只保留本轮参数）
  */
 export function buildEvolveRulesText({ skillPath = '' } = {}) {
+  if (unsafeMemoryPath(skillPath)) return '';
   const skill = String(skillPath || '').replace(/\\/g, '/');
   return [
     '# 天工演进工作区规则（由天工生成，修改会在下次提炼前被覆盖）',
@@ -153,6 +156,7 @@ export function writeEvolveRules({ dataDir, tiangongHome, skillPath = '' } = {})
   try {
     const filePath = getEvolveRulesPath({ dataDir, tiangongHome });
     const text = buildEvolveRulesText({ skillPath });
+    if (!text || unsafeMemoryPath(filePath)) return { ok: false, path: '', changed: false, error: '提炼路径含疑似凭据' };
     let current = null;
     if (existsSync(filePath)) {
       try {
@@ -202,7 +206,7 @@ export function interpretReadProjects(res, id) {
   const errorMessages = readProjectsErrorMessages(json.errorMessages);
   const ownError = errorMessages.find((e) => e.key === id);
   if (failedIds.includes(id) || ownError) {
-    const detail = ownError?.value ? `：${String(ownError.value).slice(0, 120)}` : '';
+    const detail = ownError?.value ? `：${redactCredentialText(String(ownError.value)).slice(0, 120)}` : '';
     return { state: 'failed', reason: `ReadProjects 对该编号读取失败${detail}` };
   }
   if (json.failedIds !== undefined && !Array.isArray(json.failedIds)) return { state: 'failed', reason: 'failedIds 字段格式不对' };
@@ -249,6 +253,7 @@ async function ensureEvolveProjectOnce({
   now = Date.now()
 } = {}) {
   const home = homeOf({ dataDir, tiangongHome });
+  if ([home, skillPath].some(unsafeMemoryPath)) return { ok: false, projectId: '', code: 'SECRET_DETECTED', message: '提炼路径含疑似凭据' };
   const ensured = ensureTiangongHome(home, { now });
   if (!ensured.ok) return { ok: false, projectId: '', code: 'HOME_UNAVAILABLE', message: ensured.error || '天工目录不可用' };
   // 编号读不到（配置损坏）时按读取失败处理：先于一切写入与请求返回，不生成新编号、不建第二个「天工演进」项目
@@ -319,6 +324,7 @@ export function buildEvolveRoundPrompt({
   sinceDays = 7,
   rulesPath = ''
 } = {}) {
+  if ([workspaceRoot, runDir, cliPath, dataDir, rulesPath].some(unsafeMemoryPath)) return '';
   const ws = String(workspaceRoot || '').replace(/\\/g, '/');
   const run = String(runDir || '').replace(/\\/g, '/');
   const cli = String(cliPath || '').replace(/\\/g, '/');

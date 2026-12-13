@@ -31,6 +31,9 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { classifyErrorCategory, isNoiseErrorCategory } from './error-fingerprint.mjs';
+import {
+  CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
+} from './claude-trigger-migration.mjs';
 import { appendEvent } from './events.mjs';
 import { resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
@@ -66,7 +69,9 @@ import {
   getPendingSignalsPath,
   resolvePluginDataDir
 } from './friction-log.mjs';
-import { findCredentials, redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
+import {
+  findContextualTriggerCredentials, findCredentials, findTriggerCredentials, redactCredentials, redactCredentialsDeep
+} from './privacy-redact.mjs';
 import {
   compactDatabase,
   dropContextualTriggerRows,
@@ -80,7 +85,8 @@ import {
   findProjectMemoryDir,
   listProjectMemoryDirs,
   resolveProjectMemoryDir,
-  resolveTiangongHomeForData
+  resolveTiangongHomeForData,
+  unsafeMemoryPath
 } from './tiangong-home.mjs';
 
 export const EXCLUSIVE_LOCK_STALE_MS = 10 * 60 * 1000;
@@ -123,8 +129,14 @@ function resolveDataDirArg(dataDirOrOpts) {
   return resolvePluginDataDir(dataDirOrOpts);
 }
 
+// 与线索入队共用同一摘要口径，旧队列补录时同样保持去重键和关联。
+function safeIdentifier(value) {
+  const raw = String(value ?? '').trim();
+  return raw && findCredentials(raw).length ? createHash('sha256').update(raw).digest('hex').slice(0, 24) : raw;
+}
+
 function sanitizeWorkspaceSegment(workspaceHash) {
-  const raw = String(workspaceHash ?? '').trim();
+  const raw = safeIdentifier(workspaceHash);
   if (!raw || raw === '.' || raw === '..' || raw.includes('..') || /[\\/:*?"<>|\x00]/.test(raw)) {
     const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
     return cleaned || 'default';
@@ -193,6 +205,10 @@ function normalizeStringArrayUnique(rawList) {
   return out;
 }
 
+function cleanHosts(raw) {
+  return normalizeStringArrayUnique(raw).filter((host) => !unsafeMemoryPath(host)).slice(0, 8);
+}
+
 function mergeStringArraysUnique(existingArr, incomingArr) {
   const out = [];
   const seen = new Set();
@@ -238,10 +254,12 @@ function mergeCodeAnchorsUnique(existingArr, incomingArr) {
   for (const list of [existingArr, incomingArr]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
+      // 锚点会用于实际文件查询，含凭据时不能把占位符作为文件或包名。
+      if (unsafeMemoryPath(typeof item === 'string' ? item : item?.file) || unsafeMemoryPath(item?.pkg)) continue;
       const key = getAnchorDedupeKey(item);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      out.push(typeof item === 'object' && item !== null ? sanitizePlainObject(item) : String(item).trim());
+      out.push(typeof item === 'object' && item !== null ? redactCredentialsDeep(sanitizePlainObject(item)).value : String(item).trim());
     }
   }
   return out;
@@ -399,13 +417,15 @@ export function recordWorkspaceMeta(
   { workspaceRoot = '', name = '', lastEvolveReviewMs, dataDir, now = Date.now() } = {}
 ) {
   try {
-    const wsHash = String(workspaceHash ?? '').trim();
-    const cleanRoot = String(workspaceRoot ?? '').trim();
-    if (!wsHash || !cleanRoot || !isAbsolute(cleanRoot)) return false;
-    const cleanName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
+    const wsHash = safeIdentifier(workspaceHash);
+    const rawRoot = String(workspaceRoot ?? '').trim();
+    if (!wsHash || !rawRoot || !isAbsolute(rawRoot)) return false;
+    const cleanRoot = unsafeMemoryPath(rawRoot) ? '' : rawRoot;
+    const rawName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
+    const cleanName = !cleanRoot || unsafeMemoryPath(rawName) ? 'workspace' : rawName;
     const tiangongHome = resolveTiangongHomeForData(dataDir);
     const dir = resolveProjectMemoryDir(wsHash, { workspaceRoot: cleanRoot, name: cleanName, create: true, tiangongHome });
-    if (!dir) return false;
+    if (!dir || unsafeMemoryPath(dir)) return false;
     const metaPath = join(dir, 'workspace.json');
     const sigBase = `${cleanRoot}\0${cleanName}`;
     const hasReviewUpdate = lastEvolveReviewMs !== undefined && lastEvolveReviewMs !== null;
@@ -478,8 +498,8 @@ function readWorkspaceMetaFile(metaPath, fallbackHash) {
   if (!effectiveHash || (!root && !name)) return null;
   return {
     workspaceHash: effectiveHash,
-    workspaceRoot: root,
-    name: name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
+    workspaceRoot: unsafeMemoryPath(root) ? '' : root,
+    name: unsafeMemoryPath(root) || unsafeMemoryPath(name) ? 'workspace' : name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
     updatedMs: Number(parsed.updatedMs || 0),
     lastEvolveReviewMs: Number.isFinite(Number(parsed.lastEvolveReviewMs)) && Number(parsed.lastEvolveReviewMs) > 0
       ? Math.trunc(Number(parsed.lastEvolveReviewMs))
@@ -961,7 +981,8 @@ export function splitErrorSignatureTriggers(rawSignature, evidence = {}) {
   if (FINGERPRINT_RE.test(lower)) {
     return [{ kind: 'fingerprint', value: lower, evidence: { ...evidence, from: 'error_signature' } }];
   }
-  const out = [{ kind: 'keyword', value: clampTriggerValue(sig), evidence: { ...evidence, from: 'error_signature_text' } }];
+  const out = findTriggerCredentials(sig).length ? [] :
+    [{ kind: 'keyword', value: clampTriggerValue(sig), evidence: { ...evidence, from: 'error_signature_text' } }];
   const category = classifyErrorCategory(sig);
   if (category && category !== 'other' && !isNoiseErrorCategory(category)) {
     out.push({ kind: 'error_category', value: category, evidence: { ...evidence, from: 'error_signature_text' } });
@@ -994,18 +1015,15 @@ function upgradeMemoriesToV2(db, nowMs) {
       // 含凭据的旧触发器（关键词、路径或报错原文）不搬迁：与新写入一样，凭据片段不作为触发器
       for (const glob of safeParseJsonArray(row.path_globs_json)) {
         const v = clampTriggerValue(glob);
-        if (v && findCredentials(String(glob)).length === 0) insTrig.run(memId, 'path', v, JSON.stringify({ from: 'legacy_path_globs' }), nowMs);
+        if (v && !findTriggerCredentials(glob).length) insTrig.run(memId, 'path', v, JSON.stringify({ from: 'legacy_path_globs' }), nowMs);
       }
       for (const kw of safeParseJsonArray(row.keywords_json)) {
         const v = clampTriggerValue(kw);
-        if (v && findCredentials(String(kw)).length === 0) insTrig.run(memId, 'keyword', v, JSON.stringify({ from: 'legacy_keywords' }), nowMs);
+        if (v && !findTriggerCredentials(kw).length) insTrig.run(memId, 'keyword', v, JSON.stringify({ from: 'legacy_keywords' }), nowMs);
       }
       for (const sig of safeParseJsonArray(row.error_signatures_json)) {
-        const sigHasSecret = findCredentials(String(sig)).length > 0;
         for (const trig of splitErrorSignatureTriggers(sig, {})) {
           if (!trig.value) continue;
-          // 报错原文含凭据时只保留由它归出的报错类别，原文不移入关键词
-          if (sigHasSecret && trig.kind === 'keyword') continue;
           insTrig.run(memId, trig.kind, trig.value, JSON.stringify(trig.evidence), nowMs);
           if (trig.kind === 'fingerprint') report.fingerprints += 1;
           else if (trig.kind === 'keyword') report.signaturesToKeywords += 1;
@@ -1239,15 +1257,15 @@ function runWriteTransaction(dataDir, fn, onRollback) {
 
 function normalizeSignalRecord(raw, fallbackTs) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const signalType = String(raw.signalType ?? raw.signal_type ?? raw.type ?? '').trim();
+  const signalType = safeIdentifier(raw.signalType ?? raw.signal_type ?? raw.type);
   if (!signalType) return null;
 
   const rawTs = Number(raw.ts);
   const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : fallbackTs;
-  const workspaceHash = String(raw.workspaceHash ?? raw.workspace_hash ?? '').trim();
-  const conversationId = String(raw.conversationId ?? raw.conversation_id ?? '').trim();
+  const workspaceHash = safeIdentifier(raw.workspaceHash ?? raw.workspace_hash);
+  const conversationId = safeIdentifier(raw.conversationId ?? raw.conversation_id);
   const rawTarget = String(raw.target ?? '');
-  const fingerprint = String(raw.fingerprint ?? '').trim();
+  const fingerprint = safeIdentifier(raw.fingerprint);
   const processed = Number(raw.processed) === 1 ? 1 : 0;
 
   // 线索入库前统一脱敏（密钥、令牌、口令、连接串）
@@ -1272,7 +1290,7 @@ function normalizeSignalRecord(raw, fallbackTs) {
     }
   }
 
-  let uid = typeof raw.uid === 'string' ? raw.uid.trim() : '';
+  let uid = typeof raw.uid === 'string' ? safeIdentifier(raw.uid) : '';
   if (!uid) {
     uid = computeSignalUid({ ts, conversationId, signalType, target: rawTarget, fingerprint });
   }
@@ -1560,7 +1578,7 @@ export function mergePendingSignalsFile({
 export function normalizeDuplicateOf(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const memoryId = Math.trunc(Number(raw.memoryId));
-  const filePath = typeof raw.filePath === 'string' ? redactCredentials(raw.filePath.trim()).text.slice(0, 400) : '';
+  const filePath = typeof raw.filePath === 'string' && !unsafeMemoryPath(raw.filePath) ? raw.filePath.trim() : '';
   if (!(Number.isInteger(memoryId) && memoryId > 0) && !filePath) return null;
   const out = {};
   if (Number.isInteger(memoryId) && memoryId > 0) out.memoryId = memoryId;
@@ -1571,7 +1589,7 @@ export function normalizeDuplicateOf(raw) {
   if (note) out.note = note;
   const markedAt = Math.trunc(Number(raw.markedAt));
   if (Number.isFinite(markedAt) && markedAt > 0) out.markedAt = markedAt;
-  if (typeof raw.actor === 'string' && raw.actor.trim()) out.actor = raw.actor.trim().slice(0, 32);
+  if (typeof raw.actor === 'string' && raw.actor.trim()) out.actor = safeIdentifier(raw.actor).slice(0, 32);
   return out;
 }
 
@@ -1582,7 +1600,7 @@ function parseDuplicateOf(rawJson) {
 
 function mapMemoryRow(row, triggers = []) {
   if (!row) return null;
-  const trigList = Array.isArray(triggers) ? triggers : [];
+  const trigList = safeMemoryTriggers(row, triggers);
   const byKind = (kind) => trigList.filter((t) => t.kind === kind).map((t) => t.value);
   return {
     id: Number(row.id),
@@ -1657,10 +1675,9 @@ export function normalizeTriggerInputs(input = {}) {
   const counts = new Map();
   const push = (kind, rawValue, evidence = {}) => {
     if (!VALID_TRIGGER_KINDS.has(kind)) return;
+    if (findTriggerCredentials(rawValue).length || String(rawValue ?? '').includes('[已脱敏:')) return;
     let value = clampTriggerValue(rawValue);
     if (!value) return;
-    // 能被脱敏规则命中的片段（含凭据的关键词、命令或报错原文）不作为触发器
-    if (findCredentials(String(rawValue ?? '')).length > 0) return;
     if (kind === 'fingerprint' || kind === 'error_category') value = value.toLowerCase();
     if (kind === 'path') value = value.replace(/\\/g, '/');
     const key = `${kind}\u0000${kind === 'keyword' || kind === 'command' ? value.toLowerCase() : value}`;
@@ -1770,6 +1787,20 @@ export function mergeTriggerUpdate(existing, incoming, kinds = null) {
   return out;
 }
 
+const TRIGGER_RANK = new Map([['command', 0], ['keyword', 1], ['path', 2]]);
+
+function safeMemoryTriggers(row, triggers) {
+  if (!Array.isArray(triggers) || !triggers.length) return [];
+  const stale = row.source_type === 'external' && hasLegacyClaudeTriggers(safeParseJsonObject(row.source_evidence_json));
+  const valid = triggers.filter((t) => VALID_TRIGGER_KINDS.has(t.kind) &&
+    !(stale && isClaudeDerivedTrigger(t)) && !t.value.includes('[已脱敏:'));
+  const ordered = valid.filter((t) => TRIGGER_RANK.has(t.kind))
+    .sort((a, b) => TRIGGER_RANK.get(a.kind) - TRIGGER_RANK.get(b.kind));
+  const hits = findContextualTriggerCredentials({ title: row.title, body: row.guidance }, ordered.map((t) => t.value));
+  const drop = new Set(ordered.filter((_, i) => hits[i].length));
+  return valid.filter((t) => TRIGGER_RANK.has(t.kind) ? !drop.has(t) : !findTriggerCredentials(t.value).length);
+}
+
 function buildFtsExtra(row, triggers) {
   const parts = [
     row.description,
@@ -1780,7 +1811,7 @@ function buildFtsExtra(row, triggers) {
     row.stack_tag,
     ...(Array.isArray(triggers) ? triggers.filter((t) => t.kind !== 'fingerprint').map((t) => t.value) : [])
   ];
-  return parts.map((p) => String(p ?? '').trim()).filter(Boolean).join('\n');
+  return parts.map((p) => redactCredentials(String(p ?? '')).text.trim()).filter(Boolean).join('\n');
 }
 
 /**
@@ -1796,9 +1827,9 @@ function refreshMemoryFtsInTx(db, memoryId) {
   const triggers = loadTriggersForIds(db, [id]).get(id) || [];
   db.prepare('INSERT INTO memories_fts (rowid, title, body, extra) VALUES (?, ?, ?, ?)').run(
     id,
-    String(row.title || ''),
-    String(row.guidance || ''),
-    buildFtsExtra(row, triggers)
+    redactCredentials(String(row.title || '')).text,
+    redactCredentials(String(row.guidance || '')).text,
+    buildFtsExtra(row, safeMemoryTriggers(row, triggers))
   );
 }
 
@@ -1872,7 +1903,7 @@ export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
 
   const mergedAnchors = mergeCodeAnchorsUnique(safeParseJsonArray(existing.code_anchors_json), n.codeAnchors);
   const prevEvidence = safeParseJsonObject(existing.source_evidence_json);
-  const mergedEvidence = { ...prevEvidence, ...n.evidence };
+  const mergedEvidence = redactCredentialsDeep({ ...prevEvidence, ...n.evidence }).value;
 
   const nextGuidance = n.guidance ? n.guidance : String(existing.guidance || '');
   const nextStackTag = n.stackTag || String(existing.stack_tag || '');
@@ -1900,10 +1931,10 @@ export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
         confidence = ?, review_due_ms = ?, governance = ?, external_state = ?
     WHERE id = ?
   `).run(
-    nextStackTag,
+    safeIdentifier(nextStackTag),
     nextSourceType,
-    nextCategory,
-    nextGuidance,
+    redactCredentials(nextCategory).text,
+    redactCredentials(nextGuidance).text,
     JSON.stringify(mergedAnchors),
     JSON.stringify(mergedEvidence),
     nextStatus,
@@ -1911,10 +1942,10 @@ export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
     nextLastHit,
     nowMs,
     pick(n.has.memoryType, n.memoryType, String(existing.memory_type || 'lesson')),
-    pick(n.has.description, n.description, String(existing.description || '')),
-    pick(n.has.why, n.why, String(existing.why || '')),
-    pick(n.has.howToApply, n.howToApply, String(existing.how_to_apply || '')),
-    pick(n.has.hosts, JSON.stringify(n.hosts), String(existing.hosts_json || '[]')),
+    pick(n.has.description, n.description, redactCredentials(String(existing.description || '')).text),
+    pick(n.has.why, n.why, redactCredentials(String(existing.why || '')).text),
+    pick(n.has.howToApply, n.howToApply, redactCredentials(String(existing.how_to_apply || '')).text),
+    JSON.stringify(n.has.hosts ? n.hosts : cleanHosts(safeParseJsonArray(existing.hosts_json))),
     pick(n.has.filePath, n.filePath, String(existing.file_path || '')),
     pick(n.has.contentHash, n.contentHash, String(existing.content_hash || '')),
     pick(n.has.externalRef, n.externalRef, String(existing.external_ref || '')),
@@ -1943,6 +1974,7 @@ export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
  */
 export function normalizeMemoryWrite(memory) {
   if (!memory || typeof memory !== 'object' || Array.isArray(memory)) return null;
+  if (unsafeMemoryPath(memory.filePath ?? memory.file_path) || unsafeMemoryPath(memory.externalRef ?? memory.external_ref)) return null;
   const title = redactCredentials(String(memory.title ?? '').trim()).text.trim();
   if (!title) return null;
   const has = (camel, snake) => memory[camel] !== undefined || Boolean(snake && memory[snake] !== undefined);
@@ -1955,19 +1987,19 @@ export function normalizeMemoryWrite(memory) {
   return {
     title,
     scope: VALID_MEMORY_SCOPES.has(rawScope) ? rawScope : 'project_private',
-    workspaceHash: String(memory.workspaceHash ?? memory.workspace_hash ?? '').trim(),
-    stackTag: String(memory.stackTag ?? memory.stack_tag ?? '').trim(),
+    workspaceHash: safeIdentifier(memory.workspaceHash ?? memory.workspace_hash),
+    stackTag: safeIdentifier(memory.stackTag ?? memory.stack_tag),
     sourceType: VALID_MEMORY_SOURCES.has(rawSourceType) ? rawSourceType : 'native',
-    category: String(memory.category ?? 'general').trim() || 'general',
+    category: redactCredentials(String(memory.category ?? 'general')).text.trim() || 'general',
     status: hasExplicitStatus ? memory.status.trim() : 'active',
     guidance: redactCredentials(String(memory.guidance ?? memory.body ?? '')).text,
     memoryType: pickEnum(memory.memoryType ?? memory.memory_type, VALID_MEMORY_TYPES, 'lesson'),
     description: redactCredentials(String(memory.description ?? '')).text.trim(),
     why: redactCredentials(String(memory.why ?? '')).text.trim(),
     howToApply: redactCredentials(String(memory.howToApply ?? memory.how_to_apply ?? '')).text.trim(),
-    hosts: normalizeStringArrayUnique(memory.hosts).slice(0, 8),
+    hosts: cleanHosts(memory.hosts),
     filePath: String(memory.filePath ?? memory.file_path ?? '').trim(),
-    contentHash: String(memory.contentHash ?? memory.content_hash ?? '').trim(),
+    contentHash: safeIdentifier(memory.contentHash ?? memory.content_hash),
     externalRef: String(memory.externalRef ?? memory.external_ref ?? '').trim(),
     externalState: VALID_EXTERNAL_STATES.has(String(memory.externalState ?? memory.external_state ?? ''))
       ? String(memory.externalState ?? memory.external_state)
@@ -2190,9 +2222,9 @@ export function createInboxProposal(
       return { skipped: false, rejected: true, reason: 'invalid_proposal' };
     }
 
-    const workspaceHash = String(proposal.workspaceHash ?? proposal.workspace_hash ?? '').trim();
+    const workspaceHash = safeIdentifier(proposal.workspaceHash ?? proposal.workspace_hash);
     const rationale = redactCredentials(String(proposal.rationale ?? '').trim()).text;
-    const dedupeKey = String(proposal.dedupeKey ?? proposal.dedupe_key ?? '').trim() ||
+    const dedupeKey = safeIdentifier(proposal.dedupeKey ?? proposal.dedupe_key) ||
       computeDefaultProposalDedupeKey(workspaceHash, targetKind, title);
     // 提案证据与草案入库前统一脱敏（密钥、令牌、口令、连接串）
     const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
@@ -2229,7 +2261,7 @@ export function createInboxProposal(
           inEvidence
         );
         db.prepare('UPDATE evolution_inbox SET evidence_json = ? WHERE id = ?').run(
-          JSON.stringify(mergedEvidence),
+          JSON.stringify(redactCredentialsDeep(mergedEvidence).value),
           existing.id
         );
         return {
@@ -2585,13 +2617,13 @@ export function consumeMemoryFeedbackSignals({
           if (payload.workerName) detail.workerName = redactCredentials(String(payload.workerName)).text.slice(0, 120);
           if (payload.trigger && typeof payload.trigger === 'object') {
             detail.trigger = {
-              kind: String(payload.trigger.kind || '').slice(0, 40),
+              kind: safeIdentifier(payload.trigger.kind).slice(0, 40),
               // 先脱敏再截断：触发器取值截断后的残片不会再被识别
-              value: redactCredentials(String(payload.trigger.value || '')).text.slice(0, 160)
+              value: findTriggerCredentials(payload.trigger.value).length ? '' : String(payload.trigger.value || '').slice(0, 160)
             };
           }
           if (Number.isFinite(Number(payload.tokens)) && Number(payload.tokens) > 0) detail.tokens = Math.trunc(Number(payload.tokens));
-          if (payload.mode) detail.mode = String(payload.mode).slice(0, 40);
+          if (payload.mode) detail.mode = safeIdentifier(payload.mode).slice(0, 40);
           for (const memId of ids) {
             const inserted = insertMemoryEventInTx(db, {
               memoryId: memId,
@@ -2907,7 +2939,7 @@ export function backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked = true
   try {
     const entries = mapping instanceof Map ? [...mapping.entries()] : Object.entries(mapping || {});
     const clean = entries
-      .map(([cid, ws]) => [String(cid || '').trim(), String(ws || '').trim()])
+      .map(([cid, ws]) => [safeIdentifier(cid), safeIdentifier(ws)])
       .filter(([cid, ws]) => cid && ws);
     if (clean.length === 0) return { skipped: false, updated: 0 };
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
@@ -3119,7 +3151,7 @@ export function pruneEvolutionStore({
  * - 预算：<= 200 条、guidance <= 120 字、整体序列化 UTF-8 <= 96KB（原子落盘无 BOM）
  */
 export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now() } = {}) {
-  const wsHash = String(workspaceHash ?? '').trim();
+  const wsHash = safeIdentifier(workspaceHash);
   const nowMs = normalizeNowMs(now);
   const tagSet = new Set(
     (Array.isArray(stackTags) ? stackTags : [])
@@ -3135,7 +3167,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     if (db) {
       rows = db.prepare(`
         SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, category, tier, pinned, title,
-               description, guidance, how_to_apply, hosts_json, file_path, external_ref, last_hit_ms, updated_ms
+               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, last_hit_ms, updated_ms
         FROM project_memories
         WHERE status = 'active'
           AND tier <> 'T0'
@@ -3177,10 +3209,10 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       const tag = String(row.stack_tag || '').trim().toLowerCase();
       if (!tag || !tagSet.has(tag)) continue;
     }
-    const triggers = triggerMap.get(Number(row.id)) || [];
+    const triggers = safeMemoryTriggers(row, triggerMap.get(Number(row.id)));
     const byKind = (kind) => triggers.filter((t) => t.kind === kind).map((t) => t.value);
-    const filePath = String(row.file_path || '');
-    const sourceType = String(row.source_type || 'native');
+    const filePath = unsafeMemoryPath(row.file_path) ? '' : String(row.file_path || '');
+    const sourceType = pickEnum(row.source_type, VALID_MEMORY_SOURCES, 'native');
     // 没有记忆文件的条目（仓库共享经验、外部记忆）：送达时附内容所在文件，并随索引携带正文供情境提醒注入全文
     const sourceRef = filePath
       ? ''
@@ -3191,20 +3223,20 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     const safeText = (v, max) => safeTruncateChars(redactCredentials(String(v || '')).text, max);
     filtered.push({
       id: Number(row.id),
-      scope,
-      stackTag: String(row.stack_tag || ''),
-      memoryType: String(row.memory_type || 'lesson'),
-      category: String(row.category || ''),
-      tier: String(row.tier || DEFAULT_MEMORY_TIER),
+      scope: pickEnum(scope, VALID_MEMORY_SCOPES, 'project_private'),
+      stackTag: safeIdentifier(row.stack_tag),
+      memoryType: pickEnum(row.memory_type, VALID_MEMORY_TYPES, 'lesson'),
+      category: redactCredentials(String(row.category || '')).text,
+      tier: pickEnum(row.tier, VALID_MEMORY_TIERS, DEFAULT_MEMORY_TIER),
       pinned: Number(row.pinned || 0) === 1,
       title: redactCredentials(String(row.title || '')).text,
       description: safeText(row.description, MAX_INDEX_GUIDANCE_CHARS),
       guidance: safeText(row.guidance, MAX_INDEX_GUIDANCE_CHARS),
       bodyFull: filePath ? '' : safeText(row.guidance, MAX_INDEX_BODY_CHARS),
       howToApply: safeText(row.how_to_apply, MAX_INDEX_GUIDANCE_CHARS),
-      hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
+      hosts: cleanHosts(safeParseJsonArray(row.hosts_json)),
       filePath,
-      sourceRef,
+      sourceRef: unsafeMemoryPath(sourceRef) ? '' : sourceRef,
       sourceType,
       pathGlobs: byKind('path'),
       errorHashes: byKind('fingerprint'),
@@ -3365,7 +3397,7 @@ function snapshotMemoryRow(row, triggers) {
     howToApply: String(row.how_to_apply || ''),
     hosts: safeParseJsonArray(row.hosts_json).map((h) => String(h)),
     // 触发器带上行的全部列：证据来源（W2 自动补出触发器按它归因）、行编号与创建时间，撤销删除按原样写回
-    triggers: (Array.isArray(triggers) ? triggers : []).map((t) => ({
+    triggers: safeMemoryTriggers(row, triggers).map((t) => ({
       kind: t.kind,
       value: t.value,
       evidence: redactCredentialsDeep(t.evidence && typeof t.evidence === 'object' ? t.evidence : {}).value,
@@ -3538,14 +3570,21 @@ export function insertMemoryRevisionInTx(db, {
   `).run(
     Math.trunc(Number(memoryId)),
     normalizeNowMs(now),
-    String(action || 'update'),
-    String(actor || ''),
+    safeIdentifier(action || 'update'),
+    safeIdentifier(actor),
     safeTruncateChars(redactCredentials(String(reason || '')).text, 600),
-    before ? JSON.stringify(before) : '',
-    after ? JSON.stringify(after) : '',
+    before ? serializeRevisionSnapshot(before) : '',
+    after ? serializeRevisionSnapshot(after) : '',
     JSON.stringify(redactCredentialsDeep(sanitizePlainObject(evidence)).value)
   );
   return Number(res.lastInsertRowid);
+}
+
+function serializeRevisionSnapshot(snapshot) {
+  if (unsafeMemoryPath(snapshot.filePath) || unsafeMemoryPath(snapshot.externalRef)) {
+    throw new Error('修订路径含疑似凭据，请先手工处理原件');
+  }
+  return JSON.stringify(redactCredentialsDeep(snapshot).value);
 }
 
 function mapRevisionRow(row) {
@@ -3781,7 +3820,7 @@ export function backfillDispatchBriefConversations({
     out.updated = runWriteTransaction(dataDir, (db) => {
       const stmt = db.prepare("UPDATE memory_events SET conversation_id = ? WHERE id = ? AND conversation_id = ''");
       let n = 0;
-      for (const a of assignments) n += Number(stmt.run(a.conversationId, a.id)?.changes || 0);
+      for (const a of assignments) n += Number(stmt.run(safeIdentifier(a.conversationId), a.id)?.changes || 0);
       return n;
     });
     return out;
@@ -3830,10 +3869,10 @@ export function backfillMemoryGetConversations(calls, {
           const row = pick.get(memId, ts - windowMs, ts + windowMs, ts);
           if (!row) continue;
           n += Number(update.run(
-            String(call.conversationId),
-            String(call.parentConversationId || ''),
+            safeIdentifier(call.conversationId),
+            safeIdentifier(call.parentConversationId),
             call.isSubsession ? 1 : 0,
-            String(call.workspaceHash || ''),
+            safeIdentifier(call.workspaceHash),
             row.id
           )?.changes || 0);
         }
@@ -3911,6 +3950,7 @@ const CONTENT_PATCH_FIELDS = Object.freeze({
  * - 修订后带触发器、原档位为 T1 且补丁未指定档位时升到 T2（情境提醒档）
  */
 export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now() } = {}) {
+  if (unsafeMemoryPath(patch.filePath) || unsafeMemoryPath(patch.externalRef)) throw new Error('记忆路径含疑似凭据，已拒绝修改');
   const id = Math.trunc(Number(memoryId));
   const nowMs = normalizeNowMs(now);
   const before = readSnapshotInTx(db, id);
@@ -3929,7 +3969,9 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
     if (key === 'governance' && !VALID_MEMORY_GOVERNANCE.has(String(value))) continue;
     if (key === 'reviewDueMs') {
       value = value === null ? null : (Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : null);
-    } else if (['title', 'description', 'body', 'why', 'howToApply'].includes(key)) {
+    } else if (['stackTag', 'workspaceHash', 'contentHash'].includes(key)) {
+      value = safeIdentifier(value);
+    } else if (['title', 'description', 'body', 'why', 'howToApply', 'category'].includes(key)) {
       value = redactCredentials(String(value ?? '')).text;
       if (key === 'title') value = value.trim();
       if (key === 'title' && !value) continue;
@@ -3945,7 +3987,7 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
   }
   if (patch.hosts !== undefined) {
     sets.push('hosts_json = ?');
-    params.push(JSON.stringify(normalizeStringArrayUnique(patch.hosts).slice(0, 8)));
+    params.push(JSON.stringify(cleanHosts(patch.hosts)));
   }
   if (patch.duplicateOf !== undefined) {
     const dup = normalizeDuplicateOf(patch.duplicateOf);
@@ -3996,12 +4038,12 @@ export function insertMemoryEventInTx(db, event = {}, { now = Date.now() } = {})
   `).run(
     memId,
     Number.isFinite(Number(event.ts)) && Number(event.ts) > 0 ? Math.trunc(Number(event.ts)) : normalizeNowMs(now),
-    type,
-    String(event.conversationId || ''),
-    String(event.parentConversationId || ''),
+    safeIdentifier(type),
+    safeIdentifier(event.conversationId),
+    safeIdentifier(event.parentConversationId),
     event.isSubsession ? 1 : 0,
-    String(event.channel || ''),
-    String(event.workspaceHash || ''),
+    safeIdentifier(event.channel),
+    safeIdentifier(event.workspaceHash),
     detail
   );
   return Number(res.lastInsertRowid);
@@ -4090,6 +4132,7 @@ export function listExternalMemoryRows({ dataDir, importer } = {}) {
       if (importer && ev.importer !== importer) continue;
       rows.set(externalRefKey(r.external_ref), {
         id: Number(r.id),
+        needsTriggerRefresh: hasLegacyClaudeTriggers(ev),
         workspaceHash: String(r.workspace_hash || ''),
         externalState: String(r.external_state || ''),
         contentHash: String(r.content_hash || ''),
@@ -4118,7 +4161,7 @@ export { externalRefKey as normalizeExternalRefKey };
 
 function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
   const ref = String(rec.externalRef || '').trim();
-  if (!ref) return { ok: false };
+  if (!ref || [ref, rec.fileName, rec.projectKey, rec.displayPath].some(unsafeMemoryPath)) return { ok: false };
   const existing = db.prepare(
     "SELECT id FROM project_memories WHERE source_type = 'external' AND external_ref = ?"
   ).get(ref);
@@ -4129,6 +4172,7 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
   }).map((t) => ({ ...t, evidence: { ...t.evidence, from: `import:${importer}` } }));
   const evidence = {
     importer,
+    triggerVersion: CLAUDE_TRIGGER_VERSION,
     projectKey: String(rec.projectKey || ''),
     fileName: String(rec.fileName || ''),
     sourceFile: String(rec.displayPath || '')
@@ -4164,6 +4208,7 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
     return { ok: true, id, created: true, workspaceHash: rec.workspaceHash || '' };
   }
   const id = Number(existing.id);
+  if (rec.refreshTriggers) invalidateLegacyClaudeTriggers(db, { memoryId: id });
   const before = readSnapshotInTx(db, id);
   const prevRow = db.prepare('SELECT external_state, content_hash, workspace_hash FROM project_memories WHERE id = ?').get(id);
   const contentChanged = String(prevRow?.content_hash || '') !== String(rec.contentHash || '');
@@ -4180,13 +4225,17 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
     redactCredentials(String(rec.howToApply || '')).text.trim(),
     VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.memoryType,
     VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.category,
-    String(rec.workspaceHash || ''),
-    String(rec.contentHash || ''),
+    safeIdentifier(rec.workspaceHash),
+    safeIdentifier(rec.contentHash),
     JSON.stringify(redactCredentialsDeep(sanitizePlainObject(evidence)).value),
     nowMs,
     id
   );
   if (contentChanged) replaceTriggersInTx(db, id, triggers, nowMs);
+  else if (rec.refreshTriggers) {
+    const manual = (loadTriggersForIds(db, [id]).get(id) || []).filter((t) => !isClaudeDerivedTrigger(t));
+    replaceTriggersInTx(db, id, [...manual, ...triggers], nowMs);
+  }
   refreshMemoryFtsInTx(db, id);
   const after = readSnapshotInTx(db, id);
   if (contentChanged) {
@@ -4259,7 +4308,7 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
         }
         out.push({ op: 'state', state: op.state, changed });
       } else if (op.op === 'relink') {
-        const target = String(op.workspaceHash || '');
+        const target = safeIdentifier(op.workspaceHash);
         let changed = 0;
         for (const rawId of Array.isArray(op.ids) ? op.ids : []) {
           const id = Math.trunc(Number(rawId));
@@ -4486,7 +4535,14 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
     const outcome = runWithBusyRetry(() => {
       db.exec('BEGIN IMMEDIATE;');
       try {
+        const legacy = invalidateLegacyClaudeTriggers(db);
         const res = redactDatabaseSecrets(db);
+        if (legacy.droppedTriggers || legacy.cleanedSnapshots) {
+          res.droppedTriggers += legacy.droppedTriggers;
+          res.redacted += legacy.droppedTriggers + legacy.cleanedSnapshots;
+          res.byTable['claude.legacy_triggers'] = legacy.droppedTriggers + legacy.cleanedSnapshots;
+          res.touchedMemoryIds = [...new Set([...res.touchedMemoryIds, ...legacy.touchedMemoryIds])];
+        }
         for (const id of res.touchedMemoryIds) refreshMemoryFtsInTx(db, id);
         db.exec('COMMIT;');
         return res;
