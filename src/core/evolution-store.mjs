@@ -3808,28 +3808,42 @@ export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
   }
 }
 
-function readUnattributedDeliveries(dataDir, channel, sinceTs, limit = 500) {
-  let db = null;
+// 先按父会话和名称聚合。不能只看最早的 500 条，无法归属的老派工会一直占着整页。
+function pendingDispatchGroups(dataDir, sinceTs) {
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  if (!db) return [];
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
-    if (!db) return [];
     return db.prepare(`
-      SELECT id, memory_id, ts, parent_conversation_id, detail_json
+      SELECT parent_conversation_id, CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.workerName') END AS name,
+             COUNT(*) AS n
       FROM memory_events
-      WHERE event_type = 'delivered' AND channel = ? AND conversation_id = '' AND ts >= ?
-      ORDER BY ts ASC, id ASC
-      LIMIT ?
-    `).all(channel, sinceTs, limit);
-  } catch {
-    return [];
-  } finally {
-    try { db?.close(); } catch { /* noop */ }
+      WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND conversation_id = '' AND ts >= ?
+      GROUP BY parent_conversation_id, name
+    `).all(sinceTs);
+  } finally { db.close(); }
+}
+
+const workerKey = name => String(name || '').trim().toLowerCase();
+
+function dispatchOwner(workers, assigned, start, next, singleBatch) {
+  let summaryOnly = '';
+  for (const w of workers) {
+    if (assigned.has(w.conversationId) || (w.modifiedMs && w.modifiedMs < start)) continue;
+    if (w.startedMs) {
+      if (w.startedMs >= start && w.startedMs < next) return w.conversationId;
+    } else if (!('startedMs' in w || 'modifiedMs' in w)) {
+      return w.conversationId;
+    } else if (singleBatch && w.modifiedMs >= start) {
+      // 没有转录时，最后修改时间只能排除早已结束的会话。剩余多个候选时等下一轮。
+      summaryOnly = summaryOnly === '' ? w.conversationId : null;
+    }
   }
+  return summaryOnly;
 }
 
 /**
- * 回填派工补注事件的 worker 会话编号（§6.6）：派工时 worker 还没有会话编号，先按父会话编号与 worker 名称记账；
- * 采集时由 resolveChildren(父会话编号) 给出子会话 [{ conversationId, agentName }]，按名称回填（同名多个时按出现顺序依次分配）
+ * 先用父会话、名称和派工时间划批。首条活动必须在本批派工与下一批同名派工之间。
+ * 旧调用方没有时间字段时保留原先的出现顺序。已回填的批次也是边界，补到的记忆沿用其归属。
  */
 export function backfillDispatchBriefConversations({
   dataDir,
@@ -3843,58 +3857,63 @@ export function backfillDispatchBriefConversations({
     if (typeof resolveChildren !== 'function') return out;
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) return { ...out, skipped: true, reason: 'exclusive_lock' };
     if (!existsSync(getEvolutionDbPath(dataDir))) return out;
-    const nowMs = normalizeNowMs(now);
-    const rows = readUnattributedDeliveries(dataDir, 'dispatch_brief', nowMs - maxAgeMs);
-    out.checked = rows.length;
-    if (rows.length === 0) return out;
-    const childrenByParent = new Map();
-    for (const row of rows) {
-      const parentId = String(row.parent_conversation_id || '').trim();
-      if (!parentId) continue;
-      if (!childrenByParent.has(parentId)) {
-        let children = [];
-        try {
-          children = (resolveChildren(parentId) || []).filter((c) => c?.conversationId);
-        } catch {
-          children = [];
-        }
-        childrenByParent.set(parentId, children);
-      }
+    const since = normalizeNowMs(now) - maxAgeMs;
+    const groups = new Map();
+    for (const row of pendingDispatchGroups(dataDir, since)) {
+      out.checked += row.n;
+      const parent = row.parent_conversation_id, name = workerKey(row.name);
+      if (!parent || !name) continue;
+      if (!groups.has(parent)) groups.set(parent, new Map());
+      groups.get(parent).set(name, { workers: [], batches: new Map() });
     }
-    if (!childrenByParent.size) return out;
-    out.updated = runWriteTransaction(dataDir, (db) => {
-      // 摘要查询在事务外完成。写锁内复核已经认领的全部批次，避免跨轮及并发时把同名 worker 重复分配。
+    if (!groups.size) return out;
+    for (const [parent, names] of groups) {
+      try {
+        for (const child of resolveChildren(parent, names) || []) {
+          const group = names.get(workerKey(child?.agentName));
+          if (!group || !child.conversationId) continue;
+          group.workers.push({ ...child, conversationId: safeIdentifier(child.conversationId) });
+        }
+        for (const group of names.values()) {
+          group.workers.sort((a, b) => (a.startedMs || a.modifiedMs || 0) - (b.startedMs || b.modifiedMs || 0));
+        }
+      } catch { /* 摘要不可用，已认领批次仍可补齐 */ }
+    }
+    out.updated = runWriteTransaction(dataDir, db => {
+      // 摘要与转录在事务外取，锁内重读整批及相邻批次，避免跨轮及并发时重复分配。
       const assigned = new Set();
-      const batches = new Map();
-      const worker = row => String(safeParseJsonObject(row.detail_json).workerName || '').trim().toLowerCase();
-      const batch = row => JSON.stringify([row.parent_conversation_id, worker(row), row.ts]);
-      const previous = db.prepare(`
-        SELECT ts, parent_conversation_id, conversation_id, detail_json FROM memory_events
-        WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND conversation_id <> ''
-          AND parent_conversation_id IN (${[...childrenByParent.keys()].map(() => '?').join(',')})
-      `).all(...childrenByParent.keys());
-      for (const row of previous) {
-        assigned.add(row.conversation_id);
-        batches.set(batch(row), row.conversation_id);
+      const rows = db.prepare(`
+        SELECT id, ts, parent_conversation_id, conversation_id, detail_json FROM memory_events
+        WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND (conversation_id <> '' OR ts >= ?)
+          AND parent_conversation_id IN (SELECT value FROM json_each(?))
+        ORDER BY ts, id
+      `).iterate(since, JSON.stringify([...groups.keys()]));
+      for (const names of groups.values()) for (const group of names.values()) group.batches.clear();
+      for (const row of rows) {
+        if (row.conversation_id) assigned.add(row.conversation_id);
+        const group = groups.get(row.parent_conversation_id)?.get(workerKey(safeParseJsonObject(row.detail_json).workerName));
+        if (!group) continue;
+        if (!group.batches.has(row.ts)) group.batches.set(row.ts, { ts: row.ts, ids: [] });
+        const batch = group.batches.get(row.ts);
+        if (row.conversation_id) batch.owner = row.conversation_id;
+        else batch.ids.push(row.id);
       }
       const stmt = db.prepare("UPDATE memory_events SET conversation_id = ? WHERE id = ? AND conversation_id = ''");
       let n = 0;
-      for (const row of rows) {
-        const name = worker(row);
-        if (!name) continue;
-        const key = batch(row);
-        let target = batches.get(key);
-        if (!target) {
-          const candidate = childrenByParent.get(row.parent_conversation_id)?.find(c =>
-            String(c.agentName || '').trim().toLowerCase() === name && !assigned.has(safeIdentifier(c.conversationId)));
-          if (!candidate) continue;
-          target = safeIdentifier(candidate.conversationId);
-          if (!target) continue;
-        }
-        if (stmt.run(target, Number(row.id)).changes) {
-          assigned.add(target);
-          batches.set(key, target);
-          n++;
+      for (const names of groups.values()) {
+        for (const { workers, batches } of names.values()) {
+          const timeline = [...batches.values()];
+          for (const [i, batch] of timeline.entries()) {
+            if (!batch.ids.length) continue;
+            const next = timeline[i + 1]?.ts ?? Infinity;
+            const owner = batch.owner || dispatchOwner(workers, assigned, batch.ts, next, timeline.length === 1);
+            if (!owner) continue;
+            assigned.add(owner);
+            for (const id of batch.ids) {
+              if (stmt.run(owner, id).changes !== 1) throw new Error('派工补注回填不完整');
+              n++;
+            }
+          }
         }
       }
       return n;
@@ -3906,8 +3925,8 @@ export function backfillDispatchBriefConversations({
 }
 
 /**
- * 回填 MCP memory_get 送达事件的会话编号（MCP 进程拿不到会话编号）：采集器在 transcript 里看到 memory_get 调用后，
- * 按记忆编号与时间最近（默认前后 10 分钟内）匹配尚未归属的事件
+ * MCP 进程取不到会话编号。按请求至成功回执的时间段、工作区及实际返回编号核验。
+ * 同次读取的所有送达在同一事务用同一时间写入。缺行时保留回执，候选有歧义时不认领。
  */
 export function backfillMemoryGetConversations(calls, {
   dataDir,
@@ -3915,47 +3934,58 @@ export function backfillMemoryGetConversations(calls, {
   skipIfLocked = true,
   windowMs = 10 * 60 * 1000
 } = {}) {
-  const out = { skipped: false, updated: 0 };
+  const out = { skipped: false, updated: 0, pending: [] };
   try {
-    const list = (Array.isArray(calls) ? calls : []).filter((c) => c?.conversationId && Array.isArray(c.ids) && c.ids.length > 0);
-    if (list.length === 0) return out;
+    const list = (Array.isArray(calls) ? calls : []).filter(c =>
+      c?.conversationId && c.uid && Number.isSafeInteger(c.ts) && c.ts > 0 &&
+      Number.isSafeInteger(c.receiptTs) && c.receiptTs >= c.ts &&
+      Array.isArray(c.ids) && c.ids.length && c.ids.every(id => Number.isSafeInteger(id) && id > 0));
+    if (!list.length) return out;
+    const since = normalizeNowMs(now) - SEVEN_DAYS_MS;
+    out.pending = list.filter(c => c.receiptTs >= since).map(c => c.uid);
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) return { ...out, skipped: true, reason: 'exclusive_lock' };
     if (!existsSync(getEvolutionDbPath(dataDir))) return out;
-    out.updated = runWriteTransaction(dataDir, (db) => {
-      const pick = db.prepare(`
-        SELECT id FROM memory_events
-        WHERE memory_id = ? AND event_type = 'delivered' AND channel = 'memory_get' AND conversation_id = ''
-          AND ts BETWEEN ? AND ?
-        ORDER BY ABS(ts - ?) ASC, id ASC
-        LIMIT 1
+    return runWriteTransaction(dataDir, db => {
+      const find = db.prepare(`
+        SELECT json_group_array(id) AS rows, MAX(conversation_id <> '') AS claimed FROM memory_events
+        WHERE memory_id IN (SELECT value FROM json_each(?)) AND event_type = 'delivered' AND channel = 'memory_get'
+          AND ts BETWEEN ? AND ? AND (workspace_hash = '' OR workspace_hash = ?)
+        GROUP BY ts HAVING COUNT(DISTINCT memory_id) = ?
+        LIMIT 2
       `);
       const update = db.prepare(`
         UPDATE memory_events
         SET conversation_id = ?, parent_conversation_id = ?, is_subsession = ?,
             workspace_hash = CASE WHEN workspace_hash = '' THEN ? ELSE workspace_hash END
-        WHERE id = ?
+        WHERE id IN (SELECT value FROM json_each(?)) AND conversation_id = ''
       `);
-      let n = 0;
+      const pending = [];
+      const candidates = new Map();
+      const counts = new Map();
       for (const call of list) {
-        const ts = Math.trunc(Number(call.ts) || 0);
-        if (ts <= 0) continue;
-        for (const rawId of call.ids) {
-          const memId = Math.trunc(Number(rawId));
-          if (!Number.isInteger(memId) || memId <= 0) continue;
-          const row = pick.get(memId, ts - windowMs, ts + windowMs, ts);
-          if (!row) continue;
-          n += Number(update.run(
-            safeIdentifier(call.conversationId),
-            safeIdentifier(call.parentConversationId),
-            call.isSubsession ? 1 : 0,
-            safeIdentifier(call.workspaceHash),
-            row.id
-          )?.changes || 0);
+        const end = Math.min(call.receiptTs, call.ts + windowMs);
+        const matches = find.all(JSON.stringify(call.ids), call.ts, end, call.workspaceHash || '', call.ids.length);
+        if (!matches.length) {
+          if (call.receiptTs >= since) pending.push(call.uid);
+          continue;
         }
+        // 先统计全部会话的候选，再更新。已认领的事件仍参与检查，防止重读回执时顺延认领另一笔。
+        if (matches.length !== 1 || matches[0].claimed) continue;
+        const rows = JSON.parse(matches[0].rows);
+        if (rows.length !== call.ids.length) continue;
+        candidates.set(call, rows);
+        for (const id of rows) counts.set(id, (counts.get(id) || 0) + 1);
       }
-      return n;
+      let updated = 0;
+      for (const [call, rows] of candidates) {
+        if (rows.some(id => counts.get(id) !== 1)) continue;
+        const changes = update.run(safeIdentifier(call.conversationId), safeIdentifier(call.parentConversationId),
+          call.isSubsession ? 1 : 0, safeIdentifier(call.workspaceHash), JSON.stringify(rows)).changes;
+        if (changes !== rows.length) throw new Error('全文送达回填不完整');
+        updated += changes;
+      }
+      return { skipped: false, updated, pending };
     });
-    return out;
   } catch {
     return out;
   }

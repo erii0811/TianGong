@@ -82,7 +82,7 @@ import {
 } from './memory-intent.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { loadSettings } from './settings.mjs';
-import { isManagedHomePath, resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { assertManagedFile, isManagedHomePath, resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
@@ -309,12 +309,48 @@ const MEMORY_GET_TOOL_RE = /^(?:(?:mcp[_.-]{1,2})?tiangong(?:[_.-]{1,2}tiangong)
 function parseMemoryGetIds(args) {
   const raw = unwrapJsonString(args?.ids ?? args?.Ids);
   const list = Array.isArray(raw) ? raw : (args?.id !== undefined ? [args.id] : []);
+  if (list.length > 10) return [];
   const out = [];
   for (const item of list) {
-    const n = Math.trunc(Number(unwrapJsonString(item)));
-    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n);
+    const n = Number(unwrapJsonString(item));
+    if (!Number.isSafeInteger(n) || n <= 0) return [];
+    if (!out.includes(n)) out.push(n);
   }
-  return out.slice(0, 10);
+  return out;
+}
+
+// 仅接受本次请求实际返回的条目。回执正文（含记忆全文）不落盘，入队只留编号和时间。
+function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
+  if (!call.ts || entry.is_error || entry.isError || entry.error || entry.ok === false) return null;
+  const structured = entry.structuredContent ?? entry.structured_content;
+  let receiptTs = parseEntryTimestampMs(entry, 0);
+  const text = typeof entry.content === 'string' ? entry.content.trim() : '';
+  const header = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i.exec(text);
+  const completed = Date.parse(header[1] || '');
+  if (completed > 0) receiptTs = Math.max(receiptTs, completed);
+  if (receiptTs < call.ts) return null;
+  let ids;
+  if (structured) {
+    if (structured.ok !== true || !Array.isArray(structured.items)) return null;
+    ids = call.ids.filter(id => structured.items.some(item => item?.id === id));
+  } else {
+    const body = text.slice(header[0].length).trimStart();
+    if (call.ids.length === 1 && /^(?:成功|success)$/i.test(body)) {
+      ids = call.ids;
+    } else {
+      // formatMemoryGetResult 的首行必须是记忆标题，错误回执里引用标题不算成功。
+      if (!/^#\d+ \[[a-z_]+\] /.test(body)) return null;
+      const found = new Set();
+      for (const match of body.matchAll(/(?:^|\r?\n\r?\n)#(\d+) \[[a-z_]+\] /g)) found.add(Number(match[1]));
+      const missing = /(?:^|\r?\n\r?\n)未找到：([#\d、]+)$/.exec(body);
+      if (missing) for (const ref of missing[1].split('、')) found.delete(Number(ref.slice(1)));
+      ids = call.ids.filter(id => found.has(id));
+    }
+  }
+  if (!ids.length) return null;
+  const sig = { signalType: 'memory_get_call', ts: call.ts, receiptTs, conversationId, workspaceHash, ids };
+  sig.uid = computeSignalUid({ ...sig, target: [receiptTs, call.callKey || call.index, ...ids].join(',') });
+  return sig;
 }
 
 /**
@@ -550,11 +586,11 @@ export function pendingToolBatch(calls) {
   };
 }
 
-// 跨扫描只保存最近 32 项的完整详情，更早的调用仍占一个回执位置。记忆写入只含工具名、摘要及编号，
+// 跨扫描只保存最近 32 项的完整详情，更早的调用仍占一个回执位置。记忆读写只含工具名、摘要及编号，
 // 必须保留判定所需信息。整批的输入已受 transcript 单次读取字节上限约束。
 function compactPendingCalls(calls) {
   const cutoff = calls.length - MAX_PENDING_TOOL_DETAILS;
-  return calls.map((item, i) => i < cutoff && item.kind !== 'memory_save'
+  return calls.map((item, i) => i < cutoff && item.kind !== 'memory_save' && item.kind !== 'memory_get'
     ? { kind: 'other', callKey: item.callKey }
     : item);
 }
@@ -1024,9 +1060,12 @@ export function extractTranscriptFrictionSignals(
       const open = sessionState.openIntent;
       if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
-        if (Array.isArray(call.memoryGetIds) && call.memoryGetIds.length > 0) {
-          // 不入线索库：只用于回填 MCP memory_get 送达事件的会话编号
-          signals.push({ signalType: 'memory_get_call', ts: entryTs, conversationId, workspaceHash, ids: call.memoryGetIds });
+        if (call.memoryGetIds?.length) {
+          pendingQueue.push({
+            kind: 'memory_get', ts: parseEntryTimestampMs(entry, 0), ids: call.memoryGetIds,
+            index: pendingQueue.length, callKey: call.callKey
+          });
+          continue;
         }
         if (open && call.editPaths.length > 0) {
           for (const p of call.editPaths) {
@@ -1074,6 +1113,11 @@ export function extractTranscriptFrictionSignals(
     if (typeUpper === 'GENERIC') {
       const matchedCall = pendingBatch.take(entry);
       if (sessionState.openIntent) sessionState.openIntent.lastActivityTs = entryTs;
+      if (matchedCall?.kind === 'memory_get') {
+        const receipt = memoryGetReceipt(matchedCall, entry, conversationId, workspaceHash);
+        if (receipt) signals.push(receipt);
+        continue;
+      }
       if (typeof entry.content !== 'string') continue;
 
       if (matchedCall?.kind === 'memory_save') {
@@ -1763,7 +1807,9 @@ function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSess
       const mtimeMs = Math.trunc(Number(st.mtimeMs || 0));
       const item = { convId, transcriptPath, mtimeMs, size: Number(st.size || 0) };
       if (mtimeMs >= cutoffMs) candidates.push(item);
-      if (sessions[convId]?.evolvePending || sessions[convId]?.catchingUp || sessions[convId]?.openIntent) retries.push(item);
+      const prev = sessions[convId];
+      if (prev?.evolvePending || prev?.catchingUp || prev?.openIntent ||
+          (prev?.offset !== item.size && prev?.pendingToolCalls?.some(call => call.kind === 'memory_get'))) retries.push(item);
     } catch {
       // 忽略单会话 stat 异常
     }
@@ -1825,6 +1871,21 @@ function readTranscriptFirstEntry(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYT
 
 function transcriptPathFor(brainDir, convId) {
   return join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+// 摘要只有最后修改时间，用它排序会把持续较久的前一批放到后一批之后。
+function dispatchWorkers(parentId, names, appDataDir, brainDir) {
+  const workers = getSwarmChildren(parentId, { appDataDir }).allWorkers;
+  const matches = [];
+  for (const worker of workers) {
+    const cid = worker.conversationId;
+    if (!names.has(worker.agentName.trim().toLowerCase()) || !isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
+    const file = transcriptPathFor(brainDir, cid);
+    if (!isManagedHomePath(dirname(brainDir), file)) continue;
+    const startedMs = parseEntryTimestampMs(readTranscriptFirstEntry(file), 0);
+    matches.push({ conversationId: cid, agentName: worker.agentName, modifiedMs: worker.modifiedMs, startedMs });
+  }
+  return matches;
 }
 
 function summaryFor(ctx, cid) {
@@ -1915,7 +1976,10 @@ function canonicalPathKeyOf(p) {
 
 function isUnderTiangongHome(p, homeKey) {
   if (!homeKey) return true;
-  const key = canonicalPathKeyOf(p);
+  // 仅在归属比较时消除本地盘符扩展前缀，不改 UNC、访问路径或工作区推断。
+  const drivePrefix = /^\/\/\?\/(?=[A-Za-z]:\/)/;
+  const key = canonicalPathKeyOf(p).replace(drivePrefix, '');
+  homeKey = homeKey.replace(drivePrefix, '');
   return key === homeKey || key.startsWith(`${homeKey}/`);
 }
 
@@ -1953,6 +2017,44 @@ function evolveVerdictOf(convId, ctx, depth = 0, budget = { remaining: MAX_VERDI
   if (depth && verdict.value === null) ctx.memo.delete(cid);
   else ctx.memo.set(cid, verdict);
   return verdict;
+}
+
+function evolveProjectContext(dataDir) {
+  const project = readEvolveProjectId({ dataDir });
+  let tiangongHomeKey = '';
+  try {
+    tiangongHomeKey = canonicalPathKeyOf(resolveTiangongHomeForData(dataDir));
+  } catch { /* 位置不明时不依赖路径判定普通会话 */ }
+  return {
+    evolveProjectId: project.ok ? project.projectId : '',
+    evolveProjectUnknown: !project.ok,
+    tiangongHomeKey, memo: new Map()
+  };
+}
+
+/** 归因复用采集器的排除结论和父链判定，不推进采集进度。只有明确的 false 可用于归因。 */
+export function readConversationEvolveVerdicts(convIds, { dataDir, appDataDir } = {}) {
+  const results = new Map(convIds.map(cid => [cid, null]));
+  if (!results.size) return results;
+  try {
+    const statePath = getFrictionCollectorStatePath(dataDir);
+    assertManagedFile(dirname(statePath), statePath);
+    const state = readCollectorState(statePath);
+    const project = evolveProjectContext(dataDir);
+    const ids = [];
+    for (const cid of results.keys()) {
+      if (!isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
+      if (state.sessions[cid]?.evolveExcluded) results.set(cid, true);
+      else if (!project.evolveProjectId && !project.evolveProjectUnknown) results.set(cid, false);
+      else ids.push(cid);
+    }
+    if (!ids.length) return results;
+    const root = getAntigravityRoot(appDataDir);
+    if (!assertManagedFile(root, join(root, 'conversation_summaries.db'))) return results;
+    const ctx = { ...createWorkspaceContext(ids, root), ...project, state };
+    for (const cid of ids) results.set(cid, evolveVerdictOf(cid, ctx).value);
+  } catch { /* 不可信路径、配置或摘要本轮保持未决 */ }
+  return results;
 }
 
 /**
@@ -2512,22 +2614,11 @@ export function collectFrictionSignalsOnce({
     const convIds = sessions.map((s) => s.convId);
     const workspaceCtx = createWorkspaceContext(convIds, appDataDir, workspaceByConversation);
     const { summaryById, hashes: convWorkspaceMap, scopeFor } = workspaceCtx;
-    // 「天工演进」项目编号读不到（config.json 读不出）时不当作「没有编号」：属于某个项目的会话本轮不下结论
-    const evolveProject = readEvolveProjectId({ dataDir });
-    let tiangongHomeKey = '';
-    try {
-      tiangongHomeKey = canonicalPathKeyOf(resolveTiangongHomeForData(dataDir));
-    } catch {
-      tiangongHomeKey = '';
-    }
     const evolveCtx = {
       ...workspaceCtx,
+      ...evolveProjectContext(dataDir),
       state,
       blueprintScopes: new Map(),
-      memo: new Map(),
-      evolveProjectId: evolveProject.ok ? evolveProject.projectId : '',
-      evolveProjectUnknown: !evolveProject.ok,
-      tiangongHomeKey,
       outsideNoted: new Set(),
       expired: new Set(),
       dirty: false
@@ -2736,13 +2827,14 @@ export function collectFrictionSignalsOnce({
         stateDirty = true;
       }
     }
-    // memory_get 调用不入线索库，只用于回填 MCP 送达事件的会话编号（§6.6）
-    const memoryGetCalls = [];
+    // 旧版待判区可能只有调用意图，没有成功回执。不能把这种记录用于归因。
+    const memoryGetCalls = new Map();
     for (let i = collectedSignals.length - 1; i >= 0; i -= 1) {
       if (archivedUids.has(collectedSignals[i]?.uid)) {
         collectedSignals.splice(i, 1);
       } else if (collectedSignals[i]?.signalType === 'memory_get_call') {
-        memoryGetCalls.push(collectedSignals[i]);
+        const receipt = collectedSignals[i];
+        if (receipt.receiptTs && receipt.uid) memoryGetCalls.set(receipt.uid, receipt);
         collectedSignals.splice(i, 1);
       }
     }
@@ -2821,32 +2913,23 @@ export function collectFrictionSignalsOnce({
       return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
     }
 
-    // 送达记账回填：MCP memory_get 事件按 transcript 里的调用补会话编号；派工补注按父会话与 worker 名称补 worker 会话编号
+    // 跨轮待判沿用回执 uid 和复核队列。状态提交失败、写锁冲突后，下一轮可重试且不会二次认领。
     let deliveryBackfill = { memoryGet: 0, dispatchBrief: 0 };
     try {
-      const parentOf = new Map();
-      for (const call of memoryGetCalls) {
-        if (!parentOf.has(call.conversationId)) {
-          const sum = evolveCtx.summaryById.get(call.conversationId) || null;
-          parentOf.set(call.conversationId, String(sum?.parentConversationId || ''));
-        }
+      const getRes = backfillMemoryGetConversations([...memoryGetCalls.values()].map(c => {
+        const parent = summaryById.get(c.conversationId)?.parentConversationId || senderOf(evolveCtx, c.conversationId);
+        const parentConversationId = isSafeConversationId(parent) && parent !== c.conversationId ? parent : '';
+        return { ...c, parentConversationId, isSubsession: Boolean(parentConversationId) };
+      }), { dataDir, now: nowMs, skipIfLocked });
+      for (const uid of getRes.pending) {
+        if (reviewed.has(uid)) reviewed.set(uid, false);
+        else held.push(memoryGetCalls.get(uid));
       }
-      const getRes = backfillMemoryGetConversations(memoryGetCalls.map((c) => ({
-        conversationId: c.conversationId,
-        parentConversationId: parentOf.get(c.conversationId) || '',
-        isSubsession: Boolean(parentOf.get(c.conversationId)),
-        workspaceHash: c.workspaceHash || convWorkspaceMap.get(c.conversationId) || '',
-        ts: c.ts,
-        ids: c.ids
-      })), { dataDir, now: nowMs, skipIfLocked });
       const briefRes = backfillDispatchBriefConversations({
         dataDir,
         now: nowMs,
         skipIfLocked,
-        resolveChildren: (parentId) => getSwarmChildren(parentId, { appDataDir }).allWorkers
-          .slice()
-          .sort((a, b) => Number(a.modifiedMs || 0) - Number(b.modifiedMs || 0))
-          .map((w) => ({ conversationId: w.conversationId, agentName: w.agentName }))
+        resolveChildren: (parentId, names) => dispatchWorkers(parentId, names, appDataDir, evolveCtx.brainDir)
       });
       deliveryBackfill = { memoryGet: Number(getRes.updated || 0), dispatchBrief: Number(briefRes.updated || 0) };
     } catch {
