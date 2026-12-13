@@ -363,7 +363,8 @@ const IDENTIFIER_VALUE_RE = /^(?:[a-z_$][a-z_$]*(?:[A-Z][a-z_$]*)+|[A-Z][a-z]+(?
 const SEPARATED_IDENTIFIER_RE = /^(?:[a-z]+(?:(?:--?|_|:|\.)[a-z]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)$/;
 // 颜色值（#009E73）与加密算法名（AES-GCM、HMAC-SHA256、PBKDF2）不是凭据
 const COLOR_VALUE_RE = /^#(?:[0-9A-Fa-f]{3,4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
-const ALGORITHM_NAME_RE = /^(?:AES|RSA|DSA|ECDSA|ED25519|HMAC|SHA|MD5|PBKDF2?|BCRYPT|SCRYPT|ARGON2?\w*|HKDF|DES|3DES|TOTP|HOTP|OTP|JWT|JWS|JWE|OAUTH2?|SSO|SAML|NTLM|KERBEROS)(?:[-_/]?[A-Z0-9]+)*$/i;
+// 分隔符必须实际消耗字符，避免算法名前缀加长口令时在同一串字母上反复回溯。
+const ALGORITHM_NAME_RE = /^(?:(?:AES|RSA|DSA|ECDSA|ED25519|HMAC|SHA|MD5|PBKDF2?|BCRYPT|SCRYPT|HKDF|DES|3DES|TOTP|HOTP|OTP|JWT|JWS|JWE|OAUTH2?|SSO|SAML|NTLM|KERBEROS)[A-Z0-9]*(?:[-_/][A-Z0-9]+)*|ARGON\w*(?:[-/][A-Z0-9]+(?:[-_/][A-Z0-9]+)*)?)$/i;
 const BOOLEAN_FLAG_KEY_RE = /^(?:is|has|use|uses|need|needs|show|enable|enabled|disable|disabled|allow|require|requires|should|can|hide|with|include|skip)[A-Z_]/;
 const URL_VALUE_RE = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//;
 const CJK_CHAR_RE = /[\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/;
@@ -445,7 +446,7 @@ function hasPasswordStem(value) {
  */
 function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong = false, quoted = false } = {}) {
   const value = String(rawValue || '').trim();
-  if (value.length < minLength || value.length > 512) return false;
+  if (value.length < minLength) return false;
   const passwordLiteral = kind === 'password' && quoted;
   const literalStem = passwordLiteral && hasPasswordStem(value);
   if (isReferenceOrPlaceholder(value, literalStem)) return false;
@@ -517,15 +518,11 @@ function looksLikeAuthToken(token) {
   return true;
 }
 
-// 引号与转义引号在同一行内找收尾的最大跨度：超过的按不成对处理（保持线性耗时）
-const QUOTE_SCAN_MAX = 4096;
-const ARG_QUOTE_MAX = 512;
-
 /**
- * 有界查找同一行的闭合引号。JSON 按反斜杠层数，PowerShell 按单双引号各自的转义规则。
+ * 在同一行内查找闭合引号。JSON 按反斜杠层数，PowerShell 按单双引号各自的转义规则。
  * 未知来源的命令行兼容反斜杠和反引号转义。找不到返回 -1。
  */
-function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX, escaped = 0, mode = 'command') {
+function findClosingQuote(text, from, close, max = text.length, escaped = 0, mode = 'command') {
   const end = Math.min(text.length, from + max);
   const escapable = close === '"' || close === "'";
   for (let j = from; j < end; j += 1) {
@@ -555,7 +552,7 @@ function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX, escaped = 0, m
 /**
  * 转义引号（\"…\" 或 \'…\'，JSON 字符串里的命令行）从 from 起在同一行、最多 max 个字符内的收尾位置（反斜杠所在下标），找不到返回 -1
  */
-function findEscapedQuoteClose(text, from, quote, max = QUOTE_SCAN_MAX) {
+function findEscapedQuoteClose(text, from, quote, max = text.length) {
   const end = Math.min(text.length - 1, from + max);
   for (let j = from; j < end; j += 1) {
     const c = text[j];
@@ -572,6 +569,8 @@ function findEscapedQuoteClose(text, from, quote, max = QUOTE_SCAN_MAX) {
  */
 function statementEnd(text, from, { pipe = true, limit = text.length } = {}) {
   let i = from;
+  // 同一行已经确认没有某种闭引号，后续遇到同类字符不能反复向后搜索。
+  let unmatched = '';
   while (i < limit) {
     const c = text[i];
     if (c === '\n' || c === '\r' || c === ';') return i;
@@ -581,14 +580,15 @@ function statementEnd(text, from, { pipe = true, limit = text.length } = {}) {
       continue;
     }
     if (c === '&' && text[i + 1] === '&') return i;
-    if (c === '"' || c === "'" || c === '`') {
-      const close = findClosingQuote(text, i + 1, c, Math.min(QUOTE_SCAN_MAX, limit - i - 1));
+    if ((c === '"' || c === "'" || c === '`') && !unmatched.includes(c)) {
+      const close = findClosingQuote(text, i + 1, c, limit - i - 1);
       if (close >= 0) {
         i = close + 1;
         continue;
       }
+      unmatched += c;
     } else if (c === '\\' && (text[i + 1] === '"' || text[i + 1] === "'")) {
-      const close = findEscapedQuoteClose(text, i + 2, text[i + 1], Math.min(QUOTE_SCAN_MAX, limit - i - 2));
+      const close = findEscapedQuoteClose(text, i + 2, text[i + 1], limit - i - 2);
       i = close >= 0 ? close + 2 : i + 2;
       continue;
     }
@@ -610,29 +610,51 @@ function statementStartBefore(text, floor, pos) {
 }
 
 /**
- * 解析一个参数取值：引号（"…"、'…'、反引号、转义引号 \"…\"）包裹时取同一行内引号里的全文，否则取到空白或分隔符为止。
- * raw 为 true 时不去掉结尾的 , : ] }。返回 { value, start, end, quoted } 或 null
+ * 参数已经由凭据键或选项定位。取同一行的完整字面量，日志在引号中途结束时也要保护已采到的部分。
+ * 返回的 end 含闭合引号，脱敏范围只取 start 与 value.length。
  */
+function readQuotedValue(text, pos, quote, escaped = 0, mode = 'command') {
+  const start = pos + escaped + 1;
+  const open = text[start - 1];
+  let close;
+  let end;
+  if (open !== quote) {
+    // 中文引号只包一层。再遇同一种开引号就结束本段，避免连续残缺标签反复扫描到行尾。
+    end = start;
+    while (end < text.length && text[end] !== open && text[end] !== quote && text[end] !== '\n' && text[end] !== '\r') end += 1;
+    close = text[end] === quote ? end : -1;
+  } else {
+    close = findClosingQuote(text, start, quote, text.length, escaped, mode);
+    end = close - escaped;
+    if (close < 0) {
+      end = start;
+      while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+    }
+  }
+  if (end <= start) return null;
+  const value = text.slice(start, end);
+  // 缺少闭引号时排除普通短词和代码里的标签拼接、方法调用（"password=" + (...)、'password='.repeat(...)）。
+  if (close < 0 && /^(?:[a-z]{1,9}$|['"]?[ \t]*\+[ \t]+|(?:[^'"]*['"])?\.[A-Za-z_$][\w$]*\()/i.test(value)) return null;
+  return { value, start, end: close < 0 ? end : close + 1, quoted: true };
+}
+
+// 末尾标点可能很长。只从末尾向前找一次，避免未锚定的重复匹配。
+function trimTokenEnd(value, punctuation) {
+  let end = value.length;
+  while (end && punctuation.includes(value[end - 1])) end -= 1;
+  return value.slice(0, end);
+}
+
+/** 裸值按语法边界取全，不能把扫描窗口当成参数末尾。raw 保留结尾的 , : ] }。 */
 function readArgValue(text, pos, { raw = false } = {}) {
   const ch = text[pos];
-  // 转义引号（JSON 字符串里的命令行：-P \"X\"）
   if (ch === '\\' && (text[pos + 1] === '"' || text[pos + 1] === "'")) {
-    const close = findEscapedQuoteClose(text, pos + 2, text[pos + 1], ARG_QUOTE_MAX);
-    if (close < 0) return null;
-    const value = text.slice(pos + 2, close);
-    return value ? { value, start: pos + 2, end: close + 2, quoted: true } : null;
+    return readQuotedValue(text, pos, text[pos + 1], 1);
   }
-  // 引号与 Markdown 反引号包裹的取值（-P "X"、--password `X`）
-  if (ch === '"' || ch === "'" || ch === '`') {
-    const close = findClosingQuote(text, pos + 1, ch);
-    if (close < 0) return null;
-    const value = text.slice(pos + 1, close);
-    return value ? { value, start: pos + 1, end: close + 1, quoted: true } : null;
-  }
-  // 不带引号的取值在空白、分隔符或中文字符处截止（「口令 X，别外传」只取 X）
-  const m = /^[^\s"'`;|&<>)\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/.exec(text.slice(pos, pos + 512));
+  if (ch === '"' || ch === "'" || ch === '`') return readQuotedValue(text, pos, ch);
+  const m = /^[^\s"'`;|&<>)\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/.exec(text.slice(pos));
   if (!m) return null;
-  const value = raw ? m[0] : m[0].replace(/[,:\]}]+$/, '');
+  const value = raw ? m[0] : trimTokenEnd(m[0], ',:]}');
   return value ? { value, start: pos, end: pos + m[0].length, quoted: false } : null;
 }
 
@@ -721,13 +743,15 @@ function commandArgsStart(text, end) {
 // 查询、请求头等已成对引用的参数内出现 -P、-p、-u 等文本，不是新选项。
 function* commandFlags(segment, pattern) {
   let cursor = 0;
+  let unmatched = '';
   let flag;
   while ((flag = pattern.exec(segment)) !== null) {
     while (cursor < flag.index) {
       const ch = segment[cursor++];
-      if (ch === '"' || ch === "'" || ch === '`') {
-        const close = findClosingQuote(segment, cursor, ch, QUOTE_SCAN_MAX);
+      if ((ch === '"' || ch === "'" || ch === '`') && !unmatched.includes(ch)) {
+        const close = findClosingQuote(segment, cursor, ch);
         if (close >= 0) cursor = close + 1;
+        else unmatched += ch;
       } else if (ch === '\\' && /["']/.test(segment[cursor])) {
         const close = findEscapedQuoteClose(segment, cursor + 1, segment[cursor]);
         cursor = close >= 0 ? close + 2 : cursor + 1;
@@ -822,7 +846,7 @@ function* quotedCommandData(text) {
       const escaped = args[i] === '\\' ? 1 : 0;
       const quote = args[i + escaped];
       if (quote !== '"' && quote !== "'") continue;
-      const close = findClosingQuote(args, i + escaped + 1, quote, QUOTE_SCAN_MAX, escaped);
+      const close = findClosingQuote(args, i + escaped + 1, quote, args.length, escaped);
       if (close >= 0) yield { start: from + i, end: from + close };
     }
   }
@@ -874,15 +898,16 @@ function findUrlPassword(authority) {
   let chosen = -1;
   let last = -1;
   let cursor = from;
-  for (let at = authority.indexOf('@', from); at >= 0 && at <= 512; at = authority.indexOf('@', at + 1)) {
+  for (let at = authority.indexOf('@', from); at >= 0; at = authority.indexOf('@', at + 1)) {
     if (chosen >= from + 3) {
-      const tail = authority.slice(cursor, at);
+      // 无效的 @ 不能让同一段路径被逐个回看，含 @ 的路径也不可能是单一邮箱名。
+      const tail = authority.slice(Math.max(cursor, last + 1), at);
       if (/[?#]/.test(tail)) break;
       // 已有完整的用户、口令和主机时，路径里的包作用域、包版本、域名后的邮箱不是新的主机分隔。
       const next = authority.slice(at + 1);
       if (tail.endsWith('/') && /^[\w.-]+\//.test(next)) break;
       if (tail.startsWith('/') && /^v?\d+\.\d+(?:\.|\/|$)/.test(next)) break;
-      if (authority.slice(chosen + 1, cursor).includes('.') && /^\/(?:[\w.-]+\/)*[a-z._-]+$/i.test(tail) &&
+      if (last < cursor && authority.slice(chosen + 1, cursor).includes('.') && /^\/(?:[\w.-]+\/)*[a-z._-]+$/i.test(tail) &&
           /^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(next)) break;
     }
     last = at;
@@ -1005,14 +1030,13 @@ export const CREDENTIAL_RULES = Object.freeze([
       const out = [];
       if (!text.includes('://') || !text.includes('@')) return out;
       // 协议名限长并锚定在词首；用户名允许为空（redis://:口令@主机）。口令里可以有 @ 与 /（P@ssw0rd、Ab12/Cd34）：
-      // 在同一个无空白片段内（到下一个协议头为止、最多 2048 字）按「@ 之后紧跟主机名」定界
+      // 在同一个无空白片段内（到下一个协议头为止）按「@ 之后紧跟主机名」定界
       const re = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//g;
       let m;
       while ((m = re.exec(text)) !== null) {
         const from = m.index + m[0].length;
-        const max = Math.min(text.length, from + 2048);
         let end = from;
-        while (end < max && !URL_RUN_STOP_RE.test(text[end])) {
+        while (end < text.length && !URL_RUN_STOP_RE.test(text[end])) {
           if (text[end] === ':' && text[end + 1] === '/' && text[end + 2] === '/') {
             // 片段里还有下一个协议头时，本段只到它的协议名之前（逗号分隔的多个连接串各自定界）
             let s = end;
@@ -1035,7 +1059,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     find(text) {
       const out = [];
       if (!text.includes('=') || !CONN_CONTEXT_RE.test(text)) return out;
-      const re = /(?<![A-Za-z0-9_])(?:password|pwd)\s*=\s*(?:"([^"\r\n]{3,256})"|'([^'\r\n]{3,256})'|([^;'"`\s\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]{3,}))/gi;
+      const re = /(?<![A-Za-z0-9_])(?:password|pwd)\s*=\s*(?:"([^"\r\n]{3,})"|'([^'\r\n]{3,})'|([^;'"`\s\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]{3,}))/gi;
       let m;
       while ((m = re.exec(text)) !== null) {
         let raw = String(m[1] ?? m[2] ?? m[3]);
@@ -1061,39 +1085,44 @@ export const CREDENTIAL_RULES = Object.freeze([
       if (!CREDENTIAL_KEY_HINT_RE.test(text)) return out;
       // 键名锚定在词首（线性耗时）；支持 = : => := 与全角冒号、等号；取值可带引号
       // 多层转义的 JSON（\"password\":\"X\"、\\\"password\\\":\\\"X\\\"）同样识别；不带引号的取值在中文字符处截止，
-      // 最长取 513 字（超过 512 字本就不算凭据），病态长输入上保持线性耗时
-      const re = /(?<![\w.$-])([A-Za-z_$][\w.$:-]{0,79})(\\*["']?)[ \t]*(?:=>|:=|[:=：＝])[ \t]*(?:(\\*["'`])|([^\s"'`;,&)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]{1,513}))/g;
+      // 先判断键名，再读完整取值。避免在 a=a=… 一类长输入上为每个普通键重扫整段后缀。
+      const re = /(?<![\w.$-])([A-Za-z_$][\w.$:-]{0,79})(\\*["']?)[ \t]*(?:=>|:=|[:=：＝])[ \t]*(\\*["'`])?/g;
       let m;
       while ((m = re.exec(text)) !== null) {
-        // 下一轮从键名之后继续扫：带引号的取值里可能还嵌着键值对（"ConnectionString": "...,password=X,..."）
         const matchIndex = m.index;
+        // 普通键的值里可能嵌着密码（"ConnectionString": "...,password=X,..."）。
         re.lastIndex = matchIndex + m[1].length;
         const kind = credentialKeyKind(m[1]);
         if (!kind) continue;
         const quoted = m[3] !== undefined;
-        let valueEnd = matchIndex + m[0].length;
-        const start = valueEnd - (quoted ? 0 : m[4].length);
-        let value = m[4];
-        if (quoted) {
-          const escaped = m[3].length - 1;
-          const quote = m[3].at(-1);
-          const mode = !escaped && !m[2] && m[1].startsWith('$') && quote !== '`' ? 'powershell' : 'assignment';
-          const close = findClosingQuote(text, start, quote, ARG_QUOTE_MAX + m[3].length, escaped, mode);
-          if (close < 0) continue;
-          value = text.slice(start, close - escaped);
-        }
-        let literal = quoted;
+        const start = matchIndex + m[0].length;
         if (m[2] && /["']$/.test(m[2])) {
           // 键名带引号时，前面是「?」的是三元表达式（cond ? 'a-pass' : 'a-fail'），不是键值对
           const before = text.slice(Math.max(0, matchIndex - 4), matchIndex);
           if (/\?\s*\\*["']$/.test(before)) continue;
         }
-        if (!quoted) {
-          // 裸写的 pass / pwd 加冒号多见于测试报告（Step 1 PASS: ...），只认带引号的取值或等号赋值
+        let value;
+        if (quoted) {
+          const quote = m[3].at(-1);
+          const mode = m[3].length === 1 && !m[2] && m[1].startsWith('$') && quote !== '`' ? 'powershell' : 'assignment';
+          const arg = readQuotedValue(text, start - m[3].length, quote, m[3].length - 1, mode);
+          if (!arg) continue;
+          value = arg.value;
+        } else {
+          // 裸写的 pass / pwd 加冒号多见于测试报告。URL 不是凭据值，继续检查 URL 内部的赋值。
           if (/^(?:pass|pwd)$/i.test(m[1]) && !/=/.test(m[0].slice(m[1].length + m[2].length))) continue;
+          if (URL_VALUE_RE.test(text.slice(start, start + 35))) continue;
+          value = /^[^\s"'`;,&)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/.exec(text.slice(start))?.[0];
+          if (!value) continue;
+          // 连续的 password=password=… 同属一个裸值，排除时也只检查一次。
+          re.lastIndex = start + value.length;
+        }
+        let valueEnd = start + value.length;
+        let literal = quoted;
+        if (!quoted) {
           // 括号夹在取值中间、后面还接着字符的（DB_PASS=Db6(pass)Kk）不是函数调用，括号是取值的一部分
           if (/^[^()]+\([^()]+$/.test(value) && text[valueEnd] === ')') {
-            const tail = /^\)[A-Za-z0-9!@#$%^&*_+~-]+(?=$|[\s"'`;,&)}\]\\])/.exec(text.slice(valueEnd, valueEnd + 513));
+            const tail = /^\)[A-Za-z0-9!@#$%^&*_+~-]+(?=$|[\s"'`;,&)}\]\\])/.exec(text.slice(valueEnd));
             if (tail) {
               value += tail[0];
               valueEnd += tail[0].length;
@@ -1105,7 +1134,8 @@ export const CREDENTIAL_RULES = Object.freeze([
           if (/^[ \t]*(?:&&|\|\||[=!<>]=|[?+<>]|\.[A-Za-z_])/.test(after)) continue;
         }
         if (!looksLikeSecretValue(value, { kind, quoted: literal })) continue;
-        out.push({ start, end: start + value.length });
+        out.push({ start, end: valueEnd });
+        re.lastIndex = valueEnd;
       }
       return out;
     }
@@ -1130,6 +1160,7 @@ export const CREDENTIAL_RULES = Object.freeze([
         if (!literal.done && m.index >= literal.value.start) continue;
         const arg = readArgValue(text, m.index + m[0].length);
         if (!arg) continue;
+        if (!arg.quoted) re.lastIndex = arg.end;
         if (!looksLikeSecretValue(arg.value, kind === 'password' ? { kind, minLength: 4, strong: true, quoted: arg.quoted } : { kind, minLength: 4, quoted: arg.quoted })) continue;
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
@@ -1137,7 +1168,9 @@ export const CREDENTIAL_RULES = Object.freeze([
       const slashRe = /(?<![\w/\\:.])\/(?:p|pass|pwd|password|passwd)[:=](?=\S)/gi;
       while ((m = slashRe.exec(text)) !== null) {
         const arg = readArgValue(text, m.index + m[0].length);
-        if (!arg || arg.value.includes('=')) continue;
+        if (!arg) continue;
+        if (!arg.quoted) slashRe.lastIndex = arg.end;
+        if (arg.value.includes('=')) continue;
         if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong: true, quoted: arg.quoted })) continue;
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
@@ -1181,6 +1214,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           for (const f of commandFlags(segment, flagRe)) {
             const arg = readArgValue(segment, f.index + f[0].length);
             if (!arg) continue;
+            if (!arg.quoted) flagRe.lastIndex = arg.end;
             const separated = f[1].length > 0;
             const strong = !(separated && spec.weakSeparated);
             if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong, quoted: arg.quoted })) continue;
@@ -1204,10 +1238,11 @@ export const CREDENTIAL_RULES = Object.freeze([
         for (const f of commandFlags(segment, optRe)) {
           const arg = readArgValue(segment, f.index + f[0].length, { raw: true });
           if (!arg) continue;
+          if (!arg.quoted) optRe.lastIndex = arg.end;
           const sepIdx = arg.value.indexOf(isSmb ? '%' : ':');
           if (sepIdx <= 0) continue;
           let pwd = arg.value.slice(sepIdx + 1);
-          if (!arg.quoted) pwd = pwd.replace(/[,:\]}]+$/, '');
+          if (!arg.quoted) pwd = trimTokenEnd(pwd, ',:]}');
           let start = from + arg.start + sepIdx + 1;
           // -u svc:"口令" 仅在口令部分有引号，用户名与冒号应原样保留。
           if (!pwd && !arg.quoted) {
@@ -1235,10 +1270,9 @@ export const CREDENTIAL_RULES = Object.freeze([
       let m;
       let boundary = 0;
       while ((m = re.exec(text)) !== null) {
-        // 语句起点向前最多看 4 KB，且不早于上一条已处理语句的终点（保持线性耗时）；起点与终点都跳过引号里的分隔符
+        // 只回看上一条已处理语句之后的部分，避免截断管道里的长字面量；起点与终点都跳过引号里的分隔符
         // （明文字面量里带竖线或分号时，整个字面量仍算同一条语句的参数）
-        const floor = Math.max(boundary, m.index - 4096);
-        const stmtStart = statementStartBefore(text, floor, m.index);
+        const stmtStart = statementStartBefore(text, boundary, m.index);
         const stmtEnd = statementEnd(text, m.index + m[0].length);
         const tail = text.slice(m.index + m[0].length, stmtEnd);
         boundary = stmtEnd;
@@ -1248,7 +1282,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           if (!value || value.startsWith('$') || isReferenceOrPlaceholder(value) || value.length < 3) return;
           out.push({ start, end: start + value.length });
         };
-        const litRe = /(["'])([^"'\r\n]{1,256})\1|(?<![\w-])-String[ \t]+([^\s"'`;|]+)/g;
+        const litRe = /(["'])([^"'\r\n]+)\1|(?<![\w-])-String[ \t]+([^\s"'`;|]+)/g;
         let l;
         while ((l = litRe.exec(tail)) !== null) {
           const base = m.index + m[0].length + l.index;
@@ -1256,7 +1290,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           else if (l[3] !== undefined) pushLiteral(l[3], base + l[0].length - l[3].length);
         }
         const head = text.slice(stmtStart, m.index);
-        const pipe = /(["'])([^"'\r\n]{1,256})\1[ \t]*\|[ \t]*$/.exec(head);
+        const pipe = /(["'])([^"'\r\n]+)\1[ \t]*\|[ \t]*$/.exec(head);
         if (pipe) pushLiteral(pipe[2], stmtStart + pipe.index + 1);
       }
       return out;
@@ -1300,15 +1334,15 @@ export const CREDENTIAL_RULES = Object.freeze([
           start = arg.start;
           quoted = true;
         } else if (ZH_QUOTE_CLOSERS[ch]) {
-          const close = findClosingQuote(text, pos + 1, ZH_QUOTE_CLOSERS[ch], 256);
-          if (close < 0) continue;
-          value = text.slice(pos + 1, close);
-          start = pos + 1;
+          const arg = readQuotedValue(text, pos, ZH_QUOTE_CLOSERS[ch]);
+          if (!arg) continue;
+          value = arg.value;
+          start = arg.start;
           quoted = true;
         } else {
-          const run = /^[A-Za-z0-9!@#$%^&*_+.~?=:/-]+/.exec(text.slice(pos, pos + 256));
+          const run = /^[A-Za-z0-9!@#$%^&*_+.~?=:/-]+/.exec(text.slice(pos));
           if (!run) continue;
-          value = run[0].replace(/[.:,?]+$/, '');
+          value = trimTokenEnd(run[0], '.:,?');
           if (value.includes('=')) continue;
         }
         if (!value || (!/^[A-Za-z0-9!@#$%^&*_+~-]/.test(value) && !(quoted && /^[\u3400-\u4dbf\u4e00-\u9fff]/.test(value)))) continue;
@@ -1340,7 +1374,7 @@ export const CREDENTIAL_RULES = Object.freeze([
       if (!text.includes('=') || !/value\s*=/i.test(text)) return out;
       // 日志还会只摘出一对属性。没有标签边界时保留原有的同一行、相邻且键在前的片段识别。
       if (!text.includes('<')) {
-        const pair = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,256})\3/gi;
+        const pair = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]+)\3/gi;
         for (const m of text.matchAll(pair)) {
           const kind = credentialKeyKind(m[2]);
           if (!kind || !looksLikeSecretValue(m[4], { kind, quoted: true })) continue;
@@ -1365,7 +1399,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           if (end < 0) break;
           attr.lastIndex = end + a[2].length;
           if (/^(?:key|name)$/i.test(a[1]) && end - start <= 80) kind ||= credentialKeyKind(tag.slice(start, end));
-          if (/^value$/i.test(a[1]) && end - start <= ARG_QUOTE_MAX) values.push({ start, end });
+          if (/^value$/i.test(a[1])) values.push({ start, end });
         }
         if (!kind) continue;
         for (const { start, end } of values) {
@@ -1398,8 +1432,8 @@ export const CREDENTIAL_RULES = Object.freeze([
         let i = m.index;
         while (i && (text[i - 1] === ' ' || text[i - 1] === '\t')) i -= 1;
         const standalone = !i || /[\r\n：]/.test(text[i - 1]);
-        const tail = text.slice(start, start + ARG_QUOTE_MAX + 1);
-        const line = standalone && /^((?:\\[:\\ \t]|[^\r\n:\\]){1,512})(?=[\r\n]|$)/.exec(tail);
+        const tail = text.slice(start);
+        const line = standalone && /^((?:\\[:\\ \t]|[^\r\n:\\])+)(?=[\r\n]|$)/.exec(tail);
         // 完整第五字段只有一个替换范围。首段已像口令时也不能回退到只遮首段，
         // 尾段里的点号、下标和路径分隔符都是已有边界内的普通字符。
         if (line) {
@@ -1416,7 +1450,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           continue;
         }
         if (single) continue;
-        const value = /^((?:\\[:\\]|[^\s:'"`\\]){1,256})(?=$|[\s'"`])/.exec(tail)?.[1];
+        const value = /^((?:\\[:\\]|[^\s:'"`\\])+)(?=$|[\s'"`])/.exec(tail)?.[1];
         if (value && looksLikeSecretValue(value, { kind: 'password' })) out.push({ start, end: start + value.length });
       }
       return out;
@@ -1645,13 +1679,13 @@ function collectTriggerSpans(text) {
     if (m[1] === 'a' && m[0].endsWith('a')) continue;
     const arg = readArgValue(text, flag.lastIndex);
     if (!arg) continue;
+    if (!arg.quoted) flag.lastIndex = arg.end;
     const { value, quoted, start } = arg;
     if (/^\d{1,5}$/.test(value) && Number(value) <= 65535) continue;
     if (/^(?:[\d.]+:)?\d{1,5}:\d{1,5}(?:\/(?:tcp|udp))?$/i.test(value)) continue;
     if (/[\\/]$/.test(value) || LOWER_RELATIVE_PATH_RE.test(value) || /^@[a-z0-9-]+\//i.test(value)) continue;
     if (!looksLikeSecretValue(value, { kind: 'password', minLength: 4, quoted })) continue;
     spans.push({ id: 'cli_short_password', label: '口令', start, end: start + value.length });
-    flag.lastIndex = arg.end;
   }
   return mergeSpanList(spans);
 }
@@ -1765,7 +1799,7 @@ function redactMemoryLikeTriggers(node) {
 }
 
 /**
- * JSON 已经给出了完整边界，键名与赋值规则共用判断。长字符串及含转义字符的字面量不再受文本分词上限约束。
+ * JSON 已经给出了完整边界，键名与赋值规则共用判断。长字符串及含转义字符的字面量按字段整体检查。
  */
 function keyedCredentialLabel(key, value) {
   let text;
