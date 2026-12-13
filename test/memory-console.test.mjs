@@ -16,6 +16,7 @@ import {
   recordMemoryEvents, upsertProjectMemory, updateMemoryContent
 } from '../src/core/evolution-store.mjs';
 import { reconcileMemoryFiles, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
+import { syncRepoSharedMemories } from '../src/core/repo-memory-sync.mjs';
 import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
 import { runMemoryAttribution } from '../src/core/memory-attribution.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
@@ -210,10 +211,15 @@ test('记忆台：仓库共享经验编辑需确认并写回仓库文件；关�
   await withBridge(async ({ dataDir, ws, wsHash, bridge }) => {
     writeFileSync(join(ws, '.tiangong', 'memory.json'), JSON.stringify({ version: 1, entries: [{ title: '共享经验甲', guidance: '写库前检查独占锁。', category: 'lesson' }] }));
     const up = upsertProjectMemory({ scope: 'project_shared', workspaceHash: wsHash, sourceType: 'native', category: 'lesson', title: '共享经验甲', guidance: '写库前检查独占锁。' }, { dataDir });
+    await syncRepoSharedMemories(ws, { dataDir });
+    const viewed = (await bridge.dispatchRpc('evolution.getMemoryDetail', { id: up.id })).memory;
+    assert.ok(viewed.sharedVersion);
     const need = await bridge.dispatchRpc('evolution.editMemory', { id: up.id, body: '写库前检查 CLI 独占锁。' });
     assert.equal(need.requiresConfirmation, true);
     assert.equal(need.targetPath, '.tiangong/memory.json');
-    const done = await bridge.dispatchRpc('evolution.editMemory', { id: up.id, body: '写库前检查 CLI 独占锁。', confirmSharedWrite: true });
+    const done = await bridge.dispatchRpc('evolution.editMemory', {
+      id: up.id, body: '写库前检查 CLI 独占锁。', confirmSharedWrite: true, sharedVersion: viewed.sharedVersion
+    });
     assert.equal(done.ok, true);
     assert.ok(readFileSync(join(ws, '.tiangong', 'memory.json'), 'utf8').includes('CLI 独占锁'));
 

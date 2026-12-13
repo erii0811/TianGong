@@ -2177,17 +2177,7 @@ function unsafeRepositoryContent(value) {
 }
 
 function matchesSharedEntry(raw, expected) {
-  if (!raw || !expected) return false;
-  if (expected.contentHash) return sharedEntryHash(raw) === expected.contentHash;
-  // 升级前仅有数据库投影的条目，标题、正文及可编辑字段须逐项相同。
-  if (sharedMemoryTitle(raw.title) !== expected.title || String(raw.guidance ?? '').trim() !== expected.guidance ||
-      String(raw.category || 'general') !== expected.category ||
-      (raw.memoryType || raw.type || expected.memoryType) !== expected.memoryType) return false;
-  if (['why', 'description', 'howToApply'].some(k => String(raw[k] ?? '').trim() !== expected[k])) return false;
-  if (JSON.stringify(raw.hosts || []) !== JSON.stringify(expected.hosts)) return false;
-  return ['triggers', 'pathGlobs', 'keywords', 'errorSignatures', 'codeAnchors'].every(key =>
-    !raw[key]?.length || JSON.stringify(raw[key]) === JSON.stringify(key === 'triggers'
-      ? expected.triggers.map(({ kind, value }) => ({ kind, value })) : expected[key]));
+  return Boolean(raw && expected?.contentHash && sharedEntryHash(raw) === expected.contentHash);
 }
 
 function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approval, expected, patch }) {
@@ -2560,8 +2550,16 @@ export function applyMemoryChangeDirect({
     if (!repoRoot) {
       return { ok: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
     }
-    if (computeWorkspaceHash(repoRoot, { requireExists: false }) !== mem.workspaceHash ||
-        (expectedVersion !== undefined && expectedVersion !== sharedEditVersion(mem))) {
+    const version = sharedEditVersion(mem);
+    if (!version) {
+      return { ok: false, reason: 'source_changed', error: '尚未核实共享原件，请先同步仓库，再打开记忆详情。' };
+    }
+    if (!expectedVersion) {
+      return { ok: false, reason: 'source_changed', error: approvalId
+        ? '旧提案缺少共享原件版本，已保留原件。请核对现有内容后重新提出修订或删除。'
+        : '当前面板未提供共享原件版本，请刷新面板后重新核对。' };
+    }
+    if (computeWorkspaceHash(repoRoot, { requireExists: false }) !== mem.workspaceHash || expectedVersion !== version) {
       return { ok: false, reason: 'source_changed', error: '共享记忆的项目或版本已经变化，请刷新后核对原件。' };
     }
     if (patch.title !== undefined) patch = { ...patch, title: sharedMemoryTitle(patch.title) };

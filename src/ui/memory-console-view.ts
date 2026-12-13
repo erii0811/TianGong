@@ -1470,7 +1470,8 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         danger: verb === '删除'
       });
       if (!answer.ok) return null;
-      const version = params.sharedVersion || res.sharedVersion;
+      // 仅使用开始编辑时看到的版本，确认弹窗不能拿更新后的版本代替。
+      const version = params.sharedVersion;
       res = await deps.callHost(method, { ...params, ...(version ? { sharedVersion: version } : {}), confirmSharedWrite: true }) as Record<string, unknown> | null;
     }
     return res;

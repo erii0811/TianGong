@@ -840,6 +840,9 @@ function loadMemoryOrFail(id, ctx) {
 
 function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
   const sharedVersion = sharedEditVersion(mem);
+  if (mem.scope === 'project_shared' && !sharedVersion) {
+    return fail('CONFLICT', '共享经验尚未核实原件，请先在天工面板同步仓库，核对最新内容后再提议。');
+  }
   const proposal = createInboxProposal({
     targetKind: 'memory_update',
     workspaceHash: mem.workspaceHash || '',

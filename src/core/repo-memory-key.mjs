@@ -15,7 +15,7 @@ export function sharedEntryHash(entry) {
 }
 
 export function sharedEditVersion(m) {
-  if (m.scope !== 'project_shared') return '';
+  if (m.scope !== 'project_shared' || !/^[0-9a-f]{64}$/.test(m.contentHash)) return '';
   return sharedEntryHash([m.id, m.workspaceHash, m.title, m.guidance ?? m.body,
     m.why, m.howToApply, m.description, m.memoryType, m.hosts, m.contentHash || '']);
 }

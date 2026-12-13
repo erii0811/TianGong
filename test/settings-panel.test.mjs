@@ -6113,6 +6113,24 @@ test('复审时间线标明组内记忆，撤销会提示整组还原，反向�
   });
 });
 
+test('旧共享提案不提供单项和批量批准入口，仍可查看差异及驳回', async () => {
+  await withChangePanel(async sr => {
+    const card = sr.querySelector('[data-proposal-id="11"]');
+    assert.ok(!card.querySelector('[data-evo-action="approve_private"]'));
+    assert.ok(!card.querySelector('[data-evo-action="approve_shared"]'));
+    assert.ok(!sr.querySelector('[data-evo-select="11"]'));
+    assert.ok(card.querySelector('[data-evo-action="reject"]'));
+    assert.match(card.textContent, /缺少共享原件版本/);
+    assert.ok(card.querySelector('[data-diff-field="body"]'));
+  }, {
+    'evolution.listInbox': () => ({ items: [{
+      id: 11, status: 'pending', workspaceHash: 'demo', title: '旧修订', targetKind: 'memory_update',
+      memoryBefore: { id: 12, title: '共享条目', scope: 'project_shared', body: '当前内容' },
+      draftPayload: { action: 'update', memoryId: 12, reason: '更新', patch: { body: '建议内容' } }
+    }] })
+  });
+});
+
 test('审批面板只批量采纳普通项，逐项核对档位校准、当前值和单项撤销', async () => {
   await withChangePanel(async (sr, calls, session) => {
     const byId = id => sr.getElementById('evo-' + id);

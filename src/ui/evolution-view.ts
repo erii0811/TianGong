@@ -219,8 +219,13 @@ function isLegacyCleanup(item: EvolutionInboxItem) {
       draft.reason === 'health_archive' && draft.action === 'archive');
 }
 
+function missingSharedVersion(item: EvolutionInboxItem) {
+  return item.targetKind === 'memory_update' && item.memoryBefore?.scope === 'project_shared' &&
+    !item.evidence?.sharedVersion;
+}
+
 function batchEligible(item: EvolutionInboxItem) {
-  return item.status === 'pending' && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
+  return item.status === 'pending' && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
     item.evidence?.sourceKind !== 'review' && !(item.targetKind === 'stale_cleanup' && item.draftPayload?.action !== 'downgrade') &&
     !(item.targetKind === 'memory_update' && item.draftPayload?.action === 'forget');
 }
@@ -1352,7 +1357,11 @@ export function mountEvolutionView(
             void handleDecideProposal(item, 'reject', btnReject);
           });
 
-          if (!isLegacyCleanup(item) && (!requiresReview(item) || item.memoryBefore)) actions.appendChild(btnApprove);
+          if (missingSharedVersion(item)) {
+            actions.appendChild(createEl('span', 'hint', '旧提案缺少共享原件版本。请同步仓库，在记忆台核对后重新提交。'));
+          } else if (!isLegacyCleanup(item) && (!requiresReview(item) || item.memoryBefore)) {
+            actions.appendChild(btnApprove);
+          }
           actions.appendChild(btnReject);
         }
 

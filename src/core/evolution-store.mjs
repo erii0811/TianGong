@@ -1991,7 +1991,7 @@ function readOptionalNumber(memory, camel, snake) {
  * 新增字段：memoryType、description、why、howToApply、hosts、filePath、contentHash、externalRef、tier、pinned、
  * health、confidence、reviewDueMs、governance；triggers 与便捷数组见 normalizeTriggerInputs
  */
-export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now = Date.now(), verifySource } = {}) {
+export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now = Date.now(), verifySource, backfillHashFor } = {}) {
   try {
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, reason: 'exclusive_lock' };
@@ -2008,6 +2008,15 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
       }
       if (n.scope === 'project_shared' && verifySource && !verifySource()) {
         return { ok: false, reason: 'source_changed', error: '共享文件已经变化，下次同步时重新读取' };
+      }
+      if (n.scope === 'project_shared' && verifySource && backfillHashFor) {
+        // 旧版本已经同步且内容未变时只补来源证明，不制造修订和最近变更。
+        const updated = db.prepare(`UPDATE project_memories SET content_hash=?
+          WHERE id=? AND workspace_hash=? AND scope='project_shared' AND source_type='native'
+            AND title=? AND guidance=? AND category=? AND COALESCE(content_hash, '')=''`)
+          .run(n.contentHash, backfillHashFor, n.workspaceHash, n.title, n.guidance, n.category);
+        if (updated.changes !== 1) return { ok: false, reason: 'source_changed', error: '共享记录已变化，稍后重新同步' };
+        return { ok: true, id: backfillHashFor, hashOnly: true };
       }
       return upsertNormalizedMemoryInTx(db, n, memory.replaceTriggers, nowMs);
     });

@@ -32,6 +32,8 @@ export const MAX_REPO_MEMORY_FILE_BYTES = 256 * 1024;
 export const REPO_MEMORY_SYNC_STATE_FILENAME = 'repo-memory-sync.json';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+// 旧水位只证明同步过正文，不能证明库中有逐条原件摘要。沿用原字段，首次升级时必须复核。
+const ENTRY_HASH_PREFIX = 'entries-v1:';
 
 function hasBomPrefix(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 2) return false;
@@ -87,7 +89,7 @@ export function computeRepoMemoryContentHash(scope, title, guidance) {
 
 function computeAggregateEntriesHash(items) {
   const parts = items.map((item) => `${computeRepoMemoryContentHash(item.scope, item.title, item.guidance)}:${item.category || ''}:${item.contentHash}`);
-  return createHash('sha256').update(parts.join('\n'), 'utf8').digest('hex');
+  return ENTRY_HASH_PREFIX + createHash('sha256').update(parts.join('\n'), 'utf8').digest('hex');
 }
 
 /**
@@ -178,7 +180,9 @@ function readSyncState(parsed) {
     const mtimeMs = Number(parsed.mtimeMs);
     const size = Number(parsed.size);
     const hash = typeof parsed.hash === 'string' ? parsed.hash : '';
-    return Number.isFinite(mtimeMs) && Number.isFinite(size) && hash ? { mtimeMs, size, hash, verifyIndex: parsed.verifyIndex === true } : null;
+    return Number.isFinite(mtimeMs) && Number.isFinite(size) && hash
+      ? { mtimeMs, size, hash, verifyIndex: parsed.verifyIndex === true || !hash.startsWith(ENTRY_HASH_PREFIX) }
+      : null;
   } catch {
     return null;
   }
@@ -196,7 +200,7 @@ async function listIndexedRepoEntries(wsHash, dataDir, listMemories) {
     const out = new Map();
     for (const m of rows) {
       if (m.externalRef) continue;
-      out.set(String(m.title || ''), { guidance: String(m.guidance || ''), category: String(m.category || '') });
+      out.set(String(m.title || ''), m);
     }
     return out;
   } catch {
@@ -204,8 +208,10 @@ async function listIndexedRepoEntries(wsHash, dataDir, listMemories) {
   }
 }
 
-function normalizeForCompare(text) {
-  return String(text || '').trim().replace(/\s+/g, ' ');
+function sameVisibleFields(row, incoming) {
+  return ['title', 'guidance', 'category', 'why', 'howToApply', 'description', 'memoryType']
+    .every(key => String(row[key] || '') === String(incoming[key] || '')) &&
+    JSON.stringify(row.hosts || []) === JSON.stringify(incoming.hosts || []);
 }
 
 /**
@@ -297,6 +303,7 @@ export async function syncRepoSharedMemories(
     return result;
   }
   let memories = allMemories;
+  const hashOnly = new Map();
   if (prevState?.verifyIndex) {
     // 转写来的水位第一次使用：库里已有且正文、分类与文件一致的条目不改写（不刷新更新时间），只写缺的与改过的（如旧库被重置过）
     const indexed = await listIndexedRepoEntries(wsHash, dataDir, listMemories);
@@ -306,7 +313,13 @@ export async function syncRepoSharedMemories(
     }
     memories = allMemories.filter((m) => {
       const row = indexed.get(m.title);
-      return !row || normalizeForCompare(row.guidance) !== normalizeForCompare(m.guidance) || String(row.category) !== String(m.category);
+      if (!row || !sameVisibleFields(row, m)) return true;
+      if (row.contentHash === m.contentHash) return false;
+      if (!row.contentHash && row.id && !m.triggers?.length && !row.triggers?.length &&
+          !m.pathGlobs.length && !m.errorSignatures.length && !m.keywords.length && !m.codeAnchors.length) {
+        hashOnly.set(m.title, row.id);
+      }
+      return true;
     });
     if (memories.length === 0) {
       if (stateRecord) writeState();
@@ -336,7 +349,7 @@ export async function syncRepoSharedMemories(
   let allSucceeded = true;
   for (const mem of memories) {
     try {
-      const res = await resolvedUpsert(mem, { dataDir, skipIfLocked, now, verifySource });
+      const res = await resolvedUpsert(mem, { dataDir, skipIfLocked, now, verifySource, backfillHashFor: hashOnly.get(mem.title) });
       if (res && res.skipped === true) {
         result.skippedLocked = true;
         allSucceeded = false;
@@ -348,7 +361,7 @@ export async function syncRepoSharedMemories(
         if (['recovery_required', 'source_changed'].includes(res?.reason)) break;
         continue;
       }
-      result.upsertedCount += 1;
+      if (!res?.hashOnly) result.upsertedCount += 1;
     } catch (err) {
       allSucceeded = false;
       result.errors.push(`写入记忆异常 (${mem.title})：${err?.message || String(err)}`);

@@ -77,11 +77,13 @@ for (const via of ['panel', 'proposal']) {
       const { ctx, rpc, get, set, file, sync, id } = await fixture(t);
       const reason = '调整说明';
       const patch = op === 'why' ? { why: '支持两种模式' } : { title: '新目录' };
+      const sharedVersion = (await rpc('getMemoryDetail', { id })).memory.sharedVersion;
+      assert.ok(sharedVersion);
       const proposal = via === 'panel' ? null : op === 'delete'
         ? forgetMemory({ id, reason }, ctx) : updateMemory({ id, reason, ...patch }, ctx);
       const decide = confirmSharedWrite => proposal
         ? rpc('decideProposal', { proposalId: proposal.proposalId, action: 'approve_private', confirmSharedWrite })
-        : rpc(op === 'delete' ? 'deleteMemory' : 'editMemory', { id, reason, ...patch, confirmSharedWrite });
+        : rpc(op === 'delete' ? 'deleteMemory' : 'editMemory', { id, reason, ...patch, sharedVersion, confirmSharedWrite });
       const prompt = await decide(false);
       assert.equal(prompt.requiresConfirmation, true);
       const doc = JSON.parse(get());
