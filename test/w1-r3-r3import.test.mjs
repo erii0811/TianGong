@@ -8,7 +8,7 @@ import { claudeProjectKeyOfMemoryPath, encodeClaudeProjectPath, matchClaudeProje
 import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import {
   acquireExclusiveLock, getMemoryIndexPath, listInboxProposals, listProjectMemories, readMemoryIndex,
-  recordWorkspaceMeta, releaseExclusiveLock, searchMemories
+  rebuildMemoryIndex, recordWorkspaceMeta, releaseExclusiveLock, searchMemories, upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import {
@@ -147,9 +147,16 @@ test('W1R3-13 缓存命中仍核验开关，配置损坏保持送达且钩子不
 
 test('W1R3-13 关闭时丢弃先前在队列中的外部命令提醒，保留本地提醒', (t) => {
   const f = fixture(t);
+  // 关闭来源会从库重建索引。只手填索引的条目届时已不存在，不能证明真实本地记忆仍可投递。
+  const local = upsertProjectMemory({
+    workspaceHash: f.hash, scope: 'project_private', sourceType: 'native',
+    memoryType: 'project', title: '本地验证', guidance: '核对本地构建结果', tier: 'T2',
+    triggers: [{ kind: 'command', value: 'npm run release' }]
+  }, f.opts);
+  assert.ok(local.id > 0);
+  rebuildMemoryIndex(f.hash, f.opts);
   const index = JSON.parse(readFileSync(f.index));
-  Object.assign(index.entries[0], { tier: 'T2', commands: ['npm run release'] });
-  index.entries.push({ ...index.entries[0], id: 777, title: '本地验证', sourceType: 'native', sourceRef: '' });
+  Object.assign(index.entries.find(e => e.sourceType === 'external'), { tier: 'T2', commands: ['npm run release'] });
   writeFileSync(f.index, JSON.stringify(index));
   const id = 'pending';
   assert.equal(f.hook(id, 'PreToolUse', {
@@ -158,8 +165,10 @@ test('W1R3-13 关闭时丢弃先前在队列中的外部命令提醒，保留本
   const queued = () => getStateKey(id + '::memoryDelivery', f.opts).pending;
   assert.equal(queued().length, 2);
   assert.equal(setExternalSourceEnabled('claude', false, f.opts).ok, true);
+  assert.deepEqual(readMemoryIndex(f.hash, f.opts).entries.map(e => e.id), [local.id]);
   const out = JSON.stringify(f.hook(id, 'PreInvocation', { invocationNum: 2 }));
   assert.match(out, /本地验证/);
+  assert.match(out, /核对本地构建结果/);
   assert.equal(out.includes(title), false);
   assert.deepEqual(queued(), []);
 });
