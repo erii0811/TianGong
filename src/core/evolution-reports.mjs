@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { INBOX_TARGET_KINDS } from './evolution-contract.mjs';
 import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
+import { canRetireInTx } from './memory-review.mjs';
 import {
   createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb, withEvolutionWriteTransaction, withExclusiveLock
 } from './evolution-store.mjs';
@@ -321,7 +322,7 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row) {
             live.memories.some(m => m.id === mergeId && m.source_type === 'native' && m.scope === mem.scope));
         }
         if (draft.operation === 'expand_scope') {
-          scope(mem.scope === 'project_private' && ids(topic.snapshot?.expansion?.eventIds).length);
+          scope(mem.scope === 'project_private' && !Object.keys(draft.patch).length && ids(topic.snapshot?.expansion?.eventIds).length);
         }
       }
     } else scope(!draft.operation);
@@ -377,7 +378,7 @@ function validateProposal(db, run, raw, refs) {
 }
 
 /** 在审批的写事务内重新核实提案原件、判断及授权。相同标题或相同毫秒时间均不足以认定未发生变化。 */
-export function checkReviewGrantInTx(db, proposalId) {
+export function checkReviewGrantInTx(db, proposalId, { now = Date.now() } = {}) {
   try {
     scope(db?.isTransaction && validId(proposalId));
     const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND target_kind='memory_update' AND status='pending'").get(proposalId);
@@ -395,6 +396,10 @@ export function checkReviewGrantInTx(db, proposalId) {
       const live = liveEvidence(db, topic, 'review');
       evidence(live.digest === digest);
       checkTarget(db, 'review', { targetKind: 'memory_update', draftPayload }, { topic, live });
+      if (draftPayload.operation === 'retire' && topic.snapshot.guardingIds !== undefined) {
+        check(canRetireInTx(db, draftPayload.memoryId, topic.snapshot.guardingIds, now),
+          'insufficient_evidence', '原守卫已变化或出现新反例，保留原提醒，请重新复审。');
+      }
       if (draftPayload.operation === 'expand_scope') {
         scope(isDeepStrictEqual(topic.snapshot.expansion.eventIds, proof.expansionEventIds));
       }

@@ -18,7 +18,6 @@ import {
   MAX_MEMORY_ERROR_SIGNATURES,
   MAX_MEMORY_GLOBS,
   MAX_MEMORY_KEYWORDS,
-  MAX_MEMORY_TITLE_CHARS,
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
@@ -27,6 +26,7 @@ import { isManagedHomePath, readManagedRecord, unsafeMemoryPath } from './tiango
 import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
 import { decodeUtf8Text } from './text-file-encoding.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
+import { sharedMemoryTitle } from './repo-memory-key.mjs';
 
 export const MAX_REPO_MEMORY_FILE_BYTES = 256 * 1024;
 export const REPO_MEMORY_SYNC_STATE_FILENAME = 'repo-memory-sync.json';
@@ -115,7 +115,7 @@ export function parseRepoMemoryFile(buf) {
     // 先按完整条目的语境识别，不能让取值在截断或路径规范化后脱离原来的口令标签。
     const { value: raw, failed } = redactCredentialsDeep(entry);
     if (failed) return { ok: false, entries: [], reason: 'credential_check_failed' };
-    const title = safeTruncateChars(redactCredentialText(String(raw.title || '')).replace(/\s+/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
+    const title = sharedMemoryTitle(raw.title);
     const guidance = safeText(raw.guidance, MAX_MEMORY_BODY_CHARS);
     if (!title || !guidance) continue;
     const category = safeText(raw.category || 'general', 64) || 'general';
@@ -329,10 +329,13 @@ export async function syncRepoSharedMemories(
     }
   }
 
+  // 审批中的暂时版本可能在排队等待写锁时已经回滚。锁内按原始字节确认，不能以时间戳代替。
+  const verifySource = () => isManagedHomePath(normRoot, filePath) &&
+    readFileSyncWithRetry(filePath, { encoding: null })?.equals(rawBuf);
   let allSucceeded = true;
   for (const mem of memories) {
     try {
-      const res = await resolvedUpsert(mem, { dataDir, skipIfLocked, now });
+      const res = await resolvedUpsert(mem, { dataDir, skipIfLocked, now, verifySource });
       if (res && res.skipped === true) {
         result.skippedLocked = true;
         allSucceeded = false;
@@ -341,6 +344,7 @@ export async function syncRepoSharedMemories(
       if (res && (res.ok === false || (res.id === null && res.created === false && res.updated === false))) {
         allSucceeded = false;
         result.errors.push(res.error || `写入记忆失败：${mem.title}`);
+        if (['recovery_required', 'source_changed'].includes(res?.reason)) break;
         continue;
       }
       result.upsertedCount += 1;

@@ -53,24 +53,23 @@ function idleGate({ appDataDir }) {
   }
 }
 
-// 旧版迁移会把缺失的余额填成 1，还会把布尔、字符串和越界值转成合法数字。
-// 无检查点的孤立摘要只能由原样本同一时刻、同一桶和重置窗口佐证。不能用旧文件替代热库。
-function verifiedScalars(opts, snapshot) {
-  const keys = ['fiveHour', 'weekly'].filter(k => !snapshot[k].checkpointCount);
+// 旧版摘要会回填 1 或沿用更早的稀疏末点，需原样本佐证，不能用旧文件替代热库。
+function verifiedLegacySamples(opts, snapshot) {
+  const keys = ['fiveHour', 'weekly'].filter(k => snapshot[k].needsOriginal);
   if (!keys.length) return true;
   const quotaSamplesPath = getDefaultQuotaSamplesPath(opts);
   requirePlainPath(quotaSamplesPath);
   const original = readQuotaSamples({ ...opts, quotaSamplesPath });
-  return keys.every(k => original[k]?.active && !original[k].checkpointCount &&
-    ['id', 'lastAt', 'resetTimeMs', 'fraction'].every(field => original[k][field] === snapshot[k][field]));
+  return keys.every(k => original[k]?.active &&
+    ['id', 'lastAt', 'resetTimeMs', 'fraction', 'checkpointCount'].every(field => original[k][field] === snapshot[k][field]));
 }
 
 function quotaGate({ dataDir, appDataDir, quotaSamplesPath }, quota, now) {
   try {
-    const opts = { dataDir, appDataDir, quotaSamplesPath, freshnessMinutes: quota.freshnessMinutes, now };
+    const opts = { dataDir, appDataDir, quotaSamplesPath, freshnessMinutes: quota.freshnessMinutes, now, verifySamples: true };
     const hot = !quotaSamplesPath && checkDatabasePaths(getQuotaHotDbPath(opts), { optional: true });
     if (!hot) requirePlainPath(quotaSamplesPath || getDefaultQuotaSamplesPath(opts));
-    const snapshot = hot ? queryActiveQuotaFromStore({ ...opts, verifySamples: true }) : readQuotaSamples(opts);
+    const snapshot = hot ? queryActiveQuotaFromStore(opts) : readQuotaSamples(opts);
     // 已建热库读失败，不能改用偶然留存的旧快照。BYOK 也不能替代可核实的 5h 与周配额。
     if (!snapshot?.available) return 'quota_unknown';
     const { fiveHour, weekly } = snapshot;
@@ -79,9 +78,9 @@ function quotaGate({ dataDir, appDataDir, quotaSamplesPath }, quota, now) {
           b.lastAt > 0 && b.lastAt <= now && Number.isSafeInteger(b.resetTimeMs) && b.resetTimeMs > now) ||
         fiveHour.window !== '5h' || weekly.window !== 'weekly' || fiveHour.accountEmail !== weekly.accountEmail ||
         fiveHour.id.slice(0, -'::gemini-5h'.length) !== weekly.id.slice(0, -'::gemini-weekly'.length) ||
-        hot && !verifiedScalars(opts, snapshot)) return 'quota_unknown';
-    if (fiveHour.remainingPct <= Math.max(quota.singleSession5hWindDownPct, quota.swarm5hSoftFreezePct) ||
-        weekly.remainingPct <= Math.max(quota.weeklyWindDownPct, quota.weeklySoftFreezePct)) return 'low_quota';
+        hot && !verifiedLegacySamples(opts, snapshot)) return 'quota_unknown';
+    if (fiveHour.fraction <= Math.max(quota.singleSession5hWindDownPct, quota.swarm5hSoftFreezePct) / 100 ||
+        weekly.fraction <= Math.max(quota.weeklyWindDownPct, quota.weeklySoftFreezePct) / 100) return 'low_quota';
     return '';
   } catch {
     return 'quota_unknown';

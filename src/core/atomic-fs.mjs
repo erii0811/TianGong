@@ -19,7 +19,7 @@ import {
   writeFileSync,
   writeSync
 } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -288,10 +288,12 @@ function releaseFileLock(lockPath, nonce) {
  * 以 UTF-8（无 BOM）或原始二进制原子写入文件，避免并发读写截断与 Windows rename 锁冲突。
  * beforeReplace 在临时文件写好后、每次改名前调用，供用户文件核对原版本。抛错即停止，不替换目标。
  */
-export function atomicWriteFileSync(targetPath, content, { maxRetries = 6, beforeReplace } = {}) {
+export function atomicWriteFileSync(targetPath, content, { maxRetries = 6, beforeReplace, stageDir } = {}) {
   mkdirSync(dirname(targetPath), { recursive: true });
   const suffix = `${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
-  const tmpPath = `${targetPath}.${suffix}.tmp`;
+  // 技能的临时字节暂存在同卷的管理目录，进程中止时不会被宿主当作目录附件。
+  const base = stageDir ? join(stageDir, basename(targetPath)) : targetPath;
+  const tmpPath = `${base}.${suffix}.tmp`;
   const isBinary = Buffer.isBuffer(content) || content instanceof Uint8Array;
 
   try {

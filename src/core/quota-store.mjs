@@ -22,6 +22,7 @@ import {
 } from './host-byok.mjs';
 import {
   CALIBRATION_VERSION,
+  MIN_FRACTION_CHANGE,
   analyzeQuotaCycle,
   extractAccountEmailFromId,
   extractBucketIdFromRecord,
@@ -403,12 +404,44 @@ export function safeQuotaPayload(value) {
   return safe.value;
 }
 
-// 两种存储共用同一份样本语义。有检查点时以末点为准，末点缺值不能回退到旧的摘要。
+// 历史周期及其校准以稀疏末点为准，末点缺值不能回退到摘要。
 export function quotaSampleFraction(record) {
   const points = record?.checkpoints;
   if (points != null && !Array.isArray(points)) return null;
   const value = points?.length ? points.at(-1)?.fraction : record?.fraction;
   return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
+// schema_meta 只存两个当前窗口，与周期在同一事务发布。旧库表、检查点、年度冷库均不改变。
+function writeLiveSample(db, record) {
+  const match = record.id.match(/::(gemini-(?:5h|weekly))$/);
+  if (!match || !record.active) return;
+  let sample = record.liveSample;
+  if (sample === undefined) {
+    // 旧 JSON 曾同时保存真实顶层读数与稀疏检查点。仅在顶层确实提供一个独立、
+    // 非满额的新读数时保留它，不能为缺值、旧心跳或钳制后的满额补造来源。
+    const last = Array.isArray(record.checkpoints) ? record.checkpoints.at(-1) : null;
+    if (!Number.isSafeInteger(last?.atMs) || last.atMs >= record.lastAt ||
+        !Number.isFinite(record.fraction) || record.fraction === 1 || record.fraction === last.fraction) return;
+    sample = { atMs: record.lastAt, resetTimeMs: record.resetTimeMs, fraction: record.fraction };
+  }
+  const atMs = Number.isSafeInteger(sample?.atMs) ? sample.atMs : 0;
+  const resetTimeMs = Number.isSafeInteger(sample?.resetTimeMs) ? sample.resetTimeMs : 0;
+  checkQuotaIdentifiers(record.id);
+  const fraction = sample && sample.fraction === record.fraction ? quotaSampleFraction({ fraction: sample.fraction }) : null;
+  setMeta(db, 'live_' + match[1], JSON.stringify({ id: record.id, atMs, resetTimeMs, fraction }));
+}
+
+// 即时读数必须与历史摘要属于同一桶、同一周期和同一采样时刻。若相差已足以追加
+// 检查点，二者理应同步更新，此时不再接受不一致的记录。
+export function applyLiveQuotaSample(entry, sample) {
+  if (!entry || !sample || entry.id !== sample.id || entry.lastAt !== sample.atMs ||
+      entry.resetTimeMs !== sample.resetTimeMs || !Number.isSafeInteger(sample.atMs) ||
+      !Number.isFinite(sample.fraction) || sample.fraction < 0 || sample.fraction > 1 ||
+      Math.abs(entry.fraction - sample.fraction) >= MIN_FRACTION_CHANGE) return null;
+  const { fraction } = sample;
+  return { ...entry, fraction, remainingPct: Number((fraction * 100).toFixed(2)),
+    usedPct: Number(((1 - fraction) * 100).toFixed(2)) };
 }
 
 function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
@@ -776,6 +809,7 @@ function migrateLegacyFilesIntoOpenDb(db, opts = {}, now = Date.now(), { inTrans
       };
       const params = normalizeRecordToDbParams(enriched, { now });
       bindAndUpsertCycle(stmtCycle, stmtDetail, params);
+      writeLiveSample(db, item);
       importedCycles += 1;
     }
 
@@ -1115,16 +1149,21 @@ export function runQuotaSamplerTransaction(
       migrateLegacyFilesIntoOpenDb(db, { dataDir, appDataDir }, now, { inTransaction: true, preloaded });
 
       const activeRows = db.prepare(`
-        SELECT c.*, d.checkpoints_json
+        SELECT c.*, d.checkpoints_json, m.value AS live_sample
         FROM quota_cycles c
         LEFT JOIN quota_cycle_details d ON d.cycle_key = c.cycle_key
+        LEFT JOIN schema_meta m ON m.key = 'live_' || c.bucket_id
         WHERE c.active = 1
         ORDER BY c.last_at DESC
       `).all();
 
       const byKey = new Map();
       for (const r of activeRows) {
-        byKey.set(String(r.cycle_key), dbRowToSamplerRecord(r, r.checkpoints_json));
+        const record = dbRowToSamplerRecord(r, r.checkpoints_json);
+        if (r.live_sample != null) {
+          try { record.liveSample = JSON.parse(r.live_sample); } catch { /* 新采样可修复损坏的快照 */ }
+        }
+        byKey.set(String(r.cycle_key), record);
       }
 
       const recentByBucketStmt = db.prepare(`
@@ -1195,6 +1234,7 @@ export function runQuotaSamplerTransaction(
           bindAndUpsertCycle(stmtCycle, stmtDetail, params);
         }
       }
+      for (const record of result?.live || []) writeLiveSample(db, record);
       if (nextUsageRhythm) {
         setMeta(db, 'usage_rhythm_json', JSON.stringify(safeQuotaPayload(nextUsageRhythm)));
       }
@@ -1233,7 +1273,8 @@ export function queryActiveQuotaFromStore({
     db = openReadOnlyDb(hotPath);
     if (!db) return null;
     const rows = db.prepare(`
-      SELECT c.* ${verifySamples ? ', d.checkpoints_json' : ''} FROM quota_cycles c
+      SELECT c.*, m.value AS live_sample ${verifySamples ? ', d.checkpoints_json' : ''} FROM quota_cycles c
+      LEFT JOIN schema_meta m ON m.key = 'live_' || c.bucket_id
       ${verifySamples ? 'LEFT JOIN quota_cycle_details d ON d.cycle_key = c.cycle_key' : ''}
       WHERE c.active = 1
       ORDER BY c.last_at DESC
@@ -1247,7 +1288,15 @@ export function queryActiveQuotaFromStore({
             if (!checkpoints.length || checkpoints.length !== r.checkpoint_count ||
                 quotaSampleFraction({ checkpoints }) !== r.fraction) return null;
           }
-          return dbRowToCycleEntry(r, { freshnessMinutes, now });
+          const entry = dbRowToCycleEntry(r, { freshnessMinutes, now });
+          if (r.live_sample != null) {
+            if (verifySamples && !r.checkpoint_count) return null;
+            try { return applyLiveQuotaSample(entry, JSON.parse(r.live_sample)); }
+            catch { return null; }
+          }
+          // 旧库未保留最新值，热库有检查点也可能只是旧余额加新时间或钳制过的满额。
+          if (verifySamples && entry) entry.needsOriginal = true;
+          return entry;
         }
       }
       return null;

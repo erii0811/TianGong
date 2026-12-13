@@ -89,3 +89,8 @@ export function guardPermitBatch(memoryId, guard, { dataDir } = {}) {
 export function hasGuardPermit(memoryId, guard, ctx) {
   return !!guardPermitBatch(memoryId, guard, ctx);
 }
+
+// 账本只记本次签发的摘要，不写许可文件中的审批值和随机批次。
+export function guardPermitHash(batch) {
+  return isHash(batch) ? createHash('sha256').update(batch).digest('hex') : '';
+}

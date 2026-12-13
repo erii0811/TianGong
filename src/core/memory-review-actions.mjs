@@ -64,7 +64,7 @@ function loadReview(db, ctx) {
   }
   if (operation === 'expand_scope') {
     const events = evidence.expansionEventIds;
-    requireReview(primary.scope === 'project_private' && Array.isArray(events) && events.length > 0);
+    requireReview(primary.scope === 'project_private' && Object.keys(patch).length === 0 && Array.isArray(events) && events.length > 0);
     const expansion = ctx.checkReviewExpansionInTx?.(db, memoryId, events, { now, dataDir });
     requireReview(expansion?.ok === true && expansion.eligible === true, '扩大作用域缺少有效的跨项目失守或漏送证据');
   }

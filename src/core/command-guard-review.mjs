@@ -24,14 +24,27 @@ const validId = id => isSafeConversationId(id) && safeSignalIdentifier(id) === i
 
 function safePass(json) {
   try {
-    const { guardId, commandHash, callHash, mode, passKind, patterns } = JSON.parse(json);
+    const { guardId, permitHash, commandHash, callHash, mode, passKind, patterns } = JSON.parse(json);
     const matched = normalizeGuardPatterns(patterns);
-    if (![guardId, commandHash, callHash].every(s => typeof s === 'string') ||
+    if (![guardId, permitHash, commandHash, callHash].every(s => typeof s === 'string') ||
+        !/^[a-f0-9]{64}$/.test(permitHash) ||
         !matched || !['warn', 'deny'].includes(mode) || !['retry', 'once'].includes(passKind) ||
         mode === 'deny' && passKind !== 'once' || !/^[a-f0-9]{32}$/.test(guardId) ||
         !/^[a-f0-9]{64}$/.test(commandHash) || !/^(?:[a-f0-9]{64})?$/.test(callHash)) return null;
-    return { guardId, commandHash, callHash, mode, passKind, patterns: matched };
+    return { guardId, permitHash, commandHash, callHash, mode, passKind, patterns: matched };
   } catch { return null; }
+}
+
+// 同一守卫撤销再恢复仍沿用编号。必须能找到本次签发下的拦截，不能借另一批的拦截补账。
+function matchingBlock(db) {
+  const block = db.prepare(
+    "SELECT id FROM memory_events WHERE conversation_id=? AND memory_id=? AND workspace_hash=? " +
+    "AND channel='guard' AND event_type='guard_block' AND ts BETWEEN ? AND ? AND id<? AND json_valid(detail_json) " +
+    "AND json_extract(detail_json,'$.guardId')=? AND json_extract(detail_json,'$.permitHash')=? " +
+    "AND json_extract(detail_json,'$.commandHash')=? AND json_extract(detail_json,'$.mode')=? ORDER BY id DESC LIMIT 1"
+  );
+  return (row, detail) => block.get(row.conversation_id, row.memory_id, row.workspace_hash,
+    row.ts - PASS_TTL_MS, row.ts, row.id, detail.guardId, detail.permitHash, detail.commandHash, detail.mode)?.id;
 }
 
 function pendingPasses(db, now) {
@@ -45,22 +58,16 @@ function pendingPasses(db, now) {
     "SELECT json_extract(detail_json,'$.passEventId') AS id FROM memory_events " +
     "WHERE channel='guard' AND event_type='guard_false_block' AND json_valid(detail_json)"
   ).all().map(row => row.id));
-  const block = db.prepare(
-    "SELECT id FROM memory_events WHERE conversation_id=? AND memory_id=? AND workspace_hash=? " +
-    "AND channel='guard' AND event_type='guard_block' AND ts BETWEEN ? AND ? AND id<? AND json_valid(detail_json) " +
-    "AND json_extract(detail_json,'$.guardId')=? AND json_extract(detail_json,'$.commandHash')=? " +
-    "AND json_extract(detail_json,'$.mode')=? ORDER BY id DESC LIMIT 1"
-  );
+  const findBlock = matchingBlock(db);
   for (const row of rows) {
     const cid = row.conversation_id;
     if (done.has(row.id) || !validId(cid) || excluded.has(cid) || excluded.has(row.parent_conversation_id)) continue;
     const detail = safePass(row.detail_json);
     if (!detail) continue;
-    const previous = block.get(cid, row.memory_id, row.workspace_hash, row.ts - PASS_TTL_MS, row.ts, row.id,
-      detail.guardId, detail.commandHash, detail.mode);
-    if (!previous) continue;
+    const blockEventId = findBlock(row, detail);
+    if (!blockEventId) continue;
     if (!pending.has(cid)) pending.set(cid, []);
-    pending.get(cid).push({ row, detail, blockEventId: previous.id });
+    pending.get(cid).push({ row, detail, blockEventId });
   }
   return pending;
 }
@@ -151,6 +158,7 @@ function confirmedPasses(pending, ctx) {
 
 function commitConfirmed(db, confirmed) {
   const excluded = readEvolveDeliveryConversationsInTx(db);
+  const findBlock = matchingBlock(db);
   const get = db.prepare("SELECT * FROM memory_events WHERE id=? AND event_type='guard_pass' AND channel='guard'");
   const duplicate = db.prepare(
     "SELECT 1 FROM memory_events WHERE conversation_id=? AND memory_id=? AND event_type='guard_false_block' " +
@@ -161,7 +169,7 @@ function commitConfirmed(db, confirmed) {
     const { conversation_id: conversationId, parent_conversation_id: parentConversationId, memory_id: memoryId } = row;
     if (excluded.has(conversationId) || excluded.has(parentConversationId) ||
         duplicate.get(conversationId, memoryId, row.id) || JSON.stringify(get.get(row.id)) !== JSON.stringify(row) ||
-        transcriptStamp(root, path) !== stamp) continue;
+        findBlock(row, detail) !== blockEventId || transcriptStamp(root, path) !== stamp) continue;
     if (insertMemoryEventInTx(db, {
       memoryId, eventType: 'guard_false_block', channel: 'guard', ts: time, conversationId, parentConversationId,
       workspaceHash: row.workspace_hash, isSubsession: Boolean(row.is_subsession),

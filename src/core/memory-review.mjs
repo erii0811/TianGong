@@ -276,6 +276,27 @@ function memorySummary(m) {
   };
 }
 
+function establishedGuard(m, context, now) {
+  if (m.tier !== 'T3') return false;
+  const { revisions, undone, local } = context(m);
+  const start = revisions.findLast(r => !undone.has(r.id) && r.action === 'tier_change' && json(r.after_json).tier === 'T3');
+  return Boolean(start && start.ts <= now - MONTH && !local.some(e => e.ts >= now - MONTH && e.eventType === 'failed'));
+}
+
+/** 审批时重读原提案依赖的守卫，后到的反例和撤销不能被提案生成时的快照掩盖。 */
+export function canRetireInTx(db, memoryId, guardingIds, now) {
+  if (!validId(now) || !Array.isArray(guardingIds) || !guardingIds.length || !guardingIds.every(validId)) return false;
+  const current = readMemorySnapshotInTx(db, memoryId);
+  if (!native(current, now) || !soft(current)) return false;
+  const context = projections(db, now);
+  if (context(current).local.some(e => counter(e) && e.ts >= now - MONTH)) return false;
+  return guardingIds.some(id => {
+    const guard = readMemorySnapshotInTx(db, id);
+    return native(guard, now) && sameScope(guard, current) && cause(guard) === cause(current) &&
+      establishedGuard(guard, context, now);
+  });
+}
+
 function reviewTopic(m, peers, duplicates, context, now) {
   const ctx = context(m);
   const { contentMs, local, decision } = ctx;
@@ -294,12 +315,7 @@ function reviewTopic(m, peers, duplicates, context, now) {
   const expansion = expansionFor(m, peers, context).slice(-64);
   if (expansion.length) operations.push('expand_scope');
   // 退役针对同一根因的软提醒。不能连同仍在执行的守卫一起删除。
-  const guards = localPeers.filter(p => {
-    if (p.tier !== 'T3') return false;
-    const { revisions, undone, local } = context(p);
-    const start = revisions.findLast(r => !undone.has(r.id) && r.action === 'tier_change' && json(r.after_json).tier === 'T3');
-    return start && start.ts <= now - MONTH && !local.some(e => e.ts >= now - MONTH && e.eventType === 'failed');
-  });
+  const guards = localPeers.filter(p => establishedGuard(p, context, now));
   if (guards.length && !examples.some(e => e.ts >= now - MONTH)) operations.push('retire');
   if (!operations.length) return null;
   const promotion = promotionFor(m, ctx);

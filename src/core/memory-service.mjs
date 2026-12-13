@@ -611,7 +611,8 @@ function reactivateIdleInTx(db, before, after, now, triggersChanged, resaved = f
 
 // 在写事务结束前核实终态。抛错让记忆、修订和账本一并回滚，延后提交的正文文件也不会落盘。
 function approvePendingInTx(db, proposalId, now) {
-  const marked = db.prepare("UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ? AND status = 'pending'")
+  const marked = db.prepare(`UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ? AND status = 'pending'
+    AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='inbox_file_intent:' || evolution_inbox.id)`)
     .run(now, proposalId);
   if (marked.changes !== 1) throw fileGuardError('CONFLICT', '提案已处理或不存在，本次修改未生效');
 }

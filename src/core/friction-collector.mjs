@@ -2538,6 +2538,7 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
     const update = db.prepare(`UPDATE evolution_inbox SET workspace_hash=?, target_kind=?, dedupe_key=?,
       title=?, rationale=?, evidence_json=?, draft_payload_json=?
       WHERE id=? AND status='pending' AND decided_ms IS NULL AND estimated_token_tax IS NULL
+        AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='inbox_file_intent:' || evolution_inbox.id)
         AND workspace_hash=? AND target_kind=? AND dedupe_key=? AND title=? AND rationale=?
         AND evidence_json=? AND draft_payload_json=?
         AND NOT EXISTS (SELECT 1 FROM evolution_inbox WHERE status='pending' AND dedupe_key=? AND id<>?)`);

@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { withFileLockSync } from '../../core/atomic-fs.mjs';
 import { guardCommandHash, learnGuardPatterns } from '../../core/command-guard.mjs';
-import { guardPermitBatch, hasGuardPermit, normalizeApprovedGuard } from '../../core/command-guard-permit.mjs';
+import { guardPermitBatch, guardPermitHash, hasGuardPermit, normalizeApprovedGuard } from '../../core/command-guard-permit.mjs';
 import { guardGroupCalibration } from '../../core/guard-calibration.mjs';
 import { DELIVERY_HOST_ID } from '../../core/evolution-contract.mjs';
 import { appendPendingSignal, getPendingSignalsPath, safeSignalIdentifier } from '../../core/friction-log.mjs';
@@ -151,14 +151,14 @@ function recordHits(decision, input, callId, dataDir) {
   const receipt = randomBytes(12).toString('hex');
   const file = getPendingSignalsPath(dataDir);
   const deadline = performance.now() + SIGNAL_LOCK_BUDGET_MS;
-  for (const { entry, guard, patterns } of decision.hits) {
+  for (const { entry, guard, patterns, batch } of decision.hits) {
     const blocked = decision.blocks.some(b => b.entry.id === entry.id);
     const guardAction = blocked ? 'guard_block' : decision.passKind ? 'guard_pass' : '';
     // 只有放行与真实拦截才是对应动作；warn 提醒后命中其它命令只记送达，不能拿它收窄。
     const payload = {
       channel: 'guard', ids: [entry.id], isSubsession: identity.isSubsession,
       parentConversationId: identity.isSubsession && validId(identity.rootConversationId) ? identity.rootConversationId : '',
-      mode: guard.mode, guardId: guard.guardId, patterns, commandHash, callHash,
+      mode: guard.mode, guardId: guard.guardId, permitHash: guardPermitHash(batch), patterns, commandHash, callHash,
       guardAction, passKind: decision.passKind
     };
     assertManagedFile(dataDir, file);

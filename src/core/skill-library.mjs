@@ -36,6 +36,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync, sleepSyncMs, withFileLockSync } from './atomic-fs.mjs';
+import { readInboxFileIntents } from './inbox-file-intent.mjs';
 import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
 import { decodeTextFile, decodeUtf8Text } from './text-file-encoding.mjs';
 import { probeClaudeConfigDir, resolveClaudeConfigDir } from './claude-source.mjs';
@@ -102,6 +103,11 @@ export function isValidSkillName(name) {
   if (!n || Array.from(n).length > 64 || n !== n.trim() || unsafeMemoryPath(n)) return false;
   if (n.startsWith('.') || /[. ]$/.test(n)) return false;
   return !/[\\/:*?"<>|\u0000-\u001f]/.test(n);
+}
+
+/** 入库与中断恢复必须从同一份原提案得到同一目录名。 */
+export function draftSkillName(name) {
+  return String(name || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
 }
 
 /**
@@ -684,6 +690,9 @@ function withManifestLock(opts, fn) {
   const lock = getSkillManifestPath(opts) + '.lock';
   assertManagedFile(homeOf(opts), lock);
   return withFileLockSync(lock, () => {
+    if (readInboxFileIntents(opts).some(row => JSON.parse(row.value).kind === 'skill_draft')) {
+      throw new Error('上次技能审批尚未恢复，暂不更改技能清单或生成副本');
+    }
     const record = manifestRecord(opts);
     const { manifest, dropped } = readSkillManifestReport(record);
     return fn({ manifest, dropped, check: record.check, save: () => record.write({ ...manifest, version: MANIFEST_VERSION }) });
@@ -747,7 +756,7 @@ export function setSkillHostEnabled(hostId, enabled, opts = {}) {
 /**
  * 列出技能库里的技能：[{ name, dir, baseText, overlays: { 宿主: 文本 }, files: [相对路径], description, error }]
  */
-export function listLibrarySkills(opts = {}, { strict = false } = {}) {
+export function listLibrarySkills(opts = {}, { strict = false, snapshots } = {}) {
   const root = getSkillLibraryDir(opts);
   let ents = [];
   try {
@@ -768,7 +777,8 @@ export function listLibrarySkills(opts = {}, { strict = false } = {}) {
       continue;
     }
     try {
-      checkedFiles(dir);
+      const hashes = checkedFiles(dir);
+      snapshots?.set(ent.name, hashes);
     } catch {
       item.error = '包含疑似凭据、链接或无法安全检查的文件，已保留原件';
       out.push(item);
@@ -1157,21 +1167,10 @@ export function syncSkillLibrary(opts = {}) {
   const home = homeOf(opts);
   const ctx = { ...opts, tiangongHome: home };
   const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0, manifestDropped: 0 };
-  let library;
-  try {
-    library = listLibrarySkills(ctx, { strict: true });
-  } catch (err) {
-    return { ...result, ok: false, skipped: true, reason: 'library_unreadable', error: String(err?.message || err) };
-  }
-  if (mode === 'auto' && library.length === 0 && !existsSync(getSkillManifestPath(ctx))) {
+  if (mode === 'auto' && !existsSync(getSkillLibraryDir(ctx)) && !existsSync(getSkillManifestPath(ctx))) {
     // 没有技能库也从未生成过：不写任何文件
     return result;
   }
-  const hostRead = readSkillHostConfig(ctx);
-  if (!hostRead.ok) {
-    return { ...result, ok: false, skipped: true, reason: 'config_unreadable', code: hostRead.code, error: hostRead.message, backupPath: hostRead.backupPath };
-  }
-  const hostCfg = hostRead.hosts;
   let cache = null;
   const cacheState = () => {
     if (!cache) {
@@ -1182,7 +1181,32 @@ export function syncSkillLibrary(opts = {}) {
     return cache;
   };
   try {
-    withSkillChanges(ctx, result, (changes, { manifest, dropped, save }) => {
+    withSkillChanges(ctx, result, (changes, { manifest, dropped, save, check }) => {
+      // 与审批共用清单锁。等待锁时写者可能已经回滚，严禁沿用锁外读取的正文或附件。
+      const snapshots = new Map();
+      let library;
+      try {
+        library = listLibrarySkills(ctx, { strict: true, snapshots });
+      } catch (err) {
+        Object.assign(result, { ok: false, skipped: true, reason: 'library_unreadable', error: String(err?.message || err) });
+        return;
+      }
+      if (mode === 'auto' && !library.length && !existsSync(getSkillManifestPath(ctx))) return;
+      const hostRead = readSkillHostConfig(ctx);
+      if (!hostRead.ok) {
+        Object.assign(result, { ok: false, skipped: true, reason: 'config_unreadable', code: hostRead.code, error: hostRead.message, backupPath: hostRead.backupPath });
+        return;
+      }
+      const hostCfg = hostRead.hosts;
+      const checkSource = name => {
+        const dir = join(getSkillLibraryDir(ctx), name);
+        assertManagedFile(home, join(dir, SKILL_FILENAME));
+        const current = existsSync(dir) ? checkedFiles(dir) : null;
+        const source = snapshots.get(name);
+        if (source ? !current || !sameHashes(source, current) : current) {
+          throw new Error('生成期间技能库内容已变化，请重新检查');
+        }
+      };
       // 不合规的生成记录（技能名或文件路径越界）读入时已丢弃，本轮写回清单时一并去掉
       result.manifestDropped = dropped;
       const before = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending });
@@ -1219,6 +1243,8 @@ export function syncSkillLibrary(opts = {}) {
             }
           }
           try {
+            check();
+            checkSource(op.name);
             applyOp(op, hctx, home, nowMs, hr.backups, changes);
             if (op.kind === 'remove') {
               delete hm.skills[op.name];
@@ -1244,7 +1270,10 @@ export function syncSkillLibrary(opts = {}) {
         result.hosts[hostId] = hr;
       }
       const changed = dropped > 0 || JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending }) !== before;
-      if (changed || mode === 'now') {
+      // 首次审批回滚后可能只剩空目录。保留错误提示，无可用技能时不凭空创建生成清单。
+      const needManifest = existsSync(getSkillManifestPath(ctx)) || library.some(item => !item.error);
+      if ((changed && needManifest) || mode === 'now') {
+        for (const { op } of changes) checkSource(op.name);
         manifest.lastSync = { at: nowMs, mode, written: result.written, removed: result.removed, deferred: result.deferred, conflicts: result.conflicts };
         save();
       }
@@ -1450,6 +1479,26 @@ function ensureSkillFrontmatter(content, name, description) {
   return serializeSkillDocument({ frontmatter: blocks, preamble: doc.preamble, sections: doc.sections });
 }
 
+function draftManifestBytes(manifest, input, nowMs) {
+  const { name } = input;
+  const prev = isPlainObject(manifest.library[name]) ? manifest.library[name] : {};
+  manifest.library[name] = {
+    ...prev, origin: input.origin || 'draft', proposalId: input.proposalId,
+    ...(input.workspaceHash ? { workspaceHash: input.workspaceHash } : {}),
+    createdAt: Number(prev.createdAt || nowMs), updatedAt: nowMs
+  };
+  const bytes = Buffer.from(JSON.stringify({ ...manifest, version: MANIFEST_VERSION }, null, 2) + '\n');
+  if (bytes.length > MAX_MANIFEST_BYTES) return null;
+  parseCheckedJson(bytes.toString('utf8'));
+  return bytes;
+}
+
+/** 仅由已持有清单锁的恢复流程调用，返回待比对的清单，不执行写入。 */
+export function rebuildDraftManifest(opts, input, nowMs) {
+  const { manifest } = readSkillManifestReport(manifestRecord(opts));
+  return draftManifestBytes(manifest, input, nowMs);
+}
+
 /**
  * 技能草案批准后进技能库（§7.6）：写 <技能库>/<名称>/SKILL.md（缺 YAML 头时补 name 与 description，name 与目录名一致）；
  * 同名技能已存在时先把原 SKILL.md 备份到 <天工目录>/backups/<时间>/skills/library/<名称>/，再替换通用流程（覆盖层与附带文件保留）
@@ -1496,20 +1545,13 @@ export function installSkillFromDraft(input = {}, opts = {}) {
           replaced = true;
         }
         const index = getSkillManifestPath(ctx);
-        const prev = isPlainObject(manifest.library[name]) ? manifest.library[name] : {};
-        manifest.library[name] = {
-          ...prev, origin: input.origin || 'draft', proposalId: input.proposalId,
-          ...(input.workspaceHash ? { workspaceHash: input.workspaceHash } : {}),
-          createdAt: Number(prev.createdAt || nowMs), updatedAt: nowMs
-        };
-        const bytes = Buffer.from(JSON.stringify({ ...manifest, version: MANIFEST_VERSION }, null, 2) + '\n');
-        if (bytes.length > MAX_MANIFEST_BYTES) return fail('TOO_LARGE', '技能清单过大，未批准');
-        parseCheckedJson(bytes.toString('utf8'));
+        const bytes = draftManifestBytes(manifest, { ...input, name }, nowMs);
+        if (!bytes) return fail('TOO_LARGE', '技能清单过大，未批准');
         assertManagedFile(home, index);
         const priorIndex = existsSync(index) ? readFileSync(index) : null;
         check();
         const result = opts.approve(write => {
-          if (!unchanged) write(home, filePath, before, text);
+          write(home, filePath, before, unchanged ? before : text);
           write(home, index, priorIndex, bytes);
         });
         if (!result.ok) return result;

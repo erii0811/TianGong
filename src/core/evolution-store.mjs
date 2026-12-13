@@ -9,6 +9,8 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { sharedMemoryTitle } from './repo-memory-key.mjs';
+import { hasInboxFileIntent } from './inbox-file-intent.mjs';
 import {
   closeSync,
   existsSync,
@@ -1989,7 +1991,7 @@ function readOptionalNumber(memory, camel, snake) {
  * 新增字段：memoryType、description、why、howToApply、hosts、filePath、contentHash、externalRef、tier、pinned、
  * health、confidence、reviewDueMs、governance；triggers 与便捷数组见 normalizeTriggerInputs
  */
-export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now = Date.now(), verifySource } = {}) {
   try {
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, reason: 'exclusive_lock' };
@@ -2000,7 +2002,15 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
       return { skipped: false, id: null, created: false, updated: false };
     }
 
-    const outcome = runWriteTransaction(dataDir, (db) => upsertNormalizedMemoryInTx(db, n, memory.replaceTriggers, nowMs));
+    const outcome = runWriteTransaction(dataDir, db => {
+      if (n.scope === 'project_shared' && hasInboxFileIntent(db, 'memory_shared', n.workspaceHash)) {
+        return { ok: false, reason: 'recovery_required', error: '正在核对共享提案，已暂停同步' };
+      }
+      if (n.scope === 'project_shared' && verifySource && !verifySource()) {
+        return { ok: false, reason: 'source_changed', error: '共享文件已经变化，下次同步时重新读取' };
+      }
+      return upsertNormalizedMemoryInTx(db, n, memory.replaceTriggers, nowMs);
+    });
     return { skipped: false, ...outcome };
   } catch {
     return { skipped: false, id: null, created: false, updated: false };
@@ -2389,6 +2399,9 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
       ).get(dedupeKey);
 
       if (existing) {
+        if (db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get('inbox_file_intent:' + existing.id)) {
+          return { rejected: true, reason: 'recovery_required' };
+        }
         const prior = safeParseJsonObject(existing.evidence_json);
         if ((prior.source === 'evolve_report') !== fromReport || (fromReport && prior.sourceKind !== inEvidence.sourceKind) ||
             dbInTx && (existing.workspace_hash !== workspaceHash || existing.target_kind !== targetKind ||
@@ -2629,6 +2642,7 @@ export function decideInboxProposal(id, status, { dataDir, now = Date.now(), ski
       const res = db.prepare(`
         UPDATE evolution_inbox SET status = ?, decided_ms = ?
         WHERE id = ? AND status = 'pending'
+          AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='inbox_file_intent:' || evolution_inbox.id)
           AND (target_kind NOT IN ('stale_cleanup','tier_change','rule_patch','tiangong_calibration') OR ? = 'rejected')
           AND (target_kind <> 'tiangong_calibration' OR NOT EXISTS (
             SELECT 1 FROM schema_meta WHERE key='setting_calibration_intent'
@@ -2780,6 +2794,7 @@ export function consumeMemoryFeedbackSignals({
           if (channel === 'guard' && /^[a-f0-9]{32}$/.test(payload.guardId) &&
               /^[a-f0-9]{64}$/.test(payload.commandHash)) {
             detail.guardId = payload.guardId;
+            if (typeof payload.permitHash === 'string' && /^[a-f0-9]{64}$/.test(payload.permitHash)) detail.permitHash = payload.permitHash;
             detail.commandHash = payload.commandHash;
             detail.callHash = /^[a-f0-9]{64}$/.test(payload.callHash) ? payload.callHash : '';
             detail.patterns = normalizeGuardPatterns(payload.patterns) || [];
@@ -3608,15 +3623,18 @@ export function findMemoryUniqueKeyOwnerInTx(db, { memoryId = 0, workspaceHash, 
   const nextTitle = title !== undefined ? redactCredentials(String(title ?? '')).text.trim() : String(cur?.title ?? '');
   if (!nextTitle) return null;
   const nextScope = scope !== undefined && VALID_MEMORY_SCOPES.has(String(scope)) ? String(scope) : String(cur?.scope ?? scope ?? '');
-  const row = db.prepare(
+  const ws = workspaceHash !== undefined ? String(workspaceHash ?? '') : String(cur?.workspace_hash ?? '');
+  const ref = externalRef !== undefined ? String(externalRef ?? '') : String(cur?.external_ref ?? '');
+  let row = db.prepare(
     'SELECT id, title, status, scope, source_type FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ? AND id <> ? LIMIT 1'
-  ).get(
-    workspaceHash !== undefined ? String(workspaceHash ?? '') : String(cur?.workspace_hash ?? ''),
-    nextScope,
-    nextTitle,
-    externalRef !== undefined ? String(externalRef ?? '') : String(cur?.external_ref ?? ''),
-    id
-  );
+  ).get(ws, nextScope, nextTitle, ref, id);
+  if (!row && nextScope === 'project_shared' && !ref) {
+    const canonical = sharedMemoryTitle(nextTitle);
+    for (const old of db.prepare(`SELECT id,title,status,scope,source_type FROM project_memories
+      WHERE workspace_hash=? AND scope='project_shared' AND external_ref='' AND id<>?`).iterate(ws, id)) {
+      if (sharedMemoryTitle(old.title) === canonical) { row = old; break; }
+    }
+  }
   return row
     ? { id: Number(row.id), title: String(row.title || ''), status: String(row.status || 'active'), scope: String(row.scope || ''), sourceType: String(row.source_type || 'native') }
     : null;

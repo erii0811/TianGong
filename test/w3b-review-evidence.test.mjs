@@ -253,3 +253,47 @@ test('复审只在同根因守卫实际升档满三十天且无失守时建议�
   event(guard, 'failed');
   assert.equal(topic(reminder), undefined);
 });
+
+for (const mode of ['still_valid', 'guard_removed', 'guard_failed', 'reminder_missed']) {
+  test('退役审批在写事务内重查原守卫与反例 ' + mode, async t => {
+    const { ctx, memory, event } = fixture(t);
+    const { applyInboxProposalDecision } = await import('../src/core/evolution-engine.mjs');
+    const guidance = '构建前核对参数';
+    const id = memory({ guidance }, now - 40 * DAY);
+    const guard = memory({ guidance }, now - 40 * DAY);
+    assert.ok(updateMemoryContent(guard, { tier: 'T3' }, { ...ctx, now: now - 31 * DAY, action: 'tier_change' }).ok);
+    const round = exportEvolveRound({ ...ctx, kind: 'review' });
+    assert.equal(round.topics.length, 1);
+    const original = round.topics[0];
+    assert.deepEqual(original.snapshot.guardingIds, [guard]);
+    const { runId } = startEvolutionRun({ ...ctx, ...round });
+    assert.ok(attachEvolutionRun({ ...ctx, runId, conversationId: 'review-guard' }).ok);
+    const file = join(round.runDir, 'proposals.json');
+    writeFileSync(file, JSON.stringify({
+      runId, decisions: [{ topicKey: original.topicKey, verdict: 'accepted', reason: '有守卫', proposalIndexes: [0] }],
+      proposals: [{ title: '退役旧提醒', targetKind: 'memory_update', draftPayload: {
+        memoryId: id, action: 'forget', operation: 'retire', reason: '已有守卫', patch: {}
+      } }]
+    }));
+    assert.ok(importEvolutionReport({ ...ctx, runId, file }).ok);
+    if (mode === 'guard_removed') {
+      assert.ok(updateMemoryContent(guard, { tier: 'T1' }, { ...ctx, now: now + 1, action: 'tier_change' }).ok);
+    }
+    if (mode === 'guard_failed') event(guard, 'failed', { ts: now + 1 }, { reportedExitCode: 1 });
+    if (mode === 'reminder_missed') event(id, 'missed', { ts: now + 1 }, { reportedExitCode: 1 });
+    const approved = applyInboxProposalDecision({ ...ctx, now: now + 10, proposalId: listInboxProposals(ctx)[0].id, decision: 'approved' });
+    assert.equal(approved.ok, mode === 'still_valid', approved.error);
+    assert.equal(listInboxProposals(ctx)[0].status, mode === 'still_valid' ? 'approved' : 'pending');
+    assert.equal(getProjectMemoryById(id, ctx).status, mode === 'still_valid' ? 'archived' : 'active');
+  });
+}
+
+test('扩大作用域只变更范围，不能附带改写内容、宿主或触发条件', async () => {
+  const { validateProposalInput } = await import('../src/core/evolution-engine.mjs');
+  const proposal = patch => validateProposalInput({ targetKind: 'memory_update', title: '扩域',
+    draftPayload: { memoryId: 1, action: 'update', operation: 'expand_scope', reason: '跨项目反例', patch } });
+  assert.equal(proposal({}).ok, true);
+  for (const patch of [{ body: '其它内容' }, { hosts: ['elsewhere'] }, { triggers: [] }]) {
+    assert.equal(proposal(patch).ok, false);
+  }
+});

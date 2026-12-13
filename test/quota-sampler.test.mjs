@@ -684,7 +684,7 @@ test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平�
 
     const snap = readQuotaSamples({ dataDir, freshnessMinutes: 5, now: t0 + 20 * 60_000 });
     assert.equal(snap.fiveHour.fresh, true);
-    assert.equal(snap.fiveHour.remainingPct, 89);
+    assert.equal(snap.fiveHour.remainingPct, 89.01, '最新读数独立于 89% 的历史检查点');
     assert.equal(snap.fiveHour.checkpointCount, 2);
 
     // 超过 5h 单周期 64 点上限时，保留周期首点（0.91）+ 最近 63 个变化点

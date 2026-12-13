@@ -15,6 +15,7 @@ import { readConversationSummaries, readQuotaHistory } from '../core/antigravity
 import {
   DEFAULT_ANCHOR_THROTTLE_MS,
   auditMemoryAnchors,
+  recoverInboxFileApprovals,
   formatDeterministicMiningSummary,
   runDeterministicMining,
   triggerSemanticEvolveSession
@@ -632,6 +633,9 @@ function createEvolutionMaintainer({
     }
 
     ensureProductMigration(now);
+
+    const recovery = recoverInboxFileApprovals({ dataDir, now });
+    if (recovery.recovered) emitUpdated({ action: 'fileApprovalRecovered', count: recovery.recovered });
 
     if (productMigrationDone && (lastRelocationAttemptAt === 0 || Math.abs(now - lastRelocationAttemptAt) >= 10 * 60 * 1000)) {
       lastRelocationAttemptAt = now;

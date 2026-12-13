@@ -402,18 +402,12 @@ function parseResetTimeMs(raw) {
 
 /**
  * 解析 remainingFraction：
- * - 合法有限数值直接 clamp 到 [0, 1]
+ * - 越界或类型错误都是未知，不能钳成满额或耗尽
  * - Protobuf3 protojson 在数值为 0 时常省略该字段：若存在未来有效 resetTime，说明该窗口已耗尽（0%）
  */
 function parseRemainingFraction(rawFraction, resetTimeMs, now) {
-  if (typeof rawFraction === 'number' && Number.isFinite(rawFraction)) {
-    if (rawFraction < -0.0001 || rawFraction > 1.0001) return null;
-    return clampFraction(rawFraction);
-  }
-  if (rawFraction === undefined || rawFraction === null) {
-    if (resetTimeMs > now) return 0;
-  }
-  return null;
+  if (rawFraction === undefined && resetTimeMs > now) return 0;
+  return Number.isFinite(rawFraction) && rawFraction >= 0 && rawFraction <= 1 ? rawFraction : null;
 }
 
 function classifyBucketKey(bucket, groupDisplayName = '') {
@@ -464,7 +458,8 @@ export function parseQuotaSummaryResponse(body, { now = Date.now(), accountEmail
 
       const resetTimeMs = parseResetTimeMs(bucket.resetTime);
       const fraction = parseRemainingFraction(bucket.remainingFraction, resetTimeMs, now);
-      if (fraction === null) continue;
+      // Gemini 的坏样本也须传到写入端，使本轮未知窗口不再借用上一轮的余额。
+      if (fraction === null && !bucketKey.startsWith('gemini-')) continue;
 
       const windowName = bucketKey.endsWith('-weekly') ? 'weekly' : '5h';
       const nextItem = {
@@ -478,7 +473,7 @@ export function parseQuotaSummaryResponse(body, { now = Date.now(), accountEmail
       };
 
       const existing = byKey.get(bucketKey);
-      if (!existing || nextItem.fraction < existing.fraction) {
+      if (!existing || fraction === null || (existing.fraction !== null && fraction < existing.fraction)) {
         byKey.set(bucketKey, nextItem);
       }
     }
@@ -578,9 +573,9 @@ export function parseUserStatusFallbackResponse(body, { now = Date.now(), accoun
     const qi = cfg.quotaInfo;
     if (!qi || typeof qi !== 'object') continue;
     const resetTimeMs = parseResetTimeMs(qi.resetTime);
-    const hasExplicitFraction = typeof qi.remainingFraction === 'number' && Number.isFinite(qi.remainingFraction);
+    const hasExplicitFraction = qi.remainingFraction !== undefined;
     const fraction = parseRemainingFraction(qi.remainingFraction, resetTimeMs, now);
-    if (fraction === null) continue;
+    if (fraction === null && !hasExplicitFraction) continue;
 
     // 距重置超过 24 小时归入周限额，否则归入 5h 窗口
     const isWeekly = resetTimeMs > 0 && (resetTimeMs - now) > 24 * 3600 * 1000;
@@ -597,12 +592,12 @@ export function parseUserStatusFallbackResponse(body, { now = Date.now(), accoun
 
     if (isWeekly) {
       if (hasExplicitFraction) {
-        if (!worstExplicitWeekly || candidate.fraction < worstExplicitWeekly.fraction) worstExplicitWeekly = candidate;
+        if (!worstExplicitWeekly || fraction === null || fraction < worstExplicitWeekly.fraction) worstExplicitWeekly = candidate;
       } else if (!worstInferredWeekly || candidate.fraction < worstInferredWeekly.fraction) {
         worstInferredWeekly = candidate;
       }
     } else if (hasExplicitFraction) {
-      if (!worstExplicit5h || candidate.fraction < worstExplicit5h.fraction) worstExplicit5h = candidate;
+      if (!worstExplicit5h || fraction === null || fraction < worstExplicit5h.fraction) worstExplicit5h = candidate;
     } else if (!worstInferred5h || candidate.fraction < worstInferred5h.fraction) {
       worstInferred5h = candidate;
     }
@@ -1278,8 +1273,10 @@ function mergeBucketsIntoWorkingRecords(
 
   for (const nextBucket of buckets) {
     if (!nextBucket || typeof nextBucket.id !== 'string') continue;
-    const sampleAt = Number(nextBucket.atMs || now);
-    const frac = clampFraction(Number(nextBucket.fraction));
+    const sampleAt = nextBucket.atMs ?? now;
+    const frac = nextBucket.fraction;
+    // 异常读数只让本次快照失效，不进入历史、观测或校准。
+    if (!Number.isSafeInteger(sampleAt) || sampleAt <= 0 || !Number.isFinite(frac) || frac < 0 || frac > 1) continue;
     const nextReset = Number(nextBucket.resetTimeMs || 0);
     const maxCheckpoints = getMaxCheckpointsForRecord(nextBucket.window, nextBucket.bucketId);
 
@@ -1351,7 +1348,8 @@ function mergeBucketsIntoWorkingRecords(
     } else if (prev && Array.isArray(prev.checkpoints) && prev.checkpoints.length > 0) {
       // 若历史点因 SQLite 延迟写入偏小，按原时间点自动补全回算；并折叠旧版冗余平直心跳点
       const rawPrev = dedupeFlatCheckpoints(
-        prev.checkpoints.filter((cp) => cp && Number.isFinite(Number(cp.atMs)) && Number.isFinite(Number(cp.fraction)))
+        prev.checkpoints.filter((cp) => Number.isFinite(cp?.atMs) && Number.isFinite(cp.fraction) &&
+          cp.fraction >= 0 && cp.fraction <= 1)
       );
       const recoveredPrev = rawPrev.map((cp) => {
         if (!curObs || !hasCheckpointObservation(cp)) return cp;
@@ -1509,6 +1507,16 @@ function mergeBucketsIntoWorkingRecords(
     }
   }
 
+  // 只发布本轮实际回报的窗口。未回报或无效时保留旧周期和轨迹，但撤下实时读数。
+  const live = [];
+  for (const record of records) {
+    if (!record.active || !/::gemini-(5h|weekly)$/.test(record.id)) continue;
+    record.liveSample = upserts.includes(record)
+      ? { atMs: record.lastAt, resetTimeMs: record.resetTimeMs, fraction: record.fraction }
+      : { atMs: now, fraction: null };
+    live.push(record);
+  }
+
   // 计算并合并各池近期个人日均活跃作息基线（保留历史其他账号记录不被覆盖）
   let usageRhythm = null;
   if (usageObserver && typeof usageObserver.measureDailyRhythm === 'function') {
@@ -1541,6 +1549,7 @@ function mergeBucketsIntoWorkingRecords(
 
   return {
     records: records.filter((r) => !r._deleted),
+    live,
     upserts,
     archiveKeys: Array.from(archiveKeys),
     deleteKeys: Array.from(deleteKeys),
@@ -1566,13 +1575,19 @@ export function mergeAndSaveQuotaSamples(
     byokSource = '',
     observeUsage = null,
     usageObserver = null,
+    missingResponse = false,
     hotRetentionDays = HOT_RETENTION_DAYS,
     now = Date.now()
   } = {}
 ) {
-  if (!Array.isArray(buckets) || buckets.length === 0) return null;
+  if (!Array.isArray(buckets) || (!buckets.length && !missingResponse)) return null;
   checkQuotaIdentifiers(accountEmail);
   for (const bucket of buckets) checkQuotaIdentifiers(bucket?.id, bucket?.bucketId, bucket?.window);
+
+  // Sidecar 和 MCP 可能先发后到。在写锁内核对批次时间，重置或切号也不允许旧包复活。
+  const latestAt = buckets.length ? Math.max(...buckets.map(b => Number.isSafeInteger(b?.atMs) ? b.atMs : now)) : now;
+  const superseded = records => records.some(r => r.active && /::gemini-(5h|weekly)$/.test(r.id) &&
+    (r.liveSample?.atMs ?? r.lastAt) > latestAt);
 
   const resolveActiveEmail = () => {
     let email = normalizeAccountEmail(accountEmail);
@@ -1603,6 +1618,7 @@ export function mergeAndSaveQuotaSamples(
         recordAccountSwitch: recSwitch,
         recordByokState: recByok
       }) => {
+        if (superseded(workingRecords)) return {};
         let timeline = initialTimeline;
         if (activeEmail) {
           knownEmails.add(activeEmail);
@@ -1658,6 +1674,7 @@ export function mergeAndSaveQuotaSamples(
       records.push({ ...item, cycleKey: item.cycleKey || buildCycleKey(item) });
     }
 
+    if (superseded(records) || (missingResponse && !records.length)) return { path: targetPath, records };
     const activeEmail = resolveActiveEmail();
     if (activeEmail) knownEmails.add(activeEmail);
 
@@ -1789,6 +1806,13 @@ export async function sampleQuotaOnce({
   });
 
   if (!fetched.ok || fetched.buckets.length === 0) {
+    // 远端已查询而两个端点都未报出余额时，不再把上次成功的两个窗口当成实时证据。
+    // 未配置凭据等主动跳过的场景不改缓存，避免未接通的进程撤销其他采样器的读数。
+    if (!fetched.skipped) {
+      try {
+        mergeAndSaveQuotaSamples([], { quotaSamplesPath, dataDir, appDataDir, missingResponse: true, now });
+      } catch { /* 存储失败按原有路径返回采样失败，不阻断宿主。 */ }
+    }
     const fallbackSnapshot = readQuotaSamples({
       quotaSamplesPath,
       dataDir,
@@ -1851,9 +1875,9 @@ export async function sampleQuotaOnce({
     now
   });
   return {
-    ok: true,
+    ok: latest.available,
     skipped: false,
-    reason: '',
+    reason: latest.available ? '' : 'no_buckets',
     source: fetched.source,
     accountEmail: fetched.accountEmail || latest.accountEmail || '',
     quota: latest

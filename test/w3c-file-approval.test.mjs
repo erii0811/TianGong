@@ -9,6 +9,7 @@ import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
 import { attachEvolutionRun, importEvolutionReport, startEvolutionRun } from '../src/core/evolution-reports.mjs';
 import { getSkillLibraryDir, getSkillManifestPath } from '../src/core/skill-library.mjs';
+import { syncRepoSharedMemories } from '../src/core/repo-memory-sync.mjs';
 import { REPO_REL } from '../src/core/repo-tiangong.mjs';
 import {
   listInboxProposals, listProjectMemories, insertFrictionSignals, upsertProjectMemory, withEvolutionWriteTransaction
@@ -106,3 +107,48 @@ for (const target of Object.keys(drafts)) {
     });
   }
 }
+
+for (const [where, oldTitle, newTitle] of [
+  ['file', '评审  流程', '评审 流程'], ['db', '评审 流程', '评审  流程'],
+  ['db', '评审\n流程', '评审 流程'], ['synced', '评审 流程', '评审\t流程'],
+  ['synced', '评审 流程', '评审\n流程'], ['synced', '评审 流程', '评审  流程']
+]) {
+  test('共享审批按实际同步标题核对冲突 ' + where + ' ' + JSON.stringify([oldTitle, newTitle]), async t => {
+    const { ctx, ws, path, approve, set } = prepare(t, 'memory_shared', { ...drafts.memory_shared, title: newTitle });
+    const entry = { title: oldTitle, guidance: manual, category: 'general' };
+    if (where !== 'db') set(JSON.stringify({ version: 1, entries: [entry] }));
+    else assert.ok(upsertProjectMemory({ ...entry, workspaceHash: ws, scope: 'project_shared', sourceType: 'native' }, ctx).id);
+    if (where === 'synced') await syncRepoSharedMemories(ctx.workspaceRoot, ctx);
+    const before = content(path);
+    const decision = approve();
+    if (existsSync(path)) await syncRepoSharedMemories(ctx.workspaceRoot, ctx);
+    assert.equal(content(path), before);
+    assert.deepEqual(listProjectMemories(ctx).map(m => m.guidance), [manual]);
+    assert.equal(decision.ok, false);
+    assert.equal(listInboxProposals(ctx)[0].status, 'pending');
+  });
+}
+
+test('新的共享标题与仓库同步保持一致，重读时不能产生第二条记录', async t => {
+  const { ctx, path, approve } = prepare(t, 'memory_shared', { ...drafts.memory_shared, title: '评审  流程' });
+  assert.equal(approve().ok, true);
+  await syncRepoSharedMemories(ctx.workspaceRoot, ctx);
+  assert.equal(JSON.parse(content(path)).entries[0].title, '评审 流程');
+  assert.deepEqual(listProjectMemories(ctx).map(m => m.title), ['评审 流程']);
+});
+
+test('共享同步取到审批中的快照，取得数据库写锁前文件已撤回时不得导入', async t => {
+  const { ctx, set } = prepare(t, 'memory_shared');
+  set(JSON.stringify({ version: 1, entries: [{ title, guidance: '尚未提交' }] }));
+  const result = await syncRepoSharedMemories(ctx.workspaceRoot, {
+    ...ctx,
+    upsertMemory(memory, options) {
+      set(JSON.stringify({ version: 1, entries: [{ title, guidance: manual }] }));
+      return upsertProjectMemory(memory, options);
+    }
+  });
+  assert.equal(result.upsertedCount, 0);
+  assert.equal(listProjectMemories(ctx).length, 0);
+  assert.equal((await syncRepoSharedMemories(ctx.workspaceRoot, ctx)).upsertedCount, 1);
+  assert.deepEqual(listProjectMemories(ctx).map(m => m.guidance), [manual]);
+});

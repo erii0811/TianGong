@@ -8,7 +8,9 @@ import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { calibratedGuardPatterns, guardCalibration, guardGroupCalibration, guardModeAllowed } from './guard-calibration.mjs';
 import { normalizeGuardPatterns, narrowCommandGuard } from './command-guard.mjs';
-import { hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit } from './command-guard-permit.mjs';
+import {
+  guardPermitBatch, guardPermitHash, hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit
+} from './command-guard-permit.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, markRevisionRolledBackInTx, openEvolutionDb,
   readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
@@ -127,6 +129,17 @@ function canPublishGuard(db, id, ctx) {
     file.body === m.body.replace(/\r\n?/g, '\n').trim();
 }
 
+function matchesTierScope(db, m, item, proof) {
+  if (m.scope === 'project_private') return m.workspaceHash && m.workspaceHash === item.workspace_hash;
+  if (m.scope !== 'global' || m.workspaceHash !== '') return false;
+  if (item.workspace_hash === '') return true;
+  // 具名报告和记忆台均写入目标范围。仅旧式手动提案可能为全局记忆带上来源项目，
+  // 此时还须排除提案待审期间从项目扩域的情况。
+  if (proof?.source === 'evolve_report' || proof?.source === 'panel') return false;
+  return !db.prepare(`SELECT 1 FROM memory_revisions WHERE memory_id=? AND ts>=?
+    AND json_extract(nullif(before_json,''),'$.scope')='project_private' LIMIT 1`).get(m.id, item.created_ms);
+}
+
 function inspect(db, proposalId) {
   if (!validId(proposalId)) return conflict();
   const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND status='pending' AND target_kind='tier_change'").get(proposalId);
@@ -137,9 +150,9 @@ function inspect(db, proposalId) {
   const m = readMemorySnapshotInTx(db, memoryId);
   if (!m || m.status !== 'active' || m.sourceType !== 'native' || m.tier === 'T4' ||
       (fromTier && m.tier !== fromTier) || (toTier === m.tier && !guard)) return conflict();
-  if (m.scope === 'global' ? m.workspaceHash !== '' :
-    m.scope !== 'project_private' || !m.workspaceHash || m.workspaceHash !== item.workspace_hash) {
-    return failed('scope_mismatch', '只允许在原项目内调整私有记忆，不能借升档改变作用域');
+  const proof = json(item.evidence_json);
+  if (!matchesTierScope(db, m, item, proof)) {
+    return failed('scope_mismatch', '记忆和原提案的作用域不一致，请按当前范围重新申请调档');
   }
   if (guard && (m.memoryType !== 'lesson' || m.health === 'conflicted' || !m.body.trim() ||
       (m.hosts.length && !m.hosts.includes('antigravity')))) {
@@ -151,7 +164,7 @@ function inspect(db, proposalId) {
   const approvalHash = sha([proposalId, checked.value, m.id, m.createdMs, m.tier, m.scope, m.workspaceHash,
     m.title, m.body, m.memoryType, m.howToApply, m.hosts, m.contentHash, m.health, current, calibration]);
   return {
-    ok: true, memory: m, draft: checked.value,
+    ok: true, memory: m, draft: checked.value, proof,
     preview: {
       ok: true, proposalId, approvalHash, memoryId: m.id, fromTier: m.tier, toTier,
       title: redactCredentialText(m.title), reason: checked.value.reason,
@@ -279,14 +292,11 @@ export function approveTierChange({ dataDir, proposalId, approvalHash, now = Dat
   return change(ctx, (db, io) => {
     const check = inspect(db, proposalId);
     if (!check.ok) return check;
-    const { memory: m, draft, preview } = check;
+    const { memory: m, draft, preview, proof } = check;
     if (approvalHash !== preview.approvalHash) return conflict();
-    if (draft.guard) {
-      const proof = json(db.prepare('SELECT evidence_json FROM evolution_inbox WHERE id=?').get(proposalId).evidence_json);
-      if (proof?.source === 'evolve_report' && proof.sourceKind === 'review') {
-        const gate = checkReviewPromotionInTx?.(db, m.id, ctx);
-        if (!gate?.eligible) return failed('promotion_not_ready', gate?.reason || '改写后的失守证据不足');
-      }
+    if (draft.guard && proof?.source === 'evolve_report' && proof.sourceKind === 'review') {
+      const gate = checkReviewPromotionInTx?.(db, m.id, ctx);
+      if (!gate?.eligible) return failed('promotion_not_ready', gate?.reason || '改写后的失守证据不足');
     }
     const source = tierSource(db, m, draft.toTier, ctx, isCurrent);
     if (!source) return conflict();
@@ -309,9 +319,12 @@ export function rollbackTierChange(rev, ctx, isCurrent) {
   return change({ ...ctx, now }, (db, io) => {
     const current = readMemorySnapshotInTx(db, rev.memoryId);
     const expected = rev.after;
-    if (!current || !rev.before || !expected || current.status !== 'active' ||
+    // 旧修订按回执到达顺序记录排除项，读取当前配置时已统一排序。两侧须用同一口径。
+    const snapshot = rev.evidence?.afterGuard;
+    const expectedGuard = normalizeApprovedGuard(snapshot);
+    if ((snapshot != null && !expectedGuard) || !current || !rev.before || !expected || current.status !== 'active' ||
         ['id','sourceType','scope','workspaceHash','title','body','contentHash','tier'].some(k => current[k] !== expected[k]) ||
-        !isDeepStrictEqual(readGuard(db, current.id), rev.evidence?.afterGuard || null)) return conflict();
+        !isDeepStrictEqual(readGuard(db, current.id), expectedGuard)) return conflict();
     const source = tierSource(db, current, rev.before.tier, ctx, isCurrent);
     if (!source) return conflict();
     const next = rev.evidence?.beforeGuard ? normalizeApprovedGuard(rev.evidence.beforeGuard) : null;
@@ -335,14 +348,21 @@ export function applyGuardCorrections({ dataDir, now = Date.now(), skipIfLocked 
       if (!guard) continue;
       const at = Number(db.prepare('SELECT value FROM schema_meta WHERE key=?').get(SEEN + id)?.value || 0);
       const events = db.prepare(`SELECT id, detail_json FROM memory_events
-        WHERE memory_id=? AND event_type='guard_false_block' AND id>? AND ts<=? ORDER BY id LIMIT 256`).all(id, at, now);
+        WHERE memory_id=? AND event_type='guard_false_block' AND channel='guard'
+        AND id>? AND ts<=? ORDER BY id LIMIT 256`).all(id, at, now);
+      if (!events.length) continue;
+      // 复核回执后可能刚好撤销、恢复或补签。持写锁时以收窄前的许可核对整批证据。
+      const permitHash = guardPermitHash(guardPermitBatch(id, guard, { dataDir }));
+      if (!permitHash) continue;
       let next = guard;
       const eventIds = [];
       for (const e of events) {
-        const update = narrowCommandGuard(next, { eventType: 'guard_false_block', detail: json(e.detail_json) });
+        const detail = json(e.detail_json);
+        if (detail?.permitHash !== permitHash) continue;
+        const update = narrowCommandGuard(next, { eventType: 'guard_false_block', detail });
         if (update) { next = update; eventIds.push(e.id); }
       }
-      if (events.length) db.prepare('INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)').run(SEEN + id, String(events.at(-1).id));
+      db.prepare('INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)').run(SEEN + id, String(events.at(-1).id));
       if (eventIds.length) result.push(record(db, m, m.tier, next, {
         actor: 'auto', action: 'guard_narrow', now, evidence: { eventIds },
         reason: '按已确认的误拦收窄 ' + eventIds.length + ' 个命令上下文'

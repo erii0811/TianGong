@@ -19,7 +19,7 @@ import {
 import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
 import { applyMemoryHealthProposal } from './memory-health.mjs';
-import { installSkillFromDraft } from './skill-library.mjs';
+import { draftSkillName, installSkillFromDraft } from './skill-library.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
   EVOLVE_CONVERSATION_TITLE_PREFIX,
@@ -78,7 +78,8 @@ import { approveSettingCalibration, validateSettingCalibration } from './evoluti
 import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
 import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
 import { checkRepositoryText } from './rule-patch-files.mjs';
-import { approveFiles, publishChecked } from './inbox-file-approval.mjs';
+import { approveFiles, publishChecked, recoverInboxFileApprovals as recoverFileDecisions } from './inbox-file-approval.mjs';
+import { sharedMemoryTitle } from './repo-memory-key.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
 import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
@@ -725,7 +726,7 @@ function reviewFields(draft, patch) {
       (operation === 'retire') !== (action === 'forget') || !Number.isSafeInteger(memoryId) ||
       Object.keys(draft).some(k => !['memoryId', 'action', 'reason', 'patch', 'operation', 'mergeIds', 'parts'].includes(k)) ||
       (operation !== 'merge' && mergeIds !== undefined) || (operation !== 'split' && parts !== undefined) ||
-      (operation === 'retire' && Object.keys(draft.patch || {}).length)) return invalid;
+      (['retire', 'expand_scope'].includes(operation) && Object.keys(draft.patch || {}).length)) return invalid;
   const value = { operation };
   if (operation === 'merge') {
     if (patch.duplicateOf) return mergeIds === undefined ? { ok: true, value } : invalid;
@@ -872,7 +873,7 @@ export function validateProposalInput(raw) {
 
     validatedDraft = {
       category,
-      title: memTitle,
+      title: targetKind === 'memory_shared' ? sharedMemoryTitle(memTitle) : memTitle,
       guidance,
       ...memFields.value,
       pathGlobs: globsCheck.value,
@@ -2265,9 +2266,12 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approva
         doc = { ...parsed, entries: [...parsed.entries] };
       }
 
-      const normTitle = entry.title.trim();
-      const matchTitle = String(entry.matchTitle || normTitle).trim();
-      const idx = doc.entries.findIndex((e) => String(e.title || '').trim() === matchTitle);
+      const normTitle = sharedMemoryTitle(entry.title);
+      const matchTitle = sharedMemoryTitle(entry.matchTitle || normTitle);
+      const idx = doc.entries.findIndex(e => sharedMemoryTitle(e.title) === matchTitle);
+      if (doc.entries.some((e, i) => i !== idx && sharedMemoryTitle(e.title) === normTitle)) {
+        return { ok: false, reason: 'duplicate_title', error: '共享文件含与同步标题等价的记录，请先核对原件。' };
+      }
       if (idx >= 0 && approval?.proposal.evidence.source === 'evolve_report') {
         return { ok: false, reason: 'duplicate_title', error: '共享文件已有同名记忆，已保留原件。' };
       }
@@ -2680,9 +2684,39 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
   };
 }
 
-/**
- * 幂等执行演进收件箱提案审批动作（D4：四类落盘 + 驳回）
- */
+function sharedApprovalData(proposal, vd, workspaceHash, approvedMs) {
+  const extras = buildMemoryExtrasForUpsert(vd, approvedMs);
+  const entry = {
+    category: vd.category, title: vd.title, guidance: vd.guidance, ...buildSharedEntryExtras(extras),
+    pathGlobs: vd.pathGlobs, errorSignatures: vd.errorSignatures, keywords: vd.keywords, codeAnchors: vd.codeAnchors || []
+  };
+  return {
+    entry,
+    memory: {
+      ...entry, ...extras, workspaceHash, scope: 'project_shared', sourceType: 'native',
+      sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
+      governance: 'approved', status: 'active'
+    }
+  };
+}
+
+export function recoverInboxFileApprovals({ dataDir, proposalId, workspaceRoot, now = Date.now() } = {}) {
+  const dir = resolvePluginDataDir(dataDir);
+  const recovery = recoverFileDecisions({
+    dataDir: dir, proposalId, workspaceRoot, now,
+    getProposal: id => getProposalById(dir, id),
+    buildMemory(proposal, hash, approvedMs) {
+      const validation = validateProposalInput({ ...proposal, targetKind: 'memory_shared' });
+      return validation.ok ? sharedApprovalData(proposal, validation.value.draftPayload, hash, approvedMs).memory : null;
+    }
+  });
+  for (const hash of recovery.recoveredWorkspaceHashes || []) {
+    rebuildAffectedWorkspaceIndexes({ dataDir: dir, workspaceHash: hash, now });
+  }
+  return recovery;
+}
+
+/** 幂等执行演进收件箱提案审批动作（D4：四类落盘 + 驳回） */
 export function applyInboxProposalDecision({
   dataDir,
   appDataDir,
@@ -2713,6 +2747,11 @@ export function applyInboxProposalDecision({
     return { ok: false, skipped: false, reason: 'invalid_decision', error: `不支持的决策类型：${cleanDecision}` };
   }
 
+  if (!Number.isSafeInteger(Number(proposalId)) || Number(proposalId) <= 0) {
+    return { ok: false, reason: 'proposal_not_found', error: '提案编号无效' };
+  }
+  const recovered = recoverInboxFileApprovals({ dataDir: resolvedDataDir, proposalId: Number(proposalId), workspaceRoot, now: nowMs });
+  if (!recovered.ok) return recovered;
   const proposal = getProposalById(resolvedDataDir, proposalId);
   if (!proposal) {
     return { ok: false, skipped: false, reason: 'proposal_not_found', error: `未找到提案 #${proposalId}` };
@@ -2914,7 +2953,13 @@ export function applyInboxProposalDecision({
     });
   }
 
-  const approval = { proposal, dataDir: resolvedDataDir, now: nowMs };
+  const approval = { proposal, dataDir: resolvedDataDir, now: nowMs, targetKind: effectiveKind, workspaceHash: derivedWsHash };
+  if (normalizedWsHash && ['memory_shared', 'hygiene_rule', 'checklist_item'].includes(effectiveKind)) {
+    // 供重启恢复定位本机项目。授权记录本身仅保存哈希，不接收文件路径。
+    if (!recordWorkspaceMeta(normalizedWsHash, { workspaceRoot, dataDir: resolvedDataDir, now: nowMs })) {
+      return { ok: false, reason: 'workspace_unavailable', error: '无法登记项目恢复位置，未写入仓库文件' };
+    }
+  }
   if (effectiveKind === 'memory_shared') {
     const validation = validateProposalInput({
       ...proposal,
@@ -2937,25 +2982,8 @@ export function applyInboxProposalDecision({
       return { ok: false, skipped: false, reason: 'invalid_workspace_root', error: err?.message || '无效的 workspaceRoot' };
     }
 
-    const vd = validation.value.draftPayload;
-    const extras = buildMemoryExtrasForUpsert(vd, nowMs);
-    const mirrorEntry = {
-      category: vd.category,
-      title: vd.title,
-      guidance: vd.guidance,
-      ...buildSharedEntryExtras(extras),
-      pathGlobs: vd.pathGlobs,
-      errorSignatures: vd.errorSignatures,
-      keywords: vd.keywords,
-      codeAnchors: vd.codeAnchors || []
-    };
-
-    const memory = {
-      ...mirrorEntry, ...extras, workspaceHash: wsHashForShared, scope: 'project_shared', sourceType: 'native',
-      sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
-      governance: 'approved', status: 'active'
-    };
-    const fileRes = writeSharedMemoryMirror({ workspaceRoot, entry: mirrorEntry, approval: { ...approval, memory } });
+    const { memory, entry } = sharedApprovalData(proposal, validation.value.draftPayload, wsHashForShared, nowMs);
+    const fileRes = writeSharedMemoryMirror({ workspaceRoot, entry, approval: { ...approval, memory } });
     if (!fileRes.ok) return { ...fileRes, skipped: false };
 
     const rebuilt = rebuildAffectedWorkspaceIndexes({
@@ -3048,8 +3076,7 @@ export function applyInboxProposalDecision({
     if (unsafeMemoryPath(draft.name)) {
       return { ok: false, skipped: false, reason: 'secret_detected', error: '技能名含疑似凭据，已取消安装' };
     }
-    const rawName = String(draft.name || '').trim().toLowerCase();
-    const sanitizedName = rawName.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+    const sanitizedName = draftSkillName(draft.name);
     if (!sanitizedName) {
       return { ok: false, skipped: false, reason: 'invalid_skill_name', error: 'skill_draft 名称非法' };
     }
@@ -3137,10 +3164,10 @@ function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDi
   });
   if (quota?.byok?.active) return { blocked: false, reason: '' };
   const reasons = [];
-  if (quota.fiveHour?.fresh && quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct) {
+  if (quota.fiveHour?.fresh && quota.fiveHour.fraction <= qg.quota.swarm5hSoftFreezePct / 100) {
     reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（<= 软冻结线 ${qg.quota.swarm5hSoftFreezePct}%）`);
   }
-  if (quota.weekly?.fresh && quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct) {
+  if (quota.weekly?.fresh && quota.weekly.fraction <= qg.quota.weeklySoftFreezePct / 100) {
     reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（<= 软冻结线 ${qg.quota.weeklySoftFreezePct}%）`);
   }
   return {
@@ -3542,6 +3569,16 @@ export async function triggerSemanticEvolveSession({
         failure = gate?.reason || 'auto_paused';
         return { ok: false, skipped: true, runId, code: 'AUTO_PAUSED', reason: failure,
           summary: '启动条件已变化，本次未发起自动提炼。' };
+      }
+    } else if (!skipQuotaCheck) {
+      // 导出证据期间余额可能已经触线，不能沿用启动前读到的余额。
+      const gate = checkQuotaBlockedForSemanticEvolve(effectiveSettings, {
+        quotaSamplesPath, dataDir: resolvedDataDir, appDataDir, now: nowMs
+      });
+      if (gate.blocked) {
+        failure = 'low_quota';
+        return { ok: false, skipped: true, runId, code: 'LOW_QUOTA', reason: failure,
+          summary: `创建前已进入低配额保护区（${gate.reason}），本次未发起提炼。` };
       }
     }
     const createRes = await callLocalConversationService(
