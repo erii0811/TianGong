@@ -7,6 +7,7 @@
  * - 零第三方依赖、Fail-Open、UTF-8 无 BOM
  */
 
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, sleepSyncMs } from './atomic-fs.mjs';
@@ -187,13 +188,42 @@ function extractTestTarget(command, program) {
 // 2. 主题聚类与确定性线索选取
 // =============================================================================
 
+// 旧库可能含未清洗的原文。先检查再做路径归一、命令拆分和大小写转换。
+// 需保持区分度的标识符用稳定摘要，展示字段保留脱敏后的上下文。
+function safeIdentifier(raw, clean = redactCredentialText(raw)) {
+  if (raw === clean) return raw;
+  return 'redacted-' + createHash('sha256').update(String(raw)).digest('hex').slice(0, 24);
+}
+
+function clusterInput(source, payload) {
+  const raw = payload && typeof payload === 'object' ? payload : safeParseObject(source?.payload_json);
+  const checked = redactCredentialsDeep(raw);
+  const data = checked.failed ? {} : checked.value;
+  for (const key of ['program', 'filePath', 'rule']) {
+    if (!checked.failed && typeof raw[key] === 'string') data[key] = safeIdentifier(raw[key], data[key]);
+  }
+  const conv = String(source?.conversation_id || '');
+  const row = {
+    id: source?.id, ts: source?.ts,
+    signal_type: safeIdentifier(String(source?.signal_type ?? source?.signalType ?? '')),
+    fingerprint: safeIdentifier(String(source?.fingerprint || '')),
+    target: redactCredentialText(source?.target),
+    conversation_id: safeIdentifier(conv)
+  };
+  row.skipTranscript = row.conversation_id !== conv;
+  return { row, payload: data };
+}
+
 /**
  * 计算单条原始线索的聚类描述（噪声线索返回 { noise: true }）
  */
 export function deriveSignalCluster(row, payload = null) {
-  const type = String(row?.signal_type ?? row?.signalType ?? '').trim();
-  const fp = String(row?.fingerprint || '').trim();
-  const data = payload && typeof payload === 'object' ? payload : safeParseObject(row?.payload_json);
+  return describeCluster(clusterInput(row, payload));
+}
+
+function describeCluster({ row, payload: data }) {
+  const type = row.signal_type.trim();
+  const fp = row.fingerprint.trim();
 
   if (type === 'cmd_fail') {
     const errText = [data.errorSummary, data.normalizedError].filter(Boolean).join('\n') || String(row?.target || '');
@@ -259,9 +289,10 @@ function loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed =
   const clusterMap = new Map();
   const noiseIds = [];
   const noiseByCategory = {};
-  for (const row of rows) {
-    const payload = safeParseObject(row.payload_json);
-    const desc = deriveSignalCluster(row, payload);
+  for (const source of rows) {
+    const input = clusterInput(source);
+    const { row, payload } = input;
+    const desc = describeCluster(input);
     if (desc.noise) {
       noiseIds.push(Number(row.id));
       noiseByCategory[desc.category] = (noiseByCategory[desc.category] || 0) + 1;
@@ -361,10 +392,10 @@ function buildFixIndex(db, { wsHash, cutoffTs, untilId }) {
       ORDER BY ts DESC, id DESC
       LIMIT 400
     `).all(wsHash, cutoffTs, untilId);
-    for (const r of rows) {
-      const fp = String(r.fingerprint || '').trim();
+    for (const source of rows) {
+      const { row: r, payload: p } = clusterInput(source);
+      const fp = r.fingerprint.trim();
       if (!fp) continue;
-      const p = safeParseObject(r.payload_json);
       if (!p.failedCommand || !p.successCommand) continue;
       if (!index.has(fp)) index.set(fp, []);
       index.get(fp).push({
@@ -833,7 +864,10 @@ function summarizeToolCalls(entry) {
   const calls = Array.isArray(entry?.tool_calls) ? entry.tool_calls : [];
   return calls.slice(0, 4).map((tc) => {
     const name = String(tc?.name || '').trim();
-    const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+    // 选取第一个参数后会丢掉键名，故须先检查完整键值。
+    const checked = redactCredentialsDeep(tc?.args && typeof tc.args === 'object' ? tc.args : {});
+    if (checked.failed) return clip(name, EVIDENCE_STEP_CHARS);
+    const args = checked.value;
     const pick = args.CommandLine ?? args.Path ?? args.TargetFile ?? args.Query ?? args.Prompt ??
       args.Message ?? args.Content ?? Object.values(args)[0] ?? '';
     return clip(`${name} ${unquoteArg(pick)}`, EVIDENCE_STEP_CHARS);
@@ -841,7 +875,7 @@ function summarizeToolCalls(entry) {
 }
 
 function describeEntry(entry, maxChars = EVIDENCE_STEP_CHARS, { full = false } = {}) {
-  const type = String(entry?.type || '').toUpperCase();
+  const type = redactCredentialText(entry?.type).toUpperCase();
   if (type === 'PLANNER_RESPONSE') {
     const calls = summarizeToolCalls(entry);
     if (calls.length > 0) return `调用: ${calls.join(' | ')}`;
@@ -882,7 +916,9 @@ function buildEditTimeline(entries, filePath) {
   for (const entry of entries) {
     const type = String(entry?.type || '').toUpperCase();
     if (type === 'PLANNER_RESPONSE') {
-      for (const call of extractToolCallsFromEntry(entry)) {
+      const checked = redactCredentialsDeep(entry);
+      if (checked.failed) continue;
+      for (const call of extractToolCallsFromEntry(checked.value)) {
         if (call.editPaths.some((p) => canonicalEditFileKey(p) === targetKey)) {
           timeline.push(`${toIso(entryTsMs(entry))} 编辑 ${call.toolName}`);
         }
@@ -910,7 +946,7 @@ function buildEvidenceItem({ row, payload }, cluster, brainDir, transcriptCache,
     ...renderSample({ row, payload }, cluster.type, false, normRoot),
     transcriptFound: false
   };
-  if (!conv || !isSafeConversationId(conv)) return item;
+  if (row.skipTranscript || !conv || !isSafeConversationId(conv)) return item;
 
   if (!transcriptCache.has(conv)) {
     const transcriptPath = join(brainDir, conv, '.system_generated', 'logs', 'transcript.jsonl');
@@ -957,7 +993,7 @@ export function collectClusterEvidence({
   limit = EVIDENCE_DEFAULT_ITEMS,
   now = Date.now()
 } = {}) {
-  const key = String(clusterKey || '').trim();
+  const key = redactCredentialText(clusterKey).trim();
   if (!key) throw new Error('缺少必需参数：--cluster <聚类键>');
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
   const safeSinceDays = resolveSinceDays(sinceDays);

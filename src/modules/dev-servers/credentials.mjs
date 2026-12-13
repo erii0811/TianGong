@@ -114,11 +114,34 @@ export function createServerLogFilter(config, env) {
     }
   }
   for (const match of matches) literals.add(match.literal);
-  const ordered = [...literals].sort((a, b) => b.length - a.length);
+  for (const part of [...literals]) {
+    const clean = sanitizeTerminalText(part, { singleLine: false });
+    if (clean) literals.add(clean);
+  }
+  literals.delete('');
   return (line) => {
-    for (const literal of ordered) {
-      if (line.includes(literal)) line = line.replaceAll(literal, '[已脱敏:启动凭据]');
+    // 同一原文上合并区间。先替换内层令牌会丢掉整值匹配，反过来也可能截断别的凭据。
+    const spans = [];
+    for (const literal of literals) {
+      for (let pos = line.indexOf(literal); pos !== -1; pos = line.indexOf(literal, pos + 1)) {
+        if (spans.length >= 4096) return REDACTION_ERROR_TEXT;
+        spans.push({ start: pos, end: pos + literal.length });
+      }
     }
-    return line;
+    if (!spans.length) return line;
+    for (const span of findCredentials(line)) spans.push(span);
+    spans.sort((a, b) => a.start - b.start);
+    let cursor = 0;
+    let out = '';
+    for (let i = 0; i < spans.length; i++) {
+      const { start, label } = spans[i];
+      let end = spans[i].end;
+      while (i + 1 < spans.length && spans[i + 1].start < end) {
+        end = Math.max(end, spans[++i].end);
+      }
+      out += line.slice(cursor, start) + REDACTED_MARK_PREFIX + ':' + (label || '启动凭据') + ']';
+      cursor = end;
+    }
+    return out + line.slice(cursor);
   };
 }

@@ -143,8 +143,8 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
           }
         }
         line = sanitizeTerminalText(resolveCarriageReturn(line), { singleLine: false });
-        line = redactCredentialText(line);
         if (filter) line = filter(line);
+        line = redactCredentialText(line);
       }
       touched.push(appendEntry(key, line));
     }

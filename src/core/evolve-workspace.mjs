@@ -11,9 +11,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import {
   EVOLVE_PROJECT_NAME,
@@ -21,6 +21,7 @@ import {
   EVOLVE_RUNS_DIRNAME
 } from './evolution-contract.mjs';
 import {
+  assertManagedFile,
   ensureTiangongHome,
   readTiangongConfig,
   resolveTiangongHomeForData,
@@ -28,6 +29,7 @@ import {
   unsafeMemoryPath
 } from './tiangong-home.mjs';
 
+const RULES_HEADER = '# 天工演进工作区规则（由天工生成，修改会在下次提炼前被覆盖）';
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
 const DEFAULT_LS_TIMEOUT_MS = 8000;
 
@@ -131,7 +133,7 @@ export function buildEvolveRulesText({ skillPath = '' } = {}) {
   if (unsafeMemoryPath(skillPath)) return '';
   const skill = String(skillPath || '').replace(/\\/g, '/');
   return [
-    '# 天工演进工作区规则（由天工生成，修改会在下次提炼前被覆盖）',
+    RULES_HEADER,
     '',
     '本工作区只用于天工的语义提炼与记忆复审会话。',
     '',
@@ -157,20 +159,37 @@ export function writeEvolveRules({ dataDir, tiangongHome, skillPath = '' } = {})
     const filePath = getEvolveRulesPath({ dataDir, tiangongHome });
     const text = buildEvolveRulesText({ skillPath });
     if (!text || unsafeMemoryPath(filePath)) return { ok: false, path: '', changed: false, error: '提炼路径含疑似凭据' };
-    let current = null;
-    if (existsSync(filePath)) {
-      try {
-        current = readFileSync(filePath, 'utf8');
-      } catch {
-        current = null;
+    const home = homeOf({ dataDir, tiangongHome });
+    const lock = filePath + '.lock';
+    // 建锁也会创建父目录。进入锁、读取和改名前都须确认没有改成链接。
+    assertManagedFile(home, filePath);
+    assertManagedFile(home, lock);
+    return withFileLockSync(lock, () => {
+      const read = () => {
+        assertManagedFile(home, filePath);
+        const st = lstatSync(filePath, { throwIfNoEntry: false });
+        if (!st) return null;
+        if (st.size > 1024 * 1024) throw new Error('规则文件过大');
+        const buf = readFileSyncWithRetry(filePath, { encoding: null });
+        if (buf?.length !== st.size) throw new Error('规则文件读取不完整');
+        return buf;
+      };
+      const original = read();
+      if (original) {
+        const current = new TextDecoder('utf-8', { fatal: true }).decode(original);
+        if (current === text) return { ok: true, path: filePath, changed: false };
+        if (current.split(/\r?\n/, 1)[0] !== RULES_HEADER) {
+          return { ok: false, path: '', changed: false, error: '同名规则文件不由天工管理，已保留原件' };
+        }
       }
-    }
-    if (current === text) return { ok: true, path: filePath, changed: false };
-    mkdirSync(join(filePath, '..'), { recursive: true });
-    atomicWriteFileSync(filePath, text);
-    return { ok: true, path: filePath, changed: true };
-  } catch (err) {
-    return { ok: false, path: '', changed: false, error: String(err?.message || err) };
+      atomicWriteFileSync(filePath, text, { beforeReplace() {
+        const latest = read();
+        if (original ? !latest?.equals(original) : latest) throw new Error('规则文件发生变化');
+      } });
+      return { ok: true, path: filePath, changed: true };
+    });
+  } catch {
+    return { ok: false, path: '', changed: false, error: '无法安全读写提炼规则，请检查目录链接、文件编码和并发修改' };
   }
 }
 

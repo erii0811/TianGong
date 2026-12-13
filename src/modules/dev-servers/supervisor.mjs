@@ -919,7 +919,7 @@ export function createServerSupervisor(options = {}) {
     let spawnErrorMessage = '';
     child.once('error', (err) => {
       if (inst.runId !== myRunId) return;
-      spawnErrorMessage = filterLog(redactCredentialText(err?.message || '子进程启动失败'));
+      spawnErrorMessage = redactCredentialText(filterLog(String(err?.message || '子进程启动失败')));
       const pushed = inst.logBuffer.push('stderr', `${spawnErrorMessage}\n`);
       queueLogEvents(inst, pushed);
       if (!inst.manualStop && inst.status === 'starting') {
@@ -1366,9 +1366,9 @@ export function createServerSupervisor(options = {}) {
         inst.child = null;
         inst.pid = null;
         inst.stoppedAt = Date.now();
-        inst.error = redactCredentialText(err?.message || '子进程启动失败');
+        inst.error = redactCredentialText(filterLog(String(err?.message || '子进程启动失败')));
         emitState(inst);
-        throw err;
+        throw Object.assign(new Error(inst.error), { code: err?.code });
       }
       inst.child = child;
       inst.pid = child.pid ?? null;
