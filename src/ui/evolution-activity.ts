@@ -55,6 +55,7 @@ const kinds: Record<string, string> = { semantic: '项目语义提炼', global: 
 const verdicts: Record<string, string> = { accepted: '采纳', merged: '合并', discarded: '剔除' };
 const approvals: Record<string, string> = { pending: '待审批', approved: '已批准', rejected: '已驳回' };
 const failures: Record<string, string> = {
+  protocol_unavailable: '会话未加载提炼规则，已停止，未提交任何提案',
   dashboard_unavailable: '看板暂时无法读取', invalid_workspace: '工作区不可用', run_not_found: '未找到该回合',
   launch_failed: '未能启动会话', create_failed: '会话创建失败', attach_failed: '会话已创建，未能绑定报告',
   host_busy: '宿主仍有活跃会话', idle_unknown: '无法确认宿主空闲', low_quota: '剩余配额不足',

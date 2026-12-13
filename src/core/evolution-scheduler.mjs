@@ -3,9 +3,16 @@
  * 不在事务中等待网络；临门核验之后即便网络超时，也无法证明宿主没有创建会话，保留当日额度。
  */
 import { randomUUID, createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
+import { getAntigravityRoot } from './antigravity-db.mjs';
+import { getEvolveRunsRoot, readEvolveProjectId } from './evolve-workspace.mjs';
+import { assertManagedFile } from './tiangong-home.mjs';
+import { checkDatabasePaths } from './secret-scan.mjs';
+import { isSafeConversationId } from './insights-contract.mjs';
 import { openEvolutionDb, rankWorkspacesByEvolvePending, withEvolutionWriteTransaction } from './evolution-store.mjs';
-import { scanGlobalEvolution, scanWorkspaceEvolution } from './evolution-scan.mjs';
+import { entryTsMs, readTranscriptEntries, scanGlobalEvolution, scanWorkspaceEvolution } from './evolution-scan.mjs';
 import { failEvolutionRun } from './evolution-reports.mjs';
 import { calibrateEvolutionPolicy, readEvolutionPolicyInTx } from './evolution-policy.mjs';
 import { automaticGate, schedulerSettings, schedulerWorkspace } from './evolution-scheduler-gates.mjs';
@@ -43,17 +50,56 @@ function write(ctx, fn) {
   return tx.skipped ? denied(tx.reason) : tx.value;
 }
 
+// 宿主可在未载入工作区协议时立即停下。只认专用项目本轮的明确终止回复，
+// 不能因暂时空闲、等待工具或未能读到结果就断言失败，也不能重发已计费的调用。
+function stoppedForMissingProtocol(ctx, row) {
+  let host;
+  try {
+    if (!isSafeConversationId(row.conversation_id)) return false;
+    const project = readEvolveProjectId(ctx);
+    const name = JSON.parse(row.summary_json)?.directory?.name;
+    if (!project.ok || !project.projectId || !/^[a-z0-9_-]{1,120}$/i.test(name || '')) return false;
+    const runs = getEvolveRunsRoot(ctx);
+    if (assertManagedFile(runs, join(runs, name, 'proposals.json'))) return false;
+    const root = getAntigravityRoot(ctx.appDataDir);
+    const file = join(root, 'conversation_summaries.db');
+    checkDatabasePaths(file);
+    host = new DatabaseSync(file, { readOnly: true });
+    const idle = host.prepare(`SELECT 1 FROM conversation_summaries WHERE conversation_id=? AND project_id=?
+      AND status='CASCADE_RUN_STATUS_IDLE' AND killed=0 AND not_fully_idle=0`).get(row.conversation_id, project.projectId);
+    if (!idle) return false;
+    const path = join(root, 'brain', row.conversation_id, '.system_generated', 'logs', 'transcript_full.jsonl');
+    const entries = readTranscriptEntries(root, path);
+    const last = entries.at(-1);
+    const ts = entryTsMs(last);
+    const text = String(last?.content || '');
+    const matchesRun = s => Number(/\brunId\s*=\s*([0-9]+)\b/i.exec(s)?.[1]) === row.id;
+    return last?.type === 'PLANNER_RESPONSE' && !last.tool_calls?.length && !last.toolCalls?.length &&
+      ts >= row.started_ms && ts <= ctx.now - 60_000 &&
+      matchesRun(entries.find(e => e?.type === 'USER_INPUT')?.content) && matchesRun(text) &&
+      /^(?:\s|[*_#>`]|【|】)*已停止执行/.test(text) && text.includes('未加载') &&
+      text.includes('tiangong-evolve.md') && /未.{0,5}写入.{0,8}proposals\.json/.test(text) &&
+      /未.{0,4}执行.{0,8}import-proposals/.test(text);
+  } catch { return false; }
+  finally { host?.close(); }
+}
+
 function expireRuns(ctx) {
   const expired = read(ctx, db => db.prepare(
-    "SELECT id,conversation_id FROM evolve_runs WHERE status='running' AND model=? " +
+    "SELECT id,conversation_id,started_ms,summary_json FROM evolve_runs WHERE status='running' AND model=? " +
     "AND started_ms <= CASE WHEN conversation_id='' THEN ? ELSE ? END ORDER BY id"
-  ).all(MODEL, ctx.now - PREPARATION, ctx.now - DAY));
+  ).all(MODEL, ctx.now - PREPARATION, ctx.now - 60_000));
+  let stopped = false;
   for (const row of expired) {
-    failEvolutionRun({
+    const missing = row.conversation_id && stoppedForMissingProtocol(ctx, row);
+    if (!missing && row.conversation_id && row.started_ms > ctx.now - DAY) continue;
+    const result = failEvolutionRun({
       dataDir: ctx.dataDir, now: ctx.now, runId: row.id,
-      reason: row.conversation_id ? 'report_timeout' : 'preparation_timeout'
+      reason: missing ? 'protocol_unavailable' : row.conversation_id ? 'report_timeout' : 'preparation_timeout'
     });
+    if (missing && result.ok) stopped = true;
   }
+  return stopped;
 }
 
 function availability(db, settings, except = 0) {
@@ -290,7 +336,7 @@ export async function runEvolutionSchedule({
     const calibrated = calibrateEvolutionPolicy(ctx);
     if (!calibrated.ok) return finish(calibrated);
     ctx.policy = calibrated.policy;
-    expireRuns(ctx);
+    if (expireRuns(ctx)) return finish(denied('protocol_unavailable'));
     const reason = automaticGate(ctx, settings, ctx.now);
     if (reason) return finish(denied(reason));
     if (typeof launch !== 'function') return finish(denied('launch_unavailable'));

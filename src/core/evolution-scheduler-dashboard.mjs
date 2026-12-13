@@ -14,6 +14,7 @@ import { getPluginDataDir } from './settings.mjs';
 const STATUS = 'evolution_schedule_status';
 const messages = {
   pending: '尚未执行自动提炼检查',
+  protocol_unavailable: '会话未加载提炼规则，已停止。请核对专用项目后手动发起。',
   disabled: '自动提炼已关闭',
   settings_unknown: '无法核实设置，已暂停',
   idle_unknown: '无法确认宿主空闲，已暂停',

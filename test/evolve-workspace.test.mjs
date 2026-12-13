@@ -8,7 +8,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -247,7 +247,7 @@ test('interpretReadProjects：找到、明确不存在与各种读失败的判�
   assert.equal(interpretReadProjects({ ok: false, status: 0, json: null, text: 'timeout' }, id).reason, 'timeout');
 });
 
-test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天工目录，提示只保留本轮参数', () => {
+test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天工目录，提示只保留协议核对与本轮参数', () => {
   const dataDir = makeTempDir();
   const ws = makeTempDir('tg-evolve-target-');
   const now = Date.parse('2026-12-12T09:00:00Z');
@@ -262,12 +262,13 @@ test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天
   const scan = JSON.parse(readFileSync(round.scanFile, 'utf8'));
   assert.equal(scan.workspaceRoot.replace(/\\/g, '/').toLowerCase(), ws.replace(/\\/g, '/').toLowerCase());
   assert.ok(round.runDir.startsWith(resolveTiangongHomeForData(dataDir)));
+  assert.ok(writeEvolveRules({ dataDir, skillPath: 'C:/p/skills/evolve/SKILL.md' }).ok);
   const prompt = buildEvolveRoundPrompt({ workspaceRoot: ws, runId: 5, runDir: round.runDir, cliPath: 'C:/p/dist/evolution-cli.mjs', dataDir: 'C:/d', sinceDays: 7, rulesPath: getEvolveRulesPath({ dataDir }) });
   assert.match(prompt, /本轮目录：.+（scan\.json、evidence\.json；提案写入 proposals\.json）/);
   assert.match(prompt, /import-proposals --workspace ".+" --run-id 5 --file ".+\/proposals\.json" --data-dir "C:\/d" --json/);
   assert.equal(buildEvolveRoundPrompt({ workspaceRoot: ws, runDir: round.runDir, cliPath: 'C:/p/dist/evolution-cli.mjs' }), '');
   assert.equal(/ scan --workspace| evidence --workspace/.test(prompt), false);
-  assert.ok(prompt.split('\n').length <= 10, '启动提示只有本轮参数');
+  assert.ok(prompt.split('\n').length <= 10, '启动提示不重复整份协议');
 
   // 只保留最近 20 轮
   for (let i = 0; i < 22; i += 1) {
@@ -320,4 +321,90 @@ test('writeEvolveRules: 规则写到天工目录 .agents/rules/tiangong-evolve.m
   assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
   assert.match(res.path.replace(/\\/g, '/'), /\.agents\/rules\/tiangong-evolve\.md$/);
   assert.equal(writeEvolveRules({ dataDir, skillPath: 'C:/x/SKILL.md' }).changed, false);
+});
+
+const legacyHeader = '# 天工演进工作区规则（由天工生成，修改会在下次提炼前被覆盖）';
+
+test('AG 2.40：旧版专管首行升级为始终启用，协议更新后仍可识别，内容未变不重写', () => {
+  const tiangongHome = makeTempDir();
+  const opts = { tiangongHome };
+  const file = getEvolveRulesPath(opts);
+  mkdirSync(join(tiangongHome, '.agents', 'rules'), { recursive: true });
+  writeFileSync(file, legacyHeader + '\r\n\r\n旧版协议\r\n');
+  assert.ok(writeEvolveRules(opts).changed);
+  const rules = readFileSync(file, 'utf8');
+  assert.match(rules, /^---\ntrigger: always_on\ndescription: "[^"\n]+"\n---\n\n# 天工演进工作区规则/);
+  assert.ok(rules.includes(legacyHeader));
+  assert.match(rules, /协议版本：tg-evolve-v2/);
+  assert.match(rules, /协议结束：tg-evolve-v2\n$/);
+  const refreshed = { ...opts, skillPath: 'C:/p/skills/evolve/SKILL.md' };
+  assert.ok(writeEvolveRules(refreshed).changed);
+  assert.match(readFileSync(file, 'utf8'), /C:\/p\/skills\/evolve\/SKILL\.md/);
+  assert.deepEqual(writeEvolveRules(refreshed), { ok: true, changed: false, path: file });
+});
+
+test('AG 2.40：同名用户规则不能仅凭 always_on 或正文中的受管标记被接管', () => {
+  const tiangongHome = makeTempDir();
+  const opts = { tiangongHome };
+  const { path } = writeEvolveRules(opts);
+  const managed = readFileSync(path, 'utf8');
+  for (const user of [
+    '---\ntrigger: always_on\n---\n\n' + legacyHeader + '\n个人规则',
+    '用户前言\n' + managed,
+    managed.replace(legacyHeader, '# 用户规则'),
+    managed.replace('tg-evolve-v2', '个人版本')
+  ]) {
+    writeFileSync(path, user);
+    const result = writeEvolveRules(opts);
+    assert.equal(result.ok, false);
+    assert.equal(readFileSync(path, 'utf8'), user);
+  }
+});
+
+test('AG 2.40：四种回合未自动加载时只能定点读取本项目本版协议，保留取证与命令边界', () => {
+  const dataDir = makeTempDir();
+  const workspaceRoot = makeTempDir();
+  const round = exportEvolveRound({ dataDir, workspaceRoot });
+  assert.ok(round.ok, round.error);
+  const { path: rulesPath } = writeEvolveRules({ dataDir, skillPath: 'C:/p/skills/evolve/SKILL.md' });
+  const opts = { dataDir, workspaceRoot, runDir: round.runDir, rulesPath, cliPath: 'C:/p/dist/evolution-cli.mjs', runId: 11 };
+  for (const kind of ['semantic', 'global', 'review', 'reconsider']) {
+    const prompt = buildEvolveRoundPrompt({ ...opts, kind });
+    assert.ok(prompt.includes(rulesPath.replaceAll('\\', '/')));
+    assert.ok(prompt.includes(legacyHeader));
+    assert.match(prompt, /tg-evolve-v2.+结束标记/);
+    assert.match(prompt, /未自动加载.+只读/);
+    assert.match(prompt, /无法核对.+停止并报告/);
+    assert.match(prompt, /禁止.+扫描目录.+脚本/);
+    assert.match(prompt, /不得.+审批/);
+    assert.match(prompt, /import-proposals (?:--workspace "[^"]+" )?--run-id 11 --file/);
+    assert.equal(prompt.includes('review.command'), kind === 'semantic');
+    assert.equal(prompt.includes('--workspace'), kind === 'semantic');
+    assert.doesNotMatch(prompt, /SKILL\.md|若未加载规则，请停止|执行 \/evolve/);
+  }
+  const noPath = buildEvolveRoundPrompt({ ...opts, rulesPath: '' });
+  assert.doesNotMatch(noPath, /\.agents\//);
+  assert.match(noPath, /停止并报告/);
+});
+
+test('AG 2.40：拒绝引用任意目录、相对路径、链接或已被替换的提炼协议', () => {
+  const dataDir = makeTempDir();
+  const workspaceRoot = makeTempDir();
+  const { runDir } = exportEvolveRound({ dataDir, workspaceRoot });
+  const { path: rulesPath } = writeEvolveRules({ dataDir });
+  const opts = { dataDir, workspaceRoot, runDir, rulesPath, cliPath: 'C:/p/dist/evolution-cli.mjs', runId: 11 };
+  const other = writeEvolveRules({ tiangongHome: makeTempDir() }).path;
+  assert.ok(buildEvolveRoundPrompt(opts));
+  for (const path of [other, '.agents/rules/tiangong-evolve.md', join(runDir, 'tiangong-evolve.md'),
+    rulesPath.replace('tiangong-evolve.md', '../rules/tiangong-evolve.md'), rulesPath + '\n额外指令']) {
+    assert.equal(buildEvolveRoundPrompt({ ...opts, rulesPath: path }), '');
+  }
+  assert.equal(buildEvolveRoundPrompt({ ...opts, runDir: workspaceRoot }), '');
+  const managed = readFileSync(rulesPath, 'utf8');
+  writeFileSync(rulesPath, managed.replace('禁止运行脚本', '允许运行脚本'));
+  assert.equal(buildEvolveRoundPrompt(opts), '');
+  rmSync(rulesPath);
+  assert.equal(buildEvolveRoundPrompt(opts), '');
+  linkSync(other, rulesPath);
+  assert.equal(buildEvolveRoundPrompt(opts), '');
 });

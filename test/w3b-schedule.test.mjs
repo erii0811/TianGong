@@ -21,6 +21,7 @@ import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { getSettingsPath, saveSettings } from '../src/core/settings.mjs';
 import { getQuotaHotDbPath, migrateLegacyQuotaStoreIfNeeded } from '../src/core/quota-store.mjs';
 import { savePrivatePolicyOverlay } from '../src/core/project-policy.mjs';
+import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
@@ -139,6 +140,61 @@ function tickInOtherProcess(ctx, crash = false) {
   assert.equal(child.status, crash ? 17 : 0, child.stderr);
   return crash ? null : JSON.parse(child.stdout);
 }
+
+test('只在已绑定项目的空闲会话明确因协议未加载停止且未写结果时关单，原日限保留', async t => {
+  const f = fixture(t);
+  f.host();
+  f.quota();
+  f.add(10);
+  f.recorded();
+  assert.equal((await f.tick()).reason, 'started');
+  const { runId, runDir } = f.runs[0];
+  const cid = 'evolve-' + runId;
+  const project = 'tg-sample-project';
+  const config = { tiangongHome: resolveTiangongHomeForData(f.dataDir) };
+  assert.ok(updateTiangongConfig({ evolve: { projectId: project } }, config).ok);
+  const state = (pid, busy) => {
+    const db = new DatabaseSync(f.hostPath);
+    try {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('conversation_summaries') WHERE name='project_id'").get()) {
+        db.exec('ALTER TABLE conversation_summaries ADD COLUMN project_id TEXT');
+      }
+      db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?,0,?,?,?)')
+        .run(cid, 'CASCADE_RUN_STATUS_IDLE', busy, pid);
+    } finally { db.close(); }
+  };
+  const logs = join(f.ctx.appDataDir, 'brain', cid, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const started = f.ctx.now;
+  const stop = id => '已停止执行，runId=' + id + '。未写入 proposals.json，未执行 import-proposals，未加载 tiangong-evolve.md。';
+  const entries = (id, tail = []) => writeFileSync(join(logs, 'transcript_full.jsonl'), [
+    { type: 'USER_INPUT', content: '提炼 runId=' + runId, ts: started },
+    { type: 'PLANNER_RESPONSE', content: stop(id), ts: started + 1000 }, ...tail
+  ].map(r => JSON.stringify(r)).join('\n') + '\n');
+  const report = () => getEvolutionReport({ ...f.ctx, runId }).report;
+  const running = async () => { await f.tick(); assert.equal(report().status, 'running'); };
+  entries(runId);
+  f.ctx.now += 180000;
+  state('other-project', 0);
+  await running();
+  state(project, 1);
+  await running();
+  state(project, 0);
+  entries(runId + 1);
+  await running();
+  entries(runId, [{ type: 'USER_INPUT', content: '已经重新启动' }]);
+  await running();
+  entries(runId);
+  const file = join(runDir, 'proposals.json');
+  writeFileSync(file, '{}');
+  await running();
+  rmSync(file);
+  await f.tick();
+  assert.equal(report().status, 'failed');
+  assert.equal(report().summary.reason, 'protocol_unavailable');
+  assert.equal(f.calls(), 1);
+  assert.equal((await f.tick()).reason, 'daily_limit');
+});
 
 test('空闲与配额都须可核实，未知、失效、过期、非空闲或任一窗口触线均暂停', async t => {
   const f = fixture(t);
