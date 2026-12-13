@@ -1134,13 +1134,18 @@ export function buildPluginContextTaxReport(opts = {}) {
   }
 }
 
+// 摘要只接受扫描器生成的十六进制内容，旧缓存字段不能当作可信的展示文本。
+function storedDigest(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? value : '';
+}
+
 function sanitizeStoredFileRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const path = typeof raw.path === 'string' ? raw.path.trim() : '';
   const displayPath = typeof raw.displayPath === 'string' ? raw.displayPath.trim() : '';
   const kind = VALID_KINDS.has(raw.kind) ? raw.kind : '';
-  const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim() : '';
-  if (!path || !displayPath || !kind || !sha256) return null;
+  const sha256 = storedDigest(raw.sha256);
+  if (!path || !displayPath || !kind) return null;
   return {
     path: fingerprintPath(path),
     displayPath: redactCredentialText(displayPath),
@@ -1171,8 +1176,8 @@ function sanitizeStoredChangeItem(raw) {
     displayPath: redactCredentialText(displayPath),
     kind,
     changeType,
-    prevSha256: typeof raw.prevSha256 === 'string' ? raw.prevSha256 : '',
-    nextSha256: typeof raw.nextSha256 === 'string' ? raw.nextSha256 : '',
+    prevSha256: storedDigest(raw.prevSha256),
+    nextSha256: storedDigest(raw.nextSha256),
     deltaBytes: Number.isFinite(deltaBytes) ? Math.trunc(deltaBytes) : 0,
     deltaTokens: Number.isFinite(deltaTokens) ? Math.trunc(deltaTokens) : 0,
     detectedAtMs: Math.floor(detectedAtMs)
@@ -1268,6 +1273,11 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune
     }
     const rawChanges = Array.isArray(parsed.changes) ? parsed.changes : [];
     const rawSnapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : [];
+    // 只有历史记录受污染时也要在本轮重写，不能等到下一次规则变更。
+    const invalid = value => value !== undefined && value !== '' && !storedDigest(value);
+    const dirtyDigests = rawChanges.some(c => invalid(c?.prevSha256) || invalid(c?.nextSha256)) ||
+      rawSnapshots.some(s => Array.isArray(s?.files) && s.files.some(f => invalid(f?.sha256))) ||
+      (parsed.files && typeof parsed.files === 'object' && Object.values(parsed.files).some(f => invalid(f?.sha256)));
     let cleanChanges;
     let cleanSnapshots;
     if (skipPrune) {
@@ -1296,6 +1306,7 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune
     return {
       version: PREFIX_FINGERPRINT_VERSION,
       updatedAt: toNonNegInt(parsed.updatedAt),
+      dirtyDigests,
       initialized,
       files: cleanFiles,
       changes: cleanChanges,
@@ -1490,6 +1501,7 @@ export function scanPrefixFingerprintsOnce({
 
       const diskNeedsWrite =
         isColdBaseline ||
+        prevState.dirtyDigests ||
         changed ||
         shouldAppendSnapshot ||
         combinedChanges.length !== prevState.changes.length ||

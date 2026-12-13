@@ -21,15 +21,19 @@ const LOCAL_URL_REGEX = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]
 /**
  * 清洗文本中的 ANSI 控制与配色转义序列
  */
-export function stripAnsi(text) {
+function replaceAnsi(text, separator) {
   const raw = String(text ?? '');
   if (!raw.includes('\u001B') && !raw.includes('\u009B')) {
     return raw;
   }
   return raw
-    .replace(ANSI_OSC_REGEX, '')
-    .replace(ANSI_CSI_REGEX, '')
-    .replace(ANSI_SINGLE_REGEX, '');
+    .replace(ANSI_OSC_REGEX, separator)
+    .replace(ANSI_CSI_REGEX, separator)
+    .replace(ANSI_SINGLE_REGEX, separator);
+}
+
+export function stripAnsi(text) {
+  return replaceAnsi(text, '');
 }
 
 /**
@@ -70,6 +74,12 @@ function resolveCarriageReturn(segment) {
     if (parts[i].length > 0) return parts[i];
   }
   return '';
+}
+
+// 控制符既可能分隔令牌和后缀，也可能插在令牌内部。原行、去配色和终端文本的边界
+// 不一定相同。若转换前已有命中，隐藏整行，避免把不同坐标的匹配区间用到另一份文本上。
+function containsSecret(text, filter) {
+  return redactCredentialText(text) !== text || Boolean(filter && filter(text) !== text);
 }
 
 /**
@@ -128,21 +138,21 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
       }
       if (end === -1) break;
       start = end + 1;
-      let line = state.overflow ? '[已脱敏:日志行过长]' : stripAnsi(state.pending).replace(/\r$/, '');
+      const original = state.overflow ? '[已脱敏:日志行过长]' : state.pending.replace(/\r$/, '');
+      const plain = stripAnsi(original);
+      let line = sanitizeTerminalText(resolveCarriageReturn(plain), { singleLine: false });
       state.pending = '';
       state.overflow = false;
       // PEM 的边界可能分属多个数据块或多行。只记录是否处于块内，不缓存密钥正文。
-      if (state.privateKey || /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/i.test(line)) {
-        state.privateKey = !/-----END (?:[A-Z]+ )?PRIVATE KEY-----/i.test(line);
+      const joined = plain.includes('\r') ? sanitizeTerminalText(plain.replaceAll('\r', ''), { singleLine: false }) : line;
+      if (state.privateKey || /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/i.test(joined)) {
+        state.privateKey = !/-----END (?:[A-Z]+ )?PRIVATE KEY-----/i.test(joined);
         line = '[已脱敏:私钥]';
+      } else if ((original !== plain && (containsSecret(original, filter) || containsSecret(replaceAnsi(original, ' '), filter))) ||
+                 (plain !== line && containsSecret(plain, filter)) ||
+                 (joined !== line && containsSecret(joined, filter))) {
+        line = '[已脱敏:凭据]';
       } else {
-        if (line.includes('\r')) {
-          const joined = sanitizeTerminalText(line.replaceAll('\r', ''), { singleLine: false });
-          if (redactCredentialText(joined) !== joined || (filter && filter(joined) !== joined)) {
-            line = '[已脱敏:凭据]';
-          }
-        }
-        line = sanitizeTerminalText(resolveCarriageReturn(line), { singleLine: false });
         if (filter) line = filter(line);
         line = redactCredentialText(line);
       }

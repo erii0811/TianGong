@@ -415,6 +415,14 @@ export function redactDatabaseFile(dbPath, { detached = true } = {}) {
     let res;
     try {
       res = redactDatabaseSecrets(db);
+      // 暂存备份可能是旧库唯一副本。部分提交会改掉业务摘要，导致下次归位把清洗误当成旧版写入。
+      if (detached && res.failed.length) {
+        db.exec('ROLLBACK;');
+        return {
+          ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0,
+          touchedMemoryIds: [], failed: res.failed, vacuumed: false
+        };
+      }
       const legacy = invalidateLegacyClaudeTriggers(db);
       res.redacted += legacy.droppedTriggers + legacy.cleanedSnapshots;
       res.droppedTriggers += legacy.droppedTriggers;
@@ -525,23 +533,25 @@ export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {})
     const labels = new Set();
     let pos = 0;
     while (pos < total) {
-      const len = Math.min(BYTE_SCAN_CHUNK + BYTE_SCAN_OVERLAP, total - pos);
+      // 有些规则返回取值区间，不包含识别所需的前缀。左右各读一段上下文，
+      // 只统计起点位于本块的取值，避免 Bearer、连接串等跨块时丢失或重复。
+      const begin = Math.max(0, pos - BYTE_SCAN_OVERLAP);
+      const end = Math.min(total, pos + BYTE_SCAN_CHUNK);
+      const len = Math.min(total, end + BYTE_SCAN_OVERLAP) - begin;
       const buf = Buffer.allocUnsafe(len);
-      const read = readSync(fd, buf, 0, len, pos);
+      const read = readSync(fd, buf, 0, len, begin);
       if (read !== len) throw new Error('文件读取不完整');
-      out.bytes = pos + read;
-      const last = pos + read >= total;
-      // 按 UTF-8 解码（中文标签类规则需要）；起点落在重叠区的命中留给下一块计数，避免重复
-      const text = buf.subarray(0, read).toString('utf8');
-      const ownChars = last ? Infinity : buf.subarray(0, Math.min(read, BYTE_SCAN_CHUNK)).toString('utf8').length;
+      out.bytes = end;
+      const text = buf.toString('utf8');
+      const ownStart = buf.subarray(0, pos - begin).toString('utf8').length;
+      const ownEnd = end === total ? text.length : buf.subarray(0, end - begin).toString('utf8').length;
       // 二进制页里相邻字段首尾相接，只用特征明确的规则，避免拼接出来的误报
       for (const f of findCredentials(text, { only: STRUCTURAL_CREDENTIAL_RULE_IDS })) {
-        if (f.start >= ownChars) continue;
+        if (f.start < ownStart || f.start >= ownEnd) continue;
         out.count += 1;
         labels.add(f.label);
       }
-      if (last) break;
-      pos += BYTE_SCAN_CHUNK;
+      pos = end;
     }
     out.labels = [...labels];
     if (fstatSync(fd).size !== st.size) throw new Error('文件长度已变化');

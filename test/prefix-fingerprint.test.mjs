@@ -1,6 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -347,6 +348,8 @@ test('prefix-fingerprint: 7 天与 500 条变更裁剪以及坏 JSON Fail-Open',
     });
 
     // 构造 520 条历史变更：前 10 条超过 7 天，后 510 条在 7 天内
+    // 用真实摘要标记每条记录的序号。非法摘要会在读入时清空，另有异常缓存回归。
+    const digest = label => createHash('sha256').update(label).digest('hex');
     const changes = [];
     for (let i = 0; i < 10; i++) {
       changes.push({
@@ -354,8 +357,8 @@ test('prefix-fingerprint: 7 天与 500 条变更裁剪以及坏 JSON Fail-Open',
         displayPath: '~/.gemini/config/AGENTS.md',
         kind: 'rule',
         changeType: 'modified',
-        prevSha256: `old-${i}`,
-        nextSha256: `new-${i}`,
+        prevSha256: digest(`old-${i}`),
+        nextSha256: digest(`new-${i}`),
         deltaBytes: 10,
         deltaTokens: 3,
         detectedAtMs: now - 8 * day + i * 1000
@@ -367,8 +370,8 @@ test('prefix-fingerprint: 7 天与 500 条变更裁剪以及坏 JSON Fail-Open',
         displayPath: '~/.gemini/config/AGENTS.md',
         kind: 'rule',
         changeType: 'modified',
-        prevSha256: `recent-old-${i}`,
-        nextSha256: `recent-new-${i}`,
+        prevSha256: digest(`recent-old-${i}`),
+        nextSha256: digest(`recent-new-${i}`),
         deltaBytes: 12,
         deltaTokens: 4,
         detectedAtMs: now - 3 * day + i * 1000
@@ -396,8 +399,9 @@ test('prefix-fingerprint: 7 天与 500 条变更裁剪以及坏 JSON Fail-Open',
     assert.equal(res.newChanges.length, 0);
     assert.equal(res.snapshot.changes.length, 500);
     assert.ok(res.snapshot.changes.every((c) => c.detectedAtMs >= now - 7 * day));
-    assert.equal(res.snapshot.changes[0].prevSha256, 'recent-old-10');
-    assert.equal(res.snapshot.changes[499].prevSha256, 'recent-old-509');
+    assert.equal(res.snapshot.changes[0].prevSha256, digest('recent-old-10'));
+    assert.equal(res.snapshot.changes[499].prevSha256, digest('recent-old-509'));
+    assert.deepEqual(res.snapshot.changes.map(c => c.prevSha256), changes.slice(-500).map(c => c.prevSha256));
 
     // 损坏 JSON Fail-Open
     writeFileSync(getPrefixFingerprintPath(env.dataDir), '{broken-fingerprint-json', 'utf8');
