@@ -273,6 +273,7 @@ export function handlePreInvocation(payload, ctx) {
       quotaSamplesPath,
       dataDir,
       appDataDir,
+      forProtection: true,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
     });

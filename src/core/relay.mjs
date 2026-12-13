@@ -555,6 +555,7 @@ function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDat
     quotaSamplesPath,
     dataDir,
     appDataDir,
+    forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });

@@ -231,6 +231,7 @@ function checkLowQuotaSpawnBlock(
     quotaSamplesPath,
     dataDir,
     appDataDir,
+    forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });

@@ -2193,7 +2193,7 @@ function formatQuotaCycleEntry(item, freshnessMinutes, now) {
   return entry;
 }
 
-function parseQuotaBucket(entries, suffix, freshnessMinutes, now, verifySamples) {
+function parseQuotaBucket(entries, suffix, freshnessMinutes, now, verifySamples, forProtection) {
   let latest = null;
   for (const item of entries) {
     if (!item || item.active !== true || typeof item.id !== 'string') continue;
@@ -2208,8 +2208,9 @@ function parseQuotaBucket(entries, suffix, freshnessMinutes, now, verifySamples)
   const entry = formatQuotaCycleEntry(latest, freshnessMinutes, now);
   if (!entry) return null;
   if (Object.hasOwn(latest, 'liveSample')) {
-    if (latest.fraction !== latest.liveSample?.fraction || !entry.checkpointCount) return null;
-    return applyLiveQuotaSample(entry, { ...latest.liveSample, id: latest.id });
+    if (!entry.checkpointCount) return null;
+    const current = applyLiveQuotaSample(entry, { ...latest.liveSample, id: latest.id }, forProtection && !verifySamples);
+    return current?.fraction === latest.fraction ? current : null;
   }
   if (!entry.checkpointCount) return entry;
   // 旧 JSON 只有检查点时，以实际测量时刻核实新鲜度。老采样器曾把越界值钳成满额，
@@ -2292,14 +2293,14 @@ export function readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir }
  * 读取天工自有 Gemini 5h 与周限额实时快照（优先走 SQLite 热库 active=1 索引 <1ms；未建库或显式指定 JSON 路径时回退读 JSON）
  */
 export function readQuotaSamples({
-  quotaSamplesPath, dataDir, appDataDir, freshnessMinutes = 10, now = Date.now(), verifySamples = false
+  quotaSamplesPath, dataDir, appDataDir, freshnessMinutes = 10, now = Date.now(), verifySamples = false, forProtection = false
 } = {}) {
   const resolveByokFallback = (existingByok) => {
     if (existingByok && existingByok.detected) return normalizeByokState(existingByok);
     return readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir });
   };
   if (!quotaSamplesPath) {
-    const fromStore = queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinutes, now, verifySamples });
+    const fromStore = queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinutes, now, verifySamples, forProtection });
     if (fromStore) {
       return {
         ...fromStore,
@@ -2322,8 +2323,8 @@ export function readQuotaSamples({
     if (!Array.isArray(parsed)) {
       return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null, byok: fallbackByok };
     }
-    const fiveHour = parseQuotaBucket(parsed, '::gemini-5h', freshnessMinutes, now, verifySamples);
-    const weekly = parseQuotaBucket(parsed, '::gemini-weekly', freshnessMinutes, now, verifySamples);
+    const fiveHour = parseQuotaBucket(parsed, '::gemini-5h', freshnessMinutes, now, verifySamples, forProtection);
+    const weekly = parseQuotaBucket(parsed, '::gemini-weekly', freshnessMinutes, now, verifySamples, forProtection);
     const accountEmail = fiveHour?.accountEmail || weekly?.accountEmail || '';
     return {
       available: Boolean(fiveHour || weekly),

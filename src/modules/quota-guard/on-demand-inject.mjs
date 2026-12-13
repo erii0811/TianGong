@@ -596,6 +596,7 @@ function isLowQuotaProtectedForUiCraft(conversationId, ctx, lastUserInput, quota
       quotaSamplesPath,
       dataDir,
       appDataDir,
+      forProtection: true,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
     });

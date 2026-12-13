@@ -429,12 +429,26 @@ function writeLiveSample(db, record) {
   const resetTimeMs = Number.isSafeInteger(sample?.resetTimeMs) ? sample.resetTimeMs : 0;
   checkQuotaIdentifiers(record.id);
   const fraction = sample && sample.fraction === record.fraction ? quotaSampleFraction({ fraction: sample.fraction }) : null;
-  setMeta(db, 'live_' + match[1], JSON.stringify({ id: record.id, atMs, resetTimeMs, fraction }));
+  const live = { id: record.id, atMs, resetTimeMs, fraction };
+  if (sample?.fraction === null && sample.protection) {
+    const saved = sample.protection;
+    if (saved.atMs === record.lastAt && saved.resetTimeMs === record.resetTimeMs &&
+        Number.isSafeInteger(saved.atMs) && Number.isSafeInteger(saved.resetTimeMs) &&
+        quotaSampleFraction({ fraction: saved.fraction }) !== null) {
+      live.protection = { atMs: saved.atMs, resetTimeMs: saved.resetTimeMs, fraction: saved.fraction };
+    }
+  }
+  setMeta(db, 'live_' + match[1], JSON.stringify(live));
 }
 
 // 即时读数必须与历史摘要属于同一桶、同一周期和同一采样时刻。若相差已足以追加
 // 检查点，二者理应同步更新，此时不再接受不一致的记录。
-export function applyLiveQuotaSample(entry, sample) {
+export function applyLiveQuotaSample(entry, sample, forProtection = false) {
+  // 缺报的时间只用于拒绝迟到包，不能更新已有保护的年龄或作为自动提炼的健康凭据。
+  if (forProtection && entry?.fresh && sample?.fraction === null && sample.protection &&
+      Number.isSafeInteger(sample.atMs) && sample.atMs >= entry.lastAt && entry.resetTimeMs > entry.lastAt) {
+    sample = { ...sample.protection, id: sample.id };
+  }
   if (!entry || !sample || entry.id !== sample.id || entry.lastAt !== sample.atMs ||
       entry.resetTimeMs !== sample.resetTimeMs || !Number.isSafeInteger(sample.atMs) ||
       !Number.isFinite(sample.fraction) || sample.fraction < 0 || sample.fraction > 1 ||
@@ -1264,7 +1278,7 @@ export function runQuotaSamplerTransaction(
  * Hook 热路径只读摘要。自动提炼额外核对同一快照的检查点，防止旧版钳制后的摘要冒充真实余额。
  */
 export function queryActiveQuotaFromStore({
-  dataDir, appDataDir, freshnessMinutes = 10, now = Date.now(), verifySamples = false
+  dataDir, appDataDir, freshnessMinutes = 10, now = Date.now(), verifySamples = false, forProtection = false
 } = {}) {
   const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
   if (!existsSync(hotPath)) return null;
@@ -1291,7 +1305,7 @@ export function queryActiveQuotaFromStore({
           const entry = dbRowToCycleEntry(r, { freshnessMinutes, now });
           if (r.live_sample != null) {
             if (verifySamples && !r.checkpoint_count) return null;
-            try { return applyLiveQuotaSample(entry, JSON.parse(r.live_sample)); }
+            try { return applyLiveQuotaSample(entry, JSON.parse(r.live_sample), forProtection && !verifySamples); }
             catch { return null; }
           }
           // 旧库未保留最新值，热库有检查点也可能只是旧余额加新时间或钳制过的满额。

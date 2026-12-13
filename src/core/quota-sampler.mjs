@@ -666,6 +666,7 @@ export async function fetchQuotaBucketsFromLs({
   const effectiveTimeout = Math.max(500, Math.min(30000, Number(timeoutMs) || DEFAULT_FETCH_TIMEOUT_MS));
   const explicitEmail = normalizeAccountEmail(accountEmail);
   const fallbackEmail = normalizeAccountEmail(fallbackAccountEmail);
+  let observedEmail = explicitEmail;
   const shouldPersistCatalog = persistCatalog ?? hasExplicitCatalogDataTarget({ dataDir, appDataDir });
   let userStatusResponded = false;
   let extractedCount = 0;
@@ -708,8 +709,9 @@ export async function fetchQuotaBucketsFromLs({
         } catch {
           // 账号邮箱与 BYOK 辅助查询失败时回退上次已知状态
         }
-        if (!resolvedEmail && resolveAccountEmail) resolvedEmail = fallbackEmail;
       }
+      observedEmail = resolvedEmail || observedEmail;
+      if (!resolvedEmail && resolveAccountEmail) resolvedEmail = fallbackEmail;
       const buckets = parseQuotaSummaryResponse(summaryRes.data, { now, accountEmail: resolvedEmail });
       const hasGemini = buckets.some((b) => b.bucketId === 'gemini-5h' || b.bucketId === 'gemini-weekly');
       if (hasGemini) {
@@ -744,6 +746,7 @@ export async function fetchQuotaBucketsFromLs({
           persistCatalog: shouldPersistCatalog
         });
         const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
+        observedEmail = explicitEmail || detectedEmail || observedEmail;
         const resolvedEmail = explicitEmail || detectedEmail || (resolveAccountEmail ? fallbackEmail : '');
         const byokFlag = parseUserStatusByokFlag(statusRes.data);
         const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail: resolvedEmail });
@@ -796,6 +799,8 @@ export async function fetchQuotaBucketsFromLs({
     onCatalogFallbackNeeded,
     catalogTracker
   });
+  // 端点未给额度时仍可能明确回报已切号。不能用回退邮箱推断发生了切换。
+  if (!result.ok) result.accountEmail = observedEmail;
   return result;
 }
 
@@ -1182,6 +1187,27 @@ function dedupeFlatCheckpoints(checkpoints) {
   return out;
 }
 
+// 保留上次成功采样的原始值。不能拿热库的稀疏末点替代更晚的实时余额，
+// 也不能让连续缺报刷新原采样时刻。旧库没有独立读数时仅接受同一时刻的检查点。
+function missingLiveSample(record, now) {
+  const missing = { atMs: now, fraction: null };
+  const previous = record.liveSample;
+  if (previous?.id && previous.id !== record.id) return missing;
+  let saved = previous?.fraction === null ? previous.protection : previous;
+  if (previous === undefined) {
+    const last = Array.isArray(record.checkpoints) ? record.checkpoints.at(-1) : null;
+    if (!Number.isSafeInteger(last?.atMs) || last.atMs > record.lastAt ||
+        (last.atMs < record.lastAt && last.fraction === record.fraction)) return missing;
+    saved = { atMs: record.lastAt, resetTimeMs: record.resetTimeMs, fraction: record.fraction };
+  }
+  if (saved && saved.atMs === record.lastAt && saved.resetTimeMs === record.resetTimeMs &&
+      saved.atMs <= now && saved.resetTimeMs > now && Number.isFinite(saved.fraction) &&
+      saved.fraction >= 0 && saved.fraction <= 1) {
+    missing.protection = { atMs: saved.atMs, resetTimeMs: saved.resetTimeMs, fraction: saved.fraction };
+  }
+  return missing;
+}
+
 function mergeBucketsIntoWorkingRecords(
   workingRecords,
   buckets,
@@ -1278,6 +1304,9 @@ function mergeBucketsIntoWorkingRecords(
     // 异常读数只让本次快照失效，不进入历史、观测或校准。
     if (!Number.isSafeInteger(sampleAt) || sampleAt <= 0 || !Number.isFinite(frac) || frac < 0 || frac > 1) continue;
     const nextReset = Number(nextBucket.resetTimeMs || 0);
+    // 已经重置的旧窗口不能替换同桶尚未重置的周期，否则会把缺报误当作恢复。
+    if (nextReset > 0 && nextReset <= sampleAt && /::gemini-(5h|weekly)$/.test(nextBucket.id) &&
+        records.some(r => r.active && r.id === nextBucket.id && r.resetTimeMs > sampleAt)) continue;
     const maxCheckpoints = getMaxCheckpointsForRecord(nextBucket.window, nextBucket.bucketId);
 
     let matchedIdx = -1;
@@ -1507,13 +1536,13 @@ function mergeBucketsIntoWorkingRecords(
     }
   }
 
-  // 只发布本轮实际回报的窗口。未回报或无效时保留旧周期和轨迹，但撤下实时读数。
+  // 未回报或无效时撤下实时读数，保留同账号同周期尚未重置的原值供低额保护核对。
   const live = [];
   for (const record of records) {
     if (!record.active || !/::gemini-(5h|weekly)$/.test(record.id)) continue;
     record.liveSample = upserts.includes(record)
       ? { atMs: record.lastAt, resetTimeMs: record.resetTimeMs, fraction: record.fraction }
-      : { atMs: now, fraction: null };
+      : missingLiveSample(record, now);
     live.push(record);
   }
 
@@ -1810,7 +1839,9 @@ export async function sampleQuotaOnce({
     // 未配置凭据等主动跳过的场景不改缓存，避免未接通的进程撤销其他采样器的读数。
     if (!fetched.skipped) {
       try {
-        mergeAndSaveQuotaSamples([], { quotaSamplesPath, dataDir, appDataDir, missingResponse: true, now });
+        mergeAndSaveQuotaSamples([], {
+          quotaSamplesPath, dataDir, appDataDir, accountEmail: fetched.accountEmail, missingResponse: true, now
+        });
       } catch { /* 存储失败按原有路径返回采样失败，不阻断宿主。 */ }
     }
     const fallbackSnapshot = readQuotaSamples({
