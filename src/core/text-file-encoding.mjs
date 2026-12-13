@@ -3,7 +3,7 @@
  * - 识别：UTF-8（含 BOM）、UTF-16 LE / BE（含 BOM；无 BOM 时按零字节分布判断，不含 ASCII 的中日文文本按解码结果判断）、GBK；
  *   严格解码，解不开的一律视为无法识别
  * - 无 BOM 的判定顺序：零字节分布像 UTF-16 → 严格 UTF-8 → 无 BOM 的 UTF-16（解码结果全是中日文文本常用字符）→ GBK
- *   （解码结果没有控制字符、以汉字为主）；同一份字节按 Shift-JIS 严格解码也像日文（含全角假名）时视为有歧义，一律拒绝
+ *   （解码结果没有控制字符、以汉字为主）；又像 Shift-JIS、Big5、EUC-KR 或西欧编码时拒绝写入
  * - GBK 编码表按 Node 内置的 GBK 解码器反推（零第三方依赖）；解码后再编码回来必须与原字节完全一致，否则视为无法识别
  * - 增删行在字节层面完成：只追加或删除那一行的字节，文件其余字节（含 BOM、换行风格）保持不变
  */
@@ -96,10 +96,16 @@ function decodeStrict(buf, encoding) {
     if (encoding === 'utf16be') return buf.length % 2 === 0 ? strictDecoder('utf-16be')?.decode(buf) ?? null : null;
     if (encoding === 'gbk') return strictDecoder('gbk')?.decode(buf) ?? null;
     if (encoding === 'shift_jis') return strictDecoder('shift_jis')?.decode(buf) ?? null;
+    if (encoding === 'euc-kr') return strictDecoder('euc-kr')?.decode(buf) ?? null;
   } catch {
     return null;
   }
   return null;
+}
+
+/** 仅用于约定为 UTF-8 的文本。拒绝非法字节与 NUL（含无 BOM 的 UTF-16 ASCII 文本），不猜其他编码。 */
+export function decodeUtf8Text(buf) {
+  return buf.includes(0) ? null : decodeStrict(buf, 'utf8');
 }
 
 function isHanCodePoint(cp) {
@@ -170,21 +176,75 @@ function looksLikeGbkChineseText(text) {
 }
 
 /**
- * 同一份字节按 Shift-JIS 严格解码是否也像日文：解得开、没有控制字符、含全角假名且全角假名不少于半角片假名。
+ * 同一份字节按 Shift-JIS 严格解码是否也像日文：全角假名不少于半角片假名，或只有汉字、全角标点与 ASCII。
  * 只用来认出歧义（天工不支持按 Shift-JIS 写入）：GBK 常用汉字的字节在 Shift-JIS 里多半落在半角片假名区，
  * 严格解码成功本身不能说明是日文
  */
-function looksLikeShiftJisJapanese(buf) {
+function shiftJisAmbiguity(buf) {
   const text = decodeStrict(buf, 'shift_jis');
-  if (text === null || CONTROL_CHAR_RE.test(text)) return false;
+  if (text === null || CONTROL_CHAR_RE.test(text)) return '';
   let fullKana = 0;
   let halfKana = 0;
+  let kanji = 0;
+  let other = false;
   for (const ch of text) {
     const cp = ch.codePointAt(0);
     if (isKanaCodePoint(cp)) fullKana += 1;
     else if (cp >= 0xff61 && cp <= 0xff9f) halfKana += 1;
+    else if (isHanCodePoint(cp)) kanji += 1;
+    else if (cp >= 0x80 && !isFullwidthPunctuation(cp)) other = true;
   }
-  return fullKana > 0 && fullKana >= halfKana;
+  if (fullKana > 0 && fullKana >= halfKana) return 'sjis';
+  return kanji >= 2 && !other && !fullKana && !halfKana ? 'sjis_kanji' : '';
+}
+
+function isFullwidthPunctuation(cp) {
+  return (cp >= 0x3000 && cp <= 0x303f) || (cp >= 0xff01 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffef);
+}
+
+/** GBK 严格往返成功后再核对双字节：Big5 低尾字节、西欧重音字母接 ASCII 等会集中落在 GB2312 区外。 */
+function gbkAmbiguity(buf, text) {
+  let count = 0;
+  let outside = 0;
+  let han = 0;
+  let korean = true;
+  for (let i = 0; i < buf.length; i += 1) {
+    const lead = buf[i];
+    if (lead < 0x80) continue;
+    const trail = lead === 0x80 ? -1 : buf[++i];
+    count += 1;
+    if (lead < 0xa1 || lead > 0xf7 || trail < 0xa1 || trail > 0xfe) outside += 1;
+    if (trail < 0 || (lead >= 0xa1 && lead <= 0xa9)) continue;
+    han += 1;
+    if (lead < 0xb0 || lead > 0xc8) korean = false;
+  }
+  if (outside > 0) {
+    const runs = text.matchAll(/[^\x00-\x7f]+/g);
+    let glued = true;
+    for (const { 0: run, index } of runs) {
+      if (run.length > 2 || !/[a-z]/i.test(text[index - 1] || '') || !/[a-z]/i.test(text[index + run.length] || '')) {
+        glued = false;
+        break;
+      }
+    }
+    if (glued) return 'latin1';
+    if (count <= 3 ? outside * 2 >= count : outside >= 2 && outside * 4 >= count) return 'big5_or_sjis';
+  }
+  // EUC-KR 的韩文音节恰落在 GB2312 一级汉字区前半。短中文也可能全在这里，需结合分词空格判断。
+  if (korean && han >= 6) {
+    const kr = decodeStrict(buf, 'euc-kr');
+    if (!kr || CONTROL_CHAR_RE.test(kr)) return '';
+    let syllables = 0;
+    let others = 0;
+    for (const ch of kr) {
+      const cp = ch.codePointAt(0);
+      if (cp < 0x80 || isFullwidthPunctuation(cp)) continue;
+      if (cp >= 0xac00 && cp <= 0xd7a3) syllables += 1;
+      else others += 1;
+    }
+    if (syllables >= 2 && syllables >= others * 8 && (han >= 12 || /[가-힣]\s+[가-힣]/.test(kr))) return 'korean';
+  }
+  return '';
 }
 
 function guessUtf16WithoutBom(buf) {
@@ -233,20 +293,21 @@ export function decodeTextFile(buf) {
   if (utf8) return utf8;
   // 3. 无 BOM 的 UTF-16（不含 ASCII 的中日文文本没有零字节）优先于 GBK；4. GBK 只认解码结果像中文的。
   //    同一份字节按 Shift-JIS 也像日文、或两种 UTF-16 字节序都像、或太短而 UTF-16 与 GBK 都像时有歧义：一律拒绝，只给手工说明
-  const sjisJapanese = looksLikeShiftJisJapanese(data);
+  const sjis = shiftJisAmbiguity(data);
   const utf16 = ['utf16le', 'utf16be']
     .map((encoding) => ({ encoding, chars: utf16CjkTextLength(decodeStrict(data, encoding)) }))
     .filter((c) => c.chars > 0);
-  if (utf16.length > 1 || (utf16.length === 1 && sjisJapanese)) return { ok: false, reason: 'ambiguous_encoding' };
+  if (utf16.length > 1 || (utf16.length === 1 && sjis)) return { ok: false, reason: 'ambiguous_encoding', hint: sjis };
   if (utf16.length === 1 && utf16[0].chars >= UTF16_TEXT_MIN_CHARS) {
     const accepted = acceptCandidate(data, utf16[0].encoding, none);
     if (accepted) return accepted;
   }
   const gbk = acceptCandidate(data, 'gbk', none);
   if (gbk && looksLikeGbkChineseText(gbk.text)) {
-    return sjisJapanese || utf16.length > 0 ? { ok: false, reason: 'ambiguous_encoding' } : gbk;
+    const hint = sjis || gbkAmbiguity(data, gbk.text);
+    return hint || utf16.length > 0 ? { ok: false, reason: 'ambiguous_encoding', hint } : gbk;
   }
-  return { ok: false, reason: sjisJapanese || utf16.length > 0 ? 'ambiguous_encoding' : 'unknown_encoding' };
+  return { ok: false, reason: sjis === 'sjis' || utf16.length > 0 ? 'ambiguous_encoding' : 'unknown_encoding' };
 }
 
 /**
@@ -270,6 +331,20 @@ function newlineUnit(encoding, ch) {
   return Buffer.from([code]);
 }
 
+/** 沿用第一行的行尾。新文件与单行文件使用 LF。 */
+export function textEol(text) {
+  return /\r\n?|\n/.exec(text)?.[0] || '\n';
+}
+
+/** 追加一行，只生成需要追加的字节。保留补过的换行标记供撤销使用。 */
+export function encodeAppendedLine(decoded, line) {
+  const text = decoded?.text || '';
+  const eol = textEol(text);
+  const addedLeadingEol = text.length > 0 && !/[\r\n]$/.test(text);
+  const appended = encodeText(`${addedLeadingEol ? eol : ''}${line}${eol}`, decoded?.encoding || 'utf8');
+  return { appended, addedLeadingEol, eol };
+}
+
 /**
  * 按原编码在字节层面切行：返回 [{ start, contentEnd, end, text }]（start / end 为相对整份文件的字节位置，end 含换行；
  * 不含 BOM）。只用于已经 decodeTextFile 成功的文件
@@ -284,9 +359,10 @@ export function splitLinesWithByteRanges(buf, decoded) {
   let start = bom.length;
   let i = bom.length;
   while (i + unit <= data.length) {
-    if (data.subarray(i, i + unit).equals(lf)) {
-      let contentEnd = i;
-      if (contentEnd - unit >= start && data.subarray(contentEnd - unit, contentEnd).equals(cr)) contentEnd -= unit;
+    const ch = data.subarray(i, i + unit);
+    if (ch.equals(lf) || ch.equals(cr)) {
+      const contentEnd = i;
+      if (ch.equals(cr) && data.subarray(i + unit, i + 2 * unit).equals(lf)) i += unit;
       lines.push({ start, contentEnd, end: i + unit });
       start = i + unit;
     }
@@ -303,7 +379,11 @@ export function splitLinesWithByteRanges(buf, decoded) {
  * 编码的展示名（面板与报错提示用）
  */
 export function describeEncoding(decoded) {
-  if (!decoded?.ok) return decoded?.reason === 'ambiguous_encoding' ? '无法确定的编码（可能是 Shift-JIS 等）' : '无法识别的编码';
+  if (!decoded?.ok) {
+    if (decoded?.reason !== 'ambiguous_encoding') return '无法识别的编码';
+    const hint = { big5_or_sjis: 'Big5、Shift-JIS 或西欧 Latin-1', latin1: '西欧 Latin-1', korean: '韩文 EUC-KR', sjis_kanji: 'Shift-JIS' }[decoded.hint];
+    return `无法确定的编码（可能是 ${hint || 'Shift-JIS 等'}）`;
+  }
   const bom = decoded.bom && decoded.bom.length > 0 ? '（带 BOM）' : '';
   if (decoded.encoding === 'utf8') return `UTF-8${bom}`;
   if (decoded.encoding === 'utf16le') return `UTF-16 LE${bom}`;

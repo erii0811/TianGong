@@ -5743,7 +5743,7 @@ test('迁移与导入、技能库：config.json 读不出时提示原因与备�
             config: { ok: false, code: 'CONFIG_UNREADABLE', reason: 'parse_error', path: 'C:/Users/someone/.tiangong/config.json', message: configError.message, backupPath: configError.backupPath },
             repos: [
               { workspaceHash: 'hash-link', workspaceName: 'repo-link', state: 'skipped', moved: [], conflicts: [], skipped: [{ from: '.claude', to: '.tiangong', reason: 'claude_dir_link' }], excluded: [], needsCommit: false, at: now },
-              { workspaceHash: 'hash-excl', workspaceName: 'repo-excl', state: 'partial', moved: [{ from: '.claude/execution-board.md', to: '.tiangong/execution-board.md', gitTracked: false }], conflicts: [], skipped: [], excluded: [], excludePending: ['.tiangong/execution-board.md'], needsCommit: false, at: now - 1 },
+              { workspaceHash: 'hash-excl', workspaceName: 'repo-excl', state: 'partial', moved: [{ from: '.claude/execution-board.md', to: '.tiangong/execution-board.md', gitTracked: false }], conflicts: [], skipped: [], excluded: [], excludePending: ['.tiangong/execution-board.md'], excludeError: 'EXCLUDE_NOT_UTF8', needsCommit: false, at: now - 1 },
               { workspaceHash: 'hash-done', workspaceName: 'repo-done', state: 'migrated', moved: [{ from: '.claude/design-system.md', to: '.tiangong/design-system.md', gitTracked: true }], conflicts: [], skipped: [], excluded: [], needsCommit: false, at: now - 2 }
             ]
           };
@@ -5792,6 +5792,8 @@ test('迁移与导入、技能库：config.json 读不出时提示原因与备�
       assert.ok(linkRow.querySelectorAll('button').some((b) => b.textContent === '知道了'));
       const exclNote = panelEl.querySelector('[data-mi-repo-exclude-pending="hash-excl"]').textContent;
       assert.match(exclNote, /当前没有被忽略/);
+      assert.match(exclNote, /排除文件不是 UTF-8/);
+      assert.match(exclNote, /手工/);
       assert.match(exclNote, /\.tiangong\/execution-board\.md/);
       assert.ok(panelEl.querySelector('[data-repo-hash="hash-excl"]').querySelectorAll('button').some((b) => b.textContent === '知道了'));
       // 遗留项已解决的仓库：不再提示冲突，也没有「知道了」

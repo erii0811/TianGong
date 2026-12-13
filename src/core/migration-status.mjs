@@ -245,7 +245,7 @@ export function mergeRepoMigrationStatus(workspaceHash, value, tiangongHome) {
     const newPending = pending.filter((p) => !prevPending.includes(p));
     const unchanged = newMoved.length === 0 && newDedup.length === 0 && newExcluded.length === 0 &&
       sameKeySet(prev.conflicts, incoming.conflicts) && sameKeySet(prev.skipped, incoming.skipped) &&
-      sameKeySet(prevPending, pending, '') &&
+      sameKeySet(prevPending, pending, '') && (!incoming.excludeError || incoming.excludeError === prev.excludeError) &&
       String(prev.state || '') === mergedState && !incoming.error === !prev.error;
     if (unchanged) return status;
     const hasNews = newMoved.length > 0 || newDedup.length > 0 || newConflicts.length > 0 || newSkipped.length > 0 || newPending.length > 0;
@@ -259,7 +259,10 @@ export function mergeRepoMigrationStatus(workspaceHash, value, tiangongHome) {
       needsCommit: Boolean(prev.needsCommit) || Boolean(incoming.needsCommit)
     };
     if (pending.length > 0) merged.excludePending = pending;
-    else delete merged.excludePending;
+    else {
+      delete merged.excludePending;
+      delete merged.excludeError;
+    }
     if (hasNews) delete merged.acknowledgedAt;
     else if (prev.acknowledgedAt) merged.acknowledgedAt = prev.acknowledgedAt;
     if (!incoming.error) delete merged.error;
@@ -287,7 +290,8 @@ export function reconcileRepoMigrationRecord(workspaceHash, changes = {}, tiango
     const skipped = (Array.isArray(rec.skipped) ? rec.skipped : []).filter((s) => !rs.has(String(isPlainObject(s) ? s.from : s)));
     const excluded = unionBy(rec.excluded, changes.addedExcludes || [], '');
     const pending = uniqueExcludes(rec.excludePending).filter((p) => !settled.has(p));
-    if (conflicts.length === listLength(rec.conflicts) && skipped.length === listLength(rec.skipped) &&
+    const errorChanged = Boolean(pending.length && changes.excludeError && changes.excludeError !== rec.excludeError);
+    if (!errorChanged && conflicts.length === listLength(rec.conflicts) && skipped.length === listLength(rec.skipped) &&
       pending.length === listLength(rec.excludePending) && excluded.length === listLength(rec.excluded)) {
       return status;
     }
@@ -295,8 +299,13 @@ export function reconcileRepoMigrationRecord(workspaceHash, changes = {}, tiango
     rec.conflicts = conflicts;
     rec.skipped = skipped;
     rec.excluded = excluded;
-    if (pending.length > 0) rec.excludePending = pending;
-    else delete rec.excludePending;
+    if (pending.length > 0) {
+      rec.excludePending = pending;
+      if (errorChanged) rec.excludeError = changes.excludeError;
+    } else {
+      delete rec.excludePending;
+      delete rec.excludeError;
+    }
     if (conflicts.length + skipped.length + pending.length === 0) rec.state = 'migrated';
     rec.reconciledAt = Number(changes.now) || Date.now();
     return status;

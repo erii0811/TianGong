@@ -122,6 +122,7 @@ const REPO_SKIP_LABELS: Record<string, string> = {
   tiangong_dir_link: '仓库的 .tiangong 是指向其他位置的链接，天工没有把文件移进去，以免把仓库里的文件移到仓库之外；改成普通目录后会自动迁移',
   tiangong_dir_outside_repo: '仓库的 .tiangong 实际位于仓库之外，天工没有把文件移进去；改成普通目录后会自动迁移',
   symlink: '是符号链接，没有移动',
+  target_link: '迁移目标是链接，已保留原文件，请检查目标后重试',
   outside_repo: '实际位置在仓库之外，没有移动',
   not_file: '不是普通文件，没有移动',
   error: '移动失败（文件被占用或没有权限），稍后自动重试'
@@ -129,6 +130,7 @@ const REPO_SKIP_LABELS: Record<string, string> = {
 
 // config.json 读不出的原因
 const CONFIG_REASON_LABELS: Record<string, string> = {
+  linked: '是用户自管的链接或硬链接，请改用普通文件',
   parse_error: '不是合法的 JSON（例如多了逗号或少了引号）',
   encoding: '不是 UTF-8 文本',
   empty: '是空文件',
@@ -315,7 +317,7 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     if (encodingBlocked) {
       const ambiguous = String(rules.rulesFileEncoding || '').startsWith('无法确定');
       const warn = createEl('p', 'hint', ambiguous
-        ? '规则文件的编码无法确定（同一份内容按 GBK、UTF-16、Shift-JIS 等不止一种编码都读得通），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行，或把文件另存为 UTF-8 后重试。'
+        ? '规则文件的编码无法确定，天工不会改写此文件。请手工在文件末尾加入或删除上面的引用行，或另存为 UTF-8 后重试。'
         : '规则文件的编码无法识别（支持 UTF-8、UTF-16、GBK），天工不改写这个文件；需要时请手工在文件末尾加入或删除上面的引用行。');
       warn.id = 'evo-mi-rules-encoding';
       sec.appendChild(warn);
@@ -472,7 +474,10 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
           sec.appendChild(ul);
         }
         if (pendingExcludes.length > 0) {
-          const note = createEl('p', 'evo-error-text', `下列文件原本被 Git 忽略，移到 .tiangong/ 后写入 .git/info/exclude 失败，当前没有被忽略（请不要提交它们）；天工会在下次检查时补写，也可以手工把它们加入 .git/info/exclude：${pendingExcludes.join('、')}`);
+          const reason = r.excludeError === 'EXCLUDE_NOT_UTF8'
+            ? 'Git 排除文件不是 UTF-8，请将 .git/info/exclude 另存为 UTF-8 后重试，或手工添加排除项。'
+            : '写入 .git/info/exclude 失败，天工会在下次检查时补写，也可手工添加排除项。';
+          const note = createEl('p', 'evo-error-text', `${reason}以下文件移到 .tiangong/ 后当前没有被忽略，请不要提交。 ${pendingExcludes.join('、')}`);
           note.setAttribute('data-mi-repo-exclude-pending', String(r.workspaceHash || ''));
           sec.appendChild(note);
         }

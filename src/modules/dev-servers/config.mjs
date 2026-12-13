@@ -5,8 +5,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -14,6 +14,7 @@ import {
 } from '../../core/atomic-fs.mjs';
 import { getExternalLaunchJsonPath, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
 import { getPluginDataDir } from '../../core/settings.mjs';
+import { decodeUtf8Text } from '../../core/text-file-encoding.mjs';
 import {
   normalizeWorkspaceRoot,
   realpathWithNearestAncestor,
@@ -526,17 +527,23 @@ function getWorkspaceConfigPaths(workspaceRoot, dataDir) {
   return { normalizedRoot, workspaceKey, launchJsonPath, externalLaunchJsonPath, privatePath, legacyPrivatePath };
 }
 
-function readConfigDoc(filePath, { throwOnError = false } = {}) {
+function readConfigDoc(filePath, { throwOnError = false, format } = {}) {
   let text;
   try {
-    text = readFileSyncWithRetry(filePath);
+    const bytes = readFileSyncWithRetry(filePath, { encoding: null });
+    if (bytes === null) return null;
+    text = decodeUtf8Text(bytes);
+    if (text === null) throw new Error(`配置文件不是有效的 UTF-8，未改写：${filePath}`);
+    if (format) {
+      format.bom = bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]));
+      format.crlf = text.includes('\r\n');
+    }
   } catch (err) {
     if (throwOnError) throw err;
     return null;
   }
-  if (text === null) return null;
   try {
-    const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+    const parsed = JSON.parse(text);
     if (!isPlainObject(parsed)) {
       if (throwOnError) {
         throw new Error(`配置文件根节点必须为 JSON 对象：${filePath}`);
@@ -550,6 +557,20 @@ function readConfigDoc(filePath, { throwOnError = false } = {}) {
     }
     return null;
   }
+}
+
+// 锁与配置同目录：取锁前检查一次，写回前再检查，避免在联接目录里创建锁或改写用户配置。
+function assertConfigTarget(path) {
+  const parent = lstatSync(dirname(path), { throwIfNoEntry: false });
+  if (parent?.isSymbolicLink()) throw new Error('配置目录是链接，未写入。');
+  const target = lstatSync(path, { throwIfNoEntry: false });
+  if (target && (target.isSymbolicLink() || target.nlink > 1)) throw new Error('配置文件是链接，未写入。');
+}
+
+function writeConfigDoc(path, doc, format) {
+  assertConfigTarget(path);
+  const json = JSON.stringify(doc, null, 2) + '\n';
+  atomicWriteFileSync(path, (format.bom ? '\uFEFF' : '') + (format.crlf ? json.replaceAll('\n', '\r\n') : json));
 }
 
 function extractValidConfigs(doc, workspaceRoot, source) {
@@ -680,6 +701,7 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
   const validated = validateServerConfig(configInput, normalizedRoot);
   const targetPath = target === 'launch.json' ? launchJsonPath : privatePath;
 
+  assertConfigTarget(targetPath);
   withFileLockSync(`${targetPath}.lock`, () => {
     const readSourcePath = (
       target === 'private' &&
@@ -690,7 +712,8 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
     )
       ? legacyPrivatePath
       : targetPath;
-    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true });
+    const format = {};
+    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true, format });
     const nextDoc = existingDoc ? { ...existingDoc } : { version: '0.0.1', configurations: [] };
     if (typeof nextDoc.version !== 'string' || !nextDoc.version) {
       nextDoc.version = '0.0.1';
@@ -711,7 +734,7 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
     }
 
     nextDoc.configurations = existingList;
-    atomicWriteFileSync(targetPath, JSON.stringify(nextDoc, null, 2) + '\n');
+    writeConfigDoc(targetPath, nextDoc, format);
   });
 
   const reloaded = loadWorkspaceServerConfigs(normalizedRoot, { dataDir: options?.dataDir });
@@ -741,6 +764,7 @@ export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
   const validatedGroups = validateServerGroups(groups);
   const targetPath = effectiveTarget === 'launch.json' ? launchJsonPath : privatePath;
 
+  assertConfigTarget(targetPath);
   withFileLockSync(`${targetPath}.lock`, () => {
     const readSourcePath = (
       effectiveTarget === 'private' &&
@@ -751,7 +775,8 @@ export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
     )
       ? legacyPrivatePath
       : targetPath;
-    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true });
+    const format = {};
+    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true, format });
     const nextDoc = existingDoc ? { ...existingDoc } : { version: '0.0.1', configurations: [] };
     if (typeof nextDoc.version !== 'string' || !nextDoc.version) {
       nextDoc.version = '0.0.1';
@@ -763,7 +788,7 @@ export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
       nextDoc.configurations = [];
     }
     nextDoc.groups = validatedGroups;
-    atomicWriteFileSync(targetPath, JSON.stringify(nextDoc, null, 2) + '\n');
+    writeConfigDoc(targetPath, nextDoc, format);
   });
 
   const reloaded = loadWorkspaceServerConfigs(normalizedRoot, { dataDir: options?.dataDir });
@@ -788,9 +813,11 @@ function deleteFromConfigFile(targetPath, trimmedName, { legacyReadPath = '', no
   if (!hasPrimary && !useLegacyBaseline) {
     return false;
   }
+  assertConfigTarget(targetPath);
   return withFileLockSync(`${targetPath}.lock`, () => {
     const readSourcePath = (!existsSync(targetPath) && useLegacyBaseline) ? legacyReadPath : targetPath;
-    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true });
+    const format = {};
+    const existingDoc = readConfigDoc(readSourcePath, { throwOnError: true, format });
     if (!existingDoc || !Array.isArray(existingDoc.configurations)) {
       return false;
     }
@@ -805,7 +832,7 @@ function deleteFromConfigFile(targetPath, trimmedName, { legacyReadPath = '', no
       ...(useLegacyBaseline && normalizedRoot ? { workspaceRoot: normalizedRoot } : {}),
       configurations: filtered
     };
-    atomicWriteFileSync(targetPath, JSON.stringify(nextDoc, null, 2) + '\n');
+    writeConfigDoc(targetPath, nextDoc, format);
     return true;
   });
 }

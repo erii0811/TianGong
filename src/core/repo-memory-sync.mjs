@@ -23,6 +23,7 @@ import {
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
+import { decodeUtf8Text } from './text-file-encoding.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
 
 export const MAX_REPO_MEMORY_FILE_BYTES = 256 * 1024;
@@ -101,9 +102,11 @@ export function parseRepoMemoryFile(buf) {
     return { ok: false, entries: [], reason: 'empty_or_oversize' };
   }
   if (hasBomPrefix(buf)) return { ok: false, entries: [], reason: 'bom_rejected' };
+  const text = decodeUtf8Text(buf);
+  if (text === null) return { ok: false, entries: [], reason: 'invalid_encoding' };
   let parsed;
   try {
-    parsed = JSON.parse(buf.toString('utf8'));
+    parsed = JSON.parse(text);
   } catch {
     return { ok: false, entries: [], reason: 'invalid_json' };
   }
@@ -172,7 +175,7 @@ function readSyncState(statePath) {
   try {
     const buf = readFileSyncWithRetry(statePath, { encoding: null });
     if (!buf || buf.length === 0 || hasBomPrefix(buf)) return null;
-    const parsed = JSON.parse(buf.toString('utf8'));
+    const parsed = JSON.parse(decodeUtf8Text(buf));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     for (const k of Object.keys(parsed)) if (FORBIDDEN_KEYS.has(k)) return null;
     const mtimeMs = Number(parsed.mtimeMs);

@@ -18,7 +18,7 @@ import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { resolveHostConfigRoot } from './prefix-fingerprint.mjs';
 import { resolveRuleReference, residentPathKey } from './resident-rules.mjs';
-import { decodeTextFile, describeEncoding, encodeText, splitLinesWithByteRanges } from './text-file-encoding.mjs';
+import { decodeTextFile, describeEncoding, encodeAppendedLine, encodeText, splitLinesWithByteRanges } from './text-file-encoding.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 export const TIANGONG_RULES_REL = 'rules/global.md';
@@ -80,11 +80,11 @@ function writeState(state, opts) {
  * 读取宿主规则文件：按原编码严格解码（UTF-8 含 BOM、UTF-16 LE / BE、GBK）。
  * 返回 { exists, buf, decoded, text }；不是普通文件或超过 1MB 时 text 为 null；编码无法识别时 decoded.ok 为 false、text 为 null
  */
-function readRuleFile(filePath) {
+export function readRuleFile(filePath, maxBytes = MAX_RULE_FILE_BYTES) {
   try {
     const st = statSync(filePath, { throwIfNoEntry: false });
     if (!st) return { exists: false, buf: null, decoded: null, text: '' };
-    if (!st.isFile() || st.size > MAX_RULE_FILE_BYTES) return { exists: true, buf: null, decoded: null, text: null };
+    if (!st.isFile() || st.size > maxBytes) return { exists: true, buf: null, decoded: null, text: null };
     const buf = readFileSync(filePath);
     const decoded = decodeTextFile(buf);
     return { exists: true, buf, decoded, text: decoded.ok ? decoded.text : null };
@@ -122,7 +122,7 @@ function realpathOrResolve(p) {
  *   （常驻规则会引用它自己）；链接指向网络共享或设备路径（不跟随访问，网络断开时会长时间卡住）；链接成环或层数过多；读不到链接
  * 返回 { path, link: { target, dangling } | null, blocked: { reason, target } | null }
  */
-function resolveRuleFileTarget(filePath, opts = {}) {
+export function resolveRuleFileTarget(filePath, opts = {}) {
   const start = resolve(filePath);
   let cur = start;
   for (let hops = 0; ; hops += 1) {
@@ -136,7 +136,11 @@ function resolveRuleFileTarget(filePath, opts = {}) {
       if (!missing) return { path: cur, link: { target: cur, dangling: true }, blocked: { reason: 'unreadable', target: cur } };
       return checkLinkTarget(cur, true, opts);
     }
-    if (!st.isSymbolicLink()) return cur === start ? { path: start, link: null, blocked: null } : checkLinkTarget(cur, false, opts);
+    if (!st.isSymbolicLink()) {
+      const result = cur === start ? { path: start, link: null, blocked: null } : checkLinkTarget(cur, false, opts);
+      if (!result.blocked && st.isFile() && st.nlink > 1) result.blocked = { reason: 'hardlink', target: cur };
+      return result;
+    }
     if (hops >= MAX_LINK_HOPS) return { path: cur, link: { target: cur, dangling: false }, blocked: { reason: 'loop', target: cur } };
     let next;
     try {
@@ -178,6 +182,7 @@ function danglingWithoutTarget(target) {
 function linkBlockedResult(target, verb) {
   const t = target.blocked?.target || target.path;
   const messages = {
+    hardlink: '宿主用户级规则有多个硬链接，自动改写会切断链接。请手工在规则文件中加入或删除引用行。',
     dir_missing: `宿主用户级规则文件是指向 ${t} 的符号链接，目标所在的目录不存在；天工不替换这个链接，也不替你创建目录，未${verb}。请先建好该目录或改正链接后重试，也可以手工在目标文件末尾加入引用行`,
     inside_tiangong_home: `宿主用户级规则文件是指向 ${t} 的符号链接，目标在天工目录里（接入后天工常驻规则会引用它自己），未${verb}；请把链接改指向你自己的规则文件`,
     out_of_range: `宿主用户级规则文件是指向 ${t} 的符号链接，目标是网络共享或设备路径，天工不跟随这类链接读写（网络断开时会长时间卡住），未${verb}；请手工在目标文件末尾加入或删除引用行`,
@@ -195,7 +200,7 @@ function unreadableResult(file, verb) {
       code: 'RULES_ENCODING_UNSUPPORTED',
       ...(file.decoded.reason ? { reason: file.decoded.reason } : {}),
       message: file.decoded.reason === 'ambiguous_encoding'
-        ? `宿主用户级规则文件的编码无法确定（同一份内容按 GBK、UTF-16、Shift-JIS 等不止一种编码都读得通），天工不改写这个文件，未${verb}；请手工在文件末尾加入或删除引用行，或把文件另存为 UTF-8 后重试`
+        ? `宿主用户级规则文件使用${describeEncoding(file.decoded)}，未${verb}。请手工在文件末尾加入或删除引用行，或把文件另存为 UTF-8 后重试`
         : `宿主用户级规则文件的编码无法识别（支持 UTF-8、UTF-16、GBK），天工不改写这个文件，未${verb}；请手工在文件末尾加入或删除引用行`
     };
   }
@@ -223,7 +228,7 @@ export function buildReferenceLine(globalPath) {
  * lines 为整行就是这条引用的行（撤销时只删这些行）；inlineOnly 表示引用只出现在含其他文字的行里
  */
 export function findResidentRuleReferences(text, { rulesFilePath, globalPath }) {
-  const lines = String(text ?? '').split(/\r?\n/);
+  const lines = String(text ?? '').split(/\r\n?|\n/);
   return findReferencesInLines(lines, { rulesFilePath, globalPath });
 }
 
@@ -250,7 +255,8 @@ export function getResidentRuleStatus(opts = {}) {
   const rulesFilePath = getHostUserRulesPath(opts);
   const globalPath = getTiangongRulesPath(opts);
   const target = resolveRuleFileTarget(rulesFilePath, opts);
-  const file = target.blocked ? { exists: false, buf: null, decoded: null, text: '' } : readRuleFile(target.path);
+  const file = target.blocked && target.blocked.reason !== 'hardlink'
+    ? { exists: false, buf: null, decoded: null, text: '' } : readRuleFile(target.path);
   const refs = file.text === null ? { referenced: false, lines: [], inlineOnly: false } : findResidentRuleReferences(file.text, { rulesFilePath, globalPath });
   const state = readState(opts);
   let globalBytes = 0;
@@ -316,10 +322,7 @@ function applyConnect(opts, nowMs) {
       writeState(state, opts);
       return { ok: true, changed: true, createdRulesFile: true, createdGlobal, rulesFilePath, globalPath, encoding: 'UTF-8', ...linkInfo };
     }
-    const text = file.text;
-    const eol = text.includes('\r\n') ? '\r\n' : '\n';
-    const addedLeadingEol = text.length > 0 && !text.endsWith('\n');
-    const appended = encodeText(`${addedLeadingEol ? eol : ''}${line}${eol}`, file.decoded.encoding);
+    const { eol, addedLeadingEol, appended } = encodeAppendedLine(file.decoded, line);
     if (!appended) {
       return {
         ok: false,
@@ -371,7 +374,7 @@ function applyDisconnect(opts) {
     const info = state.connectInfo;
     const removedLast = drop.has(lines.length - 1);
     if (info?.addedLeadingEol && removedLast && info.rulesFilePath && residentPathKey(info.rulesFilePath) === residentPathKey(rulesFilePath)) {
-      const eolBytes = encodeText(info.eol === '\r\n' ? '\r\n' : '\n', file.decoded.encoding);
+      const eolBytes = encodeText(['\r', '\r\n'].includes(info.eol) ? info.eol : '\n', file.decoded.encoding);
       if (eolBytes && next.length - file.decoded.bom.length >= eolBytes.length && next.subarray(next.length - eolBytes.length).equals(eolBytes)) {
         next = next.subarray(0, next.length - eolBytes.length);
       }

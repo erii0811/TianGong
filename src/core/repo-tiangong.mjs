@@ -25,8 +25,9 @@ import {
   unlinkSync
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { mergeRepoMigrationStatus, readMigrationStatus, reconcileRepoMigrationRecord } from './migration-status.mjs';
+import { decodeUtf8Text, textEol } from './text-file-encoding.mjs';
 import { resolveTiangongHome } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
@@ -130,7 +131,7 @@ function readJsonSafe(filePath, maxBytes = MAX_POLICY_PEEK_BYTES) {
     if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
     const buf = readFileSync(filePath);
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return null;
-    const parsed = JSON.parse(buf.toString('utf8'));
+    const parsed = JSON.parse(decodeUtf8Text(buf));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
@@ -225,14 +226,14 @@ function isInsideGitWorkTree(root) {
  * - { ok: true, added, present, excludePath }：added 为这次写进去的条目（带前导斜杠），present 为本来就在的条目
  * - { ok: true, notRepo: true, added: [] }：不是 Git 仓库（isRepo 为 true 时不做这项判断）
  * - { ok: false, code, error, excludePath }：写不进（被占用、权限、git 子进程失败），调用方据此记为待补写，不能当作已忽略
- * excludePath 已知时（补写待补条目）不再起 git 子进程；它所在的 Git 目录已不存在时不补建目录
+ * 缓存的标准路径无需再起 git 子进程；其他路径必须经 Git 核实，不能把检查状态里的任意路径当成排除文件
  */
 export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_COMMENT, { excludePath: knownPath = '', isRepo = false } = {}) {
   const rels = [...new Set((Array.isArray(relPaths) ? relPaths : [])
     .map((r) => String(r || '').replace(/\\/g, '/').replace(/^\/+/, ''))
     .filter(Boolean))];
   if (rels.length === 0) return { ok: true, added: [], present: [], excludePath: String(knownPath || '') };
-  let excludePath = String(knownPath || '');
+  let excludePath = cachedExcludePath(root, knownPath);
   if (!excludePath) {
     try {
       excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
@@ -248,13 +249,19 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     if (!existsSync(dirname(infoDir))) {
       return { ok: false, added: [], present: [], excludePath, code: 'GIT_DIR_MISSING', error: 'Git 目录不存在' };
     }
+    // 排除文件只能按 UTF-8 追加。读失败不能当作空文件，链接与硬链接也不能当作本仓库独占的普通文件。
+    if (lstatSync(dirname(infoDir)).isSymbolicLink() || lstatSync(infoDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return { ok: false, added: [], present: [], excludePath, code: 'EXCLUDE_LINK', error: 'Git 排除目录是链接' };
+    }
     mkdirSync(infoDir, { recursive: true });
-    let existing = '';
-    try {
-      existing = readFileSync(excludePath, 'utf8');
-    } catch {
-      // 读不到时按空文件追加（重复的条目不影响忽略效果）
-      existing = '';
+    const st = lstatSync(excludePath, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || st.nlink > 1)) {
+      return { ok: false, added: [], present: [], excludePath, code: 'EXCLUDE_LINK', error: 'Git 排除文件不是独立的普通文件' };
+    }
+    const buf = readFileSyncWithRetry(excludePath, { encoding: null });
+    const existing = buf === null ? '' : decodeUtf8Text(buf);
+    if (existing === null) {
+      return { ok: false, added: [], present: [], excludePath, code: 'EXCLUDE_NOT_UTF8', error: 'Git 排除文件不是 UTF-8，请手工添加排除项' };
     }
     const lines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
     const added = [];
@@ -268,8 +275,9 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
       added.push(entry);
     }
     if (added.length > 0) {
-      const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-      appendFileSync(excludePath, `${prefix}# ${comment}\n${added.join('\n')}\n`, 'utf8');
+      const eol = textEol(existing) === '\r\n' ? '\r\n' : '\n';
+      const prefix = existing && !existing.endsWith(eol) ? eol : '';
+      appendFileSync(excludePath, `${prefix}# ${comment}${eol}${added.join(eol)}${eol}`, 'utf8');
     }
     return { ok: true, added, present, excludePath };
   } catch (err) {
@@ -380,6 +388,7 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
       skipped: result.skipped || [],
       excluded: result.excluded || [],
       excludePending: result.excludePending || [],
+      ...(result.excludeError ? { excludeError: result.excludeError.code } : {}),
       excludeSettled: result.excludeSettled || [],
       needsCommit: (result.moved || []).some((m) => m.gitTracked),
       ...(result.error ? { error: result.error } : {})
@@ -453,7 +462,12 @@ function moveLegacyFilesLocked(absRoot) {
           const wasIgnored = gitInfo.ignored.has(legacyRel);
           // 单个文件失败（被占用、权限）记入跳过并继续处理其余文件，已移走的文件照样保持原有忽略状态
           try {
-            if (existsSync(target)) {
+            const dest = lstatSync(target, { throwIfNoEntry: false });
+            if (dest && (dest.isSymbolicLink() || dest.nlink > 1)) {
+              skipped.push({ from: legacyRel, to: targetRel, reason: 'target_link' });
+              continue;
+            }
+            if (dest) {
               if (sameFileContent(c.src, target)) {
                 unlinkSync(c.src);
                 deduplicated.push({ from: legacyRel, to: targetRel });
@@ -696,7 +710,12 @@ function recordPendingExclude(tiangongHome, key, { root, hash, paths, excludePat
 
 function isPendingRel(rel) {
   const norm = String(rel || '');
-  return norm.startsWith(`${REPO_TIANGONG_DIRNAME}/`) && !norm.split('/').includes('..');
+  return Object.values(REPO_REL).includes(norm);
+}
+
+function cachedExcludePath(root, savedPath) {
+  const localPath = join(root, '.git', 'info', 'exclude');
+  return savedPath && pathKeyOf(savedPath) === pathKeyOf(localPath) ? localPath : '';
 }
 
 /**
@@ -714,12 +733,13 @@ function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true 
   }
   // 仓库暂时不在（网络盘断开、移动盘拔出）：保留待补，回来后再补
   if (!existsSync(root)) return { done: false };
-  const known = String(entry?.excludePath || '');
+  const known = cachedExcludePath(root, entry?.excludePath);
   if (!known && (!allowGit || nowMs - Number(entry?.lastTryAt || 0) < EXCLUDE_GIT_RETRY_MS)) return { done: false };
   const ex = appendGitInfoExclude(root, paths, DEFAULT_EXCLUDE_COMMENT, { excludePath: known, isRepo: true });
   if (!ex.ok) {
-    // 排除文件位置已知时每轮直接重试（只是一次追加，不写检查状态）；位置未知时记下尝试时间限频
-    if (!known) {
+    // 位置未知时记下尝试时间限频。已知路径只在失败原因变化时更新提示。
+    if (!known || ex.code !== entry.code) {
+      if (hash) reconcileRepoMigrationRecord(hash, { excludeError: ex.code, now: nowMs }, tiangongHome);
       updateFollowUps(tiangongHome, (doc) => {
         const cur = doc.pendingExcludes[key];
         if (!isPlainObjectValue(cur)) return;
@@ -872,7 +892,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
     if (result.ok) {
       // 迁移后（含仍有冲突或跳过项的 partial）记下新的检查戳：内容没变就不再重跑；因出错跳过的文件 10 分钟后重试
       const after = probeLegacyDir(absRoot);
-      const errorSkips = (result.skipped || []).some((s) => s?.reason === 'error');
+      const errorSkips = (result.skipped || []).some((s) => s?.reason === 'error' || s?.reason === 'target_link');
       updateFollowUps(opts.tiangongHome, (doc) => {
         if (after.hasCandidate) doc.repos[key] = after.stamp;
         else delete doc.repos[key];

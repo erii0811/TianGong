@@ -69,6 +69,7 @@ import { resolveEffectivePolicy } from './project-policy.mjs';
 import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
 import { resolveSafeLsOrigin } from './quota-sampler.mjs';
 import { loadSettings } from './settings.mjs';
+import { decodeTextFile, decodeUtf8Text, describeEncoding, encodeText, splitLinesWithByteRanges, textEol } from './text-file-encoding.mjs';
 import {
   normalizeWorkspaceRoot,
   realpathWithNearestAncestor,
@@ -374,6 +375,11 @@ function resolveSafeWorkspaceTarget(workspaceRoot, relPath, { requireFileExists 
     if (!isInsideDir(realRoot, realTarget)) {
       return { ok: false, reason: 'path_escape', absRoot, absTarget };
     }
+    // 这些仓库内容层文件以原子改名写入，不能切断已有的链接关系。
+    const entry = lstatSync(absTarget, { throwIfNoEntry: false });
+    if (entry && (entry.isSymbolicLink() || entry.nlink > 1)) {
+      return { ok: false, reason: 'linked_file', absRoot, absTarget };
+    }
     return { ok: true, reason: '', absRoot, absTarget };
   } catch (err) {
     return { ok: false, reason: err?.message || 'workspace_path_error', absRoot: '', absTarget: '' };
@@ -655,7 +661,7 @@ function validateMemoryUpdatePatch(rawPatch) {
       .map((t) => ({
         kind: t.kind,
         value: t.value.slice(0, 160),
-        ...(isPlainObject(t.evidence) ? { evidence: { from: String(t.evidence.from || '').slice(0, 40) } } : {})
+        ...(isPlainObject(t.evidence) ? { evidence: { from: safeTruncateChars(redactCredentialText(String(t.evidence.from || '')), 40) } } : {})
       }));
     // 只替换列出的触发器类别（缺省为整体替换）；精确指纹等未列出的类别在落地时保留
     if (Array.isArray(rawPatch.triggerKinds)) {
@@ -2319,9 +2325,11 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         if (hasBomPrefix(rawBuf)) {
           return { ok: false, reason: 'bom_rejected', error: '.tiangong/memory.json 包含 UTF-8 BOM，拒绝写入' };
         }
+        const text = decodeUtf8Text(rawBuf);
+        if (text === null) return { ok: false, reason: 'invalid_encoding', error: '.tiangong/memory.json 不是有效的 UTF-8，请另存为 UTF-8 无 BOM 后重试' };
         let parsed;
         try {
-          parsed = JSON.parse(rawBuf.toString('utf8'));
+          parsed = JSON.parse(text);
         } catch {
           return { ok: false, reason: 'invalid_json', error: '.tiangong/memory.json JSON 语法损坏，拒绝写入' };
         }
@@ -2415,9 +2423,11 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
         if (hasBomPrefix(rawBuf)) {
           return { ok: false, reason: 'bom_rejected', error: '.tiangong/hygiene.json 包含 UTF-8 BOM，拒绝写入' };
         }
+        const text = decodeUtf8Text(rawBuf);
+        if (text === null) return { ok: false, reason: 'invalid_encoding', error: '.tiangong/hygiene.json 不是有效的 UTF-8，请另存为 UTF-8 无 BOM 后重试' };
         let parsed;
         try {
-          parsed = JSON.parse(rawBuf.toString('utf8'));
+          parsed = JSON.parse(text);
         } catch {
           return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json JSON 语法损坏，拒绝写入' };
         }
@@ -2480,21 +2490,13 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
 
   try {
     return withFileLockSync(`${targetPath}.lock`, () => {
-      if (!existsSync(targetPath)) {
-        const freshText = `# 项目代码审查自检清单\n\n## ${cleanHeading}\n\n${bulletLine}\n`;
-        atomicWriteFileSync(targetPath, freshText);
-        return { ok: true, filePath: targetPath, deduplicated: false };
+      const existingRaw = readFileSyncWithRetry(targetPath, { encoding: null }) ?? Buffer.alloc(0);
+      const decoded = decodeTextFile(existingRaw);
+      if (!decoded.ok) {
+        return { ok: false, reason: 'invalid_encoding', error: `审查清单使用${describeEncoding(decoded)}，请另存为 UTF-8 或手工添加条目` };
       }
-
-      const existingRaw = readFileSyncWithRetry(targetPath);
-      if (existingRaw === null) {
-        const freshText = `# 项目代码审查自检清单\n\n## ${cleanHeading}\n\n${bulletLine}\n`;
-        atomicWriteFileSync(targetPath, freshText);
-        return { ok: true, filePath: targetPath, deduplicated: false };
-      }
-
-      const normalizedText = existingRaw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-      const lines = normalizedText.split('\n');
+      const ranges = splitLinesWithByteRanges(existingRaw, decoded);
+      const lines = ranges.map((r) => r.text);
 
       for (const line of lines) {
         if (/^\s*[-*]\s+/.test(line) && normalizeChecklistBulletText(line) === normBody) {
@@ -2512,7 +2514,9 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
         }
       }
 
-      let nextContent = '';
+      const eol = textEol(decoded.text);
+      let offset = existingRaw.length;
+      let insert;
       if (matchedHeadingIdx >= 0) {
         let nextSectionIdx = lines.length;
         for (let i = matchedHeadingIdx + 1; i < lines.length; i += 1) {
@@ -2525,23 +2529,21 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
         while (insertAt > matchedHeadingIdx + 1 && lines[insertAt - 1].trim() === '') {
           insertAt -= 1;
         }
-        const before = lines.slice(0, insertAt);
-        const after = lines.slice(insertAt);
-        if (insertAt === matchedHeadingIdx + 1) {
-          before.push('');
-        }
-        before.push(bulletLine);
-        if (after.length > 0 && after[0].trim() !== '') {
-          before.push('');
-        }
-        nextContent = [...before, ...after].join('\n').replace(/\n*$/, '\n');
+        offset = ranges[insertAt]?.start ?? existingRaw.length;
+        const prev = ranges[insertAt - 1];
+        const prefix = prev.end === prev.contentEnd ? eol : '';
+        const suffix = lines[insertAt]?.trim() ? eol : '';
+        insert = `${prefix}${insertAt === matchedHeadingIdx + 1 ? eol : ''}${bulletLine}${eol}${suffix}`;
       } else {
-        const trimmedEnd = normalizedText.replace(/\n+$/, '');
-        const prefix = trimmedEnd ? `${trimmedEnd}\n\n` : '# 项目代码审查自检清单\n\n';
-        nextContent = `${prefix}## ${cleanHeading}\n\n${bulletLine}\n`;
+        const prefix = !decoded.text.trim() ? `# 项目代码审查自检清单${eol}${eol}`
+          : decoded.text.endsWith(eol + eol) ? '' : decoded.text.endsWith(eol) ? eol : eol + eol;
+        insert = `${prefix}## ${cleanHeading}${eol}${eol}${bulletLine}${eol}`;
       }
-
-      atomicWriteFileSync(targetPath, nextContent);
+      const bytes = encodeText(insert.replace(/\r\n?|\n/g, eol), decoded.encoding);
+      if (!bytes) {
+        return { ok: false, reason: 'invalid_encoding', error: `新增条目含 ${describeEncoding(decoded)} 无法表示的字符，未修改清单，请另存为 UTF-8 后重试` };
+      }
+      atomicWriteFileSync(targetPath, Buffer.concat([existingRaw.subarray(0, offset), bytes, existingRaw.subarray(offset)]));
       return { ok: true, filePath: targetPath, deduplicated: false };
     });
   } catch (err) {
