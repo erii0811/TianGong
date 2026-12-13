@@ -72,22 +72,30 @@ function safeMeta(key, meta) {
 
 // 所有调用者都由 getStatePath 生成固定两层路径，检查 state 目录与叶文件即可。
 // 锁外检查后仍须在锁内复核，杜绝状态目录链接、文件链接和硬链接。
-function isStatePathSafe(filePath) {
+function inspectStatePath(filePath) {
   const parent = lstatSync(dirname(filePath), { throwIfNoEntry: false });
-  if (!parent) return true;
-  if (!parent.isDirectory() || parent.isSymbolicLink()) return false;
+  if (!parent) return 'missing';
+  if (!parent.isDirectory() || parent.isSymbolicLink()) return null;
   const file = lstatSync(filePath, { throwIfNoEntry: false });
-  return !file || (file.isFile() && !file.isSymbolicLink() && file.nlink <= 1);
+  if (!file) return 'missing';
+  return file.isFile() && !file.isSymbolicLink() && file.nlink <= 1 ? 'file' : null;
+}
+
+function readSnapshotBytes(filePath) {
+  const kind = inspectStatePath(filePath);
+  if (!kind) throw new Error('会话状态路径不安全');
+  // 新会话常无文件。缺失的快照也要在锁内复查，期间新建了状态文件就放弃提交。
+  return kind === 'missing' ? null : readFileSyncWithRetry(filePath, { encoding: null, maxRetries: 0 });
 }
 
 function readScopeState(filePath, now, { throwOnIoError = false, overBudget, onlyKey, rawKey, snapshot } = {}) {
   let raw;
   try {
-    if (!isStatePathSafe(filePath)) throw new Error('会话状态路径不安全');
     if (snapshot) {
-      snapshot.bytes = readFileSyncWithRetry(filePath, { encoding: null, maxRetries: 0 });
+      snapshot.bytes = readSnapshotBytes(filePath);
       raw = snapshot.bytes?.toString('utf8') ?? null;
     } else {
+      if (!inspectStatePath(filePath)) throw new Error('会话状态路径不安全');
       raw = readFileSyncWithRetry(filePath);
     }
   } catch (err) {
@@ -171,7 +179,9 @@ export function updateStateKey(key, updater, { dataDir, now = Date.now(), overBu
   if (!key || typeof updater !== 'function') return false;
   try {
     const filePath = getStatePath(dataDir, key);
-    if (!isStatePathSafe(filePath) || overBudget?.()) return false;
+    // 限时提交由 prepare 在锁外读快照前检查路径，锁内仍复核路径和原字节。
+    // 常规更新在锁内才读文件，取锁前须另外检查一次目录。
+    if (overBudget ? overBudget() : !inspectStatePath(filePath)) return false;
     const id = safeSignalIdentifier(key);
     const prepare = (snapshot) => {
       const state = readScopeState(filePath, now, { throwOnIoError: true, overBudget, snapshot });
@@ -195,8 +205,7 @@ export function updateStateKey(key, updater, { dataDir, now = Date.now(), overBu
     if (snapshot && (!prepared || overBudget())) return false;
     const written = withFileLockSync(`${filePath}.lock`, () => {
       if (snapshot) {
-        if (!isStatePathSafe(filePath)) return false;
-        const current = readFileSyncWithRetry(filePath, { encoding: null, maxRetries: 0 });
+        const current = readSnapshotBytes(filePath);
         if (current === null ? snapshot.bytes !== null : !snapshot.bytes?.equals(current)) return false;
       }
       const content = prepared || prepare();

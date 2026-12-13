@@ -21,8 +21,6 @@ import {
 import { redactCredentialText } from './privacy-redact.mjs';
 
 const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
-// 送给模型的文本先脱敏再截断：只保留截断长度加这么多字的余量再脱敏（超出部分本来就会被截掉，余量保证跨截断点的凭据完整识别）
-const REDACT_LOOKAHEAD_CHARS = 4096;
 
 /**
  * Shell 类经验的分类名（如 powershell_quoting、bash_heredoc）：产品迁移据此为旧经验标注宿主，补注据此识别命令写法经验
@@ -71,20 +69,20 @@ function oneLine(text) {
 }
 
 /**
- * 送给模型的文本统一脱敏（与 memory_get 同一套凭据规则）：keepChars 为随后截断的长度，给定时只保留其后 4096 字余量再脱敏
+ * 与 memory_get 一样检查完整字段。JWT 等凭据可能要读到末尾才能确认，不能在识别前裁切。
  */
-export function redactForDelivery(text, keepChars = Infinity) {
-  const raw = String(text ?? '');
-  const limit = Number.isFinite(keepChars) && keepChars >= 0 ? Math.trunc(keepChars) + REDACT_LOOKAHEAD_CHARS : Infinity;
-  return redactCredentialText(raw.length > limit ? raw.slice(0, limit) : raw);
+export function redactForDelivery(text) {
+  return redactCredentialText(String(text ?? ''));
 }
 
 /**
  * 按字符（码点）截断，超出时保留 maxChars 个字符并加省略号
  */
 export function truncateChars(text, maxChars) {
-  const chars = Array.from(oneLine(text));
-  if (!Number.isFinite(maxChars) || chars.length <= maxChars) return chars.join('');
+  const line = oneLine(text);
+  if (!Number.isFinite(maxChars) || line.length <= maxChars) return line;
+  const chars = Array.from(line.slice(0, Math.max(0, maxChars) * 2 + 1));
+  if (chars.length <= maxChars) return line;
   return `${chars.slice(0, Math.max(0, maxChars)).join('').trimEnd()}…`;
 }
 
@@ -123,10 +121,10 @@ export function compareForSessionStart(a, b) {
 
 /**
  * 索引行的「适用条件」：howToApply > description > 正文首句。
- * redact 为 true 时（送给模型的索引行）各候选先脱敏再取首句与截断，keepChars 为随后截断的长度
+ * redact 为 true 时（送给模型的索引行）各候选先脱敏再取首句与截断
  */
-export function applicabilityOf(entry, { redact = false, keepChars = Infinity } = {}) {
-  const clean = (v) => oneLine(redact ? redactForDelivery(v, keepChars) : v);
+export function applicabilityOf(entry, { redact = false } = {}) {
+  const clean = (v) => oneLine(redact ? redactForDelivery(v) : v);
   const how = clean(entry?.howToApply);
   if (how) return how;
   const desc = clean(entry?.description);
@@ -141,8 +139,8 @@ export function applicabilityOf(entry, { redact = false, keepChars = Infinity } 
  * 格式化一行索引：#编号 [类型] 标题 — 适用条件（可选附记忆文件路径）；标题与适用条件先脱敏再截断
  */
 export function formatIndexLine(entry, { titleChars = Infinity, conditionChars = Infinity, filePath = '' } = {}) {
-  const title = truncateChars(redactForDelivery(entry?.title || '', titleChars), titleChars);
-  const cond = truncateChars(applicabilityOf(entry, { redact: true, keepChars: conditionChars }), conditionChars);
+  const title = truncateChars(redactForDelivery(entry?.title || ''), titleChars);
+  const cond = truncateChars(applicabilityOf(entry, { redact: true }), conditionChars);
   const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${title}`;
   const line = cond ? `${head} — ${cond}` : head;
   return filePath ? `${line}（文件：${redactForDelivery(String(filePath).replace(/\\/g, '/'))}）` : line;
@@ -346,15 +344,19 @@ const TRIGGER_LABELS = Object.freeze({
  */
 export function renderReminderBlock(entry, full = {}, { trigger = null, maxChars = DEFAULT_REMINDER_MAX_CHARS } = {}) {
   const triggerText = trigger?.kind
-    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.value ? ` ${truncateChars(redactForDelivery(trigger.value, 60), 60)}` : ''}`
+    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.value ? ` ${truncateChars(redactForDelivery(trigger.value), 60)}` : ''}`
     : '';
   const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${oneLine(redactForDelivery(entry?.title))}（${entry?.scope === 'project_private' || entry?.scope === 'project_shared' ? '项目' : '全局'}记忆${triggerText}）`;
   const budget = Math.max(120, Number(maxChars) || DEFAULT_REMINDER_MAX_CHARS);
-  const body = redactForDelivery(full.body ?? entry?.bodyFull ?? entry?.guidance ?? '', budget).trim();
-  const why = oneLine(redactForDelivery(full.why ?? '', 300));
-  const how = oneLine(redactForDelivery(full.howToApply ?? entry?.howToApply ?? '', 300));
-  const bodyChars = Array.from(body);
-  const clippedBody = bodyChars.length > budget ? `${bodyChars.slice(0, budget).join('').trimEnd()}…` : body;
+  const body = redactForDelivery(full.body ?? entry?.bodyFull ?? entry?.guidance ?? '').trim();
+  const why = oneLine(redactForDelivery(full.why ?? ''));
+  const how = oneLine(redactForDelivery(full.howToApply ?? entry?.howToApply ?? ''));
+  // 每个码点至多两个 UTF-16 单元，脱敏后只需展开足够判断是否截断的前缀。
+  let clippedBody = body;
+  if (body.length > budget) {
+    const chars = Array.from(body.slice(0, budget * 2 + 1));
+    if (chars.length > budget) clippedBody = `${chars.slice(0, budget).join('').trimEnd()}…`;
+  }
   const lines = [head];
   if (clippedBody) lines.push(clippedBody);
   if (why) lines.push(`为什么：${truncateChars(why, 300)}`);
@@ -608,6 +610,14 @@ const GIT_NESTED_MUTATING = Object.freeze({
   rerere: ['', 'clear', 'forget', 'gc']
 });
 const GIT_VALUE_OPTIONS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+// 只列接受「选项 空格 取值」的形式。--pretty 等可选值必须用等号，后面仍可能是真实输出选项。
+const GIT_REVISION_COMMANDS = new Set(['log', 'show', 'whatchanged', 'rev-list', 'format-patch']);
+const GIT_REVISION_VALUES = new Set([
+  '--grep', '--grep-reflog', '--author', '--committer', '--since', '--after', '--until', '--before',
+  '--since-as-filter', '--encoding', '--decorate-refs', '--decorate-refs-exclude', '--exclude', '--glob'
+]);
+const GIT_DIFF_COMMANDS = new Set(['diff', 'diff-tree', 'diff-index', 'diff-files']);
+const GIT_DIFF_VALUES = new Set(['-G', '-S', '-O', '-I', '--ignore-matching-lines']);
 // git 把结果写进文件的输出参数：diff 家族（diff、log、show、format-patch 等）的 --output，archive 与 format-patch 的 -o
 const GIT_OUTPUT_FLAG_RE = /^--output(?:=|$)/;
 const GIT_OUTPUT_DIR_FLAG_RE = /^(?:-o|--output-directory(?:=.*)?)$/;
@@ -694,7 +704,12 @@ function wrappedScriptOf(word, args, lowerArgs, command) {
     if (flagIdx >= 0) {
       // cmd /c git log --format="%h->%s" 中引号属于内部参数，只有整段脚本被包起来时才剥掉外引号。
       const count = args.length - flagIdx - 1;
-      if ((word === 'cmd' || isPs) && count > 1 && commandWordOf(args[flagIdx + 1]) === 'git') {
+      if (word === 'cmd' && /^\s*\(/.test(args[flagIdx + 1])) {
+        const script = tokenizeShellWords(command, true).slice(-count).join(' ');
+        return script.startsWith('"') && script.endsWith('"') ? script.slice(1, -1) : script;
+      }
+      if ((word === 'cmd' || isPs) && count > 1 &&
+          (commandWordOf(args[flagIdx + 1]) === 'git' || (isPs && /^\(/.test(args[flagIdx + 1])))) {
         return tokenizeShellWords(command, true).slice(-count).join(' ');
       }
       return args.slice(flagIdx + 1).join(' ');
@@ -821,8 +836,17 @@ function isGitMutating(args) {
   const sub = String(args[i] || '').toLowerCase();
   const rest = args.slice(i + 1);
   // 独立的 -- 结束选项，后面的路径即使形似 --output、-o 或 --stdout 也只是参数。
-  const end = rest.indexOf('--');
-  const options = end < 0 ? rest : rest.slice(0, end);
+  const options = [];
+  const revisions = GIT_REVISION_COMMANDS.has(sub);
+  const diff = revisions || GIT_DIFF_COMMANDS.has(sub);
+  for (let k = 0; k < rest.length && rest[k] !== '--'; k += 1) {
+    const arg = rest[k];
+    options.push(arg);
+    // --grep --output=... 的第二项是匹配文本。其后的实际输出选项仍须单独检查。
+    if ((revisions && GIT_REVISION_VALUES.has(arg)) || (diff && GIT_DIFF_VALUES.has(arg))) {
+      if (rest[k + 1] !== '--') k += 1;
+    }
+  }
   const flags = options.filter((t) => t.startsWith('-'));
   const positional = rest.filter((t) => !t.startsWith('-'));
   if (GIT_MUTATING_SUBCOMMANDS.has(sub)) return true;
@@ -888,6 +912,19 @@ function stripOutputRedirects(original, masked, git = false) {
  * 各类写法逐条判断，任何一条判为改动即算改动（git 只读子命令之后照样看重定向与输出参数）
  */
 function isSegmentMutating(original, masked, depth) {
+  // 括号分组也能紧贴命令词。只剥离引号外的开括号，保持重定向与原文的位置一致。
+  const group = /^\s*\([\s(]*/.exec(masked);
+  if (group) {
+    let end = masked.trimEnd().length;
+    for (const ch of group[0]) {
+      if (ch === '(' && masked[end - 1] === ')') {
+        end -= 1;
+        while (end > 0 && /\s/.test(masked[end - 1])) end -= 1;
+      }
+    }
+    original = original.slice(group[0].length, end);
+    masked = masked.slice(group[0].length, end);
+  }
   const command = stripOutputRedirects(original, masked);
   if (command === null) return true;
   const tokens = tokenizeShellWords(command);

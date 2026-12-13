@@ -115,9 +115,10 @@ function isDirectoryPath(p) {
 /**
  * 锁路径当前是什么：missing（不存在）| file（普通文件）| unusable（目录、符号链接或其他非普通文件，带 detail）| unknown（查不到，按暂时性处理）
  */
-function inspectLockPath(lockPath) {
+function inspectLockPath(lockPath, noWait = false) {
   try {
-    const st = lstatSync(lockPath);
+    const st = noWait ? lstatSync(lockPath, { throwIfNoEntry: false }) : lstatSync(lockPath);
+    if (!st) return { kind: 'missing' };
     if (st.isFile()) return { kind: 'file' };
     if (st.isDirectory()) return { kind: 'unusable', detail: '被目录占用' };
     if (st.isSymbolicLink()) return { kind: 'unusable', detail: '是符号链接' };
@@ -137,7 +138,9 @@ function inspectLockPath(lockPath) {
  * - 创建锁时报权限错误而锁路径并不存在（目录不可写），连续几次即放弃，不等满超时
  */
 export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 15000 } = {}) {
-  mkdirSync(dirname(lockPath), { recursive: true });
+  // 限时送达通常已有状态目录且锁不存在。省去重复建目录与正常缺锁的异常构造。
+  const parent = dirname(lockPath);
+  if (timeoutMs !== 0 || !existsSync(parent)) mkdirSync(parent, { recursive: true });
   const nonce = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
@@ -145,7 +148,7 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
 
   while (true) {
     // Windows 上以 wx 打开悬空的符号链接会跟随链接在目标处建文件：锁路径是链接或目录时先行放弃
-    const before = inspectLockPath(lockPath);
+    const before = inspectLockPath(lockPath, timeoutMs === 0);
     if (before.kind === 'unusable') throw lockUnusableError(lockPath, before.detail);
     let fd = null;
     try {

@@ -49,9 +49,10 @@ import {
   subagentCanRunCommands
 } from '../../core/memory-delivery-format.mjs';
 import { matchPathGlob, matchSegmentWildcard, normalizeGlobSegments, normalizeSlashes } from '../../core/path-glob.mjs';
+import { getEffectivePolicyMeta } from '../../core/project-policy.mjs';
 import { collectResidentCorpus, findResidentMemoryIds } from '../../core/resident-rules.mjs';
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
-import { normalizeWorkspaceRoot, workspaceHash } from '../../core/workspace-key.mjs';
+import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { hasEscapeHatch } from './escape-hatch.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
@@ -207,6 +208,11 @@ export function clearMemoryIndexHookCache() {
  * Hook 侧只读送达索引加载器：按 mtimeNs:size:ino 缓存；拒绝 UTF-8 BOM、超限、非法 JSON 或版本不符；缺失或损坏返回 null
  */
 export function readMemoryIndexForHook(wsHash, opts = {}) {
+  return cloneMemoryIndex(readCachedIndex(wsHash, opts));
+}
+
+// 内部送达只读条目。对外返回副本，避免调用方修改缓存。
+function readCachedIndex(wsHash, opts) {
   try {
     const cleanWs = String(wsHash ?? '').trim();
     if (!cleanWs) return null;
@@ -226,7 +232,7 @@ export function readMemoryIndexForHook(wsHash, opts = {}) {
     }
     const stamp = `${st.mtimeNs}:${st.size}:${st.ino}`;
     const cached = memoryIndexCache.get(indexPath);
-    if (cached && cached.stamp === stamp) return cloneMemoryIndex(cached.value);
+    if (cached && cached.stamp === stamp) return cached.value;
 
     let buf;
     try {
@@ -272,7 +278,7 @@ export function readMemoryIndexForHook(wsHash, opts = {}) {
       entries
     };
     setMemoryIndexCacheEntry(indexPath, { stamp, value: normalized });
-    return cloneMemoryIndex(normalized);
+    return normalized;
   } catch {
     return null;
   }
@@ -285,9 +291,10 @@ export function readMemoryIndexForHook(wsHash, opts = {}) {
 /**
  * 解析送达范围：载荷带工作区时用该工作区的索引（项目 + 全局 + 技术栈），否则用全局索引（无工作区会话只送全局记忆）
  */
-export function resolveDeliveryScope(payload) {
-  const wsPaths = Array.isArray(payload?.workspacePaths)
-    ? payload.workspacePaths.map((p) => String(p || '').trim()).filter(Boolean)
+export function resolveDeliveryScope(payload, ctx) {
+  const paths = payload?.workspacePaths;
+  const wsPaths = Array.isArray(paths)
+    ? paths.map((p) => String(p || '').trim()).filter(Boolean)
     : [];
   const explicit = String(payload?.workspaceRoot || '').trim();
   const primary = wsPaths[0] || explicit;
@@ -295,11 +302,25 @@ export function resolveDeliveryScope(payload) {
   if (!primary) return globalScope;
   let wsHash = '';
   try {
-    wsHash = workspaceHash(primary, { requireExists: false });
+    // Hook 已在同次调用中解析了项目策略。策略优先 workspaceRoot，而送达优先
+    // workspacePaths[0]，只有两者严格一致时才能复用，不跨请求缓存工作区键。
+    const policyHash = ctx?._policyResolved && ctx.workspaceRoot === primary
+      ? getEffectivePolicyMeta(ctx.settings)?.workspaceHash : '';
+    wsHash = /^[a-f0-9]{16}$/.test(policyHash) ? policyHash : workspaceHash(primary, { requireExists: false });
   } catch {
     wsHash = '';
   }
   if (!wsHash) return globalScope;
+  const workspaceRoots = wsPaths.length ? wsPaths : [primary];
+  // 只有按编辑路径匹配才需要多种根路径。报错与关键词提醒只用上面已算出的工作区键。
+  let pathRoots;
+  return {
+    hasWorkspace: true, indexKey: wsHash, wsHash, workspaceRoots,
+    get roots() { return pathRoots ??= resolvePathRoots(workspaceRoots); }
+  };
+}
+
+function resolvePathRoots(workspaceRoots) {
   const roots = [];
   const seen = new Set();
   const addRoot = (p) => {
@@ -310,13 +331,16 @@ export function resolveDeliveryScope(payload) {
     seen.add(key);
     roots.push(clean);
   };
-  for (const raw of [primary, ...wsPaths.slice(1)]) {
+  for (const raw of workspaceRoots) {
     try { addRoot(resolve(raw)); } catch { /* 忽略无效路径 */ }
-    try { addRoot(normalizeWorkspaceRoot(raw, { collapseWorktree: false, requireExists: false })); } catch { /* 忽略 */ }
-    try { addRoot(normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: false })); } catch { /* 忽略 */ }
+    try {
+      const canonical = normalizeWorkspaceRoot(raw, { collapseWorktree: false, requireExists: false });
+      addRoot(canonical);
+      addRoot(resolveGitMainWorktreeRoot(canonical));
+    } catch { /* 忽略无效路径 */ }
     if (roots.length >= 12) break;
   }
-  return { hasWorkspace: true, indexKey: wsHash, wsHash, roots, workspaceRoots: [primary, ...wsPaths.slice(1)] };
+  return roots;
 }
 
 /**
@@ -425,7 +449,7 @@ function recordDelivery({ channel, ids, conversationId = '', parentConversationI
 // =============================================================================
 
 function loadDeliverableEntries(scope, ctx) {
-  const index = readMemoryIndexForHook(scope.indexKey, { dataDir: ctx?.dataDir });
+  const index = readCachedIndex(scope.indexKey, { dataDir: ctx?.dataDir });
   const entries = Array.isArray(index?.entries) ? index.entries : [];
   // 当前索引只有 Claude 一种外部来源。即使命中进程缓存，仍以导入开关为准，未知时沿用上次索引。
   const disabled = entries.some((e) => e.sourceType === 'external') && readImportEnabledForDelivery('claude', ctx) === false;
@@ -590,7 +614,7 @@ export function collectLastStepCommandErrors(turnEntries, { needHashes = true } 
   return out;
 }
 
-function toWorkspaceRelativePath(rawPath, candidateRoots) {
+function toWorkspaceRelativePath(rawPath, scope) {
   const clean = String(rawPath || '').trim();
   if (!clean || clean.includes('\0')) return '';
   const looksAbs = isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean) || clean.startsWith('/');
@@ -602,23 +626,29 @@ function toWorkspaceRelativePath(rawPath, candidateRoots) {
     if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) return '';
     return normRel;
   }
-  if (!Array.isArray(candidateRoots) || candidateRoots.length === 0) return '';
+  if (!scope.hasWorkspace) return '';
   let absPath;
   try {
     absPath = resolve(clean);
   } catch {
     return '';
   }
-  const tryRoots = (targetAbs) => {
-    for (const root of candidateRoots) {
-      const rel = relative(root, targetAbs).replace(/\\/g, '/');
-      if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)) {
-        return normalizeSlashes(rel).replace(/\/+$/, '');
-      }
+  const underRoot = (root, targetAbs) => {
+    const rel = relative(root, targetAbs).replace(/\\/g, '/');
+    if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)) {
+      return normalizeSlashes(rel).replace(/\/+$/, '');
     }
     return '';
   };
-  const direct = tryRoots(absPath);
+  const tryRoots = (targetAbs) => {
+    for (const root of scope.roots) {
+      const rel = underRoot(root, targetAbs);
+      if (rel) return rel;
+    }
+    return '';
+  };
+  // 首选根目录本来就在候选首位，直接命中时不必再做 realpath 和 worktree 探测。
+  const direct = underRoot(scope.workspaceRoots[0], absPath) || tryRoots(absPath);
   if (direct) return direct;
   if (existsSync(absPath)) {
     try {
@@ -630,13 +660,13 @@ function toWorkspaceRelativePath(rawPath, candidateRoots) {
   return '';
 }
 
-function collectTurnToolRelativePaths(turnEntries, candidateRoots) {
+function collectTurnToolRelativePaths(turnEntries, scope) {
   const out = [];
   const seen = new Set();
   let pendingTruncatedBatchEdits = 0;
   const pushPath = (rawPath) => {
     if (out.length >= MAX_COLLECTED_TOOL_PATHS) return;
-    const rel = toWorkspaceRelativePath(rawPath, candidateRoots);
+    const rel = toWorkspaceRelativePath(rawPath, scope);
     if (!rel) return;
     const key = rel.toLowerCase();
     if (seen.has(key)) return;
@@ -734,7 +764,7 @@ export function scoreKeywordHit(entry, userText, { lowered = false } = {}) {
  * 只返回渲染结果。由 renderReminderBlock 逐段先脱敏再截断，避免对相同正文在读取、渲染两处重复检查。
  */
 function renderFullReminder(entry, trigger, maxChars) {
-  const file = entry.filePath && entry.sourceType === 'native' ? readMemoryFile(entry.filePath) : null;
+  const file = entry.filePath && entry.sourceType === 'native' ? readMemoryFile(entry.filePath, { bodyOnly: true }) : null;
   const full = file && !file.encodingBlocked && file.body
     ? { body: file.body, why: file.why, howToApply: file.howToApply || entry.howToApply }
     : { body: entry.bodyFull || entry.guidance, howToApply: entry.howToApply };
@@ -756,6 +786,40 @@ function safeTrigger(entry, value) {
   if (!value) return true;
   const context = { title: entry.title, body: entry.bodyFull || entry.guidance };
   return !findContextualTriggerCredentials(context, [value])[0].length;
+}
+
+// 2. 路径（60 分 + 按最细匹配 glob 段数加权，上限 20）：逐条记忆看预算，单条记忆里每比对一批再看一次，
+//    超预算即放弃本次（病态规模下不先算完再丢弃）；路径段只拆一次，glob 逐个编译后与各路径比对
+function scorePathMatches(turnEntries, scope, candidates, overBudget, bump) {
+  const relPaths = collectTurnToolRelativePaths(turnEntries, scope);
+  const pathSegsList = relPaths.map(splitRelPathForGlob).filter((segs) => segs.length > 0);
+  if (pathSegsList.length > 0) {
+    for (const entry of candidates) {
+      if (entry.pathGlobs.length === 0) continue;
+      if (overBudget()) return false;
+      let pairs = 0;
+      let best = -1;
+      let bestGlob = '';
+      for (const glob of entry.pathGlobs) {
+        const compiled = compileGlobForMatch(glob);
+        if (!compiled) continue;
+        for (const pathSegs of pathSegsList) {
+          if (++pairs % PATH_PAIRS_PER_BUDGET_CHECK === 0 && overBudget()) return false;
+          if (matchCompiledGlob(compiled, pathSegs)) {
+            const bonus = computeGlobSpecificityBonus(glob);
+            if (bonus > best) {
+              best = bonus;
+              bestGlob = glob;
+            }
+            // 加分只取决于 glob 本身：同一个 glob 命中一个路径即可，不再比对其余路径
+            break;
+          }
+        }
+      }
+      if (best >= 0) bump(entry, 60 + best, { kind: 'path', value: bestGlob });
+    }
+  }
+  return true;
 }
 
 function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries = loadDeliverableEntries(scope, ctx)) {
@@ -799,38 +863,7 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
             else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: '' });
           }
         }
-        // 2. 路径（60 分 + 按最细匹配 glob 段数加权，上限 20）：逐条记忆看预算，单条记忆里每比对一批再看一次，
-        //    超预算即放弃本次（病态规模下不先算完再丢弃）；路径段只拆一次，glob 逐个编译后与各路径比对
-        if (candidates.some((e) => e.pathGlobs.length > 0)) {
-          const relPaths = collectTurnToolRelativePaths(turnEntries, scope.roots);
-          const pathSegsList = relPaths.map(splitRelPathForGlob).filter((segs) => segs.length > 0);
-          if (pathSegsList.length > 0) {
-            for (const entry of candidates) {
-              if (entry.pathGlobs.length === 0) continue;
-              if (overBudget()) return null;
-              let pairs = 0;
-              let best = -1;
-              let bestGlob = '';
-              for (const glob of entry.pathGlobs) {
-                const compiled = compileGlobForMatch(glob);
-                if (!compiled) continue;
-                for (const pathSegs of pathSegsList) {
-                  if (++pairs % PATH_PAIRS_PER_BUDGET_CHECK === 0 && overBudget()) return null;
-                  if (matchCompiledGlob(compiled, pathSegs)) {
-                    const bonus = computeGlobSpecificityBonus(glob);
-                    if (bonus > best) {
-                      best = bonus;
-                      bestGlob = glob;
-                    }
-                    // 加分只取决于 glob 本身：同一个 glob 命中一个路径即可，不再比对其余路径
-                    break;
-                  }
-                }
-              }
-              if (best >= 0) bump(entry, 60 + best, { kind: 'path', value: bestGlob });
-            }
-          }
-        }
+        if (candidates.some((e) => e.pathGlobs.length > 0) && !scorePathMatches(turnEntries, scope, candidates, overBudget, bump)) return null;
       }
     }
   } else if (invNum === 0) {
@@ -876,96 +909,101 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
  */
 export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
   try {
-    if (!isDeliveryEnabled(ctx)) return {};
-    const identity = resolveSessionIdentity(payload, opts.getHierarchy);
-    if (!identity.conversationId) return {};
-    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return {};
-    const scope = resolveDeliveryScope(payload);
-    const injectSteps = [];
-    const prepareStep = (text) => ctx?.prepareSystemMessage
-      ? ctx.prepareSystemMessage(text)
-      : { systemMessage: { systemMessage: redactCredentialText(text) } };
-    // 状态读取也要脱敏。在第一次读前只排除正则编译，之后的逐条检查、渲染、出口检查和写前复核全计时。
-    warmUpCredentialRules();
     const nowPerf = typeof opts.nowPerf === 'function' ? opts.nowPerf : (typeof ctx?.perfNow === 'function' ? ctx.perfNow : () => performance.now());
-    const budgetRaw = Number(opts.budgetMs);
-    const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
-    let callStartedAt = nowPerf();
-    const overBudget = (limit = budgetMs) => {
-      const elapsed = nowPerf() - callStartedAt;
-      return !Number.isFinite(elapsed) || elapsed > limit;
-    };
-
-    if (Number(payload?.invocationNum) === 0 && !readDeliveryState(identity.conversationId, ctx).startAt) {
-      const beforeStart = nowPerf();
-      const startText = evaluateSessionStart(payload, ctx, identity, scope);
-      if (startText) injectSteps.push(prepareStep(startText));
-      callStartedAt += nowPerf() - beforeStart;
-    }
-
-    // 同一份会话快照上准备两组提醒。锁内只复核原件和最终预算，提交成功后才注入、记账。
-    const steps = [];
-    const deliveries = [];
-    const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
-      const hadPending = s.pending.length > 0;
-      let entries;
-      if (hadPending) {
-        // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
-        let available;
-        if (s.pending.some(p => p.external)) {
-          entries = loadDeliverableEntries(scope, ctx);
-          available = new Set(entries.filter(e => e.sourceType === 'external').map(e => String(e.id)));
-        }
-        const queued = new Set();
-        const texts = [];
-        for (const p of s.pending) {
-          if (overBudget()) return false;
-          const ids = Array.isArray(p.ids) ? p.ids : [];
-          if (p.external && (!ids.length || !ids.every(id => available.has(String(id))))) continue;
-          if (ids.some(id => queued.has(String(id)))) continue;
-          for (const id of ids) queued.add(String(id));
-          texts.push(p.text);
-          deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
-        }
-        if (texts.length) {
-          const step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
-          if (!step || overBudget()) return false;
-          steps.push(step);
-          s.reminded = addIds(s.reminded, queued);
-        }
-        s.pending = [];
-      }
-
-      // 已有待送内容时留出最后四分之一给状态准备、取锁和复核，避免重载下的新候选一直挤掉队列。
-      const stopMatching = steps.length ? () => overBudget(budgetMs * 0.75) : overBudget;
-      const reminder = !stopMatching() && evaluateContextReminders(payload, ctx, scope, s, stopMatching, entries);
-      if (!reminder) return hadPending;
-      const step = prepareStep(reminder.text);
-      if (!step || overBudget()) return false;
-      steps.push(step);
-      s.reminded = addIds(s.reminded, reminder.ids);
-      reminder.ids.forEach((id, i) => {
-        deliveries.push({ ids: [id], extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {} });
-      });
-    }, overBudget);
-    if (saved) {
-      injectSteps.push(...steps);
-      for (const delivery of deliveries) {
-        recordDelivery({
-          channel: 'context_reminder',
-          conversationId: identity.conversationId,
-          parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
-          isSubsession: identity.isSubsession,
-          workspaceHash: scope.wsHash,
-          ...delivery
-        }, ctx);
-      }
-    }
-
-    return injectSteps.length ? { injectSteps } : {};
+    return deliverPreInvocation(payload, ctx, opts, nowPerf, nowPerf());
   } catch {
     return {};
   }
+}
+
+// 入口先取时，再进入送达逻辑，冷进程首次解析函数体的开销也计入预算。
+function deliverPreInvocation(payload, ctx, opts, nowPerf, callStartedAt) {
+  if (!isDeliveryEnabled(ctx)) return {};
+  const identity = resolveSessionIdentity(payload, opts.getHierarchy);
+  if (!identity.conversationId) return {};
+  if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return {};
+  const scope = resolveDeliveryScope(payload, ctx);
+  const injectSteps = [];
+  const prepareStep = (text) => ctx?.prepareSystemMessage
+    ? ctx.prepareSystemMessage(text)
+    : { systemMessage: { systemMessage: redactCredentialText(text) } };
+  // 状态读取也要脱敏。在第一次读前只排除正则编译，之后的逐条检查、渲染、出口检查和写前复核全计时。
+  const beforeWarmup = nowPerf();
+  if (warmUpCredentialRules()) callStartedAt += nowPerf() - beforeWarmup;
+  const budgetRaw = Number(opts.budgetMs);
+  const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
+  const overBudget = (limit = budgetMs) => {
+    const elapsed = nowPerf() - callStartedAt;
+    return !Number.isFinite(elapsed) || elapsed > limit;
+  };
+
+  if (Number(payload?.invocationNum) === 0 && !readDeliveryState(identity.conversationId, ctx).startAt) {
+    const beforeStart = nowPerf();
+    const startText = evaluateSessionStart(payload, ctx, identity, scope);
+    if (startText) injectSteps.push(prepareStep(startText));
+    callStartedAt += nowPerf() - beforeStart;
+  }
+
+  // 同一份会话快照上准备两组提醒。锁内只复核原件和最终预算，提交成功后才注入、记账。
+  const steps = [];
+  const deliveries = [];
+  const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
+    const hadPending = s.pending.length > 0;
+    let entries;
+    if (hadPending) {
+      // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
+      let available;
+      if (s.pending.some(p => p.external)) {
+        entries = loadDeliverableEntries(scope, ctx);
+        available = new Set(entries.filter(e => e.sourceType === 'external').map(e => String(e.id)));
+      }
+      const queued = new Set();
+      const texts = [];
+      for (const p of s.pending) {
+        if (overBudget()) return false;
+        const ids = Array.isArray(p.ids) ? p.ids : [];
+        if (p.external && (!ids.length || !ids.every(id => available.has(String(id))))) continue;
+        if (ids.some(id => queued.has(String(id)))) continue;
+        for (const id of ids) queued.add(String(id));
+        texts.push(p.text);
+        deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
+      }
+      if (texts.length) {
+        const step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
+        if (!step || overBudget()) return false;
+        steps.push(step);
+        s.reminded = addIds(s.reminded, queued);
+      }
+      s.pending = [];
+    }
+
+    // 已有待送内容时留出最后四分之一给状态准备、取锁和复核，避免重载下的新候选一直挤掉队列。
+    const stopMatching = steps.length ? () => overBudget(budgetMs * 0.75) : overBudget;
+    const reminder = !stopMatching() && evaluateContextReminders(payload, ctx, scope, s, stopMatching, entries);
+    if (!reminder) return hadPending;
+    const step = prepareStep(reminder.text);
+    if (!step || overBudget()) return false;
+    steps.push(step);
+    s.reminded = addIds(s.reminded, reminder.ids);
+    reminder.ids.forEach((id, i) => {
+      deliveries.push({ ids: [id], extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {} });
+    });
+  }, overBudget);
+  if (saved) {
+    injectSteps.push(...steps);
+    for (const delivery of deliveries) {
+      recordDelivery({
+        channel: 'context_reminder',
+        conversationId: identity.conversationId,
+        parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
+        isSubsession: identity.isSubsession,
+        workspaceHash: scope.wsHash,
+        ...delivery
+      }, ctx);
+    }
+  }
+
+  return injectSteps.length ? { injectSteps } : {};
 }
 
 // =============================================================================
@@ -1091,7 +1129,7 @@ function handleInvokeSubagentDelivery(payload, ctx, identity, scope) {
     : (String(payload?.rootConversationId || '').trim() || callerState.root || identity.conversationId);
   pushSubagentBrief(rootId, {
     // 任务文本落进会话状态（30 分钟队列）前先脱敏再截断：只用于选条，不需要凭据原文
-    taskText: Array.from(redactForDelivery(prompt, MAX_SUBAGENT_TASK_CHARS)).slice(0, MAX_SUBAGENT_TASK_CHARS).join(''),
+    taskText: Array.from(redactForDelivery(prompt).slice(0, MAX_SUBAGENT_TASK_CHARS * 2)).slice(0, MAX_SUBAGENT_TASK_CHARS).join(''),
     typeName: safeSignalIdentifier(typeName),
     callerId: safeSignalIdentifier(identity.conversationId),
     ts: nowOf(ctx)
@@ -1207,7 +1245,7 @@ export function applyMemoryDeliveryPreToolUse(payload, ctx, base = {}, { silent 
     if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return base;
     const tool = String(payload?.toolCall?.name || '').trim().toLowerCase();
     const args = toolArgsOf(payload);
-    const scope = resolveDeliveryScope(payload);
+    const scope = resolveDeliveryScope(payload, ctx);
     if (tool === 'swarm' && String(args.action || '').trim().toLowerCase() === 'add') {
       return handleSwarmAddDelivery(payload, ctx, base, identity, scope);
     }

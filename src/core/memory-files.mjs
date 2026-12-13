@@ -24,12 +24,12 @@ export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
 export const WHY_HEADING = '**为什么：**';
 export const HOW_HEADING = '**适用条件：**';
 const MAX_MEMORY_FILE_BYTES = 256 * 1024;
+const MEMORY_UTF8 = new TextDecoder('utf-8', { fatal: true });
 // 按原始字节算哈希时最多读这么多（天工写出的记忆文件远小于此；更大的文件算不出哈希，按「对不上」处理：不删）
 const MAX_HASH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_SLUG_CHARS = 40;
 const INDEX_LINE_TITLE_CHARS = 40;
 const INDEX_LINE_HOW_CHARS = 60;
-const REDACT_LOOKAHEAD_CHARS = 4096;
 const MEMORY_TEXT_FIELDS = Object.freeze(['title', 'description', 'body', 'guidance', 'why', 'howToApply']);
 const WHY_HEADING_RE = /^\s*\*\*(?:为什么|Why)\s*[:：]\s*\*\*\s*/i;
 const HOW_HEADING_RE = /^\s*\*\*(?:适用条件|How to apply)\s*[:：]\s*\*\*\s*/i;
@@ -163,11 +163,19 @@ export function serializeMemoryFile(mem = {}) {
   return `${lines.join('\n').replace(/\n+$/, '')}\n`;
 }
 
+function splitMemoryFile(text) {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const end = raw.startsWith('---\n') ? raw.indexOf('\n---', 4) : -1;
+  return end > 0
+    ? { header: raw.slice(4, end), rest: raw.slice(end + 4).replace(/^[^\n]*\n?/, '') }
+    : { header: '', rest: raw };
+}
+
 /**
  * 解析记忆文件（容忍手工编辑：缺失 YAML 头时整段视为正文；开头的 BOM 去掉后再解析）
  */
 export function parseMemoryFile(text) {
-  const raw = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const { header, rest } = splitMemoryFile(text);
   const out = {
     id: null,
     title: '',
@@ -183,41 +191,44 @@ export function parseMemoryFile(text) {
     why: '',
     howToApply: ''
   };
-  let rest = raw;
-  if (raw.startsWith('---\n')) {
-    const end = raw.indexOf('\n---', 4);
-    if (end > 0) {
-      const header = raw.slice(4, end);
-      rest = raw.slice(end + 4).replace(/^[^\n]*\n?/, '');
-      for (const line of header.split('\n')) {
-        const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
-        if (!m) continue;
-        const key = m[1].toLowerCase();
-        const value = m[2];
-        if (key === 'hosts') {
-          const list = parseYamlFlowList(value);
-          out.hosts = list || String(parseYamlScalar(value)).split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-        } else if (key === 'id') {
-          const n = Number(parseYamlScalar(value));
-          // 手工新增可以省略编号。显式编号损坏或重复时保留正文供查看，但不能用于认领改名文件。
-          if (out.id !== null || !Number.isSafeInteger(n) || n <= 0) out.invalidId = true;
-          out.id = Number.isInteger(n) && n > 0 ? n : null;
-        } else if (key === 'name' || key === 'title') {
-          out.title = String(parseYamlScalar(value)).trim();
-        } else if (key === 'description') {
-          out.description = String(parseYamlScalar(value)).trim();
-        } else if (key === 'type') {
-          out.memoryType = String(parseYamlScalar(value)).trim().toLowerCase();
-        } else if (key === 'scope') {
-          out.fileScope = String(parseYamlScalar(value)).trim().toLowerCase();
-        } else if (key === 'stack') {
-          out.stackTag = String(parseYamlScalar(value)).trim();
-        } else if (key === 'created' || key === 'updated' || key === 'source') {
-          out[key] = String(parseYamlScalar(value)).trim();
-        }
+  if (header) {
+    for (const line of header.split('\n')) {
+      const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
+      if (!m) continue;
+      const key = m[1].toLowerCase();
+      const value = m[2];
+      if (key === 'hosts') {
+        const list = parseYamlFlowList(value);
+        out.hosts = list || String(parseYamlScalar(value)).split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      } else if (key === 'id') {
+        const n = Number(parseYamlScalar(value));
+        // 手工新增可以省略编号。显式编号损坏或重复时保留正文供查看，但不能用于认领改名文件。
+        if (out.id !== null || !Number.isSafeInteger(n) || n <= 0) out.invalidId = true;
+        out.id = Number.isInteger(n) && n > 0 ? n : null;
+      } else if (key === 'name' || key === 'title') {
+        out.title = String(parseYamlScalar(value)).trim();
+      } else if (key === 'description') {
+        out.description = String(parseYamlScalar(value)).trim();
+      } else if (key === 'type') {
+        out.memoryType = String(parseYamlScalar(value)).trim().toLowerCase();
+      } else if (key === 'scope') {
+        out.fileScope = String(parseYamlScalar(value)).trim().toLowerCase();
+      } else if (key === 'stack') {
+        out.stackTag = String(parseYamlScalar(value)).trim();
+      } else if (key === 'created' || key === 'updated' || key === 'source') {
+        out[key] = String(parseYamlScalar(value)).trim();
       }
     }
   }
+  Object.assign(out, parseMemoryBody(rest));
+  if (!out.title) {
+    const heading = /^#{1,6}\s+(.+)$/m.exec(out.body);
+    out.title = heading ? heading[1].trim() : '';
+  }
+  return out;
+}
+
+function parseMemoryBody(rest) {
   const bodyLines = [];
   const whyLines = [];
   const howLines = [];
@@ -239,14 +250,7 @@ export function parseMemoryFile(text) {
     else if (section === 'how') howLines.push(line);
     else bodyLines.push(line);
   }
-  out.body = bodyLines.join('\n').trim();
-  out.why = whyLines.join('\n').trim();
-  out.howToApply = howLines.join('\n').trim();
-  if (!out.title) {
-    const heading = /^#{1,6}\s+(.+)$/m.exec(out.body);
-    out.title = heading ? heading[1].trim() : '';
-  }
-  return out;
+  return { body: bodyLines.join('\n').trim(), why: whyLines.join('\n').trim(), howToApply: howLines.join('\n').trim() };
 }
 
 /**
@@ -297,17 +301,14 @@ export function isInsideMemoryDir(filePath, tiangongHome) {
 /**
  * 送给模型或写盘前，记忆的文本字段（标题、摘要、正文、为什么、适用条件）统一脱敏后的副本。
  * memory_get、情境提醒、命令提醒、行为条件与记忆文件写盘共用这一处理，兜住旧库原文与手工写进文件的凭据。
- * keepChars 给定时只保留每个字段的前 keepChars + 4096 字再脱敏（调用方随后会截断到 keepChars 字以内；
- * 4096 字余量保证跨截断点的凭据完整识别），Hook 在毫秒级预算内不会因超长或病态文本阻塞；
+ * 截断由调用方在脱敏后执行，避免把长凭据截成无法识别的片段。
  * fields 给定时只处理这些字段（其余字段原样保留，调用方不会送出）
  */
-export function redactMemoryTextFields(mem = {}, { keepChars = 0, fields = MEMORY_TEXT_FIELDS } = {}) {
+export function redactMemoryTextFields(mem = {}, { fields = MEMORY_TEXT_FIELDS } = {}) {
   const out = { ...mem };
-  const limit = Number.isFinite(Number(keepChars)) && Number(keepChars) > 0 ? Math.trunc(Number(keepChars)) + REDACT_LOOKAHEAD_CHARS : 0;
   for (const key of fields) {
     if (typeof out[key] !== 'string' || !out[key]) continue;
-    const raw = limit > 0 && out[key].length > limit ? out[key].slice(0, limit) : out[key];
-    out[key] = redactCredentials(raw).text;
+    out[key] = redactCredentials(out[key]).text;
   }
   return out;
 }
@@ -389,26 +390,29 @@ export function writeMemoryFile(mem, {
 /**
  * 读取并解析记忆文件（为空或超过 256KB、读失败返回 null）。带 UTF-8 BOM 的文件照常解析（手工以带 BOM 保存的修改也能被对账
  * 同步，不会被静默跳过、之后被天工改写这条记忆时覆盖掉），hadBom 为 true；内容哈希按原始字节算（与 hashMemoryFileBytes 一致，
- * UTF-8 无 BOM 的文件与此前相同），带 BOM 的文件与天工写过的版本对不上
+ * UTF-8 无 BOM 的文件与此前相同），带 BOM 的文件与天工写过的版本对不上。
+ * Hook 只需正文三段，bodyOnly 仍检查文件和编码，略过哈希与 YAML 字段解析。输出前由渲染器脱敏。
  */
-export function readMemoryFile(filePath, { includeBytes = false } = {}) {
+export function readMemoryFile(filePath, { includeBytes = false, bodyOnly = false } = {}) {
   try {
     const st = lstatSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) return null;
     const buf = readFileSync(filePath);
     if (buf.length === 0 || buf.length > MAX_MEMORY_FILE_BYTES) return null;
     const hadBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    const contentHash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
-    const info = { contentHash, filePath, ...(hadBom ? { hadBom: true } : {}), ...(includeBytes ? { bytes: buf } : {}) };
+    const info = bodyOnly ? {} : {
+      contentHash: createHash('sha256').update(buf).digest('hex').slice(0, 16),
+      filePath, ...(hadBom ? { hadBom: true } : {}), ...(includeBytes ? { bytes: buf } : {})
+    };
     // 不允许零字节（无 BOM 的 UTF-16 也可能是合法的 UTF-8 字节序列）。
     if (buf.includes(0)) return { ...info, encodingBlocked: true };
     let text;
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      text = MEMORY_UTF8.decode(buf);
     } catch {
       return { ...info, encodingBlocked: true };
     }
-    return { ...parseMemoryFile(text), ...info };
+    return bodyOnly ? parseMemoryBody(splitMemoryFile(text).rest) : { ...parseMemoryFile(text), ...info };
   } catch {
     return null;
   }
