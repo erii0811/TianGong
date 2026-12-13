@@ -10,8 +10,9 @@
  * - 零第三方依赖、全链路 Fail-Open
  */
 
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { extname, join, relative } from 'node:path';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, fstatSync } from 'node:fs';
+import { dirname, extname, join, relative, resolve } from 'node:path';
+import { decodeTextFile } from './text-file-encoding.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import {
@@ -25,12 +26,11 @@ import {
 const BYTE_SCAN_CHUNK = 4 * 1024 * 1024;
 const BYTE_SCAN_OVERLAP = 4096;
 const MAX_BYTE_SCAN_BYTES = 512 * 1024 * 1024;
-const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_WALK_FILES = 20000;
-const MAX_WALK_DEPTH = 10;
+const MAX_WALK_DEPTH = 64;
 const DB_FILE_RE = /\.(?:db|sqlite|sqlite3)(?:-wal|-journal)?$/i;
 const DB_MAIN_FILE_RE = /\.(?:db|sqlite|sqlite3)$/i;
-const TEXT_FILE_EXTS = new Set(['.md', '.json', '.jsonl', '.txt', '.log', '.yaml', '.yml', '.toml', '.ini', '.ps1', '.psm1', '.sh', '.cmd', '.bat', '.mjs', '.js', '.cjs', '.ts', '.py', '.csv', '.xml', '.html', '.css', '.env']);
 const FTS_TABLE = 'memories_fts';
 const CONTEXT_TRIGGER_KINDS = Object.freeze({ command: 0, keyword: 1, path: 2 });
 
@@ -44,39 +44,88 @@ function looksLikeJson(text) {
 }
 
 /**
- * 统计一个单元格里的凭据：JSON 文本按「逐个字符串 + 键名语境 + 记忆形状的触发器语境」判断（与入库脱敏同一口径），
- * 其余按整段文本判断。返回 { count, labels }
+ * JSON.parse 会合并重复键、舍入数值。先由解析器验证语法，再线性核对原始键数和数值，
+ * 无法无损写回时保留原件。不能把合法 JSON 的遍历、序列化异常当作普通文本重写。
  */
-export function countCellSecrets(raw) {
+function checkJsonSource(text, value) {
+  let keys = 0;
+  let depth = 0;
+  let numbersSafe = true;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      while (++i < text.length && text[i] !== '"') if (text[i] === '\\') i++;
+    } else if (c === '[' || c === '{') {
+      // 控制带缩进输出的内存放大，也避免旧版运行时序列化栈溢出。
+      if (++depth > 1024) throw new Error('超过 JSON 维护深度上限');
+    } else if (c === ']' || c === '}') {
+      depth--;
+    } else if (c === ':') {
+      keys++;
+    } else if (c === '-' || (c >= '0' && c <= '9')) {
+      const start = i;
+      while (i + 1 < text.length && /[0-9eE.+-]/.test(text[i + 1])) i++;
+      const raw = text.slice(start, i + 1);
+      if (JSON.stringify(Number(raw)) !== raw || (Number.isInteger(Number(raw)) && !Number.isSafeInteger(Number(raw)))) numbersSafe = false;
+    }
+  }
+  const pending = [value];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (!Array.isArray(node)) keys -= Object.keys(node).length;
+    for (const child of Object.values(node)) if (child && typeof child === 'object') pending.push(child);
+  }
+  return { duplicate: keys !== 0, numbersSafe };
+}
+
+function changedLocation(before, after) {
+  if (!before || typeof before !== 'object') return false;
+  return ['filePath', 'file_path', 'externalRef', 'external_ref', 'workspaceRoot', 'workspace_root']
+    .some((key) => Object.hasOwn(before, key) && typeof before[key] === 'string' && before[key] !== after?.[key]);
+}
+
+function inspectJson(text, { strict = false, write = false, preserveLayout = false } = {}) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return strict ? { text, failed: true, count: 0, labels: [] } : null;
+  }
+  try {
+    const { duplicate, numbersSafe } = checkJsonSource(text, value);
+    const res = redactCredentialsDeep(value);
+    if (duplicate || res.failed || (write && res.count && (!numbersSafe || changedLocation(value, res.value)))) {
+      return { text, failed: true, count: 0, labels: [] };
+    }
+    const output = write && res.count
+      ? (preserveLayout ? serializeLikeOriginal(text, res.value) : JSON.stringify(res.value))
+      : text;
+    return { text: output, count: res.count, labels: res.labels || [] };
+  } catch {
+    return { text, failed: true, count: 0, labels: [] };
+  }
+}
+
+export function countCellSecrets(raw, { strict = false } = {}) {
   const text = String(raw ?? '');
-  if (!text) return { count: 0, labels: [] };
-  if (looksLikeJson(text)) {
-    try {
-      const res = redactCredentialsDeep(JSON.parse(text));
-      return { count: res.count, labels: res.count > 0 ? res.labels : [] };
-    } catch {
-      // 不是合法 JSON：按文本处理
+  if (strict || looksLikeJson(text)) {
+    const res = inspectJson(text, { strict });
+    if (res && !res.failed) return { count: res.count, labels: res.labels };
+    if (res?.failed) {
+      const found = findCredentials(text);
+      return { failed: true, count: found.length, labels: [...new Set(found.map((f) => f.label))] };
     }
   }
   const found = findCredentials(text);
-  return { count: found.length, labels: [...new Set(found.map((f) => f.label))] };
+  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.failed) };
 }
 
-/**
- * 清洗一个单元格：返回 { text, count }（count 为 0 时 text 原样）。识别出错时返回 { text: 原文, count: 0, failed: true }：
- * 清洗不改写原文（不把库里的内容整段换成占位），由调用方记为失败、下次重试；扫描侧按出错计入，不会误报为干净
- */
-export function redactCell(raw) {
+export function redactCell(raw, { strict = false, preserveLayout = false } = {}) {
   const text = String(raw ?? '');
-  if (!text) return { text, count: 0 };
-  if (looksLikeJson(text)) {
-    try {
-      const res = redactCredentialsDeep(JSON.parse(text));
-      if (res.failed) return { text, count: 0, failed: true };
-      return res.count > 0 ? { text: JSON.stringify(res.value), count: res.count } : { text, count: 0 };
-    } catch {
-      // 不是合法 JSON：按文本处理
-    }
+  if (strict || looksLikeJson(text)) {
+    const res = inspectJson(text, { strict, write: true, preserveLayout });
+    if (res) return res;
   }
   const res = redactCredentials(text);
   if (res.failed) return { text, count: 0, failed: true };
@@ -138,7 +187,7 @@ export function findContextualTriggerRows(db, { memoryId = 0, includeIndividual 
       });
     }
   } catch {
-    // 合并识别失败不影响逐单元格扫描结论
+    out.incomplete = true;
   }
   return out;
 }
@@ -161,29 +210,19 @@ export function dropContextualTriggerRows(db, { memoryId = 0 } = {}) {
 
 /**
  * 只读扫描一个已打开的库：返回 { total, byTable: { 表.列: 条数 }, findings: [{ table, column, rowid, count, labels }] }
- * 全文检索虚拟表是记忆正文的镜像，默认不重复计数（其中的残留由字节级扫描发现）
+ * 单独扫描全文检索的活行，覆盖仅索引里遗留的凭据。
  */
-export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = false } = {}) {
-  const result = { total: 0, byTable: {}, findings: [] };
+export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = true } = {}) {
+  const result = { ok: true, total: 0, byTable: {}, findings: [] };
   const { tables, virtual } = listContentTables(db);
   for (const table of includeVirtual ? [...tables, ...virtual] : tables) {
-    let stmt;
     try {
-      stmt = db.prepare(`SELECT rowid AS __rid, * FROM ${quoteIdent(table)}`);
-    } catch {
-      continue;
-    }
-    let iter;
-    try {
-      iter = stmt.iterate();
-    } catch {
-      continue;
-    }
-    try {
+      const iter = db.prepare(`SELECT rowid AS __rid, * FROM ${quoteIdent(table)}`).iterate();
       for (const row of iter) {
         for (const [col, val] of Object.entries(row)) {
           if (col === '__rid' || typeof val !== 'string' || !val) continue;
-          const res = countCellSecrets(val);
+          const res = countCellSecrets(val, { strict: col.endsWith('_json') && val.trim() !== '' });
+          if (res.failed) result.ok = false;
           if (res.count <= 0) continue;
           const key = `${table}.${col}`;
           result.byTable[key] = (result.byTable[key] || 0) + res.count;
@@ -194,11 +233,13 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = fa
         }
       }
     } catch {
-      // 单表读取失败跳过
+      result.ok = false;
     }
   }
-  // 触发器连同所属记忆的标题、正文合并识别（「-P 口令」一类单独看认不出的写法）
-  for (const hit of findContextualTriggerRows(db)) {
+  const triggers = findContextualTriggerRows(db);
+  if (triggers.incomplete) result.ok = false;
+  for (const hit of triggers) {
+    if (hit.failed) result.ok = false;
     const key = 'memory_triggers.value';
     result.byTable[key] = (result.byTable[key] || 0) + hit.count;
     result.total += hit.count;
@@ -206,6 +247,7 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = fa
       result.findings.push({ table: 'memory_triggers', column: 'value', rowid: hit.rowid, count: hit.count, labels: hit.labels });
     }
   }
+  if (!result.ok) result.error = '部分表或字段无法完整检查';
   return result;
 }
 
@@ -220,22 +262,23 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = fa
 export function redactDatabaseSecrets(db) {
   const out = { redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], touchedMemoryIds: [] };
   const touched = new Set();
-  const { tables } = listContentTables(db);
+  const { tables, virtual } = listContentTables(db);
   for (const table of tables) {
     let rows = [];
     try {
       rows = db.prepare(`SELECT rowid AS __rid, * FROM ${quoteIdent(table)}`).all();
     } catch {
+      out.failed.push({ table, error: '无法完整读取数据表' });
       continue;
     }
     for (const row of rows) {
-      const sets = {};
-      const counts = {};
+      const sets = Object.create(null);
+      const counts = Object.create(null);
       const failedCols = [];
       for (const [col, val] of Object.entries(row)) {
         if (col === '__rid' || typeof val !== 'string' || !val) continue;
-        const res = redactCell(val);
-        if (res.failed) {
+        const res = redactCell(val, { strict: col.endsWith('_json') && val.trim() !== '' });
+        if (res.failed || (res.count && ['file_path', 'external_ref', 'workspace_root'].includes(col))) {
           failedCols.push(col);
           continue;
         }
@@ -278,12 +321,14 @@ export function redactDatabaseSecrets(db) {
         if (table === 'memory_triggers' && row.memory_id !== undefined) touched.add(Number(row.memory_id));
         record();
       } catch (err) {
-        out.failed.push({ table, rowid: Number(row.__rid), error: String(err?.message || err).slice(0, 200) });
+        out.failed.push({ table, rowid: Number(row.__rid), error: '数据库记录更新失败' });
       }
     }
   }
   // 逐单元格清洗之后，再把连同标题、正文才认得出的凭据触发器整行删除（与写入时丢弃同一口径）；识别出错的不删、记失败
-  for (const hit of findContextualTriggerRows(db)) {
+  const triggers = findContextualTriggerRows(db);
+  if (triggers.incomplete) out.failed.push({ table: 'memory_triggers', error: '触发器读取失败' });
+  for (const hit of triggers) {
     if (hit.failed) {
       out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: '识别出错，未删除' });
       continue;
@@ -295,7 +340,25 @@ export function redactDatabaseSecrets(db) {
       out.byTable['memory_triggers.value'] = (out.byTable['memory_triggers.value'] || 0) + hit.count;
       touched.add(hit.memoryId);
     } catch (err) {
-      out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: String(err?.message || err).slice(0, 200) });
+      out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: '数据库记录更新失败' });
+    }
+  }
+  // VACUUM 无法移除仍属活行的旧索引。交由调用方从正文和触发器重建，孤立索引行一并移除。
+  if (virtual.includes(FTS_TABLE)) {
+    try {
+      for (const row of db.prepare('SELECT rowid, title, body, extra FROM memories_fts').iterate()) {
+        const cells = [row.title, row.body, row.extra].map((v) => countCellSecrets(v));
+        const count = cells.reduce((n, c) => n + c.count, 0);
+        if (cells.some((c) => c.failed) || (count && (!Number.isSafeInteger(row.rowid) || row.rowid <= 0))) {
+          out.failed.push({ table: FTS_TABLE, rowid: row.rowid, error: '索引检查失败' });
+        } else if (count && !touched.has(row.rowid)) {
+          touched.add(row.rowid);
+          out.redacted += count;
+          out.byTable[FTS_TABLE] = (out.byTable[FTS_TABLE] || 0) + count;
+        }
+      }
+    } catch {
+      out.failed.push({ table: FTS_TABLE, error: '全文检索读取失败' });
     }
   }
   out.touchedMemoryIds = [...touched].filter((id) => Number.isInteger(id) && id > 0);
@@ -311,7 +374,7 @@ export function compactDatabase(db) {
     db.exec('VACUUM;');
     out.vacuumed = true;
   } catch (err) {
-    out.error = String(err?.message || err);
+    out.error = '数据库读写或整理失败';
   }
   try {
     const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
@@ -334,6 +397,32 @@ export function optimizeFtsTable(db, table = FTS_TABLE) {
   }
 }
 
+/** 从叶子到祖先逐级核对，拒绝链接与硬链接，SQLite 打开前连同伴随文件核对。 */
+export function requirePlainPath(path, { directory = false, optional = false } = {}) {
+  const target = resolve(path);
+  const chain = [];
+  for (let p = target; dirname(p) !== p; p = dirname(p)) chain.push(p);
+  for (const p of chain.reverse()) {
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (optional && !st) return undefined;
+    const dir = p !== target || directory;
+    if (!st || st.isSymbolicLink() || (dir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) {
+      throw new Error('文件或目录不可安全访问');
+    }
+    if (p === target) return st;
+  }
+  throw new Error('不处理文件系统根目录');
+}
+
+export function checkDatabasePaths(dbPath, { optional = false } = {}) {
+  const main = requirePlainPath(dbPath, { optional });
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const side = requirePlainPath(dbPath + suffix, { optional: true });
+    if (!main && side) throw new Error('存在缺少主库的日志');
+  }
+  return main;
+}
+
 /**
  * 清洗一个库文件（备份副本等，没有其他进程在用）：secure_delete 下逐单元格清洗，重建记忆全文检索；之后不论改写了多少单元格，
  * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
@@ -342,6 +431,7 @@ export function optimizeFtsTable(db, table = FTS_TABLE) {
 export function redactDatabaseFile(dbPath) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 3000;');
     db.exec('PRAGMA secure_delete = ON;');
@@ -351,9 +441,20 @@ export function redactDatabaseFile(dbPath) {
       res = redactDatabaseSecrets(db);
       const hasFts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE name = ?").get(FTS_TABLE));
       if (hasFts && res.redacted > 0 && tableHasColumn(db, 'project_memories', 'guidance')) {
-        // 备份里的检索索引按清洗后的正文重建（附加字段不重建，只在备份里使用）
-        db.exec(`DELETE FROM ${quoteIdent(FTS_TABLE)};`);
-        db.exec(`INSERT INTO ${quoteIdent(FTS_TABLE)}(rowid, title, body, extra) SELECT id, title, guidance, '' FROM project_memories;`);
+        // 只替换受影响行。旧库未必有完整的附加字段，能从正文和触发器取回的都保留。
+        const get = db.prepare('SELECT * FROM project_memories WHERE id = ?');
+        const triggers = tableHasColumn(db, 'memory_triggers', 'kind')
+          ? db.prepare("SELECT value FROM memory_triggers WHERE memory_id = ? AND kind <> 'fingerprint' ORDER BY rowid")
+          : null;
+        const put = db.prepare('INSERT INTO memories_fts(rowid, title, body, extra) VALUES (?, ?, ?, ?)');
+        for (const id of res.touchedMemoryIds) {
+          db.prepare('DELETE FROM memories_fts WHERE rowid = ?').run(id);
+          const row = get.get(id);
+          if (!row) continue;
+          const extra = [row.description, row.why, row.how_to_apply, row.category, row.memory_type, row.stack_tag,
+            ...(triggers?.all(id) || []).map((t) => t.value)].map((v) => String(v ?? '').trim()).filter(Boolean).join('\n');
+          put.run(id, row.title || '', row.guidance || '', extra);
+        }
       }
       db.exec('COMMIT;');
     } catch (err) {
@@ -362,19 +463,23 @@ export function redactDatabaseFile(dbPath) {
     }
     optimizeFtsTable(db);
     const compact = compactDatabase(db);
-    try {
-      db.exec('PRAGMA journal_mode = DELETE;');
-    } catch {
-      // 日志模式切换失败不影响清洗结论
-    }
+    const singleFile = db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode === 'delete';
+    db.close();
+    db = null;
+    const check = scanDatabaseFile(dbPath);
+    const clear = ['', '-wal', '-journal'].every((suffix) => {
+      if (suffix && !requirePlainPath(dbPath + suffix, { optional: true })) return true;
+      const bytes = scanFileBytes(dbPath + suffix);
+      return bytes.ok && bytes.count === 0;
+    });
     return {
-      ok: res.failed.length === 0 && compact.vacuumed,
+      ok: res.failed.length === 0 && compact.vacuumed && compact.checkpointed && singleFile && check.ok && check.total === 0 && clear,
       ...res,
       vacuumed: compact.vacuumed,
       ...(compact.error ? { error: `整理失败：${compact.error}` } : {})
     };
   } catch (err) {
-    return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], error: String(err?.message || err) };
+    return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], error: '数据库读写或整理失败' };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
@@ -386,11 +491,12 @@ export function redactDatabaseFile(dbPath) {
 export function scanDatabaseFile(dbPath, { maxFindings = 200 } = {}) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;');
-    return { ok: true, ...scanDatabaseSecrets(db, { maxFindings }) };
+    return scanDatabaseSecrets(db, { maxFindings });
   } catch (err) {
-    return { ok: false, total: 0, byTable: {}, findings: [], error: String(err?.message || err) };
+    return { ok: false, total: 0, byTable: {}, findings: [], error: '数据库读写或整理失败' };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
@@ -401,21 +507,22 @@ export function scanDatabaseFile(dbPath, { maxFindings = 200 } = {}) {
  * 返回 { count, labels, bytes }
  */
 export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {}) {
-  const out = { count: 0, labels: [], bytes: 0 };
+  const out = { ok: true, count: 0, labels: [], bytes: 0 };
   let fd = null;
   try {
-    const st = statSync(filePath);
-    if (!st.isFile()) return out;
-    const total = Math.min(Number(st.size || 0), maxBytes);
-    out.bytes = total;
+    const st = requirePlainPath(filePath);
+    const total = Math.min(st.size, maxBytes);
+    if (st.size > maxBytes) Object.assign(out, { ok: false, reason: 'byte_limit' });
     fd = openSync(filePath, 'r');
+    if (fstatSync(fd).ino !== st.ino) throw new Error('文件已变化');
     const labels = new Set();
     let pos = 0;
     while (pos < total) {
       const len = Math.min(BYTE_SCAN_CHUNK + BYTE_SCAN_OVERLAP, total - pos);
       const buf = Buffer.allocUnsafe(len);
       const read = readSync(fd, buf, 0, len, pos);
-      if (read <= 0) break;
+      if (read !== len) throw new Error('文件读取不完整');
+      out.bytes = pos + read;
       const last = pos + read >= total;
       // 按 UTF-8 解码（中文标签类规则需要）；起点落在重叠区的命中留给下一块计数，避免重复
       const text = buf.subarray(0, read).toString('utf8');
@@ -430,8 +537,9 @@ export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {})
       pos += BYTE_SCAN_CHUNK;
     }
     out.labels = [...labels];
+    if (fstatSync(fd).size !== st.size) throw new Error('文件长度已变化');
   } catch {
-    // 读不到按无残留处理
+    Object.assign(out, { ok: false, reason: 'read_failed' });
   } finally {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* noop */ }
@@ -442,7 +550,7 @@ export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {})
 
 /**
  * JSON 与 JSONL 文件按解析后的结构判断（逐个字符串 + 键名语境，与库内 JSON 单元格同一口径；转义引号里的口令也能识别），
- * 解析不了的按整段文本。不再对能解析的 JSON 整段文本补扫：跨字段、跨条目拼出来的片段（前一条标题里的命令名 + 后一条的参数）
+ * 解析不了的只作辅助识别，报未完成且不重写。不再对能解析的 JSON 整段文本补扫：跨字段、跨条目拼出来的片段（前一条标题里的命令名 + 后一条的参数）
  * 在库里逐条看不到，补扫会让文件与库的结论不一致，清洗后重建缓存又写回
  */
 function jsonKindOf(filePath) {
@@ -453,213 +561,214 @@ function jsonKindOf(filePath) {
 }
 
 function countTextSecrets(text, jsonKind) {
-  if (jsonKind === 'json') return countCellSecrets(text);
+  if (jsonKind === 'json') return countCellSecrets(text, { strict: true });
   if (jsonKind === 'jsonl') {
     let count = 0;
+    let failed = false;
     const labels = new Set();
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      const res = countCellSecrets(line);
+      const res = countCellSecrets(line, { strict: true });
       count += res.count;
+      if (res.failed) failed = true;
       for (const l of res.labels) labels.add(l);
     }
-    return { count, labels: [...labels] };
+    return { count, labels: [...labels], failed };
   }
   const found = findCredentials(text);
-  return { count: found.length, labels: [...new Set(found.map((f) => f.label))] };
+  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.failed) };
 }
 
-/**
- * 重新序列化清洗后的 JSON 时沿用原文件的缩进与结尾换行
- */
+/** 保留缩进、换行风格与首尾空白。 */
 function serializeLikeOriginal(original, value) {
-  const indentMatch = /^[[{]\r?\n([ \t]+)\S/.exec(original.trimStart());
-  const indent = indentMatch ? indentMatch[1] : '';
-  const text = indent ? JSON.stringify(value, null, indent) : JSON.stringify(value);
-  const eol = /\r\n$/.test(original) ? '\r\n' : (/\n$/.test(original) ? '\n' : '');
-  return `${text}${eol}`;
+  const indent = /^[[{]\r?\n([ \t]+)\S/.exec(original.trimStart())?.[1] || '';
+  let text = JSON.stringify(value, null, indent);
+  if (original.includes('\r\n')) text = text.replaceAll('\n', '\r\n');
+  return original.slice(0, original.length - original.trimStart().length) + text + original.slice(original.trimEnd().length);
 }
 
-/**
- * 清洗一段文本内容：返回 { text, count }；有任何部分识别出错时返回 { text: 原文, count: 0, failed: true }（整篇不改写）
- */
 function redactTextContent(text, jsonKind) {
   if (jsonKind === 'jsonl') {
     let count = 0;
     const lines = text.split(/(\r?\n)/);
     for (let i = 0; i < lines.length; i += 2) {
       if (!lines[i].trim()) continue;
-      const res = redactCell(lines[i]);
+      const res = redactCell(lines[i], { strict: true, preserveLayout: true });
       if (res.failed) return { text, count: 0, failed: true };
-      if (res.count > 0) {
-        lines[i] = res.text;
-        count += res.count;
-      }
+      lines[i] = res.text;
+      count += res.count;
     }
     return { text: count > 0 ? lines.join('') : text, count };
   }
-  if (jsonKind === 'json' && looksLikeJson(text)) {
-    try {
-      const res = redactCredentialsDeep(JSON.parse(text));
-      if (res.failed) return { text, count: 0, failed: true };
-      return res.count > 0 ? { text: serializeLikeOriginal(text, res.value), count: res.count } : { text, count: 0 };
-    } catch {
-      // 不是合法 JSON：按文本处理
-    }
-  }
-  const res = redactCredentials(text);
-  return res.failed ? { text, count: 0, failed: true } : res;
+  if (jsonKind === 'json') return redactCell(text, { strict: true, preserveLayout: true });
+  return redactCredentials(text);
 }
 
-/**
- * 扫描一个文本文件：返回 { count, labels }（超出大小或读不到时为 0）
- */
-export function scanTextFile(filePath) {
+function readTextSource(filePath, maxBytes) {
+  const st = requirePlainPath(filePath);
+  if (st.size > maxBytes) return { error: 'text_limit' };
+  const buf = readFileSync(filePath);
+  if (buf.length !== st.size) return { error: 'changed' };
+  const bom = buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]));
+  if (!buf.includes(0)) {
+    try {
+      const text = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(buf.subarray(bom ? 3 : 0));
+      if (!/[\u0001-\u0008\u000b\u000e-\u001f]/.test(text)) return { text, buf, bom, st, writable: true };
+    } catch { /* 尝试识别其他编码，仅扫描 */ }
+  }
+  const decoded = decodeTextFile(buf);
+  return decoded.ok && !decoded.text.includes('\0')
+    ? { text: decoded.text, writable: false }
+    : { text: buf.toString('utf8'), error: 'encoding' };
+}
+
+export function scanTextFile(filePath, { maxBytes = MAX_TEXT_FILE_BYTES } = {}) {
   try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_TEXT_FILE_BYTES) return { count: 0, labels: [] };
-    return countTextSecrets(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''), jsonKindOf(filePath));
+    const src = readTextSource(filePath, maxBytes);
+    const res = src.text ? countTextSecrets(src.text, jsonKindOf(filePath)) : { count: 0, labels: [] };
+    const reason = src.error || (res.failed && 'invalid_content');
+    return reason ? { ...res, ok: false, reason } : { ...res, ok: true };
   } catch {
-    return { count: 0, labels: [] };
+    return { ok: false, count: 0, labels: [], reason: 'read_failed' };
   }
 }
 
-/**
- * 清洗一个文本文件（凭据本体替换为「[已脱敏:类别]」，其余字节不变；JSON / JSONL 按解析后的结构清洗后重新序列化，沿用原缩进；BOM 原样保留）。
- * lockPath 给定时在该文件锁内读改写（与写入方同一把锁，避免与钩子并发写互相覆盖）。返回 { changed, count }
- */
-export function redactTextFile(filePath, { lockPath = '' } = {}) {
+/** 只回写无损 UTF-8。与写入方共用锁，替换前重新核对链接、文件身份与完整字节。 */
+export function redactTextFile(filePath, { lockPath = '', maxBytes = MAX_TEXT_FILE_BYTES } = {}) {
+  const failure = (reason) => ({ changed: false, count: 0, error: true, reason });
   const run = () => {
-    // 列出之后被写入方清理掉的文件（如过期的会话状态）不算失败
-    if (!existsSync(filePath)) return { changed: false, count: 0 };
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_TEXT_FILE_BYTES) return { changed: false, count: 0 };
-    const buf = readFileSync(filePath);
-    const bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    let text;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(bom ? 3 : 0));
-    } catch {
-      // 不是 UTF-8 文本：整篇重写会损坏原有字节，不改写；里面认得出凭据时报失败，留给人工处理
-      const lossy = buf.subarray(bom ? 3 : 0).toString('utf8');
-      return countTextSecrets(lossy, jsonKindOf(filePath)).count > 0
-        ? { changed: false, count: 0, error: true, reason: 'encoding' }
-        : { changed: false, count: 0 };
-    }
-    const res = redactTextContent(text, jsonKindOf(filePath));
-    // 识别出错：不改写（不把文件整篇换成占位），报失败留给下次重试与人工处理
-    if (res.failed) return { changed: false, count: 0, error: true, reason: 'redaction_error' };
+    const src = readTextSource(filePath, maxBytes);
+    if (src.error) return failure(src.error);
+    if (!src.text) return { changed: false, count: 0 };
+    const kind = jsonKindOf(filePath);
+    const res = redactTextContent(src.text, kind);
+    if (res.failed) return failure('redaction_error');
     if (res.count <= 0) return { changed: false, count: 0 };
+    if (!src.writable) return failure('encoding');
+    const check = countTextSecrets(res.text, kind);
+    if (check.failed || check.count) return failure('residue');
     const body = Buffer.from(res.text, 'utf8');
-    atomicWriteFileSync(filePath, bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body);
+    atomicWriteFileSync(filePath, src.bom ? Buffer.concat([src.buf.subarray(0, 3), body]) : body, {
+      beforeReplace() {
+        const st = requirePlainPath(filePath);
+        if (st.dev !== src.st.dev || st.ino !== src.st.ino || !readFileSync(filePath).equals(src.buf)) {
+          throw new Error('文件已变化');
+        }
+      }
+    });
     return { changed: true, count: res.count };
   };
   try {
     if (!lockPath) return run();
-    let result = { changed: false, count: 0 };
-    withFileLockSync(lockPath, () => {
-      result = run();
-    }, { timeoutMs: 3000, staleMs: 30000 });
-    return result;
+    requirePlainPath(filePath);
+    return withFileLockSync(lockPath, run, { timeoutMs: 3000, staleMs: 30000 });
   } catch {
-    return { changed: false, count: 0, error: true };
+    return failure('io_error');
   }
 }
 
-/**
- * 遍历目录下的文件（不跟随符号链接，限深度与数量）
- */
-export function walkFiles(root, { maxFiles = MAX_WALK_FILES, maxDepth = MAX_WALK_DEPTH } = {}) {
+/** 目录不存在视作空目录。其余未检查项明确回报，调用方不能把部分结果报为干净。 */
+export function walkFiles(root, { maxFiles = MAX_WALK_FILES, maxDepth = MAX_WALK_DEPTH, onFailure = () => {} } = {}) {
   const out = [];
   const visit = (dir, depth) => {
-    if (depth > maxDepth || out.length >= maxFiles) return;
-    let ents = [];
+    if (depth > maxDepth) return onFailure(dir, 'depth_limit');
     try {
-      ents = readdirSync(dir, { withFileTypes: true });
+      if (!requirePlainPath(dir, { directory: true, optional: depth === 0 })) return;
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const file = join(dir, ent.name);
+        if (out.length >= maxFiles) return onFailure(dir, 'file_limit');
+        if (ent.isDirectory() && !ent.isSymbolicLink()) visit(file, depth + 1);
+        else if (ent.isFile()) out.push(file);
+        else onFailure(file, 'linked_or_special');
+      }
     } catch {
-      return;
-    }
-    for (const ent of ents) {
-      if (out.length >= maxFiles) return;
-      const p = join(dir, ent.name);
-      if (ent.isSymbolicLink()) continue;
-      if (ent.isDirectory()) visit(p, depth + 1);
-      else if (ent.isFile()) out.push(p);
+      onFailure(dir, 'read_failed');
     }
   };
-  try {
-    if (existsSync(root) && lstatSync(root).isDirectory()) visit(root, 0);
-  } catch {
-    // 目录读不到按空处理
-  }
+  visit(root, 0);
   return out;
 }
 
-function fileKind(filePath) {
-  if (DB_FILE_RE.test(filePath)) return 'database';
-  return TEXT_FILE_EXTS.has(extname(filePath).toLowerCase()) ? 'text' : '';
+function directoryInventory(root, options, result) {
+  const display = (path) => redactCredentials(relative(root, path).replace(/\\/g, '/')).text || '.';
+  const fail = (file, reason) => {
+    result.ok = false;
+    result.failed++;
+    if (result.failures.length < 200) result.failures.push({ file: display(file), reason });
+  };
+  const files = walkFiles(root, { ...options, onFailure: fail });
+  return { files, fail, display };
 }
 
-/**
- * 扫描一个目录（如天工目录 backups/）：库文件做逻辑扫描与字节扫描，文本文件按文本扫描。
- * 返回 { total, files: [{ file（相对路径）, kind, count, labels }] }
- */
-export function scanDirectorySecrets(root, { maxFiles = MAX_WALK_FILES } = {}) {
-  const result = { total: 0, files: [] };
-  for (const file of walkFiles(root, { maxFiles })) {
-    const kind = fileKind(file);
-    if (!kind) continue;
+/** 逻辑扫描与字节扫描分别报告不完整。孤立日志不能据此恢复或删除。 */
+export function scanDirectorySecrets(root, options = {}) {
+  const result = { ok: true, total: 0, files: [], failed: 0, failures: [] };
+  const { files, fail, display } = directoryInventory(root, options, result);
+  for (const file of files) {
+    const db = DB_FILE_RE.test(file);
+    if (/\.(?:db|sqlite|sqlite3)-shm$/i.test(file)) {
+      if (!existsSync(file.slice(0, -4))) fail(file, 'orphan_shm');
+      continue;
+    }
     let count = 0;
     const labels = new Set();
-    if (kind === 'database') {
+    if (db) {
       if (DB_MAIN_FILE_RE.test(file)) {
         const logical = scanDatabaseFile(file);
-        for (const f of logical.findings || []) for (const l of f.labels) labels.add(l);
-        count = Math.max(count, Number(logical.total || 0));
+        if (!logical.ok) fail(file, 'database_error');
+        for (const f of logical.findings) for (const l of f.labels) labels.add(l);
+        count = logical.total;
+      } else if (!existsSync(file.replace(/-(wal|journal)$/i, ''))) {
+        fail(file, 'orphan_journal');
       }
-      const bytes = scanFileBytes(file);
-      for (const l of bytes.labels) labels.add(l);
-      count = Math.max(count, bytes.count);
-    } else {
-      const res = scanTextFile(file);
-      count = res.count;
-      for (const l of res.labels) labels.add(l);
     }
+    const res = db ? scanFileBytes(file, options) : scanTextFile(file, options);
+    if (!res.ok) fail(file, res.reason);
+    for (const label of res.labels) labels.add(label);
+    count = Math.max(count, res.count);
     if (count > 0) {
       result.total += count;
-      result.files.push({ file: relative(root, file).replace(/\\/g, '/'), kind, count, labels: [...labels] });
+      result.files.push({ file: display(file), kind: db ? 'database' : 'text', count, labels: [...labels] });
     }
   }
+  result.clean = result.ok && result.total === 0;
   return result;
 }
 
-/**
- * 清洗一个目录：库主文件（逻辑扫描或连同 -wal / -journal 的字节级扫描有命中时，含只剩空闲页残留的）按库清洗并整理
- * （secure_delete + VACUUM，改回单文件），文本文件按文本清洗。
- * 返回 { ok, databases: [{ file, redacted, ok }], textFiles: [{ file, count }], redacted }
- */
-export function redactDirectorySecrets(root, { maxFiles = MAX_WALK_FILES } = {}) {
-  const out = { ok: true, databases: [], textFiles: [], redacted: 0 };
-  for (const file of walkFiles(root, { maxFiles })) {
-    const kind = fileKind(file);
-    if (kind === 'database' && DB_MAIN_FILE_RE.test(file)) {
-      const before = scanFileBytes(file).count +
-        ['-wal', '-journal'].reduce((n, suf) => n + (existsSync(`${file}${suf}`) ? scanFileBytes(`${file}${suf}`).count : 0), 0);
-      const logical = scanDatabaseFile(file);
-      if (before <= 0 && Number(logical.total || 0) <= 0) continue;
+/** 只清洗已扫描到凭据的副本，绝不直接修改 SQLite 日志，写回后独立复扫。 */
+export function redactDirectorySecrets(root, options = {}) {
+  const out = { ok: true, databases: [], textFiles: [], redacted: 0, failed: 0, failures: [] };
+  const { files, fail, display } = directoryInventory(root, options, out);
+  const before = scanDirectorySecrets(root, options);
+  const hits = new Set(before.files.map((f) => f.file));
+  for (const file of files) {
+    const name = display(file);
+    if (name !== relative(root, file).replace(/\\/g, '/')) {
+      fail(file, 'sensitive_path');
+      continue;
+    }
+    if (DB_MAIN_FILE_RE.test(file)) {
+      if (![name, name + '-wal', name + '-journal'].some((n) => hits.has(n))) continue;
       const res = redactDatabaseFile(file);
-      out.databases.push({ file: relative(root, file).replace(/\\/g, '/'), redacted: res.redacted, ok: res.ok, vacuumed: Boolean(res.vacuumed) });
+      out.databases.push({ file: name, redacted: res.redacted, ok: res.ok, vacuumed: Boolean(res.vacuumed) });
       out.redacted += Number(res.redacted || 0);
-      if (!res.ok) out.ok = false;
-    } else if (kind === 'text') {
-      const res = redactTextFile(file);
+      if (!res.ok) fail(file, 'database_error');
+    } else if (!DB_FILE_RE.test(file) && hits.has(name)) {
+      const res = redactTextFile(file, options);
       if (res.changed) {
-        out.textFiles.push({ file: relative(root, file).replace(/\\/g, '/'), count: res.count });
+        out.textFiles.push({ file: name, count: res.count });
         out.redacted += res.count;
       } else if (res.error) {
-        out.ok = false;
+        fail(file, res.reason);
       }
     }
+  }
+  const after = scanDirectorySecrets(root, options);
+  if (!after.clean) {
+    out.ok = false;
+    out.failed += after.failed;
+    out.failures.push(...after.failures.slice(0, Math.max(0, 200 - out.failures.length)));
+    out.remaining = after.total;
   }
   return out;
 }
