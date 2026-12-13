@@ -446,9 +446,10 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
           try {
             checkFileIdentity(tmpPath, owned);
             unlinkSync(tmpPath);
+            proof?.clear();
           } catch { /* 身份不明的文件保留 */ }
         }
-        if (published || !existsSync(tmpPath)) proof?.clear();
+        if (published) proof?.clear();
       }
     });
   } catch {

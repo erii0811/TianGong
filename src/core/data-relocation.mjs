@@ -512,6 +512,22 @@ function commitStagedBackup(ctx) {
   return { state: 'moved', files, backupDir, redaction };
 }
 
+// 摘要只证明备份内容没变，不能证明当前活动库仍有这些记录。包括已清洗的中断暂存件在内，
+// 发布前都要按活动库内的接收进度补齐线索。
+function reconcileLegacySignals(ctx, path, marker, sourceId) {
+  if (!sourceId) return { ok: false, error: 'legacy_db_id_unavailable' };
+  const sameDb = marker.legacyDbId === sourceId;
+  const watermark = signalWatermarkOf(marker, sourceId, sameDb);
+  const baseline = sameDb ? Number(marker.sequences?.friction_signals || 0) : 0;
+  const merged = mergeLegacySignals(path, ctx.dataDir, { sourceId, baseline, watermark });
+  if (!merged.ok) return merged;
+  if (merged.maxId !== watermark || marker.signalWatermark?.legacyDbId !== sourceId) {
+    const saved = updateMarker(ctx.markerPath, { signalWatermark: { legacyDbId: sourceId, id: merged.maxId } });
+    if (!saved) return { ok: false, error: 'signal_watermark_failed' };
+  }
+  return merged;
+}
+
 /**
  * 未认领、已认领和上次崩溃留下的暂存库均走相同核验。认领前的检查只是为了让已知分歧的旧库一直留在原位，
  * 最终结论以脱离旧路径后的实物为准，不能复用第一次检查时看到的行数。
@@ -534,14 +550,8 @@ function inspectLegacyDb(ctx, path) {
   const sameDb = Boolean(marker.legacyDbId) && ident.id === marker.legacyDbId;
   const ckpt = checkpointLegacyDb(path, path !== legacyPath);
   if (!ckpt.ok) return { state: 'busy', error: ckpt.error || 'wal_checkpoint_busy' };
-  const watermark = signalWatermarkOf(marker, ident.id, sameDb);
-  const baseline = sameDb ? Number(marker.sequences?.friction_signals || 0) : 0;
-  const merged = mergeLegacySignals(path, dataDir, { sourceId: ident.id, baseline, watermark });
+  const merged = reconcileLegacySignals(ctx, path, marker, ident.id);
   if (!merged.ok) return { state: 'busy', error: merged.error || 'merge_signals_failed' };
-  if (merged.maxId !== watermark || marker.signalWatermark?.legacyDbId !== ident.id) {
-    const saved = updateMarker(markerPath, { signalWatermark: { legacyDbId: ident.id, id: merged.maxId } });
-    if (!saved) return { state: 'busy', error: 'signal_watermark_failed' };
-  }
   const fresh = newLegacyRows(path, sameDb ? marker : null);
   if (!fresh.ok) return { state: 'busy', error: fresh.error || 'legacy_rows_unreadable' };
   const tables = [...new Set([...Object.keys(fresh.rows), ...fresh.changedTables])].sort();
@@ -587,7 +597,9 @@ function recoverStagedLegacy(ctx) {
       ((marker.stagedDigest && marker.stagedDigest === dbDigest(stagedMain)) ||
        (marker.stagedContentDigest && matchesStagedContent(stagedMain, marker.stagedContentDigest))) &&
       quickCheckOk(ctx.homePath) && homeDbIsMigratedCopy(ctx.homePath, marker)) {
-    return commitStagedBackup(ctx);
+    const merged = reconcileLegacySignals(ctx, stagedMain, marker, readLegacyDbId(stagedMain));
+    if (!merged.ok) return { state: 'busy', error: merged.error };
+    return { ...commitStagedBackup(ctx), mergedSignals: merged.inserted };
   }
   const source = existsSync(claimPath) ? claimPath : legacyPath;
   if (existsSync(source) && !hasDataJournal(source) && !hasDataJournal(stagedMain) &&
