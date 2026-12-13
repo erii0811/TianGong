@@ -271,6 +271,100 @@ test('不覆盖用户自管的同名技能与被手动改过的生成副本；�
   assert.equal(existsSync(join(env.agSkills, 'temp-skill')), false);
 });
 
+test('SB-07 草案入库与旧版归位拒绝联接目标，保留技能、旧草案与已有宿主副本', () => {
+  const env = setupEnv();
+  const o = { ...env.opts, configRoot: env.configRoot, mode: 'now' };
+  const dir = writeLibrarySkill(env, 'demo', BASE);
+  assert.equal(syncSkillLibrary(o).written, 1);
+  const outside = join(env.base, 'outside');
+  const draftsDir = join(env.dataDir, 'evolution-drafts');
+  mkdirSync(outside);
+  mkdirSync(draftsDir);
+  writeFileSync(join(outside, 'SKILL.md'), '用户正文');
+  writeFileSync(join(draftsDir, 'global-demo.md'), '旧草案');
+  rmSync(dir, { recursive: true });
+  symlinkSync(outside, dir, 'junction');
+  const install = installSkillFromDraft({ name: 'demo', content: '新草案' }, o);
+  const move = migrateLegacySkillDrafts({ ...o, draftsDir });
+  const sync = syncSkillLibrary(o);
+  assert.deepEqual([install.ok, move.failed, sync.removed], [false, 1, 0]);
+  assert.equal(readFileSync(join(outside, 'SKILL.md'), 'utf8'), '用户正文');
+  assert.equal(readFileSync(join(draftsDir, 'global-demo.md'), 'utf8'), '旧草案');
+  assert.ok(existsSync(join(env.agSkills, 'demo', 'SKILL.md')));
+  assert.ok(lstatSync(dir).isSymbolicLink());
+});
+
+test('SB-07 技能库根目录是联接时不收归、不生成、不往外部目录写入', () => {
+  const env = setupEnv();
+  const o = { ...env.opts, configRoot: env.configRoot, mode: 'now' };
+  const root = getSkillLibraryDir(o);
+  const outside = join(env.base, 'outside');
+  mkdirSync(dirname(root), { recursive: true });
+  mkdirSync(outside);
+  symlinkSync(outside, root, 'junction');
+  mkdirSync(join(env.agSkills, 'demo'), { recursive: true });
+  writeFileSync(join(env.agSkills, 'demo', 'SKILL.md'), BASE);
+  assert.equal(adoptHostSkill({ name: 'demo', hosts: ['antigravity'] }, o).ok, false);
+  assert.equal(installSkillFromDraft({ name: 'test', content: '新草案' }, o).ok, false);
+  assert.equal(syncSkillLibrary(o).ok, false);
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test('SB-08 强制覆盖写到第二个文件或换入目录失败，原件与清单不变，备份可取，重试成功', () => {
+  for (const failAt of ['write', 'rename']) {
+    const env = setupEnv();
+    const o = { ...env.opts, configRoot: env.configRoot, mode: 'now', force: ['demo'] };
+    const dir = join(env.agSkills, 'demo');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), '用户正文');
+    writeFileSync(join(dir, 'notes.md'), '用户笔记');
+    writeLibrarySkill(env, 'demo', BASE, { files: { 'scripts/run.ps1': 'Write-Host demo' } });
+    const spy = spyFsPaths([env.agSkills], { throwFor(fn, path) {
+      const p = String(path).replace(/\\/g, '/');
+      const hit = failAt === 'write' ? fn === 'writeFileSync' && p.includes('/scripts/run.ps1')
+        : fn === 'renameSync' && /\/\.tg-new-[^/]+$/.test(p);
+      return hit ? Object.assign(new Error('目录被占用'), { code: 'EBUSY' }) : null;
+    } });
+    let result;
+    try { result = syncSkillLibrary(o); } finally { spy.restore(); }
+    const host = result.hosts.antigravity;
+    assert.equal(host.conflicts[0]?.kind, 'write_failed');
+    assert.deepEqual(readdirSync(env.agSkills), ['demo']);
+    assert.deepEqual(readdirSync(dir).sort(), ['SKILL.md', 'notes.md']);
+    assert.equal(readFileSync(join(dir, 'SKILL.md'), 'utf8'), '用户正文');
+    assert.equal(readFileSync(join(host.backups[0].path, 'notes.md'), 'utf8'), '用户笔记');
+    assert.equal(readSkillManifest(o).hosts.antigravity.skills.demo, undefined);
+    assert.equal(syncSkillLibrary(o).written, 1);
+    assert.equal(readFileSync(join(dir, 'scripts', 'run.ps1'), 'utf8'), 'Write-Host demo');
+  }
+});
+
+test('SB-08 生成清单写入失败，新增、更新、移除与强制覆盖一并恢复，重试不误判为手改', () => {
+  const env = setupEnv();
+  const o = { ...env.opts, configRoot: env.configRoot, mode: 'now', force: ['forced'] };
+  for (const name of ['updated', 'removed', 'forced']) writeLibrarySkill(env, name, BASE);
+  assert.equal(syncSkillLibrary(o).written, 3);
+  writeFileSync(join(env.agSkills, 'forced', 'SKILL.md'), '手动改过');
+  const before = snapshotTree(env.agSkills);
+  const manifest = getSkillManifestPath(o);
+  const record = readFileSync(manifest);
+  writeLibrarySkill(env, 'created', BASE);
+  writeLibrarySkill(env, 'updated', BASE + '\n新增说明\n');
+  rmSync(join(getSkillLibraryDir(o), 'removed'), { recursive: true });
+  const spy = spyFsPaths([dirname(manifest)], { throwFor(fn, path) {
+    if (fn === 'writeFileSync' && String(path).includes('skills.json.') && String(path).endsWith('.tmp')) {
+      return Object.assign(new Error('写入失败'), { code: 'EIO' });
+    }
+  } });
+  let res;
+  try { res = syncSkillLibrary(o); } finally { spy.restore(); }
+  assert.equal(res.ok, false);
+  assert.deepEqual(snapshotTree(env.agSkills), before);
+  assert.deepEqual(readFileSync(manifest), record);
+  assert.equal(res.hosts.antigravity.backups.length, 1);
+  assert.equal(syncSkillLibrary(o).written, 3);
+});
+
 test('Claude 宿主：默认关闭、没有 Claude 配置目录时不可开启且不创建目录；开启后生成到 Claude 技能目录，宿主覆盖层生效', () => {
   const env = setupEnv('tg-skill-claude-');
   const o = { ...env.opts, configRoot: env.configRoot };

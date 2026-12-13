@@ -26,14 +26,13 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
-  rmdirSync,
-  statSync,
-  unlinkSync
+  statSync
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
@@ -537,24 +536,44 @@ function sameHashes(a, b) {
   return ka.every((k, i) => k === kb[i] && a[k] === b[k]);
 }
 
-function removeEmptyDirs(dir, stopAt) {
-  let cur = dir;
-  while (cur && pathKey(cur) !== pathKey(stopAt) && pathKey(cur).startsWith(`${pathKey(stopAt)}/`)) {
-    try {
-      if (readdirSync(cur).length > 0) break;
-      rmdirSync(cur);
-    } catch {
-      break;
+// 库根、备份目录的每一层都由天工管理。不存在的路径可以创建，联接、普通文件和不可读路径不能接管。
+function safeDirectory(root, child) {
+  const kind = hostSkillDirKind(root, child);
+  return kind === 'dir' || kind === 'missing';
+}
+
+// 不能用跳过链接、忽略读失败的展示清单决定是否可整目录替换。备份与替换前要求所有文件都可独立还原。
+function checkedFiles(dir) {
+  const files = Object.create(null);
+  let bytes = 0;
+  let entries = 0;
+  const walk = (cur, prefix) => {
+    if (hostSkillDirKind(dirname(cur), cur) !== 'dir') throw new Error('技能目录包含链接或无法读取，已保留原件');
+    for (const name of readdirSync(cur)) {
+      const path = join(cur, name);
+      const entry = lstatSync(path);
+      if (++entries > MAX_SKILL_EXTRA_FILES * 3 || (bytes += entry.size) > MAX_SKILL_TOTAL_BYTES + MAX_SKILL_FILE_BYTES * 3) {
+        throw new Error('技能目录超过安全校验上限，请手工处理');
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(path, prefix + name + '/');
+      else if (entry.isFile() && entry.nlink === 1) files[prefix + name] = sha256(readFileSync(path));
+      else throw new Error('技能包含链接或非常规文件，请手工合并');
     }
-    cur = dirname(cur);
-  }
+  };
+  walk(dir, '');
+  return files;
 }
 
 function backupDir(srcDir, home, label, nowMs) {
+  const files = checkedFiles(srcDir);
   const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
-  const dest = join(getTiangongBackupsDir(home), stamp, ...label.split('/'));
-  mkdirSync(dirname(dest), { recursive: true });
-  cpSync(srcDir, dest, { recursive: true, errorOnExist: false, force: true });
+  const root = getTiangongBackupsDir(home);
+  if (!safeDirectory(home, root)) throw new Error('备份根目录不是普通目录');
+  mkdirSync(root, { recursive: true });
+  // 同毫秒的收归、覆盖不能共用并改写上一次备份。
+  const dest = join(mkdtempSync(join(root, stamp + '-')), ...label.split('/'));
+  cpSync(srcDir, dest, { recursive: true, errorOnExist: true, force: false });
+  if (!sameHashes(files, checkedFiles(dest))) throw new Error('备份校验失败，已保留原件');
   return dest;
 }
 
@@ -682,19 +701,26 @@ export function setSkillHostEnabled(hostId, enabled, opts = {}) {
 /**
  * 列出技能库里的技能：[{ name, dir, baseText, overlays: { 宿主: 文本 }, files: [相对路径], description, error }]
  */
-export function listLibrarySkills(opts = {}) {
+export function listLibrarySkills(opts = {}, { strict = false } = {}) {
   const root = getSkillLibraryDir(opts);
   let ents = [];
   try {
+    if (!safeDirectory(dirname(root), root)) throw new Error('技能库根目录是链接或不可读，已暂停生成');
     ents = readdirSync(root, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    if (strict && err?.code !== 'ENOENT') throw err;
     return [];
   }
   const out = [];
   for (const ent of ents) {
-    if (!ent.isDirectory() || !isValidSkillName(ent.name)) continue;
+    if (!isValidSkillName(ent.name)) continue;
     const dir = join(root, ent.name);
     const item = { name: ent.name, dir, baseText: '', overlays: {}, files: [], description: '', error: '' };
+    if (hostSkillDirKind(root, dir) !== 'dir' || !safeDirectory(dir, join(dir, SKILL_HOSTS_DIRNAME))) {
+      item.error = '技能目录或覆盖层不是普通目录，已保留现有副本，请手工合并';
+      out.push(item);
+      continue;
+    }
     const baseText = readTextFileBounded(join(dir, SKILL_FILENAME));
     if (baseText === null) {
       item.error = 'SKILL.md 缺失、超出大小或不是 UTF-8 文本';
@@ -827,7 +853,7 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
     if (!rec) {
       if (onDisk) {
         if (forceSet.has(skill.name)) {
-          ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: true, prevFiles: null });
+          ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: true, prevFiles: onDisk });
         } else {
           conflicts.push({ name: skill.name, kind: 'user_managed', message: `${hctx.label} 已有用户自管的同名技能，天工不覆盖` });
         }
@@ -838,7 +864,7 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
     }
     if (onDisk && !sameHashes(onDisk, rec.files)) {
       if (forceSet.has(skill.name)) {
-        ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: rec.listingKey !== listingKey, prevFiles: rec.files });
+        ops.push({ kind: 'overwrite', name: skill.name, dir, files, hashes, listingKey, sensitive: rec.listingKey !== listingKey, prevFiles: onDisk });
       } else {
         conflicts.push({ name: skill.name, kind: 'modified', message: `${hctx.label} 里的生成副本被手动改过，天工不覆盖` });
       }
@@ -856,7 +882,7 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
   }
   if (!names) {
     for (const [name, rec] of Object.entries(hostManifest.skills)) {
-      if (desiredNames.has(name)) continue;
+      if (desiredNames.has(name) || library.some((s) => s.name === name && s.error)) continue;
       const dir = join(hctx.root, name);
       const dirKind = hostSkillDirKind(hctx.root, dir);
       if (dirKind === 'missing') {
@@ -912,7 +938,7 @@ function isSymlinkPath(p) {
   }
 }
 
-function applyOp(op, hctx, home, nowMs) {
+function applyOp(op, hctx, home, nowMs, backups, changes) {
   // 只动宿主技能目录下一层的技能目录（清单读入时已去掉越界条目，这里再兜一层）
   if (!isValidSkillName(op.name) || !isInsideDir(hctx.root, op.dir) || pathKey(dirname(op.dir)) !== pathKey(hctx.root)) {
     throw new Error(`技能目录越出宿主技能目录，已跳过：${op.name}`);
@@ -922,48 +948,95 @@ function applyOp(op, hctx, home, nowMs) {
   if (dirKind !== 'dir' && dirKind !== 'missing') {
     throw new Error(userManagedDirConflict(hctx, op.name, dirKind).message);
   }
-  if (op.kind === 'remove') {
-    if (dirKind === 'missing') return { backup: '' };
-    for (const rel of Object.keys(op.prevFiles || {})) {
-      const target = skillFileTarget(op.dir, rel);
-      if (!target || isSymlinkPath(target)) continue;
-      try {
-        unlinkSync(target);
-      } catch {
-        // 已不存在
+  const removing = op.kind === 'remove';
+  if (removing && dirKind === 'missing') return;
+  const creating = op.kind === 'create';
+  if (dirKind !== (creating ? 'missing' : 'dir')) throw new Error('宿主技能目录已变化，请刷新后重试');
+  if (op.kind === 'overwrite') {
+    const path = backupDir(op.dir, home, `skills/${hctx.hostId}/${op.name}`, nowMs);
+    backups.push({ name: op.name, path });
+  }
+  // 整套技能写完并复核后再交换。旧目录保留到生成清单落盘，批次失败时用来恢复。
+  mkdirSync(hctx.root, { recursive: true });
+  const stage = removing ? '' : mkdtempSync(join(hctx.root, '.tg-new-'));
+  const saved = join(hctx.root, '.tg-old-' + randomBytes(12).toString('hex'));
+  let moved = false;
+  let installed = false;
+  try {
+    for (const [rel, buf] of op.files || []) {
+      const target = skillFileTarget(stage, rel);
+      if (!target) throw new Error(`技能文件路径越出技能目录：${rel}`);
+      atomicWriteFileSync(target, buf);
+    }
+    if (stage && !sameHashes(checkedFiles(stage), op.hashes)) throw new Error('待生成的技能未通过校验');
+    if (!creating) {
+      if (!sameHashes(checkedFiles(op.dir), op.prevFiles)) throw new Error('生成期间用户改过宿主技能，已放弃覆盖');
+      renameSync(op.dir, saved);
+      moved = true;
+    }
+    if (hostSkillDirKind(hctx.root, op.dir) !== 'missing') throw new Error('技能目录已被占用，未覆盖');
+    if (stage) renameSync(stage, op.dir);
+    installed = true;
+    changes.push({ op, saved: moved ? saved : '', stage });
+  } finally {
+    if (!installed) {
+      try { if (stage) rmSync(stage, { recursive: true, force: true }); } catch { /* 清理失败不影响恢复原件 */ }
+      if (moved) {
+        try {
+          if (hostSkillDirKind(hctx.root, op.dir) !== 'missing') throw new Error('目录已被占用');
+          renameSync(saved, op.dir);
+        } catch {
+          throw new Error(`恢复宿主技能失败，原件保留在 ${saved}，请手工恢复`);
+        }
       }
-      removeEmptyDirs(dirname(target), op.dir);
     }
+  }
+}
+
+// 只回收内容仍与本轮核对结果一致的目录。遇到并发手改或目录占用，保留现场并提示恢复位置。
+function finishSkillChanges(changes, committed) {
+  const retained = [];
+  for (const { op, saved, stage } of changes.reverse()) {
     try {
-      if (readdirSync(op.dir).length === 0) rmdirSync(op.dir);
+      if (committed) {
+        if (saved) {
+          if (!sameHashes(checkedFiles(saved), op.prevFiles)) throw new Error('原件已变化');
+          rmSync(saved, { recursive: true, force: true });
+        }
+        continue;
+      }
+      if (stage) {
+        if (!sameHashes(checkedFiles(op.dir), op.hashes)) throw new Error('副本已变化');
+        renameSync(op.dir, stage);
+      }
+      if (saved) {
+        if (hostSkillDirKind(dirname(op.dir), op.dir) !== 'missing') throw new Error('目录已被占用');
+        renameSync(saved, op.dir);
+      }
+      if (stage) rmSync(stage, { recursive: true, force: true });
     } catch {
-      // 目录里还有用户文件时保留
+      retained.push({ name: op.name, original: saved, generated: stage, target: op.dir });
     }
-    return { backup: '' };
   }
-  let backup = '';
-  if (op.kind === 'overwrite' && dirKind === 'dir') {
-    backup = backupDir(op.dir, home, `skills/${hctx.hostId}/${op.name}`, nowMs);
-    rmSync(op.dir, { recursive: true, force: true });
-  }
-  mkdirSync(op.dir, { recursive: true });
-  for (const [rel, buf] of op.files) {
-    const target = skillFileTarget(op.dir, rel);
-    if (!target) throw new Error(`技能文件路径越出技能目录：${rel}`);
-    atomicWriteFileSync(target, buf);
-  }
-  for (const rel of Object.keys(op.prevFiles || {})) {
-    if (op.files.has(rel)) continue;
-    const target = skillFileTarget(op.dir, rel);
-    if (!target || isSymlinkPath(target)) continue;
+  return retained;
+}
+
+function withSkillChanges(ctx, result, applyBatch) {
+  return withManifestLock(ctx, () => {
+    const changes = [];
     try {
-      unlinkSync(target);
-      removeEmptyDirs(dirname(target), op.dir);
-    } catch {
-      // 已不存在
+      applyBatch(changes);
+    } catch (err) {
+      result.recovery = finishSkillChanges(changes, false);
+      result.written = result.removed = 0;
+      for (const host of Object.values(result.hosts)) {
+        host.written = [];
+        host.removed = [];
+      }
+      throw err;
     }
-  }
-  return { backup };
+    result.recovery = finishSkillChanges(changes, true);
+  });
 }
 
 function hostManifestFor(manifest, hctx) {
@@ -985,8 +1058,13 @@ export function syncSkillLibrary(opts = {}) {
   const nowMs = nowOf(opts.now);
   const home = homeOf(opts);
   const ctx = { ...opts, tiangongHome: home };
-  const library = listLibrarySkills(ctx);
   const result = { ok: true, mode, hosts: {}, cache: null, written: 0, removed: 0, deferred: 0, conflicts: 0, manifestDropped: 0 };
+  let library;
+  try {
+    library = listLibrarySkills(ctx, { strict: true });
+  } catch (err) {
+    return { ...result, ok: false, skipped: true, reason: 'library_unreadable', error: String(err?.message || err) };
+  }
   if (mode === 'auto' && library.length === 0 && !existsSync(getSkillManifestPath(ctx))) {
     // 没有技能库也从未生成过：不写任何文件
     return result;
@@ -1006,7 +1084,7 @@ export function syncSkillLibrary(opts = {}) {
     return cache;
   };
   try {
-    withManifestLock(ctx, () => {
+    withSkillChanges(ctx, result, (changes) => {
       // 不合规的生成记录（技能名或文件路径越界）读入时已丢弃，本轮写回清单时一并去掉
       const { manifest, dropped } = readSkillManifestReport(ctx);
       result.manifestDropped = dropped;
@@ -1044,8 +1122,7 @@ export function syncSkillLibrary(opts = {}) {
             }
           }
           try {
-            const applied = applyOp(op, hctx, home, nowMs);
-            if (applied.backup) hr.backups.push({ name: op.name, path: applied.backup });
+            applyOp(op, hctx, home, nowMs, hr.backups, changes);
             if (op.kind === 'remove') {
               delete hm.skills[op.name];
               hr.removed.push(op.name);
@@ -1123,6 +1200,9 @@ export function adoptHostSkill(input = {}, opts = {}) {
   const hostReadBefore = readSkillHostConfig(ctx);
   if (!hostReadBefore.ok) return configUnreadableFailure(hostReadBefore);
   const libDir = join(getSkillLibraryDir(ctx), name);
+  if (!safeDirectory(home, dirname(libDir)) || !safeDirectory(dirname(libDir), libDir)) {
+    return fail('LINKED_SKILL_DIR', '技能库根或同名目录是链接或不可读，已放弃收归');
+  }
   if (existsSync(libDir)) return fail('SKILL_EXISTS', `技能库里已有「${name}」`);
   const versions = {};
   for (const h of sourceHosts) {
@@ -1276,6 +1356,10 @@ export function installSkillFromDraft(input = {}, opts = {}) {
   let replaced = false;
   let backup = '';
   try {
+    if (!safeDirectory(home, dirname(dir)) || !safeDirectory(dirname(dir), dir)
+      || isSymlinkPath(filePath) || (existsSync(filePath) && lstatSync(filePath).nlink !== 1)) {
+      return fail('LINKED_SKILL_DIR', '技能库或同名技能包含链接或不可读，已保留草案，请手工合并');
+    }
     if (existsSync(filePath)) {
       const prev = readTextFileBounded(filePath);
       if (prev !== null && canonicalSkillText(prev) === canonicalSkillText(text)) {
@@ -1320,6 +1404,12 @@ export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = 
   const out = { migrated: 0, skipped: 0, failed: 0, items: [], backup: '' };
   let names = [];
   try {
+    if (!src) return out;
+    if (!safeDirectory(dirname(src), src)) {
+      out.failed++;
+      out.items.push({ file: '', action: 'failed', error: '旧草案目录是链接或不可读，已跳过' });
+      return out;
+    }
     names = readdirSync(src, { withFileTypes: true }).filter((e) => e.isFile() && /\.md$/i.test(e.name)).map((e) => e.name).sort();
   } catch {
     return out;

@@ -8,7 +8,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -275,6 +275,34 @@ test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天
   const root = join(resolveTiangongHomeForData(dataDir), 'evolve-runs');
   mkdirSync(root, { recursive: true });
   assert.equal(readdirSync(root).length, 20);
+});
+
+test('SB-13 提炼目录只清理自己的轮次，跳过并报告联接，不向联接的根或本轮目录导出', () => {
+  const dataDir = makeTempDir();
+  const workspaceRoot = makeTempDir();
+  const outside = makeTempDir();
+  const root = join(resolveTiangongHomeForData(dataDir), 'evolve-runs');
+  const opts = { dataDir, workspaceRoot, now: 1800000000000 };
+  const first = exportEvolveRound(opts);
+  assert.ok(first.ok);
+  writeFileSync(join(outside, 'scan.json'), '用户数据');
+  symlinkSync(outside, join(root, '20000101-000000-abcdef01'), 'junction');
+  mkdirSync(join(root, '000-user'));
+  for (let i = 1; i <= 21; i++) {
+    const out = exportEvolveRound({ ...opts, now: opts.now + i * 1000 });
+    assert.equal(out.skippedLinks, 1);
+    assert.ok(out.ok);
+  }
+  assert.equal(readdirSync(root).length, 22);
+  assert.ok(existsSync(join(root, '000-user')));
+  assert.ok(!existsSync(first.runDir));
+  symlinkSync(outside, first.runDir, 'junction');
+  assert.equal(exportEvolveRound(opts).ok, false);
+  rmSync(root, { recursive: true });
+  symlinkSync(outside, root, 'junction');
+  assert.equal(exportEvolveRound(opts).ok, false);
+  assert.deepEqual(readdirSync(outside), ['scan.json']);
+  assert.equal(readFileSync(join(outside, 'scan.json'), 'utf8'), '用户数据');
 });
 
 test('writeEvolveRules: 规则写到天工目录 .agents/rules/tiangong-evolve.md（UTF-8 无 BOM）', () => {

@@ -6,7 +6,7 @@
  * - 只保留最近 MAX_EVOLVE_RUN_DIRS 轮；UTF-8 无 BOM、原子写；落盘前整体脱敏；全链路 Fail-Open
  */
 
-import { readdirSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
 import { MAX_EVOLVE_RUN_DIRS } from './evolution-contract.mjs';
@@ -27,27 +27,30 @@ function runDirName(nowMs, wsHash) {
   return `${stamp}-${String(wsHash || 'ws').slice(0, 8)}`;
 }
 
-function pruneOldRuns(root, keep) {
+function ensureRunDirectory(path) {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) throw new Error('提炼目录已被链接或其他文件占用，本轮不导出');
+  if (!entry) mkdirSync(path, { recursive: true });
+}
+
+function pruneOldRuns(root, keep, current) {
+  let skippedLinks = 0;
   try {
-    const dirs = readdirSync(root, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => {
+    const dirs = [];
+    for (const e of readdirSync(root, { withFileTypes: true })) {
+      if (e.isSymbolicLink()) skippedLinks++;
+      else if (e.isDirectory() && /^\d{8}-\d{6}-(?:[a-f0-9]{8}|ws)$/i.test(e.name)) {
         const full = join(root, e.name);
-        let mtimeMs = 0;
-        try {
-          mtimeMs = statSync(full).mtimeMs;
-        } catch {
-          mtimeMs = 0;
-        }
-        return { full, name: e.name, mtimeMs };
-      })
-      .sort((a, b) => (b.name.localeCompare(a.name)) || (b.mtimeMs - a.mtimeMs));
-    for (const stale of dirs.slice(Math.max(1, keep))) {
-      rmSync(stale.full, { recursive: true, force: true });
+        if (full !== current) dirs.push(full);
+      }
+    }
+    for (const stale of dirs.sort().reverse().slice(Math.max(0, keep - 1))) {
+      if (lstatSync(stale).isDirectory()) rmSync(stale, { recursive: true, force: true });
     }
   } catch {
     // 清理失败不影响本轮
   }
+  return skippedLinks;
 }
 
 /**
@@ -71,6 +74,8 @@ export function exportEvolveRound({
       : null;
     const root = getEvolveRunsRoot({ dataDir, tiangongHome });
     const runDir = join(root, runDirName(nowMs, scan.workspaceHash));
+    ensureRunDirectory(root);
+    ensureRunDirectory(runDir);
     const evidence = {};
     const clusters = Array.isArray(scan.clusters) ? scan.clusters : [];
     for (const cluster of clusters.slice(0, MAX_EVIDENCE_CLUSTERS)) {
@@ -98,8 +103,8 @@ export function exportEvolveRound({
     const evidenceDoc = redactCredentialsDeep({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidence }).value;
     atomicWriteFileSync(scanFile, JSON.stringify(scanDoc, null, 2) + '\n');
     atomicWriteFileSync(evidenceFile, JSON.stringify(evidenceDoc, null, 2) + '\n');
-    pruneOldRuns(root, MAX_EVOLVE_RUN_DIRS);
-    return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, review: scanDoc.review ?? review };
+    const skippedLinks = pruneOldRuns(root, MAX_EVOLVE_RUN_DIRS, runDir);
+    return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, skippedLinks, review: scanDoc.review ?? review };
   } catch (err) {
     return { ok: false, runDir: '', clusters: 0, error: String(err?.message || err) };
   }
