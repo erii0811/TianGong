@@ -17,7 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statS
 import { join } from 'node:path';
 import { readConversationSummaries } from '../../src/core/antigravity-db.mjs';
 import { listInboxProposals, listRecordedWorkspaceMetas } from '../../src/core/evolution-store.mjs';
-import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, pendingToolBatch, readConversationWorkspaceScopes } from '../../src/core/friction-collector.mjs';
+import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, parseTranscriptLine, pendingToolBatch, readConversationWorkspaceScopes } from '../../src/core/friction-collector.mjs';
 import { getPendingSignalsPath } from '../../src/core/friction-log.mjs';
 import { isSafeConversationId, unwrapJsonString } from '../../src/core/insights-contract.mjs';
 import { estimateInjectionTokens } from '../../src/core/memory-delivery-format.mjs';
@@ -41,14 +41,10 @@ const FAILURE_ALIGN_TOLERANCE_MS = 5000;
 function readJsonl(filePath) {
   if (!filePath || !existsSync(filePath)) return [];
   const out = [];
-  for (const line of readFileSync(filePath, 'utf8').split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      out.push(JSON.parse(t));
-    } catch {
-      // 跳过截断行
-    }
+  const lines = readFileSync(filePath, 'utf8').split('\n');
+  for (const [i, line] of lines.entries()) {
+    const entry = parseTranscriptLine(line, i < lines.length - 1);
+    if (entry) out.push(entry);
   }
   return out;
 }
@@ -114,6 +110,7 @@ function commandFailures(entries) {
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i];
     const type = String(e?.type || '').toUpperCase();
+    if (type === 'TRANSCRIPT_GAP') batch.discardUnnumbered();
     if (isExplicitUserInput(e)) batch = pendingToolBatch([]);
     if (type === 'PLANNER_RESPONSE') {
       const calls = extractToolCallsFromEntry(e);
@@ -558,10 +555,12 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
       if (hit) {
         row.saved = hit.payload.saved === true;
         if (pending) {
-          row.review = '会话工作区尚未确认';
+          row.review = '会话摘要或工作区尚未确认';
           results[index] = row;
           return;
         }
+        // 命令 cwd 是普通线索的参考，补记只认与线上相同的已确认工作区。
+        hit.workspaceHash = wsHash;
         // 原话按兜底补记的同一套规则归入的 §2.5 类别（本轮写入落点 + 语气与内容），供人工对照去向
         const inferred = buildIntentProposal({
           conversationId,

@@ -140,8 +140,9 @@ function isScratchWritePath(p) {
 }
 
 function canonicalPathKey(p) {
-  const s = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  return /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+)/i.test(s) ? s.toLowerCase() : s;
+  const s = String(p || '').trim().replace(/\\/g, '/');
+  const key = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+)/i.test(s) ? s.toLowerCase() : s;
+  return /^[a-z]:\/+$/i.test(key) ? key.slice(0, 3) : key.replace(/\/+$/, '');
 }
 
 function isAbsolutePathText(p) {
@@ -149,7 +150,7 @@ function isAbsolutePathText(p) {
 }
 
 function isUnderKey(key, rootKey) {
-  return Boolean(rootKey) && (key === rootKey || key.startsWith(`${rootKey}/`));
+  return Boolean(rootKey) && (key === rootKey || key.startsWith(rootKey.endsWith('/') ? rootKey : `${rootKey}/`));
 }
 
 /**

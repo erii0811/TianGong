@@ -43,6 +43,7 @@ import {
   createInboxProposal,
   insertFrictionSignals,
   listConversationsMissingWorkspace,
+  listInboxProposals,
   listRecordedWorkspaceMetas,
   mergePendingSignalsFile,
   openEvolutionDb,
@@ -80,6 +81,9 @@ export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
 export const DEFAULT_REPEAT_EDIT_THRESHOLD = 4;
 const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+// 首次扫描只取尾页。已有游标时逐页追赶，超过本轮预算的完整行留给下一轮。
+const MAX_INCREMENTAL_PAGES = 4;
+const MAX_TRANSCRIPT_LINE_BYTES = MAX_TRANSCRIPT_TAIL_BYTES * MAX_INCREMENTAL_PAGES;
 const MAX_EVENTS_CHUNK_BYTES = 512 * 1024;
 const MAX_STORED_SESSIONS = 200;
 const SESSION_STATE_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -485,18 +489,24 @@ function toolCallKey(id) {
   return id == null || id === '' ? '' : createHash('sha256').update(String(id)).digest('hex');
 }
 
-/** 同一批的回执优先认编号，缺编号时按剩余顺序认领。未知编号不会推进顺序，已配对的调用不会再次命中。 */
+/** 有编号和无编号调用分别配对。无编号回执只消费无编号槽位，不能抢占后到的明确编号。 */
 export function pendingToolBatch(calls) {
   const remaining = new Set(calls);
-  const ordered = remaining.values();
+  const ordered = new Set();
   const keyed = new Map();
   for (const call of remaining) {
     if (call.callKey) keyed.set(call.callKey, keyed.has(call.callKey) ? null : call);
+    else ordered.add(call);
   }
+  const sequence = ordered.values();
   return {
+    discardUnnumbered() {
+      for (const call of ordered) remaining.delete(call);
+      ordered.clear();
+    },
     take(entry) {
       const key = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
-      const call = key ? keyed.get(key) : ordered.next().value;
+      const call = key ? keyed.get(key) : sequence.next().value;
       return call && remaining.delete(call) ? call : null;
     },
     remaining
@@ -641,7 +651,6 @@ function createEmptySessionState(convId) {
     lastSeenMs: 0,
     workspaceHash: '',
     pendingToolCalls: [],
-    lastCommand: null,
     recentFailedCmds: [],
     editCounts: {},
     emittedRepeats: [],
@@ -689,6 +698,8 @@ export function sanitizeSessionState(raw, convId) {
   const base = createEmptySessionState(convId);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
   base.offset = Number.isFinite(Number(raw.offset)) && Number(raw.offset) >= 0 ? Math.trunc(Number(raw.offset)) : 0;
+  base.discardLine = raw.discardLine === true;
+  base.catchingUp = raw.catchingUp === true;
   base.lastMtimeMs = Number.isFinite(Number(raw.lastMtimeMs)) && Number(raw.lastMtimeMs) >= 0 ? Math.trunc(Number(raw.lastMtimeMs)) : 0;
   base.lastSeenMs = Number.isFinite(Number(raw.lastSeenMs)) && Number(raw.lastSeenMs) >= 0 ? Math.trunc(Number(raw.lastSeenMs)) : 0;
   base.workspaceHash = typeof raw.workspaceHash === 'string' ? safeSignalIdentifier(raw.workspaceHash.trim()) : '';
@@ -699,7 +710,6 @@ export function sanitizeSessionState(raw, convId) {
     return safe;
   };
   base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? compactPendingCalls(raw.pendingToolCalls).map(scrubCommandItem) : [];
-  base.lastCommand = raw.lastCommand && typeof raw.lastCommand === 'object' ? scrubCommandItem(raw.lastCommand) : null;
   base.recentFailedCmds = Array.isArray(raw.recentFailedCmds) ? raw.recentFailedCmds.slice(-MAX_RECENT_FAILED_CMDS).map(scrubCommandItem) : [];
   if (raw.editCounts && typeof raw.editCounts === 'object' && !Array.isArray(raw.editCounts)) {
     for (const [k, v] of Object.entries(raw.editCounts).slice(0, MAX_EDIT_TRACKED_FILES)) {
@@ -804,6 +814,7 @@ export function extractTranscriptFrictionSignals(
     workspaceHash = '',
     now = Date.now(),
     repeatThreshold = DEFAULT_REPEAT_EDIT_THRESHOLD,
+    finalizeIdle = true,
     // 回放专用。入参仅留在内存，不进入线索、待审提案和跨轮状态。
     writeTrace = null
   } = {}
@@ -857,6 +868,10 @@ export function extractTranscriptFrictionSignals(
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
     const typeUpper = String(entry.type || '').toUpperCase();
+    if (typeUpper === 'TRANSCRIPT_GAP') {
+      pendingBatch.discardUnnumbered();
+      continue;
+    }
     const entryTs = parseEntryTimestampMs(entry, fallbackTs);
     if (sessionState.openIntent && entryTs - sessionState.openIntent.lastActivityTs >= INTENT_FINALIZE_IDLE_MS) {
       finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
@@ -947,13 +962,6 @@ export function extractTranscriptFrictionSignals(
         // 命令原文入状态与线索前统一脱敏（密钥、令牌、口令、连接串）
         const safeCommand = call.command ? redactCredentialText(call.command) : '';
         const program = safeCommand ? extractCommandProgram(safeCommand) : '';
-        if (call.kind === 'command' && safeCommand) {
-          sessionState.lastCommand = {
-            command: safeCommand,
-            program,
-            ts: entryTs
-          };
-        }
         pendingQueue.push({
           kind: call.kind,
           callKey: call.callKey,
@@ -969,7 +977,7 @@ export function extractTranscriptFrictionSignals(
     }
 
     if (typeUpper === 'GENERIC') {
-      let matchedCall = pendingBatch.take(entry);
+      const matchedCall = pendingBatch.take(entry);
       if (sessionState.openIntent) sessionState.openIntent.lastActivityTs = entryTs;
       if (typeof entry.content !== 'string') continue;
 
@@ -994,14 +1002,7 @@ export function extractTranscriptFrictionSignals(
         continue;
       }
 
-      const contentNoHeaders = entry.content.replace(HEADER_PREFIX_RE, '').trim();
-      // 仅在输出以命令结果头开头时才视为命令输出，避免 read_file 等工具返回的文件正文中恰好含有该字样时被错配
-      const looksLikeCommandOutput =
-        COMMAND_EXIT_CODE_HEAD_RE.test(contentNoHeaders) || COMMAND_BACKGROUND_RE.test(contentNoHeaders);
-      // 读到的文件也可能以退出码起头，已配对的非命令结果不可再消费另一条调用。
-      if (!matchedCall && !entry.tool_call_id && !entry.toolCallId && looksLikeCommandOutput && sessionState.lastCommand) {
-        matchedCall = { kind: 'command', ...sessionState.lastCommand };
-      }
+      // 未配对的结果不能回退到最近一次命令，否则文件内容或重复回执会污染失败归因。
       if (!matchedCall || matchedCall.kind !== 'command' || !matchedCall.command) {
         continue;
       }
@@ -1108,7 +1109,7 @@ export function extractTranscriptFrictionSignals(
     }
   }
 
-  if (sessionState.openIntent && fallbackTs - Number(sessionState.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
+  if (finalizeIdle && sessionState.openIntent && fallbackTs - Number(sessionState.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
     finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
   }
 
@@ -1122,117 +1123,80 @@ export function extractTranscriptFrictionSignals(
   return signals;
 }
 
-/**
- * 增量读取 transcript.jsonl 尾部（对齐 readTranscriptTailEntries，永不整文件读取超大日志）
- */
-export function readTranscriptIncrementalChunk(filePath, prevOffset = 0, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
-  const empty = { entries: [], nextOffset: prevOffset, fileSize: 0 };
-  if (!filePath || !existsSync(filePath)) return empty;
-
-  let st;
+/** 已结束的损坏行或超长行可能恰好是一条回执。保留断点，让采集与回放放弃该批的无编号匹配。 */
+export function parseTranscriptLine(line, complete = true) {
+  if (Buffer.byteLength(line) >= MAX_TRANSCRIPT_LINE_BYTES) return { type: 'TRANSCRIPT_GAP' };
+  const text = line.toString('utf8').trim();
+  if (!text) return null;
   try {
-    st = statSync(filePath);
+    const value = JSON.parse(text);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   } catch {
-    return empty;
+    // 尚未写完的文件尾半行留待下轮。
+    if (!complete) return undefined;
   }
-  const fileSize = Math.max(0, Number(st.size || 0));
-  if (fileSize === 0) return { entries: [], nextOffset: 0, fileSize: 0 };
+  return { type: 'TRANSCRIPT_GAP' };
+}
 
-  let startOffset = Number.isFinite(Number(prevOffset)) && Number(prevOffset) >= 0
-    ? Math.trunc(Number(prevOffset))
-    : 0;
-  if (startOffset > fileSize) {
-    startOffset = 0;
-  }
-  if (fileSize === startOffset) {
-    return { entries: [], nextOffset: startOffset, fileSize };
-  }
-
-  let jumped = false;
-  if (fileSize - startOffset > maxBytes) {
-    startOffset = fileSize - maxBytes;
-    jumped = true;
-  }
-
-  const toRead = fileSize - startOffset;
-  let fd = null;
-  let buf;
-  let bytesRead = 0;
+/**
+ * 首次读取只扫文件尾。增量从上次游标逐页读，跨页原始字节拼好再解码。
+ * 仅单行本身超过上限时才跨轮丢弃至其换行符，既不把半行当成记录，也不阻塞其后的明确回执。
+ */
+export function readTranscriptIncrementalChunk(filePath, prevOffset = 0, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES, discardLine = false) {
+  const empty = { entries: [], nextOffset: prevOffset, fileSize: 0, discardLine, catchingUp: true };
+  if (!filePath || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return empty;
+  let fd;
   try {
+    const fileSize = statSync(filePath).size;
+    const resume = Number.isSafeInteger(prevOffset) && prevOffset > 0 && prevOffset <= fileSize;
+    const start = resume ? prevOffset : Math.max(0, fileSize - maxBytes);
+    let skipping = resume ? discardLine : start > 0;
+    const limit = Math.min(fileSize, start + (resume ? MAX_INCREMENTAL_PAGES : 1) * maxBytes);
+    let cursor = start;
+    let nextOffset = start;
+    const entries = [];
+    const fragments = [];
+    const parse = (complete) => {
+      const record = parseTranscriptLine(fragments.length === 1 ? fragments[0] : Buffer.concat(fragments), complete);
+      if (record) entries.push(record);
+      fragments.length = 0;
+      return record !== undefined;
+    };
     fd = openSync(filePath, 'r');
-    buf = Buffer.allocUnsafe(toRead);
-    bytesRead = readSync(fd, buf, 0, toRead, startOffset);
+    while (cursor < limit) {
+      const page = Buffer.allocUnsafe(Math.min(maxBytes, limit - cursor));
+      const bytes = readSync(fd, page, 0, page.length, cursor);
+      if (!bytes) return empty;
+      const buf = page.subarray(0, bytes);
+      let pos = 0;
+      while (pos < bytes) {
+        const nl = buf.indexOf(0x0a, pos);
+        if (!skipping) fragments.push(buf.subarray(pos, nl < 0 ? bytes : nl));
+        if (nl < 0) break;
+        if (!skipping) parse(true);
+        skipping = false;
+        pos = nl + 1;
+        nextOffset = cursor + pos;
+      }
+      cursor += bytes;
+    }
+    if (skipping || (cursor === fileSize && fragments.length && parse(false))) {
+      nextOffset = cursor;
+    } else if (cursor > nextOffset && nextOffset === start && cursor < fileSize) {
+      // 整个读取预算都未见换行。清空顺序槽位，下次从断点开始找行尾。
+      entries.push({ type: 'TRANSCRIPT_GAP' });
+      skipping = true;
+      nextOffset = cursor;
+    }
+    // 文件尾半行不推进水位，但已读至文件末尾，空闲收口不必永久等待。
+    return { entries, nextOffset, fileSize, discardLine: skipping, catchingUp: cursor < fileSize };
   } catch {
     return empty;
   } finally {
-    if (fd !== null) {
+    if (fd !== undefined) {
       try { closeSync(fd); } catch { /* noop */ }
     }
   }
-  if (bytesRead <= 0) return { entries: [], nextOffset: startOffset, fileSize };
-
-  let slice = buf.subarray(0, bytesRead);
-  let baseOffset = startOffset;
-  if (jumped && baseOffset > 0) {
-    const firstNl = slice.indexOf(0x0a);
-    if (firstNl < 0) {
-      return { entries: [], nextOffset: startOffset + bytesRead, fileSize };
-    }
-    baseOffset += firstNl + 1;
-    slice = slice.subarray(firstNl + 1);
-  }
-
-  if (slice.length === 0) {
-    return { entries: [], nextOffset: baseOffset, fileSize };
-  }
-
-  const lastNl = slice.lastIndexOf(0x0a);
-  let parseText = '';
-  let nextOffset = baseOffset;
-
-  if (lastNl >= 0) {
-    parseText = slice.subarray(0, lastNl + 1).toString('utf8');
-    nextOffset = baseOffset + lastNl + 1;
-    const trailing = slice.subarray(lastNl + 1).toString('utf8').trim();
-    if (trailing) {
-      try {
-        JSON.parse(trailing);
-        parseText += (parseText.endsWith('\n') ? '' : '\n') + trailing;
-        nextOffset = baseOffset + slice.length;
-      } catch {
-        // 文件尾半行尚未写完，留待下轮消费
-      }
-    } else if (baseOffset + slice.length === fileSize) {
-      nextOffset = fileSize;
-    }
-  } else {
-    const candidate = slice.toString('utf8').trim();
-    if (!candidate) {
-      nextOffset = baseOffset + slice.length;
-    } else {
-      try {
-        JSON.parse(candidate);
-        parseText = candidate;
-        nextOffset = baseOffset + slice.length;
-      } catch {
-        return { entries: [], nextOffset: startOffset, fileSize };
-      }
-    }
-  }
-
-  const entries = [];
-  for (const line of parseText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && typeof obj === 'object') entries.push(obj);
-    } catch {
-      // 损坏 JSON 行 Fail-Open 跳过
-    }
-  }
-
-  return { entries, nextOffset, fileSize };
 }
 
 /**
@@ -1520,7 +1484,7 @@ function pruneCollectorSessions(sessions, nowMs) {
   const kept = [];
   for (const [cid, s] of entries) {
     const touch = Math.max(Number(s.lastSeenMs || 0), Number(s.lastMtimeMs || 0));
-    if (!s.evolvePending && touch > 0 && nowMs - touch > SESSION_STATE_TTL_MS) continue;
+    if (!s.evolvePending && !s.catchingUp && touch > 0 && nowMs - touch > SESSION_STATE_TTL_MS) continue;
     kept.push([cid, s, touch]);
   }
   if (kept.length > MAX_STORED_SESSIONS) {
@@ -1541,13 +1505,16 @@ function pruneCollectorSessions(sessions, nowMs) {
 function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
   let cid = String(conversationId || '');
   let project = '';
+  let confirmedGlobal = false;
   for (let depth = 0; cid && depth <= MAX_PARENT_HOPS; depth += 1) {
     if (!isSafeConversationId(cid)) break;
     const sum = summaryFor(ctx, cid);
-    // 已知项目的子会话不可借用另一个项目的目录。
-    if (project && sum?.projectId && sum.projectId !== project) break;
-    project ||= sum?.projectId || '';
+    const current = String(sum?.projectId || '').trim();
+    // 子会话没有独立项目时可沿父链继承。一旦有项目编号，此后每一跳必须明确同号。
+    if (project && current !== project) break;
+    project ||= current;
     for (const ws of Array.isArray(sum?.workspaces) ? sum.workspaces : []) {
+      if (depth && !project) continue;
       const p = String(ws?.path || '').trim();
       if (!p) continue;
       try {
@@ -1559,10 +1526,10 @@ function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
     }
     // 归属定论可跨轮缓存，sender 和父摘要只活在本轮。待判后续页必要时重新追溯。
     const parent = sum?.parentConversationId || senderOf(ctx, cid);
-    if (depth && !sum && !parent) break;
+    if (!depth && sum && !parent && !project && !sum.workspaceUris?.length) confirmedGlobal = true;
     cid = parent;
   }
-  return { workspaceRoot: '', workspaceHash: expectedHash, pending: !expectedHash && Boolean(project || cid) };
+  return { workspaceRoot: '', workspaceHash: expectedHash, pending: !expectedHash && !confirmedGlobal };
 }
 
 function createWorkspaceContext(convIds, appDataDir, workspaceByConversation) {
@@ -1628,7 +1595,7 @@ function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSess
       const mtimeMs = Math.trunc(Number(st.mtimeMs || 0));
       const item = { convId, transcriptPath, mtimeMs, size: Number(st.size || 0) };
       if (mtimeMs >= cutoffMs) candidates.push(item);
-      if (sessions[convId]?.evolvePending) retries.push(item);
+      if (sessions[convId]?.evolvePending || sessions[convId]?.catchingUp || sessions[convId]?.openIntent) retries.push(item);
     } catch {
       // 忽略单会话 stat 异常
     }
@@ -1973,7 +1940,8 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
   if (candidates.length === 0) return { updated: 0, changed };
 
   const mapping = new Map();
-  for (const [cid, scope] of readConversationWorkspaceScopes(candidates, { appDataDir })) {
+  const scopes = readConversationWorkspaceScopes(candidates, { appDataDir });
+  for (const [cid, scope] of scopes) {
     if (scope.workspaceHash) mapping.set(cid, scope.workspaceHash);
   }
   const brainDir = join(getAntigravityRoot(appDataDir), 'brain');
@@ -1984,7 +1952,8 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
       workspaceHash: m.workspaceHash
     }));
   for (const cid of candidates) {
-    if (!mapping.has(cid)) {
+    // 摘要已确认无项目时，工具工作目录不能覆盖它。
+    if (!mapping.has(cid) && scopes.get(cid).pending) {
       const file = transcriptPathFor(brainDir, cid);
       const ws = isManagedHomePath(dirname(brainDir), file) && deriveWorkspaceFromTranscript(file, knownRoots);
       if (ws) mapping.set(cid, ws);
@@ -2051,6 +2020,81 @@ export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked =
     else out.rejected += 1;
   }
   return out;
+}
+
+/**
+ * 旧版可能先将缺摘要的意图投到全局，或借用了后来证实异号的父目录。
+ * 只复核这两种来源、单会话且直接摘要已给出唯一工作区的待审项。原线索必须能逐字段
+ * 重建旧提案。跨会话合并、路径路由、证据不全、人工改动或新键冲突均保留原样。
+ */
+function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }) {
+  if (ctx.evolveProjectUnknown) return;
+  const candidates = [];
+  for (const p of listInboxProposals({ dataDir, status: 'pending', limit: 100 })) {
+    const e = p.evidence;
+    const correction = e.source === 'correction_fallback';
+    if (!correction && e.source !== 'memory_intent_fallback') continue;
+    const cid = correction ? (e.conversationIds?.length === 1 && e.conversationIds[0]) : e.conversationId;
+    const ts = correction ? e.lastAt : e.at;
+    if (!isSafeConversationId(cid) || !Number.isSafeInteger(ts) || e.routePending || e.writes?.length) continue;
+    if (p.targetKind !== (p.workspaceHash ? 'memory_private' : 'memory_global')) continue;
+    candidates.push({ p, cid, ts, correction });
+  }
+  prefetchSummaries(ctx.summaryById, candidates.map((c) => c.cid), appDataDir);
+  const changed = [];
+  for (const item of candidates) {
+    const { p, cid } = item;
+    const sum = summaryFor(ctx, cid);
+    if (!sum?.projectId || sum.projectId === ctx.evolveProjectId || sum.workspaces?.length !== 1) continue;
+    const { workspaceHash, workspaceRoot } = ctx.scopeFor(cid);
+    if (!workspaceHash || !workspaceRoot || workspaceRoot !== sum.workspaces[0].path || workspaceHash === p.workspaceHash) continue;
+    if (p.workspaceHash) {
+      const parent = sum.parentConversationId || senderOf(ctx, cid);
+      if (!isSafeConversationId(parent)) continue;
+      const other = summaryFor(ctx, parent);
+      if (!other?.projectId || other.projectId === sum.projectId || ctx.scopeFor(parent).workspaceHash !== p.workspaceHash) continue;
+    }
+    changed.push({ ...item, workspaceHash });
+  }
+  if (!changed.length) return;
+  return withEvolutionWriteTransaction((db) => {
+    const find = db.prepare(`SELECT id, workspace_hash, payload_json FROM friction_signals
+      WHERE conversation_id=? AND ts=? AND signal_type=? ORDER BY id LIMIT 51`);
+    // 锁内逐字段匹配，审批、合并与编辑中的任何一处变化都会使本次更新失效。
+    const update = db.prepare(`UPDATE evolution_inbox SET workspace_hash=?, target_kind=?, dedupe_key=?,
+      title=?, rationale=?, evidence_json=?, draft_payload_json=?
+      WHERE id=? AND status='pending' AND decided_ms IS NULL AND estimated_token_tax IS NULL
+        AND workspace_hash=? AND target_kind=? AND dedupe_key=? AND title=? AND rationale=?
+        AND evidence_json=? AND draft_payload_json=?
+        AND NOT EXISTS (SELECT 1 FROM evolution_inbox WHERE status='pending' AND dedupe_key=? AND id<>?)`);
+    const move = db.prepare('UPDATE friction_signals SET workspace_hash=? WHERE id=? AND workspace_hash=?');
+    let updated = 0;
+    for (const { p, cid, ts, correction, workspaceHash } of changed) {
+      const records = find.all(cid, ts, correction ? 'user_feedback' : 'memory_intent');
+      if (!records.length || records.length > 50) continue;
+      const rows = records.map((r) => ({ ...r, payload: JSON.parse(r.payload_json) })).filter(({ payload }) =>
+        payload.saved === false && (correction ? payload.category === p.evidence.category : payload.turn === p.evidence.turn));
+      if (!rows.length || (!correction && rows.length !== 1) ||
+          rows.some((r) => r.payload.writes?.length || ![p.workspaceHash, workspaceHash].includes(r.workspace_hash))) continue;
+      const first = rows[0].payload;
+      const build = (hash) => {
+        const base = { conversationId: cid, ts, workspaceHash: hash, quote: first.quote, contextSummary: first.contextSummary };
+        if (!correction) return buildIntentProposal({ ...base, turn: first.turn });
+        const proposal = buildCorrectionProposal({ ...base, category: first.category });
+        proposal.evidence.quotes = [...new Set(rows.map((r) => r.payload.quote))];
+        const summaries = [...new Set(rows.map((r) => r.payload.contextSummary).filter(Boolean))];
+        if (summaries.length) proposal.evidence.contextSummaries = summaries;
+        return redactCredentialsDeepSafe(proposal);
+      };
+      const fields = (v) => [v.workspaceHash, v.targetKind, v.dedupeKey, v.title, v.rationale,
+        JSON.stringify(v.evidence), JSON.stringify(v.draftPayload)];
+      const next = build(workspaceHash);
+      if (!update.run(...fields(next), p.id, ...fields(build(p.workspaceHash)), next.dedupeKey, p.id).changes) continue;
+      for (const row of rows) move.run(workspaceHash, row.id, p.workspaceHash);
+      updated++;
+    }
+    return { updated, unresolved: changed.length - updated };
+  }, { dataDir, skipIfLocked, now }).value;
 }
 
 /**
@@ -2154,9 +2198,12 @@ export function collectFrictionSignalsOnce({
 
     for (const item of sessions) {
       const prev = state.sessions[item.convId] || createEmptySessionState(item.convId);
-      const directProject = summaryById.get(item.convId)?.projectId;
+      const summary = summaryById.get(item.convId);
+      const directProject = summary?.projectId;
       const { workspaceHash: workspace, pending } = scopeFor(item.convId);
-      const waitingForWorkspace = !workspace && (pending || prev.evolvePending?.reason === 'workspace_gap' ||
+      // 未创建提炼项目时普通命令等仍可采集；摘要缺行时仅把依赖归属的记忆和纠正暂存。
+      const missingSummaryOnly = !summary && !evolveCtx.evolveProjectId && !evolveCtx.evolveProjectUnknown;
+      const waitingForWorkspace = !workspace && ((pending && !missingSummaryOnly) || prev.evolvePending?.reason === 'workspace_gap' ||
         (prev.evolvePending && evolveCtx.evolveProjectId));
       const explicitEvolve = directProject && directProject === evolveCtx.evolveProjectId;
       if (!prev.evolveChecked || (!prev.evolveExcluded && (explicitEvolve || waitingForWorkspace))) {
@@ -2200,15 +2247,18 @@ export function collectFrictionSignalsOnce({
         stateDirty = true;
       }
       const output = prev.evolveChecked ? collectedSignals : held;
-      if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
+      const finishIdle = () => {
         if (prev.openIntent && nowMs - Number(prev.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
-          finalizeOpenIntent(prev, output, { conversationId: item.convId, workspaceHash: wsHash });
+          finalizeOpenIntent(prev, pending ? held : output, { conversationId: item.convId, workspaceHash: workspace });
           stateDirty = true;
         }
+      };
+      if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
+        finishIdle();
         continue;
       }
 
-      const chunk = readTranscriptIncrementalChunk(item.transcriptPath, prev.offset);
+      const chunk = readTranscriptIncrementalChunk(item.transcriptPath, prev.offset, MAX_TRANSCRIPT_TAIL_BYTES, prev.discardLine);
       if (chunk.fileSize < prev.offset && chunk.nextOffset !== prev.offset) {
         // 文件截短后从头重读，不让上次结尾的轮次、未收口意图或回执队列接到开头。
         prev.latestIntentTs = 0;
@@ -2223,6 +2273,8 @@ export function collectFrictionSignalsOnce({
       }
 
       prev.offset = chunk.nextOffset;
+      prev.discardLine = chunk.discardLine;
+      prev.catchingUp = chunk.catchingUp;
       prev.lastMtimeMs = item.mtimeMs;
       prev.lastSeenMs = nowMs;
       if (wsHash) prev.workspaceHash = wsHash;
@@ -2232,11 +2284,19 @@ export function collectFrictionSignalsOnce({
         const extracted = extractTranscriptFrictionSignals(chunk.entries, prev, {
           conversationId: item.convId,
           workspaceHash: wsHash,
+          finalizeIdle: false,
           now: nowMs
         });
-        output.push(...extracted);
+        for (const sig of extracted) {
+          if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback') {
+            // 命令 cwd 与上次采集的工作区都不能证明本轮提案的去向。
+            sig.workspaceHash = workspace;
+            (pending ? held : output).push(sig);
+          } else output.push(sig);
+        }
       }
 
+      if (!chunk.catchingUp) finishIdle();
       state.sessions[item.convId] = prev;
     }
 
@@ -2282,7 +2342,7 @@ export function collectFrictionSignalsOnce({
           reviewed.set(row.uid, false);
           continue;
         }
-        sig.workspaceHash = workspace || sig.workspaceHash || '';
+        sig.workspaceHash = workspace;
       }
       collectedSignals.push(sig);
     }
@@ -2410,6 +2470,16 @@ export function collectFrictionSignalsOnce({
     }
     if (backfill.changed) stateDirty = true;
 
+    if (fallbackEnabled) {
+      try {
+        const review = recheckPendingFallbacks(evolveCtx, { dataDir, appDataDir, skipIfLocked, now: nowMs });
+        if (review) baseResult.fallbackReview = review;
+      } catch {
+        // 旧证据不可核实时不动原提案，不影响本轮新线索的采集。
+        baseResult.fallbackReview = { failed: true };
+      }
+    }
+
     const heldResult = updateHeldSignals({ held, reviewed, dataDir, nowMs, skipIfLocked });
     if (heldResult.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
     if (stateDirty) {
@@ -2426,6 +2496,7 @@ export function collectFrictionSignalsOnce({
       inserted,
       signalsByType: baseResult.signalsByType,
       fallbackProposals: baseResult.fallbackProposals || { created: 0, merged: 0 },
+      ...(baseResult.fallbackReview ? { fallbackReview: baseResult.fallbackReview } : {}),
       mergedPending,
       feedback,
       deliveryBackfill,
