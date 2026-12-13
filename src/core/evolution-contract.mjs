@@ -26,6 +26,7 @@ export const SIGNAL_TYPES = Object.freeze([
   'user_correction',
   'memory_intent',
   'user_feedback',
+  'degrade_event',
   'memory_delivery'
 ]);
 
@@ -36,6 +37,9 @@ export const EVOLVE_SIGNAL_TYPES = Object.freeze([
   'cmd_fail',
   'repeat_file_edit',
   'gate_intercept',
+  'user_feedback',
+  'degrade_event',
+  'memory_intent',
   'review_defect'
 ]);
 

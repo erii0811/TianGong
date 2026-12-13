@@ -453,8 +453,11 @@ test('evolution-contract: 冻结契约常量完备且不可变', () => {
   assert.equal(EVOLUTION_SCHEMA_VERSION, 1);
   assert.equal(EVOLUTION_DB_SCHEMA_VERSION, 3);
   assert.equal(Object.isFrozen(SIGNAL_TYPES), true);
-  assert.equal(SIGNAL_TYPES.length, 12);
-  assert.ok(SIGNAL_TYPES.includes('memory_intent') && SIGNAL_TYPES.includes('user_feedback') && SIGNAL_TYPES.includes('memory_delivery'));
+  assert.deepEqual(SIGNAL_TYPES, [
+    'cmd_fail', 'cmd_fail_then_fix', 'repeat_file_edit', 'gate_intercept', 'escape_hatch',
+    'inject', 'inject_outcome', 'memory_hit', 'user_correction', 'memory_intent', 'user_feedback',
+    'degrade_event', 'memory_delivery'
+  ]);
   assert.deepEqual(MEMORY_SCOPES, ['project_private', 'project_shared', 'stack', 'global']);
   assert.deepEqual(MEMORY_SOURCE_TYPES, ['native', 'external']);
   assert.deepEqual(MEMORY_STATUSES, ['active', 'stale', 'archived']);

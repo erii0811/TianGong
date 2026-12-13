@@ -82,6 +82,8 @@ export function appendEvent(entry, { dataDir } = {}) {
       rule: safeSignalIdentifier(entry?.rule || 'unknown'),
       action: safeSignalIdentifier(entry?.action || 'info'),
       conversationId: safeSignalIdentifier(entry?.conversationId || ''),
+      ...(entry?.event === 'Blueprint' && /^[a-f0-9]{16}$/.test(entry?.workspaceHash)
+        ? { workspaceHash: entry.workspaceHash } : {}),
       target: redactCredentialText(String(entry?.target || '')),
       reason: redactCredentialText(String(entry?.reason || '')).slice(0, 600),
       estimatedSavedUsd: Number.isFinite(Number(entry?.estimatedSavedUsd))

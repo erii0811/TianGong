@@ -15,6 +15,9 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
+import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
+import { appendEvent } from './events.mjs';
+import { workspaceHash } from './workspace-key.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import {
@@ -1276,6 +1279,17 @@ export function advanceBlueprintStage({
 
   const saved = rmw.blueprint;
   const targetPhase = saved.phases.find((p) => p.id === rmw.meta?.targetPhaseId) || getActiveBlueprintPhase(saved);
+  if (!sliceId && cleanStage === 'verify' && targetPhase?.stages.verify.mode === 'degraded') {
+    try {
+      const event = blueprintDegradeEvent(saved, targetPhase, {
+        workspaceHash: workspaceHash(saved.workspaceRoot || workspaceRoot, { requireExists: false }),
+        conversationId, ts: now
+      });
+      if (event) appendEvent(event, { dataDir });
+    } catch {
+      // 阶段已经提交。记录不可用时不阻断收口，采集器还可从工作区蓝图补采。
+    }
+  }
   const boardPath = syncExecutionBoardFile(saved);
 
   // 联动推进 .tiangong/relay-state.json（仅当完成某 Phase 的 land 段且已联动时）

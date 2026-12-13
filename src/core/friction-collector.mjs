@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）确定性摩擦采集器（Sidecar 后台周期执行）
  * - 增量扫描近 24h 活跃、最多 20 个 Antigravity 会话的 transcript.jsonl 尾部（不整文件读取超大文件）
- * - 增量读取 ${PLUGIN_DATA}/events.jsonl（支持滚动压缩检测）提取 gate_intercept / escape_hatch
+ * - 从事件日志、验证蓝图和收尾提取降级记录，门禁拦截、逃生口沿用既有分类
  * - 同步消化 pending-signals.jsonl 归并后的 memory_hit（回写 hit_count / last_hit_ms）与 user_correction（#memory-stale）
  * - 兜底补记（§5.2）：识别用户消息里的显式记忆意图与纠正，本轮未确认成功写入时生成待审提案（附脱敏原话与本轮写入的文件）
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
@@ -11,12 +11,13 @@ import { createHash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readSync,
   statSync
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry
@@ -34,6 +35,11 @@ import {
   normalizeErrorText
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
+import { BLUEPRINT_DEGRADE_RULE, blueprintDegradeEvent } from './blueprint-degrade.mjs';
+import { classifyDegradeReason, classifyDegradeText } from './evolution-feedback.mjs';
+import { failedTestFile } from './evolution-test-failure.mjs';
+import { readPlanJson } from './plan-file.mjs';
+import { REPO_REL } from './repo-tiangong.mjs';
 import {
   backfillDispatchBriefConversations,
   backfillMemoryGetConversations,
@@ -87,7 +93,9 @@ const MAX_TRANSCRIPT_LINE_BYTES = MAX_TRANSCRIPT_TAIL_BYTES * MAX_INCREMENTAL_PA
 const MAX_EVENTS_CHUNK_BYTES = 512 * 1024;
 const MAX_STORED_SESSIONS = 200;
 const SESSION_STATE_TTL_MS = 7 * 24 * 3600 * 1000;
-const COLLECTOR_STATE_VERSION = 3;
+const COLLECTOR_STATE_VERSION = 4;
+const OUTSIDE_PROJECT_ID = 'outside-of-project';
+const STOP_DEGRADE_RULES = new Set(['stop_require_live_verification', 'stop_require_daily_review', 'stop_require_review_loop']);
 const MAX_PARENT_HOPS = 8;
 // 摘要与 sender 可指向不同的父会话，同时约束深度和单次判定的总访问量。
 const MAX_VERDICT_NODES = 16;
@@ -180,6 +188,27 @@ function parseEntryTimestampMs(entry, fallbackTs) {
     if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed);
   }
   return fallbackTs;
+}
+
+/** 精确定位对话。包含未裁剪原文和时间，避免同毫秒、相同前缀的两条记录错位。 */
+export function transcriptEntryHash(entry) {
+  return createHash('sha256').update(JSON.stringify([
+    entry?.type, entry?.ts, entry?.created_at, entry?.timestamp, entry?.step_index, entry?.id, entry?.source, entry?.content
+  ])).digest('hex');
+}
+
+function degradationSignal({ ts, workspaceHash, conversationId, category, source, quote, contextSummary = '', entryHash, eventId, reasonCode, eventTarget }) {
+  const fingerprint = createHash('sha256').update('degrade_event|' + category).digest('hex').slice(0, 16);
+  const uid = eventId
+    ? createHash('sha256').update(eventId + '|degrade_event').digest('hex').slice(0, 24)
+    : computeSignalUid({ ts, conversationId, signalType: 'degrade_event', target: entryHash || reasonCode, fingerprint });
+  return {
+    uid, ts, workspaceHash, conversationId, signalType: 'degrade_event', target: category, fingerprint,
+    payload: {
+      source, category, quote: quoteForEvidence(quote), contextSummary,
+      ...(entryHash ? { entryHash } : { reasonCode, eventId, eventTarget })
+    }
+  };
 }
 
 function parseToolArgs(raw) {
@@ -653,12 +682,15 @@ function createEmptySessionState(convId) {
     pendingToolCalls: [],
     recentFailedCmds: [],
     editCounts: {},
+    editHistory: {},
+    failureCount: 0,
     emittedRepeats: [],
     evolveChecked: false,
     evolveExcluded: false,
     evolvePending: null,
     userTurns: 0,
     lastAssistantSummary: '',
+    lastAssistantTs: 0,
     openIntent: null
   };
 }
@@ -722,6 +754,16 @@ export function sanitizeSessionState(raw, convId) {
   if (Array.isArray(raw.emittedRepeats)) {
     base.emittedRepeats = raw.emittedRepeats.map(storedEditDigest).filter(Boolean).slice(-MAX_EDIT_TRACKED_FILES);
   }
+  base.failureCount = Number.isSafeInteger(raw.failureCount) && raw.failureCount > 0 ? raw.failureCount : 0;
+  for (const key of Object.keys(base.editCounts)) {
+    const item = raw.editHistory?.[key];
+    if (!item || !Number.isSafeInteger(item.before) || item.before < 0 || item.before > base.failureCount) continue;
+    base.editHistory[key] = {
+      before: item.before,
+      uid: typeof item.uid === 'string' && /^[a-f0-9]{24}$/.test(item.uid) ? item.uid : '',
+      interleaved: item.interleaved === true
+    };
+  }
   base.evolveChecked = raw.evolveChecked === true;
   base.evolveExcluded = raw.evolveExcluded === true;
   base.evolvePending = sanitizeEvolvePending(raw.evolvePending);
@@ -731,11 +773,16 @@ export function sanitizeSessionState(raw, convId) {
   base.lastAssistantSummary = typeof raw.lastAssistantSummary === 'string'
     ? redactCredentialText(raw.lastAssistantSummary).slice(0, MAX_CONTEXT_SUMMARY_CHARS)
     : '';
+  base.lastAssistantTs = Number(raw.lastAssistantTs) || 0;
   base.openIntent = raw.openIntent && typeof raw.openIntent === 'object' && !Array.isArray(raw.openIntent)
     ? {
         ts: Number(raw.openIntent.ts) || 0,
         turn: Number.isSafeInteger(raw.openIntent.turn) && raw.openIntent.turn > 0 ? raw.openIntent.turn : 1,
         lastActivityTs: Number(raw.openIntent.lastActivityTs) || 0,
+        entryHash: typeof raw.openIntent.entryHash === 'string' && /^[a-f0-9]{64}$/.test(raw.openIntent.entryHash)
+          ? raw.openIntent.entryHash : '',
+        receipts: Array.isArray(raw.openIntent.receipts)
+          ? raw.openIntent.receipts.slice(0, MAX_INTENT_WRITES).map(redactCredentialsDeepSafe) : [],
         quote: redactCredentialText(String(raw.openIntent.quote || '')),
         intent: redactCredentialText(String(raw.openIntent.intent || '')),
         corrections: Array.isArray(raw.openIntent.corrections) ? raw.openIntent.corrections.slice(0, 9).map(redactCredentialText) : [],
@@ -749,11 +796,10 @@ export function sanitizeSessionState(raw, convId) {
   return base;
 }
 
-function summarizeAssistantContent(content) {
-  const text = typeof content === 'string' ? content : '';
-  if (!text.trim()) return '';
-  const compact = redactCredentialText(text).replace(/\s+/g, ' ').trim();
-  const chars = Array.from(compact);
+function summarizeAssistantContent(safeText) {
+  const compact = safeText.replace(/\s+/g, ' ').trim();
+  // 只展开摘要要用的码点，不为超长输出创建等长数组。
+  const chars = Array.from(compact.slice(0, 2 * MAX_CONTEXT_SUMMARY_CHARS + 1));
   return chars.length > MAX_CONTEXT_SUMMARY_CHARS ? `${chars.slice(0, MAX_CONTEXT_SUMMARY_CHARS).join('')}…` : compact;
 }
 
@@ -770,6 +816,8 @@ function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHa
     saved,
     memorySaveCalls: open.memorySaveCalls,
     writes: open.writes,
+    ...(open.receipts?.length ? { receipts: open.receipts } : {}),
+    ...(open.entryHash ? { entryHash: open.entryHash } : {}),
     ...(open.contextSummary ? { contextSummary: open.contextSummary } : {})
   };
   if (open.intent) {
@@ -782,7 +830,7 @@ function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHa
       signalType: 'memory_intent',
       target: open.intent,
       fingerprint: fp,
-      payload: { ...common, trigger: open.intent, ...(open.turn > 1 ? { turn: open.turn } : {}) }
+      payload: { ...common, category: open.intent, trigger: open.intent, ...(open.turn > 1 ? { turn: open.turn } : {}) }
     });
   }
   for (const category of open.corrections) {
@@ -797,13 +845,13 @@ function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHa
       signalType: 'user_feedback',
       target: category,
       fingerprint: fp,
-      payload: { ...common, category }
+      payload: { ...common, category, ...(open.turn > 1 ? { turn: open.turn } : {}) }
     });
   }
 }
 
 /**
- * 从有序 transcript 条目数组中提取摩擦信号（cmd_fail / cmd_fail_then_fix / repeat_file_edit）
+ * 从有序 transcript 条目数组中提取命令、编辑、用户反馈、记忆意图与收尾降级信号
  * 纯函数风格更新 sessionState，供增量扫描与单元测试共用
  */
 export function extractTranscriptFrictionSignals(
@@ -815,6 +863,7 @@ export function extractTranscriptFrictionSignals(
     now = Date.now(),
     repeatThreshold = DEFAULT_REPEAT_EDIT_THRESHOLD,
     finalizeIdle = true,
+    onAssistantSummary = null,
     // 回放专用。入参仅留在内存，不进入线索、待审提案和跨轮状态。
     writeTrace = null
   } = {}
@@ -824,11 +873,14 @@ export function extractTranscriptFrictionSignals(
 
   const fallbackTs = normalizeNowMs(now);
   const emittedSet = new Set(sessionState.emittedRepeats || []);
+  const pendingEdits = new Map();
+  sessionState.editHistory ??= {};
+  sessionState.failureCount ??= 0;
   let pendingBatch = pendingToolBatch(sessionState.pendingToolCalls || []);
   const pendingTrace = writeTrace ? new WeakMap() : null;
   const failedList = Array.isArray(sessionState.recentFailedCmds) ? sessionState.recentFailedCmds : [];
 
-  const recordFileEdit = (rawFilePath, entryTs, toolName) => {
+  const recordFileEdit = (rawFilePath, entryTs, toolName, entry) => {
     if (isAgentScratchPath(rawFilePath)) return;
     const key = editDigest(rawFilePath);
     if (!key) return;
@@ -837,19 +889,26 @@ export function extractTranscriptFrictionSignals(
     }
     const nextCount = (Number(sessionState.editCounts[key]) || 0) + 1;
     sessionState.editCounts[key] = nextCount;
-
-    if (nextCount >= repeatThreshold && !emittedSet.has(key)) {
+    // 用首次编辑时的失败计数判定先后关系，兼容跨页、同毫秒和时钟回退。
+    const history = sessionState.editHistory[key] ??= { before: sessionState.failureCount };
+    const interleaved = sessionState.failureCount > history.before;
+    const current = pendingEdits.get(key);
+    if (current) {
+      // editCount 记录第一次越过阈值时的次数，完整累计留在会话状态。
+      current.payload.interleavedFailure = interleaved;
+      history.interleaved = interleaved;
+      return;
+    }
+    if (nextCount >= repeatThreshold && (!emittedSet.has(key) || (history.uid && interleaved && !history.interleaved))) {
       emittedSet.add(key);
       const displayPath = redactCredentialText(String(rawFilePath || '').trim()).replace(/\\/g, '/').slice(0, 240);
       const fp = key.slice('sha256:'.length, 'sha256:'.length + 16); // 与旧路径指纹相同
-      signals.push({
-        uid: computeSignalUid({
-          ts: entryTs,
-          conversationId,
-          signalType: 'repeat_file_edit',
-          target: displayPath,
-          fingerprint: fp
-        }),
+      history.interleaved = interleaved;
+      history.uid ||= computeSignalUid({
+        ts: entryTs, conversationId, signalType: 'repeat_file_edit', target: displayPath, fingerprint: fp
+      });
+      const signal = {
+        uid: history.uid,
         ts: entryTs,
         workspaceHash,
         conversationId,
@@ -859,9 +918,13 @@ export function extractTranscriptFrictionSignals(
         payload: {
           filePath: displayPath,
           editCount: nextCount,
+          interleavedFailure: interleaved,
+          entryHash: transcriptEntryHash(entry),
           toolName: redactCredentialText(String(toolName || ''))
         }
-      });
+      };
+      pendingEdits.set(key, signal);
+      signals.push(signal);
     }
   };
 
@@ -886,7 +949,9 @@ export function extractTranscriptFrictionSignals(
       const text = cleanUserInputText(entry.content);
       if (!text) continue;
       const intent = detectMemoryIntent(text);
-      const corrections = detectCorrections(text, { isFollowUp: sessionState.userTurns > 1 });
+      const corrections = detectCorrections(text, {
+        isFollowUp: sessionState.userTurns > 1, contextSummary: sessionState.lastAssistantSummary || ''
+      });
       if (intent || corrections.length > 0) {
         // 同刻序号与更早的普通轮数无关。时钟回退时用用户总轮数，必然大于这个时刻之前用过的序号。
         let turn = sessionState.userTurns;
@@ -899,6 +964,8 @@ export function extractTranscriptFrictionSignals(
           ts: entryTs,
           turn,
           lastActivityTs: entryTs,
+          entryHash: transcriptEntryHash(entry),
+          receipts: [],
           quote: quoteForEvidence(text),
           intent,
           corrections,
@@ -913,9 +980,25 @@ export function extractTranscriptFrictionSignals(
     }
 
     if (typeUpper === 'PLANNER_RESPONSE') {
-      const summary = summarizeAssistantContent(entry.content);
-      if (summary) sessionState.lastAssistantSummary = summary;
+      const safeText = typeof entry.content === 'string' ? redactCredentialText(entry.content) : '';
+      const summary = summarizeAssistantContent(safeText);
       const calls = extractToolCallsFromEntry(entry, { traceWrites: Boolean(writeTrace) });
+      if (summary) {
+        let quote = safeText;
+        const category = classifyDegradeText(safeText, {
+          isClosing: calls.length === 0, onMatch: section => { quote = section; }
+        });
+        if (category) {
+          signals.push(degradationSignal({
+            ts: entryTs, conversationId, workspaceHash, category, source: 'transcript',
+            entryHash: transcriptEntryHash(entry), quote,
+            contextSummary: sessionState.lastAssistantSummary || ''
+          }));
+        }
+        sessionState.lastAssistantSummary = summary;
+        sessionState.lastAssistantTs = entryTs;
+        onAssistantSummary?.(entryTs, summary);
+      }
       // 新一批调用产生后，上一批没有回执的调用保持未确认，不占用新一批回执的位置。
       const pendingQueue = [];
       const open = sessionState.openIntent;
@@ -956,7 +1039,7 @@ export function extractTranscriptFrictionSignals(
         }
         if (call.editPaths.length > 0) {
           for (const p of call.editPaths) {
-            recordFileEdit(p, entryTs, call.toolName);
+            recordFileEdit(p, entryTs, call.toolName, entry);
           }
         }
         // 命令原文入状态与线索前统一脱敏（密钥、令牌、口令、连接串）
@@ -988,8 +1071,11 @@ export function extractTranscriptFrictionSignals(
           if (matchedCall.updateId && receipt.id && matchedCall.updateId !== receipt.id) receipt.status = 'unknown';
           const item = pendingTrace?.get(matchedCall);
           if (item) Object.assign(item, { status: receipt.status, receipt });
-          if (receipt.status === 'ok') open.memorySaveOk = true;
-          else if (receipt.status === 'failed') open.memorySaveFailed = true;
+          if (receipt.status === 'ok') {
+            open.memorySaveOk = true;
+            open.receipts ??= [];
+            if (open.receipts.length < MAX_INTENT_WRITES) open.receipts.push(receipt);
+          } else if (receipt.status === 'failed') open.memorySaveFailed = true;
         }
         continue;
       }
@@ -997,7 +1083,7 @@ export function extractTranscriptFrictionSignals(
       // 若截断批量编辑在工具参数中未解析出路径，从紧随其后的 GENERIC Applied edits 补齐计数
       if (matchedCall?.truncatedBatchEdit && entry.content.includes('Applied edits to ')) {
         for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
-          recordFileEdit(p, entryTs, matchedCall.toolName);
+          recordFileEdit(p, entryTs, matchedCall.toolName, entry);
         }
         continue;
       }
@@ -1008,21 +1094,23 @@ export function extractTranscriptFrictionSignals(
       }
 
       const outcome = extractCommandOutcome(entry.content);
-      if (outcome.kind === 'background' || outcome.kind === 'neutral') {
-        continue;
-      }
-
-      if (outcome.kind === 'fail') {
+      if (outcome.kind === 'fail' || (outcome.kind === 'neutral' && outcome.exitCode > 0)) {
         const cmdTarget = matchedCall.command.slice(0, 240);
         const rawForFingerprint = outcome.multilineText || outcome.cleanText;
         // 指纹沿用报错原文（不可逆哈希，与历史指纹保持一致）；入线索与采集状态的报错文本先脱敏，再截断与归一化，
         // 避免截断后的令牌残片、转小写后的前缀类密钥漏检
-        const fingerprint = computeErrorFingerprint(rawForFingerprint);
-        if (!fingerprint) continue;
         const safeErrorText = redactCredentialText(rawForFingerprint);
         const normalizedErr = normalizeErrorText(safeErrorText);
         const focusedSummary = extractErrorFocusText(safeErrorText).replace(/\s+/g, ' ').trim();
         const errorSummary = (focusedSummary || redactCredentialText(outcome.cleanText)).slice(0, 300);
+        // 非测试命令沿用 scan 的聚焦口径，避免无关堆栈改变历史主题。
+        const errorCategory = classifyErrorCategory([errorSummary, normalizedErr].filter(Boolean).join('\n') || cmdTarget);
+        const testFile = failedTestFile(matchedCall.command, safeErrorText, errorCategory);
+        if (outcome.kind === 'neutral' && testFile === null) continue;
+        const fingerprint = computeErrorFingerprint(rawForFingerprint);
+        if (!fingerprint) continue;
+        sessionState.failureCount++;
+        const classification = testFile === null ? { category: errorCategory } : { category: 'test_failure', testFile };
 
         signals.push({
           uid: computeSignalUid({
@@ -1039,6 +1127,8 @@ export function extractTranscriptFrictionSignals(
           target: cmdTarget,
           fingerprint,
           payload: {
+            ...classification,
+            entryHash: transcriptEntryHash(entry),
             command: matchedCall.command,
             program: matchedCall.program,
             exitCode: outcome.exitCode,
@@ -1048,6 +1138,7 @@ export function extractTranscriptFrictionSignals(
         });
 
         failedList.push({
+          ...classification,
           command: matchedCall.command,
           program: matchedCall.program,
           fingerprint,
@@ -1096,6 +1187,8 @@ export function extractTranscriptFrictionSignals(
             target: pairTarget,
             fingerprint: failedItem.fingerprint,
             payload: {
+              ...(failedItem.category ? { category: failedItem.category } : {}),
+              ...(failedItem.testFile ? { testFile: failedItem.testFile } : {}),
               failedCommand: failedItem.command,
               successCommand: matchedCall.command,
               program: failedItem.program || matchedCall.program,
@@ -1200,7 +1293,7 @@ export function readTranscriptIncrementalChunk(filePath, prevOffset = 0, maxByte
 }
 
 /**
- * 将单条 events.jsonl 记录分类为 gate_intercept 或 escape_hatch 摩擦信号
+ * 将单条 events.jsonl 记录分类为门禁、降级或逃生口摩擦信号
  */
 export function classifyEventRecord(ev, { convWorkspaceMap = null, fallbackTs = Date.now() } = {}) {
   if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
@@ -1215,7 +1308,16 @@ export function classifyEventRecord(ev, { convWorkspaceMap = null, fallbackTs = 
   const ts = Number.isFinite(Number(ev.ts)) && Number(ev.ts) > 0 ? Math.trunc(Number(ev.ts)) : fallbackTs;
   const workspaceHash = safeSignalIdentifier(String(ev.workspaceHash ?? '').trim()) ||
     (conversationId && convWorkspaceMap ? (convWorkspaceMap.get(conversationId) || '') : '');
-  const eventId = String(ev.id ?? '').trim();
+  const eventId = safeSignalIdentifier(String(ev.id ?? '').trim());
+
+  const stop = action === 'continue' && (!eventName || eventName === 'Stop') && STOP_DEGRADE_RULES.has(rule);
+  const blueprint = eventName === 'Blueprint' && rule === BLUEPRINT_DEGRADE_RULE && action === 'info';
+  if (stop || blueprint) {
+    return degradationSignal({
+      ts, workspaceHash, conversationId, eventId, reasonCode: rule, source: stop ? 'stop' : 'blueprint',
+      category: classifyDegradeReason(reason), quote: reason || target || rule, eventTarget: target.slice(0, 240)
+    });
+  }
 
   if (action === 'deny' || action === 'terminate') {
     const sigTarget = (rule || target || eventName || action).slice(0, 240);
@@ -1289,8 +1391,13 @@ function readFirstEventLineId(eventsPath) {
     const firstNl = slice.indexOf('\n');
     const firstLine = (firstNl >= 0 ? slice.slice(0, firstNl) : slice).trim();
     if (!firstLine) return '';
-    const parsed = JSON.parse(firstLine);
-    return safeSignalIdentifier(parsed?.id);
+    // 长目标会把 JSON 末尾推到探测范围之外。首段摘要仍能识别等长轮转，
+    // 不存储前缀原文，空行以外的坏首行也不会让后续事件丢失轮转保护。
+    try {
+      const id = safeSignalIdentifier(JSON.parse(firstLine)?.id);
+      if (id) return id;
+    } catch { /* 未取得完整首行 */ }
+    return createHash('sha256').update(firstLine).digest('hex').slice(0, 24);
   } catch {
     return '';
   } finally {
@@ -1301,7 +1408,7 @@ function readFirstEventLineId(eventsPath) {
 }
 
 /**
- * 增量读取 ${PLUGIN_DATA}/events.jsonl 并提取门禁拦截与逃生口事件（自动感知滚动压缩重置游标）
+ * 增量读取 ${PLUGIN_DATA}/events.jsonl（自动感知滚动压缩重置游标）
  */
 export function collectEventsSignals({ dataDir, state, convWorkspaceMap = null, now = Date.now() }) {
   const eventsPath = getEventsPath(dataDir);
@@ -1425,6 +1532,7 @@ function readCollectorState(statePath) {
     sessions: {},
     wsBackfillTried: {},
     deferredEvents: [],
+    blueprintVersions: {},
     evolvePendingOutside: {}
   };
   try {
@@ -1437,8 +1545,8 @@ function readCollectorState(statePath) {
       for (const [cid, s] of Object.entries(parsed.sessions)) {
         if (!cid) continue;
         const session = sanitizeSessionState(s, cid);
-        // v1 的超时、v2 的父链超限和成环都可能误留否定结论。保留游标与已排除结论，首次重读重新判定。
-        if (parsed.version !== COLLECTOR_STATE_VERSION && !session.evolveExcluded) session.evolveChecked = false;
+        // 旧版父链可能误留否定结论。v3 已复核，升级 v4 只回读滚动事件。
+        if (!(parsed.version >= 3) && !session.evolveExcluded) session.evolveChecked = false;
         sessions[safeSignalIdentifier(cid)] = session;
       }
     }
@@ -1465,18 +1573,61 @@ function readCollectorState(statePath) {
     return {
       version: COLLECTOR_STATE_VERSION,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Math.trunc(Number(parsed.updatedAt)) : 0,
-      eventsOffset: Number.isFinite(Number(parsed.eventsOffset)) && Number(parsed.eventsOffset) >= 0
+      eventsOffset: parsed.version >= 4 && Number.isFinite(Number(parsed.eventsOffset)) && Number(parsed.eventsOffset) >= 0
         ? Math.trunc(Number(parsed.eventsOffset))
         : 0,
       eventsHeadId: typeof parsed.eventsHeadId === 'string' ? safeSignalIdentifier(parsed.eventsHeadId) : '',
       sessions,
       wsBackfillTried,
+      blueprintVersions: Object.fromEntries(Object.entries(parsed.blueprintVersions || {})
+        .filter(([k, v]) => /^[a-f0-9]{24}$/.test(k) && typeof v === 'string' && /^[a-f0-9]{24}$/.test(v))),
       deferredEvents,
       evolvePendingOutside
     };
   } catch {
     return empty;
   }
+}
+
+/** 补采升级前或事件轮转期间已经写入的验证结果。只读正式路径，不调用会触发迁移的蓝图定位器。 */
+function collectBlueprintSignals({ state, workspaces, now }) {
+  const signals = [];
+  const versions = {};
+  const digest = (s) => createHash('sha256').update(s).digest('hex').slice(0, 24);
+  const seen = new Set();
+  for (const { workspaceRoot: root, workspaceHash } of workspaces) {
+    if (!root || !isAbsolute(root) || !workspaceHash || seen.has(root) || /^[/\\]{2}/.test(root)) continue;
+    seen.add(root);
+    try {
+      if (safeSignalIdentifier(root) !== root || lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      const path = join(root, REPO_REL.blueprint);
+      if (!isManagedHomePath(root, path)) continue;
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (!st?.isFile() || st.size > 4 * 1024 * 1024) continue;
+      const key = digest(path);
+      const stamp = digest([st.size, st.ctimeMs, st.mtimeMs, st.ino].join('|'));
+      if (state.blueprintVersions[key] === stamp) {
+        versions[key] = stamp;
+        continue;
+      }
+      const bp = readPlanJson(path);
+      if (!Array.isArray(bp?.phases)) continue;
+      const ts = normalizeNowMs(bp.updatedAt || st.mtimeMs || now);
+      for (const phase of bp.phases) {
+        const event = blueprintDegradeEvent(bp, phase, { workspaceHash, ts });
+        if (!event) continue;
+        const sig = classifyEventRecord(event, { fallbackTs: now });
+        if (sig) signals.push(sig);
+      }
+      versions[key] = stamp;
+    } catch {
+      // 文件不可用、编码不确定或计划被占用时不推进该文件进度，下轮重试。
+    }
+  }
+  const changed = Object.keys(versions).length !== Object.keys(state.blueprintVersions).length ||
+    Object.keys(versions).some((k) => state.blueprintVersions[k] !== versions[k]);
+  state.blueprintVersions = versions;
+  return { changed, signals };
 }
 
 function pruneCollectorSessions(sessions, nowMs) {
@@ -1506,6 +1657,7 @@ function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
   let cid = String(conversationId || '');
   let project = '';
   let confirmedGlobal = false;
+  let outside = true;
   for (let depth = 0; cid && depth <= MAX_PARENT_HOPS; depth += 1) {
     if (!isSafeConversationId(cid)) break;
     const sum = summaryFor(ctx, cid);
@@ -1513,6 +1665,7 @@ function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
     // 子会话没有独立项目时可沿父链继承。一旦有项目编号，此后每一跳必须明确同号。
     if (project && current !== project) break;
     project ||= current;
+    outside &&= current === OUTSIDE_PROJECT_ID && !sum?.workspaceUris?.length;
     for (const ws of Array.isArray(sum?.workspaces) ? sum.workspaces : []) {
       if (depth && !project) continue;
       const p = String(ws?.path || '').trim();
@@ -1526,7 +1679,9 @@ function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
     }
     // 归属定论可跨轮缓存，sender 和父摘要只活在本轮。待判后续页必要时重新追溯。
     const parent = sum?.parentConversationId || senderOf(ctx, cid);
-    if (!depth && sum && !parent && !project && !sum.workspaceUris?.length) confirmedGlobal = true;
+    // AG 对明确的「项目之外」写入独立标识。工作区 URI 优先；同号父链完整、
+    // 直到根均未给出 URI 才能认定无项目。普通项目缺 URI 仍须等待。
+    if (sum && !parent && (outside || (!depth && !project && !sum.workspaceUris?.length))) confirmedGlobal = true;
     cid = parent;
   }
   return { workspaceRoot: '', workspaceHash: expectedHash, pending: !expectedHash && !confirmedGlobal };
@@ -1856,7 +2011,13 @@ function updateHeldSignals({ held, reviewed, nowMs, dataDir, skipIfLocked }) {
       uid TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, signal_json TEXT NOT NULL, checked_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
-    const add = db.prepare('INSERT OR IGNORE INTO evolve_pending_signals VALUES (?, ?, ?, ?)');
+    const add = db.prepare(`
+      INSERT INTO evolve_pending_signals VALUES (?, ?, ?, ?)
+      ON CONFLICT(uid) DO UPDATE SET signal_json=json_set(evolve_pending_signals.signal_json,'$.payload.interleavedFailure',json('true'))
+      WHERE json_extract(excluded.signal_json,'$.signalType')='repeat_file_edit'
+        AND json_extract(excluded.signal_json,'$.payload.interleavedFailure')=1
+        AND json_extract(evolve_pending_signals.signal_json,'$.payload.interleavedFailure')=0
+    `);
     for (const item of safe) add.run(item.uid, item.cid, item.json, nowMs);
     const remove = db.prepare('DELETE FROM evolve_pending_signals WHERE uid = ?');
     const retry = db.prepare('UPDATE evolve_pending_signals SET checked_ms = ? WHERE uid = ?');
@@ -2101,8 +2262,8 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
  * 执行一次确定性摩擦采集：
  * 1. 若存在 CLI 独占锁（skipIfLocked=true），直接跳过
  * 2. 归并 pending-signals.jsonl
- * 3. 扫描近 24h 活跃、最多 20 个会话 transcript 尾部，采集 cmd_fail / cmd_fail_then_fix / repeat_file_edit
- * 4. 增量采集 events.jsonl 中的 gate_intercept / escape_hatch
+ * 3. 扫描近 24h 活跃、最多 20 个会话的转录，采集失败、反复编辑和语义线索
+ * 4. 增量采集事件日志中的门禁、降级与逃生口，并从已登记工作区补采蓝图验证
  * 5. 消化未处理 memory_hit 与 user_correction（#memory-stale）回写 project_memories
  */
 export function collectFrictionSignalsOnce({
@@ -2123,6 +2284,7 @@ export function collectFrictionSignalsOnce({
     repeat_file_edit: 0,
     gate_intercept: 0,
     escape_hatch: 0,
+    degrade_event: 0,
     memory_intent: 0,
     user_feedback: 0
   };
@@ -2194,6 +2356,8 @@ export function collectFrictionSignalsOnce({
     const collectedSignals = [];
     const held = [];
     const active = new Set(convIds);
+    // 仅留本轮脱敏后的回复摘要，避免把 Stop 后的补测结果误作提醒发生前的上下文。
+    const replies = new Map();
     let scannedSessions = 0;
 
     for (const item of sessions) {
@@ -2201,9 +2365,10 @@ export function collectFrictionSignalsOnce({
       const summary = summaryById.get(item.convId);
       const directProject = summary?.projectId;
       const { workspaceHash: workspace, pending } = scopeFor(item.convId);
+      const outside = directProject === OUTSIDE_PROJECT_ID && !pending && !workspace;
       // 未创建提炼项目时普通命令等仍可采集；摘要缺行时仅把依赖归属的记忆和纠正暂存。
       const missingSummaryOnly = !summary && !evolveCtx.evolveProjectId && !evolveCtx.evolveProjectUnknown;
-      const waitingForWorkspace = !workspace && ((pending && !missingSummaryOnly) || prev.evolvePending?.reason === 'workspace_gap' ||
+      const waitingForWorkspace = !workspace && !outside && ((pending && !missingSummaryOnly) || prev.evolvePending?.reason === 'workspace_gap' ||
         (prev.evolvePending && evolveCtx.evolveProjectId));
       const explicitEvolve = directProject && directProject === evolveCtx.evolveProjectId;
       if (!prev.evolveChecked || (!prev.evolveExcluded && (explicitEvolve || waitingForWorkspace))) {
@@ -2241,7 +2406,7 @@ export function collectFrictionSignalsOnce({
         continue;
       }
 
-      const wsHash = workspace || prev.workspaceHash || '';
+      const wsHash = outside ? '' : workspace || prev.workspaceHash || '';
       if (workspace && workspace !== prev.workspaceHash) {
         prev.workspaceHash = workspace;
         stateDirty = true;
@@ -2265,7 +2430,12 @@ export function collectFrictionSignalsOnce({
         prev.latestIntentTurn = 0;
         prev.openIntent = null;
         prev.pendingToolCalls = [];
+        prev.editCounts = {};
+        prev.editHistory = {};
+        prev.emittedRepeats = [];
+        prev.failureCount = 0;
         prev.lastAssistantSummary = '';
+        prev.lastAssistantTs = 0;
         prev.userTurns = 0;
       }
       if (chunk.nextOffset !== prev.offset || item.mtimeMs !== prev.lastMtimeMs) {
@@ -2281,13 +2451,19 @@ export function collectFrictionSignalsOnce({
 
       if (chunk.entries.length > 0) {
         scannedSessions += 1;
+        const timeline = [];
+        if (prev.lastAssistantTs) timeline.push({ ts: prev.lastAssistantTs, summary: prev.lastAssistantSummary });
+        replies.set(item.convId, timeline);
         const extracted = extractTranscriptFrictionSignals(chunk.entries, prev, {
           conversationId: item.convId,
           workspaceHash: wsHash,
+          onAssistantSummary: (ts, summary) => timeline.push({ ts, summary }),
           finalizeIdle: false,
           now: nowMs
         });
+        if (outside) prev.workspaceHash = '';
         for (const sig of extracted) {
+          if (outside) sig.workspaceHash = '';
           if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback') {
             // 命令 cwd 与上次采集的工作区都不能证明本轮提案的去向。
             sig.workspaceHash = workspace;
@@ -2306,10 +2482,13 @@ export function collectFrictionSignalsOnce({
       convWorkspaceMap,
       now: nowMs
     });
-    if (eventsRes.changed) stateDirty = true;
+    const blueprints = collectBlueprintSignals({
+      state, now: nowMs, workspaces: [...convIds.map(scopeFor), ...listRecordedWorkspaceMetas({ dataDir })]
+    });
+    if (eventsRes.changed || blueprints.changed) stateDirty = true;
     // 先按 uid 合并滚动后重读的事件，保留第一次看到的顺序与内容，再限制状态文件中的队列长度。
     const pendingEvents = new Map();
-    for (const sig of [...state.deferredEvents, ...eventsRes.signals]) {
+    for (const sig of [...state.deferredEvents, ...eventsRes.signals, ...blueprints.signals]) {
       if (sig.uid && !pendingEvents.has(sig.uid)) pendingEvents.set(sig.uid, sig);
     }
     const hadDeferred = state.deferredEvents.length > 0;
@@ -2334,11 +2513,12 @@ export function collectFrictionSignalsOnce({
       const sig = redactCredentialsDeepSafe(JSON.parse(row.signal_json));
       if (sig.uid !== row.uid || sig.conversationId !== cid) throw new Error('待判线索标识不一致');
       const { workspaceHash: workspace, pending } = scopeFor(cid);
-      if (sig.signalType === 'gate_intercept' || sig.signalType === 'escape_hatch') {
+      if (sig.signalType === 'gate_intercept' || sig.signalType === 'escape_hatch' ||
+          (sig.signalType === 'degrade_event' && sig.payload?.source !== 'transcript')) {
         sig.workspaceHash ||= workspace;
       } else {
         // 待判期间的命令目录只是推断。明确是普通项目但工作区尚未补齐时，保留待判，避免误投全局。
-        if (!workspace && (evolveCtx.evolveProjectId || pending)) {
+        if (!workspace && (pending || (evolveCtx.evolveProjectId && summaryById.get(cid)?.projectId !== OUTSIDE_PROJECT_ID))) {
           reviewed.set(row.uid, false);
           continue;
         }
@@ -2389,6 +2569,23 @@ export function collectFrictionSignalsOnce({
 
     let inserted = 0;
     if (collectedSignals.length > 0) {
+      for (const sig of collectedSignals) {
+        const cid = sig.conversationId;
+        if (!sig.payload || !isSafeConversationId(cid)) continue;
+        const parent = summaryById.get(cid)?.parentConversationId || senderOf(evolveCtx, cid);
+        if (isSafeConversationId(parent) && parent !== cid) {
+          sig.payload.isChild = true;
+          sig.payload.parentConversationId = safeSignalIdentifier(parent);
+        }
+        if (sig.signalType === 'degrade_event' && sig.payload.source !== 'transcript') {
+          const session = state.sessions[cid];
+          const before = replies.get(cid)?.findLast((r) => r.ts <= sig.ts);
+          if (before) sig.payload.contextSummary = before.summary;
+          else if (session?.lastAssistantTs && session.lastAssistantTs <= sig.ts) {
+            sig.payload.contextSummary = session.lastAssistantSummary;
+          }
+        }
+      }
       const insertRes = insertFrictionSignals(collectedSignals, {
         dataDir,
         skipIfLocked,

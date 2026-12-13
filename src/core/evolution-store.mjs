@@ -31,6 +31,7 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { classifyErrorCategory, isNoiseErrorCategory } from './error-fingerprint.mjs';
+import { noiseEditSql } from './evolution-noise.mjs';
 import {
   CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
 } from './claude-trigger-migration.mjs';
@@ -1338,6 +1339,7 @@ function insertNormalizedSignalsInTx(db, normalizedSignals) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   let inserted = 0;
+  let promoteRepeat;
   for (const s of normalizedSignals) {
     const res = stmt.run(
       s.uid,
@@ -1351,6 +1353,16 @@ function insertNormalizedSignalsInTx(db, normalizedSignals) {
       s.processed
     );
     inserted += Number(res?.changes || 0);
+    // 已计数的文件后续才出现「编辑、失败、再编辑」。只允许从噪声升级一次，
+    // 旧页重读不能把已审阅证据重置为未处理，也不重复增加行数。
+    if (!res.changes && s.signalType === 'repeat_file_edit' && JSON.parse(s.payloadJson)?.interleavedFailure === true) {
+      promoteRepeat ??= db.prepare(`
+        UPDATE friction_signals SET payload_json=json_set(payload_json,'$.interleavedFailure',json('true')), processed=0
+        WHERE uid=? AND conversation_id=? AND signal_type='repeat_file_edit' AND fingerprint=?
+          AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.interleavedFailure')='false' END
+      `);
+      promoteRepeat.run(s.uid, s.conversationId, s.fingerprint);
+    }
   }
   return inserted;
 }
@@ -2812,6 +2824,9 @@ function createEmptySignalsBreakdown() {
       cmd_fail_then_fix: 0,
       repeat_file_edit: 0,
       gate_intercept: 0,
+      memory_intent: 0,
+      user_feedback: 0,
+      degrade_event: 0,
       inject: 0,
       inject_outcome: 0,
       escape_hatch: 0,
@@ -2838,18 +2853,13 @@ export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
     if (!db) return empty;
 
     const wsFilter = String(workspaceHash ?? '').trim();
-    const sigGroups = wsFilter
-      ? db.prepare(`
-          SELECT signal_type, processed, COUNT(*) AS c
-          FROM friction_signals
-          WHERE workspace_hash = ?
-          GROUP BY signal_type, processed
-        `).all(wsFilter)
-      : db.prepare(`
-          SELECT signal_type, processed, COUNT(*) AS c
-          FROM friction_signals
-          GROUP BY signal_type, processed
-        `).all();
+    const sigGroups = db.prepare(`
+      SELECT signal_type, processed, COUNT(*) AS c,
+        SUM(CASE WHEN processed=0 THEN ${noiseEditSql()} ELSE 0 END) AS noise
+      FROM friction_signals
+      ${wsFilter ? 'WHERE workspace_hash = ?' : ''}
+      GROUP BY signal_type, processed
+    `).all(...(wsFilter ? [wsFilter] : []));
 
     let signalsTotal = 0;
     let signalsUnprocessed = 0;
@@ -2864,7 +2874,7 @@ export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
         if (DETERMINISTIC_SIGNAL_TYPES.has(sigType)) {
           signalsBreakdown.deterministicPending += cnt;
         } else if (EVOLVE_SIGNAL_TYPE_SET.has(sigType)) {
-          signalsBreakdown.evolvePending += cnt;
+          signalsBreakdown.evolvePending += cnt - Number(r.noise);
         }
         if (Object.prototype.hasOwnProperty.call(signalsBreakdown.byTypeUnprocessed, sigType)) {
           signalsBreakdown.byTypeUnprocessed[sigType] += cnt;
@@ -2929,6 +2939,7 @@ export function rankWorkspacesByEvolvePending({ dataDir } = {}) {
       WHERE processed = 0
         AND workspace_hash <> ''
         AND signal_type IN (${placeholders})
+        AND NOT ${noiseEditSql()}
       GROUP BY workspace_hash
       ORDER BY c DESC, last_ts DESC
     `).all(...types);
