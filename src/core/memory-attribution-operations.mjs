@@ -49,10 +49,12 @@ function inspect(entries, participants, scope, nowMs, proof) {
   let closing = false;
   let future = false;
   const uses = new Map();
-  const uncertain = new Map();
+  // 误送看整场是否相关。只有送达之后的操作才参与成功、存疑和守住判定。
+  const related = new Set();
+  const uncertain = new Set();
   const incomplete = () => {
     for (const call of batch.remaining) {
-      for (const item of call.actions) uncertain.set(item.id, Math.max(uncertain.get(item.id) || 0, item.ts));
+      for (const item of call.actions) uncertain.add(item.id);
     }
   };
   function remember(id, ts, relation, entry) {
@@ -75,7 +77,7 @@ function inspect(entries, participants, scope, nowMs, proof) {
       const ok = ts >= call.ts && successful(call, entry);
       for (const item of call.actions) {
         if (ok && item.relation !== 'unanswered') remember(item.id, ts, item.relation, entry);
-        else uncertain.set(item.id, Math.max(uncertain.get(item.id) || 0, ts));
+        else uncertain.add(item.id);
       }
       continue;
     }
@@ -87,8 +89,9 @@ function inspect(entries, participants, scope, nowMs, proof) {
       const text = cleanUserInputText(entry.content);
       question = isQuestionMessage(text);
       for (const { id, first, memory } of participants) {
-        if (first.ts >= ts || !memory.keywords.length) continue;
-        if (scoreKeywordHit(triggersAt(memory, ts), text)) remember(id, ts, 'keyword', entry);
+        if (memory.adoptedMs >= ts || !memory.keywords.length || !scoreKeywordHit(triggersAt(memory, ts), text)) continue;
+        related.add(id);
+        if (first.ts < ts) remember(id, ts, 'keyword', entry);
       }
       continue;
     }
@@ -98,8 +101,10 @@ function inspect(entries, participants, scope, nowMs, proof) {
     closing = Boolean(text) && !calls.length;
     if (text.length >= 30) answered = true;
     const refs = new Set([...text.matchAll(/(?:天工)?记忆\s*[#＃]\s*(\d+)\b/gu)].map(x => Number(x[1])));
-    for (const { id, first } of participants) {
-      if (first.ts < ts && refs.has(id)) remember(id, ts, 'citation', entry);
+    for (const { id, first, memory } of participants) {
+      if (memory.adoptedMs >= ts || !refs.has(id)) continue;
+      related.add(id);
+      if (first.ts < ts) remember(id, ts, 'citation', entry);
     }
     if (!calls.length) continue;
     incomplete();
@@ -109,18 +114,21 @@ function inspect(entries, participants, scope, nowMs, proof) {
       if (call.kind !== 'command' && call.kind !== 'edit' && !call.readPath) continue;
       const behavior = question && (call.editPaths.length || (call.command && isLikelyMutatingCommand(call.command)));
       for (const { id, first, memory } of participants) {
-        if (first.ts >= ts) continue;
+        if (memory.adoptedMs >= ts) continue;
         let relation = call.readPath
           ? (memory.filePath && call.readPath === memory.filePath.replace(/\\/g, '/') ? 'memory_file' : '')
           : relevantAction(call, triggersAt(memory, ts), scope.workspaceRoot, behavior);
+        if (!relation) continue;
+        related.add(id);
+        if (first.ts >= ts) continue;
         if (relation === 'behavior' && !answered) relation = 'unanswered';
-        if (relation) call.actions.push({ id, ts, relation });
+        call.actions.push({ id, relation });
       }
     }
     batch = pendingToolBatch(calls);
   }
   incomplete();
-  return { uses, uncertain, last, closing, complete: proof.complete && !future, future };
+  return { uses, related, uncertain, last, closing, complete: proof.complete && !future, future };
 }
 
 export function inspectDeliveredConversation({ root, cid, scope, summary, participants, nowMs }) {
@@ -132,7 +140,7 @@ export function inspectDeliveredConversation({ root, cid, scope, summary, partic
     // 缓存仅存匹配结果，无命令或对话。会话续写、替换、跨项目、触发器变化、补送都需重算。
     const stamp = createHash('sha256').update(JSON.stringify([file, String(st.ino), String(st.mtimeNs),
       String(st.ctimeNs), String(st.size), scope.workspaceHash,
-      participants.map(p => [p.id, p.first.ts, p.memory.triggers, p.memory.filePath])])).digest('hex');
+      participants.map(p => [p.id, p.first.ts, p.memory.adoptedMs, p.memory.legacyAt, p.memory.triggers, p.memory.filePath])])).digest('hex');
     let facts = cache.get(stamp);
     if (!facts || facts.last > nowMs) {
       const proof = {};

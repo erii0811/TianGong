@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
-import { readConversationWorkspaceScopes } from './friction-collector.mjs';
+import { readConversationEvolveVerdicts, readConversationWorkspaceScopes } from './friction-collector.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
@@ -25,6 +25,7 @@ import {
   prepareEvolutionSignal, describeCluster, displayPathForWorkspace, restrictBlueprintContext
 } from './evolution-scan.mjs';
 import { inspectDeliveredConversation } from './memory-attribution-operations.mjs';
+import { readMemoryHealthWindow } from './memory-health.mjs';
 
 const FAILURE_TYPES = new Set(['cmd_fail', 'gate_intercept', 'degrade_event', 'user_feedback', 'user_correction', 'review_defect']);
 const DAY = 86_400_000;
@@ -111,13 +112,22 @@ function verifiedRoot(roots, hash) {
 }
 
 function observeFacts(db, snapshots, roots, nowMs, plan) {
-  const latest = db.prepare("SELECT event_type,ts,detail_json FROM memory_events WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken') AND ts<=? ORDER BY ts DESC,id DESC");
+  const latest = db.prepare(`SELECT event_type,detail_json FROM memory_events
+    WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken')
+      AND ts BETWEEN ? AND ? AND id>? ORDER BY ts DESC,id DESC`);
   for (const m of snapshots.values()) {
     if (m.sourceType !== 'native' || !m.scope.startsWith('project_') || !Array.isArray(m.sourceEvidence.facts)) continue;
     const root = verifiedRoot(roots, m.workspaceHash);
     if (!root) continue;
+    // 旧正文的核验不在本次健康观察期内。命中计数变化不能代替正文修订。
+    let window;
+    try { window = readMemoryHealthWindow(db, m, nowMs); } catch (err) {
+      if (err instanceof SyntaxError) continue;
+      throw err;
+    }
+    if (window.contentMs > nowMs) continue;
     const history = new Map();
-    for (const e of latest.iterate(m.id, nowMs)) {
+    for (const e of latest.iterate(m.id, window.contentMs, nowMs, window.resetEventId)) {
       const key = parse(e.detail_json).anchorKey;
       if (!history.has(key)) history.set(key, e.event_type);
     }
@@ -128,7 +138,8 @@ function observeFacts(db, snapshots, roots, nowMs, plan) {
       const type = ok ? 'anchor_verified' : 'anchor_broken';
       if (history.get(anchorKey) === type) continue;
       history.set(anchorKey, type);
-      plan.set({ memoryId: m.id, workspaceHash: m.workspaceHash }, type, nowMs, anchorKey + '/' + nowMs,
+      const key = anchorKey + '/' + nowMs + (window.resetEventId ? '/' + window.resetEventId : '');
+      plan.set({ memoryId: m.id, workspaceHash: m.workspaceHash }, type, nowMs, key,
         { anchorKey, file: clean(f.file, 180), ...(f.key ? { configKey: clean(f.key, 160) } : {}) });
     }
   }
@@ -314,6 +325,7 @@ function attributeWorkspace(db, group, opts, plan) {
       }
       const type = !cid || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
       const detail = { ...disposition(input, topic), relation, ...deliveryRef(d), features: features(topic, input) };
+      if (participant) participant.relatedSignal = true;
       if (type === 'failed') participant.failures.push(commandTs);
       if (topic.type === 'cmd_fail') failures.add(pairKey(cid, row.ts, row.fingerprint, payload.command));
       plan.set(base, type, row.ts, key, detail);
@@ -348,16 +360,17 @@ function attributeWorkspace(db, group, opts, plan) {
         });
       }
       const heldKey = 'held/' + digest(cid);
-      if (contrary.length || summary?.isRunning || (facts && !facts.ended)) plan.drop(id, heldKey);
-      const uncertain = facts?.uncertain.get(id) || 0;
+      const uncertain = facts?.uncertain.has(id);
       if (facts?.ended && uses.length && !contrary.length && !uncertain && uses.every(u => u.ts <= facts.last)) {
         plan.set(base, 'held', facts.last, heldKey, { ...deliveryRef(first), relation: 'session_end' });
+      } else if (contrary.length || summary?.isRunning || (facts && (!facts.ended || uncertain))) {
+        plan.drop(id, heldKey);
       }
       for (const reminder of reminders) {
         if (!reminder.deliveryId) continue;
         const key = 'misdelivery/' + deliveryKey(reminder);
-        if (uses.some(u => u.ts > reminder.ts) || contrary.some(ts => ts > reminder.ts) ||
-            summary?.isRunning || (facts && (!facts.ended || uncertain >= reminder.ts))) {
+        if (uses.length || part.relatedSignal || corrected || facts?.related.has(id) ||
+            summary?.isRunning || (facts && !facts.ended)) {
           plan.drop(id, key);
         } else if (facts?.ended && facts.last > reminder.ts) {
           const trigger = reminder.trigger;
@@ -391,6 +404,21 @@ function collectPlan(db, opts) {
     if (safeId(r.conversation_id)) group(r.workspace_hash).ids.add(r.conversation_id);
   }
   for (const r of db.prepare("SELECT DISTINCT workspace_hash FROM project_memories WHERE scope IN ('project_private','project_shared') AND status='active' AND source_type='native' AND source_evidence_json LIKE '%\"facts\"%'").iterate()) group(r.workspace_hash);
+  // Hook 送达独立于采集窗口。提炼会话及未决父链不能从送达记录绕过采集器重新参与归因。
+  const candidates = new Set();
+  for (const { ids, rows } of groups.values()) {
+    for (const cid of ids) candidates.add(cid);
+    for (const row of rows) if (row.conversation_id) candidates.add(row.conversation_id);
+  }
+  const verdicts = readConversationEvolveVerdicts([...candidates], { dataDir: opts.dataDir, appDataDir: opts.root });
+  for (const g of groups.values()) {
+    for (const cid of g.ids) if (verdicts.get(cid) !== false) g.ids.delete(cid);
+    g.rows = g.rows.filter(row => !row.conversation_id || verdicts.get(row.conversation_id) === false);
+  }
+  // 摘要晚于送达时可能已有归因。仅在确认提炼后撤回派生结论，保留送达原件及独立修订。
+  for (const e of plan.previous.values()) {
+    if (verdicts.get(e.conversation_id) === true && !e.detail.revisionId) plan.remove.add(e.id);
+  }
   const snapshots = new Map();
   const summaries = new Map();
   for (const g of groups.values()) attributeWorkspace(db, g, { ...opts, snapshots, summaries, corrections }, plan);
