@@ -740,6 +740,26 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
   const foreignCwd = mkdtempSync(join(tmpdir(), 'tg-foreign-cwd-'));
   try {
     const repoRoot = resolve('.');
+    // 送达钩子单独选择编译方式，两种失败情况都要用分发的完整命令验证。
+    for (const pluginRoot of [repoRoot, join(foreignCwd, 'missing')]) {
+      const preInvocation = spawnSync(hooksJson.tiangong.PreInvocation[0].command, {
+        cwd: foreignCwd,
+        shell: true,
+        env: {
+          ...process.env,
+          AGY_PLUGIN_ROOT: '',
+          GEMINI_HOME: '',
+          USERPROFILE: foreignCwd,
+          HOME: foreignCwd,
+          PLUGIN_ROOT: pluginRoot,
+          PLUGIN_DATA: foreignCwd
+        },
+        input: '{invalid-json-payload',
+        encoding: 'utf8'
+      });
+      assert.equal(preInvocation.status, 0);
+      assert.deepEqual(JSON.parse(preInvocation.stdout), {});
+    }
     const fromForeign = spawnSync(preToolCmd, {
       cwd: foreignCwd,
       shell: true,
