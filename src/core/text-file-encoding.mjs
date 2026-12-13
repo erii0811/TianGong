@@ -252,26 +252,100 @@ const GBK_TITLE_PAIRS = new Set([
   '里合 里后 里哪 里某 里标 里没 里记 阿里 风格'
 ].join(' ').split(' '));
 
-function ambiguousShortTitle(text, syllables, familiar) {
-  if (familiar * 2 < syllables) return false;
+// 未收录的音节不等于乱码。按 Unicode NFD 拆为初声、中声、终声，用已有常用音节
+// 核对相同声韵、声母与收音、韵母与收音的组合。只用于短标题的双解保护。
+let koreanSpelling;
+function koreanSyllableSupport(ch) {
+  const [initial, vowel, final = ''] = ch.normalize('NFD');
+  // 谚文的十个基本元音。复合元音不从其他音节类推。
+  if (!/[ᅡᅣᅥᅧᅩᅭᅮᅲᅳᅵ]/u.test(vowel)) return 0;
+  if (!koreanSpelling) {
+    const inventory = new Set([...KOREAN_DOCUMENT_SYLLABLES, ...KOREAN_TITLE_SYLLABLES]);
+    const bases = new Map();
+    const consonants = new Set();
+    const rhymes = new Set();
+    const finals = new Set();
+    for (const syllable of inventory) {
+      const [i, v, f = ''] = syllable.normalize('NFD');
+      bases.set(i + v, (bases.get(i + v) || 0) + 1);
+      if (KOREAN_DOCUMENT_SYLLABLES.has(syllable)) consonants.add(i + f);
+      rhymes.add(v + f);
+      finals.add(f);
+    }
+    koreanSpelling = { inventory, bases, consonants, rhymes, finals };
+  }
+  const { inventory, bases, consonants, rhymes, finals } = koreanSpelling;
+  if (!final) return consonants.has(initial) && rhymes.has(vowel) ? 1 : 0;
+  if (!finals.has(final) || !inventory.has((initial + vowel).normalize('NFC'))) return 0;
+  if (consonants.has(initial + final) && rhymes.has(vowel + final)) return 2;
+  // 同一开音节已有至少三种收音变体，单独记为弱证据。
+  return bases.get(initial + vowel) >= 4 ? 1 : 0;
+}
+
+let chineseSegmenter;
+function chineseWordAcrossGap(runs, missing) {
+  try {
+    chineseSegmenter ??= new Intl.Segmenter('zh', { granularity: 'word' });
+    for (const { start, word } of runs) {
+      for (const { segment, index } of chineseSegmenter.segment(word)) {
+        if (segment.length < 2) continue;
+        // 只有同一个词跨过韩文读法中已知和未知音节的交界，才可佐证这处是中文。
+        const at = start + index;
+        for (let i = at + 1; i < at + segment.length; i += 1) {
+          if (missing.has(i) !== missing.has(at)) return true;
+        }
+      }
+    }
+  } catch { /* 无分词能力时无法确认中文，保留原件 */ }
+  return false;
+}
+
+function ambiguousShortTitle(text, kr, syllables, common, familiar) {
   let han = 0;
   let pairs = 0;
   let repeats = 0;
   let prev = '';
+  let count = 0;
+  const runs = [];
   for (const ch of text) {
     if (!isHanCodePoint(ch.codePointAt(0))) {
       prev = '';
       continue;
     }
+    if (!prev) runs.push({ start: count, word: '' });
+    runs.at(-1).word += ch;
+    count += 1;
     if (GBK_TITLE_CHARS.has(ch)) han += 1;
     if (prev === ch) repeats += 1;
     else if (prev && GBK_TITLE_PAIRS.has(prev + ch)) pairs += 1;
     prev = ch;
   }
-  if (familiar > han) return true;
+  // 两边都缺乏常用字时也要比较。计数持平且中文没有相邻搭配，不推定为 GBK。
+  if (count !== syllables || familiar > han || (familiar === han && !pairs)) return true;
   // 两种读法均全是常用字时，单个偶合的词不足以确认中文。叠词还需有不同汉字组成的常用字组。
   const chinesePhrase = pairs >= 2 || (pairs > 0 && repeats >= 2);
-  return familiar === syllables && !chinesePhrase;
+  if (chinesePhrase) return false;
+  if (familiar === syllables) return true;
+  if (pairs && familiar < han && common !== syllables - 1) return false;
+
+  const missing = new Set();
+  let strong = 0;
+  let weak = 0;
+  let index = 0;
+  for (const ch of kr) {
+    if (ch < '가' || ch > '힣') continue;
+    if (!KOREAN_DOCUMENT_SYLLABLES.has(ch) && !KOREAN_TITLE_SYLLABLES.has(ch)) {
+      missing.add(index);
+      const support = koreanSyllableSupport(ch);
+      if (support === 2) strong += 1;
+      else if (support === 1) weak += 1;
+    }
+    index += 1;
+  }
+  // 差一个字时核对未收录的音节。差多个字时，至少半数须已知，且缺口只能由强证据补齐。
+  if (!strong && !weak) return false;
+  if (han > familiar + 1 && (familiar * 2 < syllables || familiar + strong < han)) return false;
+  return !chineseWordAcrossGap(runs, missing);
 }
 
 function looksLikeKorean(buf, gbk) {
@@ -296,7 +370,7 @@ function looksLikeKorean(buf, gbk) {
   if (syllables >= 12 || (syllables >= 6 && /[가-힣]\s+[가-힣]/.test(kr))) return true;
   // 保留高置信的韩文判据，剩余 4～11 音节纯韩文候选再比较两种读法。
   if (syllables < 6 ? common === syllables : common * 3 >= syllables * 2) return true;
-  return others === 0 && ambiguousShortTitle(gbk, syllables, common + extra);
+  return others === 0 && ambiguousShortTitle(gbk, kr, syllables, common, common + extra);
 }
 
 /** GBK 严格往返成功后再核对双字节：Big5 低尾字节、西欧重音字母接 ASCII 等会集中落在 GB2312 区外。 */
@@ -466,7 +540,7 @@ export function splitLinesWithByteRanges(buf, decoded) {
 export function describeEncoding(decoded) {
   if (!decoded?.ok) {
     if (decoded?.reason !== 'ambiguous_encoding') return '无法识别的编码';
-    const hint = { big5_or_sjis: 'Big5、Shift-JIS 或西欧 Latin-1', latin1: '西欧 Latin-1', korean: '韩文 EUC-KR', sjis_kanji: 'Shift-JIS' }[decoded.hint];
+    const hint = { big5_or_sjis: 'Big5、Shift-JIS 或西欧 Latin-1', latin1: '西欧 Latin-1', korean: 'GBK 或韩文 EUC-KR', sjis_kanji: 'Shift-JIS' }[decoded.hint];
     return `无法确定的编码（可能是 ${hint || 'Shift-JIS 等'}）`;
   }
   const bom = decoded.bom && decoded.bom.length > 0 ? '（带 BOM）' : '';
