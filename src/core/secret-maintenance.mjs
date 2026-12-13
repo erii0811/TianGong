@@ -12,7 +12,7 @@
 
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, LEGACY_DB_CLAIM_NAME } from './evolution-db-location.mjs';
+import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, getLegacyMigrationMarkerPath, LEGACY_DB_CLAIM_NAME } from './evolution-db-location.mjs';
 import { redactCredentials } from './privacy-redact.mjs';
 import { LEGACY_REPO_FILE_MOVES, REPO_FILE_NAMES } from './repo-tiangong.mjs';
 import { EVOLVE_RUNS_DIRNAME } from './evolution-contract.mjs';
@@ -66,6 +66,7 @@ export function listHostCacheEntries(dataDir, {
     }
   };
   file(getPendingSignalsPath(dataDir));
+  file(getLegacyMigrationMarkerPath(dataDir), true);
   for (const name of CACHE_NAMES) file(join(root, name));
   file(join(root, 'settings.json'), true);
   file(join(home, 'config.json'), true);

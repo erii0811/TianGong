@@ -78,6 +78,7 @@ import {
   optimizeFtsTable,
   redactDatabaseSecrets,
   checkDatabasePaths,
+  requirePlainPath,
   scanDatabaseFamily,
   scanFileBytes
 } from './secret-scan.mjs';
@@ -571,9 +572,10 @@ export function isExclusiveLockActive(opts = {}) {
 
   let st;
   try {
-    st = statSync(lockPath);
+    st = requirePlainPath(lockPath, { optional: true });
+    if (!st) return { active: false, stale: false };
   } catch {
-    return { active: false, stale: false };
+    return { active: true, stale: false };
   }
 
   let raw;
@@ -633,6 +635,7 @@ export function isExclusiveLockActive(opts = {}) {
 }
 
 function tryCreateExclusiveLockFile(lockPath, payload) {
+  requirePlainPath(lockPath, { optional: true });
   const fd = openSync(lockPath, 'wx');
   try {
     writeFileSync(fd, JSON.stringify(payload), 'utf8');
@@ -645,13 +648,18 @@ function tryCreateExclusiveLockFile(lockPath, payload) {
  * 原子获取 CLI 独占写锁（openSync 'wx'）；遇死 PID 或超时陈旧锁时清理并重试一次
  */
 export function acquireExclusiveLock({ dataDir, pid = process.pid, now = Date.now() } = {}) {
-  const lockPath = getExclusiveLockPath(dataDir);
+  const location = resolveEvolutionDbLocation(dataDir);
+  const lockPath = location.path + '.exclusive';
+  if (location.state === 'legacy_fallback') {
+    return { acquired: false, lockPath, pid: null, ts: null, reason: 'legacy_fallback' };
+  }
   const safePid = Number.isInteger(Number(pid)) && Number(pid) > 0 ? Math.trunc(Number(pid)) : process.pid;
   const safeTs = normalizeNowMs(now);
   const nonce = `${safePid}-${safeTs}-${randomBytes(4).toString('hex')}`;
   const payload = { pid: safePid, ts: safeTs, wallTs: Date.now(), nonce };
 
   try {
+    requirePlainPath(lockPath, { optional: true });
     mkdirSync(dirname(lockPath), { recursive: true });
     try {
       tryCreateExclusiveLockFile(lockPath, payload);
@@ -664,6 +672,7 @@ export function acquireExclusiveLock({ dataDir, pid = process.pid, now = Date.no
       const state = isExclusiveLockActive({ dataDir, now: safeTs });
       if (state.stale) {
         try {
+          requirePlainPath(lockPath);
           unlinkSync(lockPath);
         } catch {
           // 并发清理时忽略 ENOENT
@@ -702,7 +711,7 @@ export function acquireExclusiveLock({ dataDir, pid = process.pid, now = Date.no
 export function releaseExclusiveLock(lockHandle) {
   if (!lockHandle || !lockHandle.acquired || !lockHandle.lockPath) return false;
   try {
-    if (!existsSync(lockHandle.lockPath)) return true;
+    if (!requirePlainPath(lockHandle.lockPath, { optional: true })) return true;
     const raw = readFileSyncWithRetry(lockHandle.lockPath);
     if (raw === null) return true;
     let parsed = null;
@@ -712,6 +721,7 @@ export function releaseExclusiveLock(lockHandle) {
       parsed = null;
     }
     if (!parsed || !lockHandle.nonce || parsed.nonce === lockHandle.nonce) {
+      requirePlainPath(lockHandle.lockPath);
       unlinkSync(lockHandle.lockPath);
     }
     return true;
@@ -1156,6 +1166,7 @@ function readSchemaVersion(db) {
 function openReadOnlyConnection(dbPath) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
     return db;
@@ -1163,6 +1174,7 @@ function openReadOnlyConnection(dbPath) {
     try { db?.close(); } catch { /* noop */ }
     // Windows WAL 未 checkpoint 时回退常规打开后立即开启只读模式
     try {
+      checkDatabasePaths(dbPath);
       db = new DatabaseSync(dbPath);
       db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -2000;');
       return db;
@@ -1211,7 +1223,10 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
   }
 
   mkdirSync(dirname(dbPath), { recursive: true });
-  const isNew = !existsSync(dbPath);
+  const isNew = !checkDatabasePaths(dbPath, { optional: true });
+  if (isNew && resolveEvolutionDbLocation(dataDir, { migrate: false }).state === 'legacy_fallback') {
+    throw Object.assign(new Error('原库尚待核验，暂不新建空库'), { code: 'EVOLUTION_DB_DEFERRED' });
+  }
   const db = new DatabaseSync(dbPath);
   try {
     // 最先设置 busy_timeout，避免多进程首次并发建库立即 SQLITE_BUSY

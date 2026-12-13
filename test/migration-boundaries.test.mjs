@@ -548,8 +548,19 @@ test('未证实项核查：迁移中途崩溃留下的临时副本被清理；�
   mkdirSync(join(homeDb, '..'), { recursive: true });
   const stale = `${homeDb}.migrating-99999-deadbeef`;
   writeFileSync(stale, 'stale copy', 'utf8');
+  // 同名普通文件不能当作崩溃副本。另用真实、一致的 SQLite 快照和未完成的回滚日志覆盖恢复路径。
+  const snapshot = `${homeDb}.migrating-99999-fade0001`;
+  const source = new DatabaseSync(legacy, { readOnly: true });
+  try {
+    source.exec(`VACUUM INTO '${snapshot.replace(/'/g, "''")}'`);
+  } finally {
+    source.close();
+  }
+  writeFileSync(`${snapshot}-journal`, '');
   assert.equal(migrateLegacyEvolutionDb({ dataDir }).state, 'migrated');
-  assert.equal(existsSync(stale), false, '迁移锁内清理上次崩溃留下的临时副本');
+  assert.equal(existsSync(snapshot), false, '迁移锁内清理与本次快照一致的临时副本');
+  assert.equal(existsSync(`${snapshot}-journal`), false);
+  assert.equal(readFileSync(stale, 'utf8'), 'stale copy');
 
   // 迁移后旧版进程（如没停的旧 Sidecar）以 WAL 模式又写了两条线索后退出，-wal 没有合并进主库
   const writer = [

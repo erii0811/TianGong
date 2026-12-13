@@ -2,20 +2,24 @@
  * 天工（TianGong）evolution.db 存放位置与一次性迁移
  * - 新位置：<天工目录>/db/evolution.db；旧位置：<插件数据目录>/db/evolution.db
  * - 新库不存在且旧库存在、未写迁移标记时，在跨进程锁下用 VACUUM INTO 生成一致快照，校验后改名就位
- * - 旧库身份：迁移前在旧库 schema_meta 写一个身份记号（旧版只认 schema_version，多一个键不影响它），新库记下迁移来源
- *   （旧库身份、迁移时的自增序号与行数）；数据归位据此判断旧位置的库是不是迁移时那个库（旧版进程在旧库移走后会重建一个新的）
+ * - 旧库身份：冻结快照后、发布前在旧库 schema_meta 写一个身份记号，新库记下迁移来源
+ *   （旧库身份、迁移时的自增序号、行数和业务内容摘要），供数据归位核对身份及旧版进程末次写入
  * - 旧库原地保留到数据归位，写入 evolution.db.migrated.json 标记后本版本不再写它的业务数据；任何一步失败都回退为继续使用旧库，冷却后重试
  * - 零第三方依赖、全链路 Fail-Open
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { atomicWriteFileSync, isPidAlive, withFileLockSync } from './atomic-fs.mjs';
+import { isPidAlive, withFileLockSync } from './atomic-fs.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import {
+  businessDigests, checkedMarker, checkedOrigin, checkMarkerVersion, dbDigest, encodeMarker, validLegacyId, writeMarker
+} from './legacy-db-guard.mjs';
 import { setMigrationSection } from './migration-status.mjs';
-import { resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
+import { resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 export const LEGACY_DB_MIGRATED_MARKER = 'evolution.db.migrated.json';
 export const LEGACY_DB_CLAIM_NAME = 'evolution.relocating.db';
@@ -55,8 +59,8 @@ export function getLegacyMigrationMarkerPath(dataDirOrOpts) {
 
 function isLegacyExclusiveLockActive(legacyDbPath) {
   const lockPath = `${legacyDbPath}.exclusive`;
+  if (!requirePlainPath(lockPath, { optional: true })) return false;
   try {
-    if (!existsSync(lockPath)) return false;
     const parsed = JSON.parse(readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
     const pid = Number(parsed?.pid);
     const ts = Number(parsed?.ts);
@@ -110,6 +114,7 @@ export function readTableSequences(db) {
 export function readDbFileSequences(dbPath) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 3000;');
     return readTableSequences(db);
@@ -128,16 +133,13 @@ export function sequencesCover(newer, base) {
   return Object.entries(base).every(([name, seq]) => Number(newer[name] ?? -1) >= Number(seq || 0));
 }
 
-function isPlainRecord(val) {
-  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
-}
-
 /**
  * 只读读取库里 schema_meta 的一个键：库打不开返回 null；没有该表或该键返回 ''
  */
 function readMetaValue(dbPath, key) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 3000;');
     try {
@@ -166,17 +168,20 @@ export function readLegacyDbId(dbPath) {
 export function ensureLegacyDbId(dbPath) {
   let db = null;
   try {
+    checkDatabasePaths(dbPath);
+    requirePlainPath(dbPath + '.exclusive', { optional: true });
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 3000;');
     const hasMeta = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").get());
     if (!hasMeta) db.exec('CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
     const read = () => String(db.prepare('SELECT value FROM schema_meta WHERE key = ?').get(LEGACY_DB_ID_KEY)?.value ?? '');
     const existing = read();
+    if (existing && !validLegacyId(existing)) throw new Error('身份记号异常');
     if (existing) return { ok: true, id: existing, created: false };
     const id = randomBytes(12).toString('hex');
     db.prepare('INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)').run(LEGACY_DB_ID_KEY, id);
     const stored = read();
-    return stored ? { ok: true, id: stored, created: stored === id } : { ok: false, id: '', created: false, error: '身份记号写入后读不到' };
+    return validLegacyId(stored) ? { ok: true, id: stored, created: stored === id } : { ok: false, id: '', created: false, error: '身份记号写入后读不到' };
   } catch (err) {
     return { ok: false, id: '', created: false, error: String(err?.code || err?.message || err) };
   } finally {
@@ -192,19 +197,9 @@ function readMigratedFromResult(dbPath) {
   if (raw === null) return { ok: false, from: null };
   if (!raw) return { ok: true, from: null };
   try {
-    const parsed = JSON.parse(raw);
-    if (!isPlainRecord(parsed) || typeof parsed.legacyDbId !== 'string' || !parsed.legacyDbId) return { ok: true, from: null };
-    return {
-      ok: true,
-      from: {
-        legacyDbId: parsed.legacyDbId,
-        migratedAt: typeof parsed.migratedAt === 'string' ? parsed.migratedAt : '',
-        sequences: isPlainRecord(parsed.sequences) ? parsed.sequences : {},
-        counts: isPlainRecord(parsed.counts) ? parsed.counts : {}
-      }
-    };
+    return { ok: true, from: checkedOrigin(raw) };
   } catch {
-    return { ok: true, from: null };
+    return { ok: false, from: null };
   }
 }
 
@@ -221,22 +216,18 @@ export function readDbMigratedFrom(dbPath) {
  */
 export function withEvolutionDbMigrationLock(dataDirOrOpts, fn, { timeoutMs = MIGRATION_LOCK_TIMEOUT_MS } = {}) {
   const newPath = getHomeEvolutionDbPath(normalizeOpts(dataDirOrOpts));
-  return withFileLockSync(join(dirname(newPath), '.evolution-db-migrate.lock'), fn, { timeoutMs, staleMs: MIGRATION_LOCK_STALE_MS });
+  const lock = join(dirname(newPath), '.evolution-db-migrate.lock');
+  requirePlainPath(lock, { optional: true });
+  return withFileLockSync(lock, fn, { timeoutMs, staleMs: MIGRATION_LOCK_STALE_MS });
 }
 
+/** 对外只读接口。缺失返回 null，无法核验返回 undefined。写路径始终使用带原字节的 checkedMarker。 */
 export function readLegacyMigrationMarker(dataDirOrOpts) {
   try {
-    const p = getLegacyMigrationMarkerPath(dataDirOrOpts);
-    if (!existsSync(p)) return null;
-    const parsed = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    return checkedMarker(getLegacyMigrationMarkerPath(dataDirOrOpts))?.value ?? null;
   } catch {
-    return {};
+    return undefined;
   }
-}
-
-function writeLegacyMigrationMarker(markerPath, marker) {
-  atomicWriteFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
 }
 
 function samePath(a, b) {
@@ -245,26 +236,62 @@ function samePath(a, b) {
 }
 
 /**
- * 清理迁移中途崩溃留下的临时副本（只在持有迁移锁时调用：此时不会有别的进程正在生成副本）
+ * 锁内只清理与本次 VACUUM 快照逐字节相同的旧副本。非空日志、链接、内容不同或无法核实的文件成套保留。
+ * 候选不交给 SQLite 打开，避免它创建或回收旁边的日志。
  */
-function cleanupStaleMigratingFiles(newPath) {
-  const dir = dirname(newPath);
-  const prefix = `${basename(newPath)}.migrating-`;
-  let removed = 0;
-  try {
-    for (const name of readdirSync(dir)) {
-      if (!name.startsWith(prefix)) continue;
-      try {
-        unlinkSync(join(dir, name));
-        removed += 1;
-      } catch {
-        // 删不掉的留到下次
+function cleanupStaleMigratingFiles(tmpPath) {
+  const dir = dirname(tmpPath);
+  const current = checkDatabasePaths(tmpPath);
+  let digest;
+  let pending = 0;
+  for (const name of readdirSync(dir)) {
+    if (!/^evolution\.db\.migrating-[1-9]\d{0,9}-[a-f0-9]{8}$/.test(name)) continue;
+    const candidate = join(dir, name);
+    if (candidate === tmpPath) continue;
+    try {
+      const original = checkDatabasePaths(candidate);
+      const sides = ['-wal', '-shm', '-journal'].map(s => candidate + s);
+      if (original.size !== current.size || sides.some(p => requirePlainPath(p, { optional: true })?.size > 0) ||
+          dbDigest(candidate) !== (digest ??= dbDigest(tmpPath))) {
+        pending++;
+        continue;
       }
+      for (const p of sides) {
+        const side = requirePlainPath(p, { optional: true });
+        if (side?.size) throw new Error('临时库日志已变化');
+        if (side) unlinkSync(p);
+      }
+      checkFileIdentity(candidate, original);
+      if (dbDigest(candidate) !== digest) throw new Error('临时副本已变化');
+      unlinkSync(candidate);
+    } catch {
+      pending++;
     }
-  } catch {
-    // 目录读不到
   }
-  return removed;
+  return pending;
+}
+
+function checkFileIdentity(path, original) {
+  const current = checkDatabasePaths(path);
+  if (!original || current.dev !== original.dev || current.ino !== original.ino) throw new Error('库文件已变化');
+  return current;
+}
+
+// 缺失与不可读必须分开。认领或备份尚未完成时，旧路径可能暂时没有主库，切勿在新位置创建空库。
+function inspectLocation(legacyPath, newPath, markerPath) {
+  const active = checkDatabasePaths(newPath, { optional: true });
+  if (active || samePath(legacyPath, newPath)) return { state: active ? 'already' : 'nothing' };
+  if (unsafeMemoryPath(newPath) || unsafeMemoryPath(legacyPath)) throw new Error('库路径含疑似凭据');
+  const legacy = checkDatabasePaths(legacyPath, { optional: true });
+  requirePlainPath(legacyPath + '.exclusive', { optional: true });
+  const previous = checkedMarker(markerPath);
+  if (legacy) return { legacy, previous };
+  const claim = join(dirname(legacyPath), LEGACY_DB_CLAIM_NAME);
+  const staged = join(dirname(dirname(newPath)), 'backups', '.relocating', 'evolution.db');
+  for (const p of [claim, staged, staged + '.copying']) {
+    if (checkDatabasePaths(p, { optional: true })) throw new Error('旧库归位待核验');
+  }
+  return { state: previous ? 'marked' : 'nothing', previous };
 }
 
 /**
@@ -272,7 +299,7 @@ function cleanupStaleMigratingFiles(newPath) {
  * state: already（新库已存在）| nothing（无旧库）| marked（旧库已迁移过且新库在位）| migrated | remigrated | failed
  * - 迁移标记还在但天工目录里没有新库（改了 TIANGONG_HOME、新库被删或挪走）而旧库仍在时，从旧库重新迁移并记下原因，
  *   不悄悄改用空库
- * - 迁移前在旧库写身份记号（写不进时本次失败、冷却后重试），新库记下迁移来源；标记记录旧库身份（legacyDbId）、迁移时旧库
+ * - 发布前在旧库写身份记号（写不进时本次失败、冷却后重试），新库记下迁移来源；标记记录旧库身份（legacyDbId）、迁移时旧库
  *   各自增表的序号（sequences）与线索并入水位（signalWatermark），数据归位据此判断新库是否就是迁移得到的库、旧位置的库是否
  *   迁移时那个库、迁移后又写了哪些内容
  */
@@ -284,101 +311,103 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
   const tiangongHome = resolveTiangongHomeForData(opts);
   const nowMs = Number(now) || Date.now();
 
-  if (legacyPath === newPath) return { ok: true, state: 'already', path: newPath };
-  if (existsSync(newPath)) return { ok: true, state: 'already', path: newPath };
-  if (!existsSync(legacyPath)) return { ok: true, state: existsSync(markerPath) ? 'marked' : 'nothing', path: newPath };
-
-  try {
-    mkdirSync(dirname(newPath), { recursive: true });
-  } catch (err) {
-    return { ok: false, state: 'failed', path: legacyPath, error: String(err?.message || err) };
-  }
-
+  const failed = error => ({ ok: false, state: 'failed', path: legacyPath, error });
+  const complete = state => ({ ok: true, state, path: newPath });
   let result;
   let previousMarker = null;
   try {
+    const initial = inspectLocation(legacyPath, newPath, markerPath);
+    if (initial.state) return complete(initial.state);
     result = withEvolutionDbMigrationLock(opts, () => {
-      if (existsSync(newPath)) return { ok: true, state: 'already', path: newPath };
-      if (!existsSync(legacyPath)) return { ok: true, state: existsSync(markerPath) ? 'marked' : 'nothing', path: newPath };
-      previousMarker = existsSync(markerPath) ? (readLegacyMigrationMarker(opts) || {}) : null;
-      if (isLegacyExclusiveLockActive(legacyPath)) {
-        return { ok: false, state: 'failed', path: legacyPath, error: '旧库正被 CLI 独占写入，稍后重试' };
-      }
-      cleanupStaleMigratingFiles(newPath);
+      const { state, legacy, previous } = inspectLocation(legacyPath, newPath, markerPath);
+      if (state) return complete(state);
+      previousMarker = previous?.value;
+      if (isLegacyExclusiveLockActive(legacyPath)) return failed('旧库正被 CLI 独占写入，稍后重试');
 
       const tmpPath = `${newPath}.migrating-${process.pid}-${randomBytes(4).toString('hex')}`;
       let src = null;
       let dst = null;
+      let owned;
+      let published = false;
       try {
-        // 迁移前在旧库写身份记号（已有则沿用）：数据归位据此认出旧位置的库是不是迁移时那个库
-        const ident = ensureLegacyDbId(legacyPath);
-        if (!ident.ok) throw new Error(`旧库写不进身份记号：${ident.error || '未知原因'}`);
+        const id = readLegacyDbId(legacyPath);
+        if (id === null || (id && !validLegacyId(id))) return failed('旧库身份不可核验');
+        if (checkDatabasePaths(tmpPath, { optional: true })) return failed('临时库名称已占用');
+        const fd = openSync(tmpPath, 'wx');
+        try { owned = fstatSync(fd); } finally { closeSync(fd); }
+        checkFileIdentity(legacyPath, legacy);
         src = new DatabaseSync(legacyPath, { readOnly: true });
         src.exec('PRAGMA busy_timeout = 3000;');
         const srcTables = listUserTables(src);
         const srcCounts = countTables(src, srcTables);
-        const srcSequences = readTableSequences(src);
-        src.exec(`VACUUM INTO '${tmpPath.replace(/'/g, "''")}'`);
+        checkFileIdentity(tmpPath, owned);
+        src.prepare('VACUUM INTO ?').run(tmpPath);
         src.close();
         src = null;
 
+        checkFileIdentity(tmpPath, owned);
+        const pendingCopies = cleanupStaleMigratingFiles(tmpPath);
+        checkFileIdentity(tmpPath, owned);
         dst = new DatabaseSync(tmpPath);
-        const check = dst.prepare('PRAGMA quick_check').get();
-        if (String(check?.quick_check || Object.values(check || {})[0] || '') !== 'ok') {
-          throw new Error('迁移副本完整性校验未通过');
+        if (dst.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') return failed('迁移副本完整性校验未通过');
+        const tables = listUserTables(dst);
+        const counts = countTables(dst, tables);
+        if (srcTables.length !== tables.length || srcTables.some(name => counts[name] !== srcCounts[name])) {
+          return failed('迁移副本行数不一致');
         }
-        const dstCounts = countTables(dst, srcTables);
-        for (const [name, count] of Object.entries(srcCounts)) {
-          if (dstCounts[name] !== count) {
-            throw new Error(`迁移副本行数不一致（${name}：${count} -> ${dstCounts[name]}）`);
-          }
-        }
-        // 新库记下迁移来源（旧库身份、迁移时各自增表的序号与行数）；旧库的身份记号不带进新库
+
+        // 身份在冻结快照后、发布前写入，水位与摘要均以副本中的同一份实际业务内容为准。
+        const sequences = readTableSequences(dst);
+        const digests = businessDigests(dst, tables, sequences);
+        checkFileIdentity(legacyPath, legacy);
+        const ident = ensureLegacyDbId(legacyPath);
+        if (!ident.ok || (id && id !== ident.id)) return failed('旧库身份已变化或无法写入');
         const migratedAt = new Date(nowMs).toISOString();
+        const origin = { legacyDbId: ident.id, migratedAt, sequences, counts, digests };
+        const marker = {
+          ...origin,
+          migratedTo: newPath,
+          legacySize: checkFileIdentity(legacyPath, legacy).size,
+          signalWatermark: { legacyDbId: ident.id, id: Number(sequences.friction_signals || 0) },
+          ...(previousMarker ? {
+            remigratedFrom: previousMarker.migratedTo,
+            remigrateReason: !samePath(previousMarker.migratedTo, newPath) ? 'home_changed' : 'home_db_missing'
+          } : {})
+        };
+        encodeMarker(marker, previous);
+        dst.exec('CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
         dst.prepare('DELETE FROM schema_meta WHERE key = ?').run(LEGACY_DB_ID_KEY);
-        dst.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(
-          MIGRATED_FROM_KEY,
-          JSON.stringify({ legacyDbId: ident.id, migratedAt, sequences: srcSequences, counts: srcCounts })
-        );
+        dst.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(MIGRATED_FROM_KEY, JSON.stringify(origin));
         dst.close();
         dst = null;
 
+        checkMarkerVersion(markerPath, previous);
+        checkFileIdentity(tmpPath, owned);
+        if (checkDatabasePaths(newPath, { optional: true })) return failed('新库已存在');
         renameSync(tmpPath, newPath);
-        const legacySize = (() => {
-          try { return Number(statSync(legacyPath).size || 0); } catch { return 0; }
-        })();
-        writeLegacyMigrationMarker(markerPath, {
-          migratedAt,
-          migratedTo: newPath,
-          legacySize,
-          counts: srcCounts,
-          sequences: srcSequences,
-          legacyDbId: ident.id,
-          // 线索并入水位：迁移时已有的线索都在新库里，归位只并入编号更大的（迁移后旧版进程又写的）
-          signalWatermark: { legacyDbId: ident.id, id: Number(srcSequences.friction_signals || 0) },
-          ...(previousMarker ? {
-            remigratedFrom: String(previousMarker.migratedTo || ''),
-            remigrateReason: previousMarker.migratedTo && !samePath(previousMarker.migratedTo, newPath) ? 'home_changed' : 'home_db_missing'
-          } : {})
-        });
-        return { ok: true, state: previousMarker ? 'remigrated' : 'migrated', path: newPath, counts: srcCounts, legacyPath };
-      } catch (err) {
+        published = true;
+        writeMarker(markerPath, marker, previous);
+        return { ...complete(previousMarker ? 'remigrated' : 'migrated'), counts, legacyPath, pendingCopies };
+      } catch {
+        // 只认本轮发布成功的副本。首次写标记失败可由归位补写；若标记遭替换则保留原件、报告待核验。
+        if (published && !previous && !requirePlainPath(markerPath, { optional: true })) {
+          return { ...complete('migrated'), legacyPath, markerMissing: true };
+        }
+        return failed('旧库迁移或标记核验失败，已保留原件');
+      } finally {
         try { src?.close(); } catch { /* noop */ }
         try { dst?.close(); } catch { /* noop */ }
-        for (const p of [tmpPath, `${tmpPath}-wal`, `${tmpPath}-shm`, `${tmpPath}-journal`]) {
-          try { unlinkSync(p); } catch { /* noop */ }
+        if (!published && owned) {
+          try {
+            checkFileIdentity(tmpPath, owned);
+            unlinkSync(tmpPath);
+          } catch { /* 身份不明的文件保留 */ }
         }
-        if (existsSync(newPath) && !existsSync(markerPath)) {
-          // 改名成功但标记写入失败：保留新库（数据完整，记有迁移来源），标记由数据归位按迁移来源补写
-          return { ok: true, state: 'migrated', path: newPath, legacyPath, markerMissing: true };
-        }
-        return { ok: false, state: 'failed', path: legacyPath, error: String(err?.message || err) };
       }
     });
-  } catch (err) {
-    result = { ok: false, state: 'failed', path: legacyPath, error: String(err?.message || err) };
+  } catch {
+    return failed('库路径、迁移锁或标记无法安全核验，已保留原件');
   }
-
   if (result.state === 'migrated' || result.state === 'remigrated' || result.state === 'failed') {
     setMigrationSection('evolutionDb', {
       status: result.ok ? result.state : 'failed',
@@ -386,6 +415,7 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
       from: legacyPath,
       to: newPath,
       legacyKeptAsBackup: true,
+      ...(result.pendingCopies ? { pendingCopies: result.pendingCopies } : {}),
       ...(result.counts ? { counts: result.counts } : {}),
       ...(result.state === 'remigrated' && previousMarker ? {
         previousMigratedTo: String(previousMarker.migratedTo || ''),
@@ -411,30 +441,37 @@ export function repairLegacyMigrationMarkerLocked(dataDirOrOpts, { now = Date.no
   const legacyPath = getLegacyEvolutionDbPath(opts);
   const newPath = getHomeEvolutionDbPath(opts);
   const markerPath = getLegacyMigrationMarkerPath(opts);
-  if (legacyPath === newPath || !existsSync(newPath) || !existsSync(legacyPath) || existsSync(markerPath)) {
-    return { ok: true, state: 'nothing' };
+  try {
+    if (unsafeMemoryPath(newPath) || unsafeMemoryPath(legacyPath)) throw new Error('库路径异常');
+    if (samePath(legacyPath, newPath) || !checkDatabasePaths(newPath, { optional: true }) ||
+        !checkDatabasePaths(legacyPath, { optional: true }) || checkedMarker(markerPath)) {
+      return { ok: true, state: 'nothing' };
+    }
+  } catch {
+    return { ok: false, state: 'busy', error: 'legacy_marker_unverified' };
   }
   const nowIso = new Date(Number(now) || Date.now()).toISOString();
-  const ident = ensureLegacyDbId(legacyPath);
-  if (!ident.ok) return { ok: false, state: 'busy', error: ident.error };
   // 新库此刻读不到时不下结论（不把迁移时那个库误记成认不出来历的库），下一轮再补
   const origin = readMigratedFromResult(newPath);
   if (!origin.ok) return { ok: false, state: 'busy', error: 'home_db_unreadable' };
+  const ident = ensureLegacyDbId(legacyPath);
+  if (!ident.ok) return { ok: false, state: 'busy', error: ident.error };
   const from = origin.from;
   try {
     if (from && from.legacyDbId === ident.id) {
-      writeLegacyMigrationMarker(markerPath, {
+      writeMarker(markerPath, {
         migratedAt: from.migratedAt || nowIso,
         migratedTo: newPath,
         counts: from.counts,
         sequences: from.sequences,
+        digests: from.digests,
         legacyDbId: ident.id,
         signalWatermark: { legacyDbId: ident.id, id: Number(from.sequences.friction_signals || 0) },
         repaired: true
       });
       return { ok: true, state: 'repaired', sameDb: true };
     }
-    writeLegacyMigrationMarker(markerPath, {
+    writeMarker(markerPath, {
       migratedAt: nowIso,
       migratedTo: newPath,
       legacyDbId: '',
@@ -458,18 +495,17 @@ const missingHomeDbNoted = new Set();
  */
 export function resolveEvolutionDbLocation(dataDirOrOpts, { migrate = true, now = Date.now() } = {}) {
   const opts = normalizeOpts(dataDirOrOpts);
-  let newPath;
-  let legacyPath;
+  const newPath = getHomeEvolutionDbPath(opts);
+  const legacyPath = getLegacyEvolutionDbPath(opts);
   try {
-    newPath = getHomeEvolutionDbPath(opts);
-    legacyPath = getLegacyEvolutionDbPath(opts);
+    const { state } = inspectLocation(legacyPath, newPath, getLegacyMigrationMarkerPath(opts));
+    if (state === 'already' || samePath(legacyPath, newPath)) return { path: newPath, state: 'home' };
+    if (state) {
+      if (migrate && state === 'marked') noteMissingHomeDb(opts, newPath, now);
+      return { path: newPath, state: 'fresh' };
+    }
   } catch {
-    return { path: getHomeEvolutionDbPath(opts), state: 'fresh' };
-  }
-  if (existsSync(newPath) || legacyPath === newPath) return { path: newPath, state: 'home' };
-  if (!existsSync(legacyPath)) {
-    if (migrate) noteMissingHomeDb(opts, newPath, now);
-    return { path: newPath, state: 'fresh' };
+    return { path: legacyPath, state: 'legacy_fallback', error: '库路径或迁移标记无法核验' };
   }
   if (!migrate) return { path: legacyPath, state: 'legacy_fallback' };
 

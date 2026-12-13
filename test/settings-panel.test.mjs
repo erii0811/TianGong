@@ -5568,7 +5568,7 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
   }
 });
 
-test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提示新增了什么、旧库在哪、怎么处理；重新迁移的库不显示为迁移失败', async () => {
+async function withDivergedPanel(divergence, check) {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-diverged-'));
   const now = Date.now();
   const legacyPath = 'C:/Users/someone/AppData/plugin_data/tiangong/db/evolution.db';
@@ -5596,7 +5596,7 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
             relocation: {
               status: 'pending',
               bridgeStates: { pending: 1 }, reviewTickets: { pending: 2 },
-              evolutionDb: { state: 'diverged', reason: 'legacy_recreated', tables: ['evolution_inbox', 'project_memories'], rows: { evolution_inbox: 2, project_memories: 1 }, legacyPath }
+              evolutionDb: { state: 'diverged', legacyPath, ...divergence }
             },
             repos: []
           };
@@ -5616,20 +5616,41 @@ test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提
       sr.getElementById('evo-subtab-migration').click();
       await waitFor(() => sr.getElementById('evo-panel-migration')?.querySelector('[data-mi-field="relocationDiverged"]'));
       const panelEl = sr.getElementById('evo-panel-migration');
-      assert.match(panelEl.querySelector('[data-mi-field="relocation"]').textContent, /待完成 · 旧库：旧库里有迁移后新增的内容，未归位，需要你处理/);
+      const status = panelEl.querySelector('[data-mi-field="relocation"]').textContent;
       assert.match(panelEl.querySelector('[data-mi-field="relocationRecords"]')?.textContent || '', /共享状态 1 项、审阅票据 2 项.*保留/);
       const note = panelEl.querySelector('[data-mi-field="relocationDiverged"]').textContent;
-      assert.match(note, /旧版本进程又在原位置建了一个新库/);
-      assert.match(note, /收件箱提案 2 条、记忆 1 条没有并入新库/);
       assert.ok(note.includes(legacyPath), '提示旧库所在位置');
-      assert.match(note, /删除或移走这个文件/);
       assert.match(panelEl.querySelector('[data-mi-field="evolutionDb"]').textContent, /^已从旧库重新迁入天工目录/);
+      check(status, note);
     } finally {
       session.panel.unmount();
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
+}
+
+test('迁移与导入：旧库里有迁移后新增的内容（diverged）时提示新增了什么、旧库在哪、怎么处理；重新迁移的库不显示为迁移失败', async () => {
+  await withDivergedPanel({
+    reason: 'legacy_recreated', tables: ['evolution_inbox', 'project_memories'], rows: { evolution_inbox: 2, project_memories: 1 }
+  }, (status, note) => {
+    assert.match(status, /待完成 · 旧库：旧库里有迁移后新增的内容，未归位，需要你处理/);
+    assert.match(note, /旧版本进程又在原位置建了一个新库/);
+    assert.match(note, /收件箱提案 2 条、记忆 1 条没有并入新库/);
+    assert.match(note, /删除或移走这个文件/);
+  });
+});
+
+test('W1R4-19 面板区分修改删除和新增记录，不将旧线索误报为已并入', async () => {
+  await withDivergedPanel({
+    reason: 'written_after_migration', changedTables: ['friction_signals', 'project_memories'], rows: { evolution_inbox: 2 }
+  }, (status, note) => {
+    assert.match(status, /修改或删除/);
+    assert.match(note, /线索、记忆/);
+    assert.match(note, /收件箱提案 2 条/);
+    assert.match(note, /保留.*核对/);
+    assert.doesNotMatch(note, /线索已并入|删除或移走/);
+  });
 });
 
 test('W1R2-12 / W1R2-13 面板：规则文件是链接而目标写不了时写明链接目标与手工处理办法、不给接入与撤销；宿主里的技能目录是链接时标为用户自管、不给「备份后覆盖」', async () => {

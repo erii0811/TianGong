@@ -97,8 +97,9 @@ const RELOCATION_DB_LABELS: Record<string, string> = {
   failed: '移动失败'
 };
 
-// 旧库里线索之外的表（diverged 提示用）
+// 旧库分歧提示用
 const LEGACY_TABLE_LABELS: Record<string, string> = {
+  friction_signals: '线索',
   evolution_inbox: '收件箱提案',
   project_memories: '记忆'
 };
@@ -433,7 +434,10 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     if (reloc) {
       const evo = (reloc.evolutionDb || {}) as Record<string, unknown>;
       const dbState = String(evo.state || '');
-      kv(sec, '数据归位', `${reloc.status === 'done' ? '已完成' : '待完成'} · 旧库：${RELOCATION_DB_LABELS[dbState] || dbState || '-'}`, 'relocation');
+      const changed = dbState === 'diverged' && Array.isArray(evo.changedTables)
+        ? evo.changedTables.map(t => LEGACY_TABLE_LABELS[String(t)] || String(t)) : [];
+      const summary = changed.length ? '迁移后已有记录被修改或删除，未归位' : RELOCATION_DB_LABELS[dbState] || dbState || '-';
+      kv(sec, '数据归位', `${reloc.status === 'done' ? '已完成' : '待完成'} · 旧库：${summary}`, 'relocation');
       const shared = Number((reloc.bridgeStates as Record<string, unknown> | undefined)?.pending) || 0;
       const tickets = Number((reloc.reviewTickets as Record<string, unknown> | undefined)?.pending) || 0;
       if (shared || tickets) {
@@ -445,7 +449,10 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
         const origin = evo.reason === 'legacy_recreated'
           ? '旧库移走之后，旧版本进程又在原位置建了一个新库并写入内容'
           : '迁移之后，旧版本进程又往旧库里写了内容';
-        const note = createEl('p', 'hint', `${origin}：其中${parts.join('、') || '线索之外的内容'}没有并入新库（线索已并入）。旧库留在原处未动：${String(evo.legacyPath || '')}。需要保留的内容请在记忆台手动补录；确认不再需要后，关闭旧版本进程并删除或移走这个文件，下一轮会自动完成归位。`);
+        const detail = changed.length
+          ? `旧库中的${changed.join('、')}有修改或删除。${parts.length ? `另有新增的${parts.join('、')}未并入新库。` : ''}原件已保留在 ${String(evo.legacyPath || '')}。请先关闭旧版本进程，备份并核对两边的内容后再处理。`
+          : `${origin}：其中${parts.join('、') || '线索之外的内容'}没有并入新库（线索已并入）。旧库留在原处未动：${String(evo.legacyPath || '')}。需要保留的内容请在记忆台手动补录；确认不再需要后，关闭旧版本进程并删除或移走这个文件，下一轮会自动完成归位。`;
+        const note = createEl('p', 'hint', detail);
         note.setAttribute('data-mi-field', 'relocationDiverged');
         sec.appendChild(note);
       }
