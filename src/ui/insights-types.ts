@@ -1156,6 +1156,10 @@ export type EvolutionRpcMethod =
   | 'evolution.updateMemoryStatus'
   | 'evolution.runMiningNow'
   | 'evolution.runSemanticEvolveNow'
+  | 'evolution.reconsider'
+  | 'evolution.listReports'
+  | 'evolution.getReport'
+  | 'evolution.getDashboard'
   | 'evolution.syncMemoriesNow'
   | 'evolution.getConsoleState'
   | 'evolution.resyncMemoryFiles'
@@ -1272,6 +1276,8 @@ export interface EvolutionMemoryTrigger {
 }
 
 export interface EvolutionMemorySnapshot {
+  reviewDueMs?: number | null;
+  duplicateOf?: EvolutionDuplicateOf | null;
   id?: number;
   title?: string;
   memoryType?: string;

@@ -1,5 +1,5 @@
 /**
- * 天工（TianGong）「演进与记忆」控制台：收件箱、记忆台、技能库、迁移与导入、审查清单、画像与策略
+ * 天工（TianGong）「演进与记忆」控制台：收件箱、记忆台、看板、报告、技能库、迁移与导入、审查清单、画像与策略
  *
  * 设计基线：
  * - 零受限 DOM 注入 API，全量使用 createElement / createTextNode
@@ -20,18 +20,20 @@ import type {
   WorkspacePolicySnapshot
 } from './insights-types';
 import {
-  MEMORY_TYPE_LABELS,
+  createButton,
   createChoiceDialog,
   extractConversationIds,
   extractQuotes
 } from './evolution-common';
 import { mountMemoryConsole } from './memory-console-view';
+import { isReport, requiresReview, reviewDescription, renderMemoryUpdateDiff, REVIEW_GATE } from './evolution-review-view';
+import { mountEvolutionActivity, type LaunchKind } from './evolution-activity';
 import { createChangeReview, changeDescription, INDIVIDUAL_CHANGES } from './evolution-changes';
 import { mountMigrationImport } from './migration-import-view';
 import { mountReviewChecklist } from './review-checklist-view';
 import { mountSkillLibrary } from './skill-library-view';
 
-export type EvolutionSubtabId = 'inbox' | 'memories' | 'skills' | 'migration' | 'review' | 'policy';
+export type EvolutionSubtabId = 'inbox' | 'memories' | 'dashboard' | 'reports' | 'skills' | 'migration' | 'review' | 'policy';
 
 export interface EvolutionWorkspaceOption {
   workspaceRoot: string;
@@ -46,6 +48,7 @@ export interface EvolutionViewOptions {
   onStatus?: (text: string, isError?: boolean) => void;
   onOpenSettingsSection?: (section: 'ui' | 'services' | 'agent' | 'about') => void;
   onNavigateConversation?: (conversationId: string) => void;
+  onOpenEvolutionSettings?: () => void;
 }
 
 export interface EvolutionViewController {
@@ -216,6 +219,12 @@ function isLegacyCleanup(item: EvolutionInboxItem) {
       draft.reason === 'health_archive' && draft.action === 'archive');
 }
 
+function batchEligible(item: EvolutionInboxItem) {
+  return item.status === 'pending' && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
+    item.evidence?.sourceKind !== 'review' && !(item.targetKind === 'stale_cleanup' && item.draftPayload?.action !== 'downgrade') &&
+    !(item.targetKind === 'memory_update' && item.draftPayload?.action === 'forget');
+}
+
 function getApproveButtonMeta(kind: EvolutionTargetKind, draft?: EvolutionInboxItem['draftPayload']): {
   label: string;
   action: 'approve_private' | 'approve_shared';
@@ -299,6 +308,7 @@ function buildRecommendationInfo(
         reason: rawReason
       };
     case 'memory_update': {
+      if (requiresReview(item)) return { summary: reviewDescription(item).target, reason: rawReason };
       const action = draft.action === 'forget' ? '删除' : '修订';
       return {
         summary: `记忆${action}（#${String(draft.memoryId || '')} · 批准后按修订历史可撤销）`,
@@ -403,6 +413,7 @@ export function mountEvolutionView(
   let inboxItems: EvolutionInboxItem[] = [];
   let inboxStatusFilter = 'pending';
   let inboxKindFilter = '';
+  let linkedProposalId = 0;
   let inboxLoading = false;
   let inboxShowLoading = false;
   let inboxError = '';
@@ -449,10 +460,6 @@ export function mountEvolutionView(
   wsLabel.setAttribute('for', 'evo-workspace-select');
   const wsSelect = createEl('select', 'evo-select') as HTMLSelectElement;
   wsSelect.id = 'evo-workspace-select';
-  const defaultWsOpt = document.createElement('option');
-  defaultWsOpt.value = '';
-  defaultWsOpt.textContent = '全部观察工作区';
-  wsSelect.appendChild(defaultWsOpt);
   wsPickerWrap.append(wsLabel, wsSelect);
 
   const btnMineNow = createEl('button', 'btn btn-sm btn-accent', '立即挖掘') as HTMLButtonElement;
@@ -465,8 +472,12 @@ export function mountEvolutionView(
   btnSemanticEvolve.id = 'btn-evo-semantic-evolve';
   btnSemanticEvolve.type = 'button';
   btnSemanticEvolve.title =
-    '拉起隔离轻量（flash）会话运行 /evolve，将命令失败、反复编辑、门禁拦截等原始摩擦线索提炼为待审提案写入收件箱，严禁直接修改仓库源码。';
+    '主会话用强模型编排和裁决，flash 只做机械取证。未选工作区时自动选择一个项目。消耗模型配额，结果进入提炼报告与收件箱。';
 
+  const btnGlobal = createButton('全局提炼', 'btn btn-sm', 'btn-evo-global');
+  const btnReview = createButton('记忆复审', 'btn btn-sm', 'btn-evo-review');
+  btnGlobal.title = '合并所有工作区和项目外的证据，发起一次强模型提炼，消耗模型配额。';
+  btnReview.title = '复审全部工作区和全局记忆，发起一次强模型会话，消耗模型配额。';
   const btnBridgeNow = createEl('button', 'btn btn-sm btn-ghost', '同步记忆') as HTMLButtonElement;
   btnBridgeNow.id = 'btn-evo-bridge-now';
   btnBridgeNow.type = 'button';
@@ -475,7 +486,7 @@ export function mountEvolutionView(
   btnRefreshAll.id = 'btn-evo-refresh';
   btnRefreshAll.type = 'button';
 
-  quickActions.append(wsPickerWrap, btnMineNow, btnSemanticEvolve, btnBridgeNow, btnRefreshAll);
+  quickActions.append(wsPickerWrap, btnMineNow, btnSemanticEvolve, btnGlobal, btnReview, btnBridgeNow, btnRefreshAll);
   summaryTop.append(summaryStats, quickActions);
   const taskFeedbackEl = createEl('p', 'evo-task-feedback hint') as HTMLParagraphElement;
   taskFeedbackEl.id = 'evo-task-feedback';
@@ -518,14 +529,16 @@ export function mountEvolutionView(
     return btn;
   };
   const btnSubSkills = makeSubtab('evo-subtab-skills', '技能库');
+  const btnSubDashboard = makeSubtab('evo-subtab-dashboard', '演进看板');
+  const btnSubReports = makeSubtab('evo-subtab-reports', '提炼报告');
   const btnSubMigration = makeSubtab('evo-subtab-migration', '迁移与导入');
   const btnSubReview = makeSubtab('evo-subtab-review', '审查清单');
   const btnSubPolicy = makeSubtab('evo-subtab-policy', '画像与策略');
 
-  subtabGroup.append(btnSubInbox, btnSubMemories, btnSubSkills, btnSubMigration, btnSubReview, btnSubPolicy);
+  subtabGroup.append(btnSubInbox, btnSubMemories, btnSubDashboard, btnSubReports, btnSubSkills, btnSubMigration, btnSubReview, btnSubPolicy);
   subbar.appendChild(subtabGroup);
 
-  // 三个子视图面板
+  // 子视图面板
   const panelInbox = createEl('section', 'evo-subpanel') as HTMLElement;
   panelInbox.id = 'evo-panel-inbox';
   panelInbox.setAttribute('role', 'tabpanel');
@@ -546,6 +559,8 @@ export function mountEvolutionView(
     return el;
   };
   const panelSkills = makePanel('evo-panel-skills', 'evo-subtab-skills');
+  const panelDashboard = makePanel('evo-panel-dashboard', 'evo-subtab-dashboard');
+  const panelReports = makePanel('evo-panel-reports', 'evo-subtab-reports');
   const panelMigration = makePanel('evo-panel-migration', 'evo-subtab-migration');
   const panelReview = makePanel('evo-panel-review', 'evo-subtab-review');
   const panelPolicy = makePanel('evo-panel-policy', 'evo-subtab-policy');
@@ -589,7 +604,7 @@ export function mountEvolutionView(
       await Promise.all([loadSummary(), loadInbox()]);
     }
   });
-  root.append(summaryBar, subbar, panelInbox, panelMemories, panelSkills, panelMigration, panelReview, panelPolicy, confirmDlg, choiceDialog.element);
+  root.append(summaryBar, subbar, panelInbox, panelMemories, panelDashboard, panelReports, panelSkills, panelMigration, panelReview, panelPolicy, confirmDlg, choiceDialog.element);
   container.appendChild(root);
 
   // ---------------- 弹窗焦点管理 ----------------
@@ -738,7 +753,8 @@ export function mountEvolutionView(
     return `${detail}${guide}`;
   }
 
-  let activeQuickTaskKind: 'mining' | 'evolve' | 'bridge' | null = null;
+  type QuickTask = 'mining' | 'bridge' | LaunchKind;
+  let activeQuickTaskKind: QuickTask | null = null;
 
   function shouldSuggestSemanticEvolve(): boolean {
     const pending = Number(summaryData?.inboxByStatus?.pending ?? 0);
@@ -758,10 +774,10 @@ export function mountEvolutionView(
       ? `（当前优先工作区「${topWs.name}」${topWs.evolvePending} 条）`
       : '';
     if (detPending > 0 && evoPending > 0) {
-      return `收件箱暂无待审提案。当前有 ${detPending} 条确定性规则候选（达到高频门槛后由「立即挖掘」生成）和 ${evoPending} 条原始摩擦线索${topHint}，可点击「语义提炼」一键拉起隔离轻量会话（flash）运行 /evolve 写入收件箱。`;
+      return `收件箱暂无待审提案。当前有 ${detPending} 条确定性规则候选（达到高频门槛后由「立即挖掘」生成）和 ${evoPending} 条原始摩擦线索${topHint}。点击「语义提炼」启动强模型主会话，flash 仅做机械取证。`;
     }
     if (evoPending > 0) {
-      return `收件箱暂无待审提案。当前有 ${evoPending} 条原始摩擦线索${topHint}（命令失败、反复编辑、门禁拦截等），不会由「立即挖掘」自动生成，可点击「语义提炼」一键拉起隔离轻量会话（flash）运行 /evolve 送入收件箱。`;
+      return `收件箱暂无待审提案。当前有 ${evoPending} 条原始摩擦线索${topHint}（命令失败、反复编辑、门禁拦截等）。点击「语义提炼」启动强模型主会话，flash 仅做机械取证。`;
     }
     if (detPending > 0) {
       return `收件箱暂无待审提案。当前有 ${detPending} 条确定性规则候选，暂未跨过高频门槛（如同类修复需 >=3 次且跨 >=2 会话）；可稍后点击「立即挖掘」或点击「语义提炼」深度分析。`;
@@ -776,9 +792,12 @@ export function mountEvolutionView(
     btnSemanticEvolve.textContent = suggest ? `语义提炼 (${evoPending})` : '语义提炼';
     btnSemanticEvolve.classList.toggle('is-suggested', suggest);
 
-    const pairs: Array<[HTMLButtonElement, 'mining' | 'evolve' | 'bridge']> = [
+    activity.syncBusy();
+    const pairs: Array<[HTMLButtonElement, QuickTask]> = [
       [btnMineNow, 'mining'],
-      [btnSemanticEvolve, 'evolve'],
+      [btnSemanticEvolve, 'semantic'],
+      [btnReview, 'review'],
+      [btnGlobal, 'global'],
       [btnBridgeNow, 'bridge']
     ];
     for (const [el, kind] of pairs) {
@@ -793,7 +812,7 @@ export function mountEvolutionView(
     const emptyEvolveBtn = panelInbox.querySelector('#btn-evo-empty-semantic-evolve') as HTMLButtonElement | null;
     if (emptyEvolveBtn) {
       emptyEvolveBtn.disabled = busy;
-      if (activeQuickTaskKind === 'evolve') {
+      if (activeQuickTaskKind === 'semantic') {
         emptyEvolveBtn.setAttribute('aria-busy', 'true');
       } else {
         emptyEvolveBtn.removeAttribute('aria-busy');
@@ -869,7 +888,7 @@ export function mountEvolutionView(
     wsSelect.textContent = '';
     const allOpt = document.createElement('option');
     allOpt.value = '';
-    allOpt.textContent = observedWorkspaces.length > 0 ? '全部观察工作区' : '默认工作区';
+    allOpt.textContent = '全部观察工作区';
     wsSelect.appendChild(allOpt);
     for (const ws of observedWorkspaces) {
       const opt = document.createElement('option');
@@ -921,7 +940,7 @@ export function mountEvolutionView(
   function renderInbox() {
     panelInbox.textContent = '';
 
-    const hasFilters = Boolean(inboxStatusFilter !== 'pending' || inboxKindFilter);
+    const hasFilters = Boolean(linkedProposalId || inboxStatusFilter !== 'pending' || inboxKindFilter);
     const visibleItems = inboxItems.filter((item) => {
       if (inboxStatusFilter && item.status !== inboxStatusFilter) return false;
       if (inboxKindFilter && item.targetKind !== inboxKindFilter) return false;
@@ -951,6 +970,7 @@ export function mountEvolutionView(
     }
     statusSel.value = inboxStatusFilter;
     statusSel.addEventListener('change', () => {
+      linkedProposalId = 0;
       inboxStatusFilter = statusSel.value;
       void loadInbox();
     });
@@ -973,6 +993,7 @@ export function mountEvolutionView(
     }
     kindSel.value = inboxKindFilter;
     kindSel.addEventListener('change', () => {
+      linkedProposalId = 0;
       inboxKindFilter = kindSel.value;
       void loadInbox();
     });
@@ -981,7 +1002,7 @@ export function mountEvolutionView(
     filterGroup.append(statusItem, kindItem);
     const metaRight = createEl('div', 'toolbar-right');
     metaRight.appendChild(createEl('span', 'events-summary evo-tabular', `当前展示 ${visibleItems.length} 条提案`));
-    const pendingVisible = visibleItems.filter((i) => i.status === 'pending' && !INDIVIDUAL_CHANGES.has(i.targetKind));
+    const pendingVisible = visibleItems.filter(batchEligible);
     for (const id of [...batchSelected]) {
       if (!pendingVisible.some((i) => i.id === id)) batchSelected.delete(id);
     }
@@ -1017,7 +1038,18 @@ export function mountEvolutionView(
       metaRight.appendChild(batchBox);
     }
     toolbar.append(filterGroup, metaRight);
-    panelInbox.append(toolbar, changeReview.root);
+    panelInbox.append(toolbar);
+    if (linkedProposalId) {
+      const leave = createButton(`正在查看提案 #${linkedProposalId} · 返回待审列表`, 'btn btn-sm', 'btn-evo-leave-proposal');
+      leave.addEventListener('click', () => {
+        linkedProposalId = 0;
+        inboxStatusFilter = 'pending';
+        void loadInbox();
+      });
+      toolbar.appendChild(leave);
+    } else {
+      panelInbox.appendChild(changeReview.root);
+    }
 
     if (inboxShowLoading && !inboxLoadedOnce) {
       const box = createEl('div', 'evo-state-box');
@@ -1039,7 +1071,7 @@ export function mountEvolutionView(
 
     if (visibleItems.length === 0) {
       const emptyBox = createEl('div', 'evo-state-box');
-      const emptyHint = hasFilters ? '当前筛选条件下无匹配演进提案。' : buildInboxEmptyHint();
+      const emptyHint = linkedProposalId ? '未找到关联提案，请刷新报告核对。' : hasFilters ? '当前筛选条件下无匹配演进提案。' : buildInboxEmptyHint();
       const emptyHintEl = createEl('p', 'hint', emptyHint);
       emptyHintEl.id = 'evo-inbox-empty-hint';
       emptyBox.appendChild(emptyHintEl);
@@ -1048,6 +1080,7 @@ export function mountEvolutionView(
         resetBtn.id = 'btn-evo-reset-inbox-filter';
         resetBtn.type = 'button';
         resetBtn.addEventListener('click', () => {
+          linkedProposalId = 0;
           inboxStatusFilter = 'pending';
           inboxKindFilter = '';
           void loadInbox().then(() => {
@@ -1062,14 +1095,14 @@ export function mountEvolutionView(
         emptyEvolveBtn.id = 'btn-evo-empty-semantic-evolve';
         emptyEvolveBtn.type = 'button';
         emptyEvolveBtn.disabled = activeQuickTaskKind !== null;
-        if (activeQuickTaskKind === 'evolve') {
+        if (activeQuickTaskKind === 'semantic') {
           emptyEvolveBtn.setAttribute('aria-busy', 'true');
         }
         if (!shouldSuggestSemanticEvolve()) {
           emptyEvolveBtn.setAttribute('hidden', '');
         }
         emptyEvolveBtn.addEventListener('click', () => {
-          void runQuickTask('evolve');
+          void runQuickTask('semantic');
         });
 
         const decidedCount = getDecidedInboxCount();
@@ -1147,11 +1180,41 @@ export function mountEvolutionView(
       if (item.targetKind === 'memory_update') {
         card.appendChild(renderMemoryUpdateDiff(item));
       }
+      if (isReport(item)) {
+        const links = createEl('div', 'evo-item-actions');
+        const runId = Number(item.evidence.runId);
+        if (Number.isSafeInteger(runId) && runId > 0) {
+          const report = createButton(`查看提炼报告 #${runId}`);
+          report.setAttribute('data-evo-report', String(runId));
+          report.addEventListener('click', () => openReport(runId));
+          links.appendChild(report);
+        }
+        links.appendChild(createEl('span', 'hint', '绑定原项目与落地范围'));
+        const related = new Set([item.draftPayload?.memoryId, ...(Array.isArray(item.evidence.memoryIds) ? item.evidence.memoryIds : [])]);
+        for (const id of related) {
+          if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) continue;
+          const memory = createButton(`记忆 #${id}`, 'btn btn-sm btn-ghost');
+          memory.setAttribute('data-evo-memory', String(id));
+          memory.addEventListener('click', () => openMemory(id));
+          links.appendChild(memory);
+        }
+        card.appendChild(links);
+        if (MEMORY_TARGET_KINDS.has(item.targetKind)) {
+          const draft = item.draftPayload || {};
+          for (const key of ['title', 'description', 'guidance', 'body', 'why', 'howToApply']) {
+            if (draft[key]) card.appendChild(createEl('p', 'evo-mc-text', String(draft[key])));
+          }
+        }
+        if (item.evidence.sourceKind === 'review' && (item.targetKind === 'rule_patch' ||
+            item.targetKind === 'tier_change' && item.draftPayload?.toTier === 'T3')) {
+          card.appendChild(createEl('p', 'hint', REVIEW_GATE));
+        }
+      }
 
       const rec = buildRecommendationInfo(item, wsInfo?.name || '');
       const recLine = createEl('div', 'evo-recommend-line');
       recLine.setAttribute('data-proposal-recommendation', item.targetKind);
-      recLine.appendChild(createEl('span', 'evo-recommend-label', '推荐落地：'));
+      recLine.appendChild(createEl('span', 'evo-recommend-label', isReport(item) ? '提案目标：' : '推荐落地：'));
       recLine.appendChild(createEl('span', 'evo-recommend-text', rec.summary));
       if (rec.reason) {
         recLine.appendChild(createEl('span', 'evo-recommend-reason', ` · 理由：${rec.reason}`));
@@ -1177,7 +1240,7 @@ export function mountEvolutionView(
         const actions = createEl('div', 'evo-item-actions');
         const busy = decidingIds.has(item.id);
 
-        if (MEMORY_TARGET_KINDS.has(item.targetKind)) {
+        if (MEMORY_TARGET_KINDS.has(item.targetKind) && !isReport(item)) {
           const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
           const draftStackTag = typeof draft.stackTag === 'string' ? draft.stackTag.trim() : '';
           const canTargetProjectPrivate = Boolean(wsInfo || selectedWorkspaceRoot);
@@ -1269,6 +1332,7 @@ export function mountEvolutionView(
           actions.append(pickerWrap, btnApprove, btnReject);
         } else {
           const approveMeta = getApproveButtonMeta(item.targetKind, item.draftPayload);
+          if (requiresReview(item)) approveMeta.label = '核对' + reviewDescription(item).label;
           const btnApprove = createEl('button', 'btn btn-sm btn-accent', approveMeta.label) as HTMLButtonElement;
           btnApprove.type = 'button';
           btnApprove.setAttribute('data-evo-action', approveMeta.action);
@@ -1288,7 +1352,7 @@ export function mountEvolutionView(
             void handleDecideProposal(item, 'reject', btnReject);
           });
 
-          if (!isLegacyCleanup(item)) actions.appendChild(btnApprove);
+          if (!isLegacyCleanup(item) && (!requiresReview(item) || item.memoryBefore)) actions.appendChild(btnApprove);
           actions.appendChild(btnReject);
         }
 
@@ -1302,67 +1366,6 @@ export function mountEvolutionView(
     panelInbox.appendChild(list);
   }
 
-  const DIFF_FIELDS: Array<[string, string]> = [
-    ['title', '标题'],
-    ['memoryType', '类型'],
-    ['description', '摘要'],
-    ['body', '正文'],
-    ['why', '为什么'],
-    ['howToApply', '适用条件'],
-    ['hosts', '宿主'],
-    ['triggers', '触发器']
-  ];
-
-  function diffValueText(key: string, val: unknown): string {
-    if (val === undefined || val === null) return '';
-    if (key === 'memoryType') return `${MEMORY_TYPE_LABELS[String(val)] || String(val)}（${String(val)}）`;
-    if (Array.isArray(val)) {
-      return val.map((v) => (v && typeof v === 'object' && 'kind' in (v as Record<string, unknown>)
-        ? `${String((v as Record<string, unknown>).kind)}:${String((v as Record<string, unknown>).value)}`
-        : String(v))).join('、');
-    }
-    return String(val);
-  }
-
-  function renderMemoryUpdateDiff(item: EvolutionInboxItem): HTMLElement {
-    const box = createEl('div', 'evo-diff');
-    box.setAttribute('data-proposal-diff', String(item.id));
-    const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
-    const before = item.memoryBefore || null;
-    const isForget = draft.action === 'forget';
-    if (!before) {
-      box.appendChild(createEl('p', 'hint', `目标记忆 #${String(draft.memoryId || '')} 已不存在，批准会失败，可直接驳回。`));
-      return box;
-    }
-    if (isForget) {
-      box.appendChild(createEl('p', 'evo-diff-title', `删除记忆 #${before.id}「${before.title || ''}」`));
-      const del = createEl('div', 'evo-diff-row');
-      del.appendChild(createEl('span', 'evo-diff-label', '正文'));
-      del.appendChild(createEl('del', 'evo-diff-before', before.body || ''));
-      box.appendChild(del);
-      return box;
-    }
-    const patch = draft.patch && typeof draft.patch === 'object' ? draft.patch as Record<string, unknown> : {};
-    box.appendChild(createEl('p', 'evo-diff-title', `修订记忆 #${before.id}「${before.title || ''}」`));
-    let changed = 0;
-    for (const [key, label] of DIFF_FIELDS) {
-      if (patch[key] === undefined) continue;
-      const beforeText = diffValueText(key, (before as Record<string, unknown>)[key]);
-      const afterText = diffValueText(key, patch[key]);
-      if (beforeText === afterText) continue;
-      changed += 1;
-      const row = createEl('div', 'evo-diff-row');
-      row.setAttribute('data-diff-field', key);
-      row.appendChild(createEl('span', 'evo-diff-label', label));
-      const pair = createEl('div', 'evo-diff-pair');
-      pair.appendChild(createEl('del', 'evo-diff-before', beforeText || '（空）'));
-      pair.appendChild(createEl('ins', 'evo-diff-after', afterText || '（空）'));
-      row.appendChild(pair);
-      box.appendChild(row);
-    }
-    if (changed === 0) box.appendChild(createEl('p', 'hint', '与当前内容相同。'));
-    return box;
-  }
 
   function renderEvidenceDetails(item: EvolutionInboxItem): HTMLElement | null {
     const evidence = item.evidence && typeof item.evidence === 'object' ? item.evidence : {};
@@ -1408,10 +1411,10 @@ export function mountEvolutionView(
 
   async function handleBatchDecision(kind: 'approve' | 'reject') {
     if (decidingBatch.active) return;
-    const targets = inboxItems.filter((i) => batchSelected.has(i.id) && i.status === 'pending' && !INDIVIDUAL_CHANGES.has(i.targetKind));
+    const targets = inboxItems.filter((i) => batchSelected.has(i.id) && batchEligible(i));
     if (targets.length === 0) return;
     const plan = targets.map((item) => {
-      const effectiveKind: EvolutionTargetKind = kind === 'reject'
+      const effectiveKind: EvolutionTargetKind = kind === 'reject' || isReport(item)
         ? item.targetKind
         : (selectedProposalTargets.get(item.id) || item.targetKind);
       const repoWrite = kind === 'approve' && (
@@ -1461,12 +1464,14 @@ export function mountEvolutionView(
           id: p.item.id,
           proposalId: p.item.id,
           action: p.action,
-          workspaceRoot: (matchedWs || selectedWorkspaceRoot) || undefined,
+          workspaceRoot: (matchedWs || (!isReport(p.item) && selectedWorkspaceRoot)) || undefined,
           ...(kind === 'approve' && MEMORY_TARGET_KINDS.has(p.item.targetKind) ? { targetKind: p.effectiveKind } : {}),
           ...(p.repoWrite ? { confirmSharedWrite: true } : {})
         }) as Record<string, unknown> | null;
         if (res && res.requiresConfirmation === true) {
           failed.push(`${p.item.title}（需要单独确认写入路径）`);
+        } else if (res?.ok !== true) {
+          failed.push(`${p.item.title}（${res?.error || '未确认审批结果'}）`);
         } else {
           ok += 1;
           selectedProposalTargets.delete(p.item.id);
@@ -1479,10 +1484,9 @@ export function mountEvolutionView(
     decidingBatch.active = false;
     batchSelected.clear();
     const verb = kind === 'reject' ? '驳回' : '采纳';
-    options.onStatus?.(
-      failed.length > 0 ? `批量${verb}：成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join('；')}` : `已批量${verb} ${ok} 条提案`,
-      failed.length > 0
-    );
+    const message = failed.length > 0 ? `批量${verb}：成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join('；')}` : `已批量${verb} ${ok} 条提案`;
+    options.onStatus?.(message, failed.length > 0);
+    setTaskFeedback(message, failed.length > 0);
     memoryConsole.markStale();
     skillLibrary.markStale();
     await Promise.all([loadSummary(), loadInbox()]);
@@ -1505,21 +1509,23 @@ export function mountEvolutionView(
     try {
       const wsHash = getSelectedWorkspaceHash();
       const res = await options.callHost('evolution.listInbox', {
-        workspaceHash: wsHash || undefined,
+        ...(linkedProposalId ? { proposalId: linkedProposalId } : { workspaceHash: wsHash || undefined }),
         status: inboxStatusFilter || undefined,
         targetKind: inboxKindFilter || undefined,
         limit: 100
       });
       if (disposed || seq !== inboxSeq) return;
-      inboxItems = normalizeListResponse<EvolutionInboxItem>(res, ['items', 'proposals']);
+      if (res?.ok === false) throw new Error(res.error || '未能读取提案');
+      inboxItems = normalizeListResponse<EvolutionInboxItem>(res, ['items', 'proposals'])
+        .filter(i => !linkedProposalId || i.id === linkedProposalId);
       inboxLoadedOnce = true;
       inboxError = '';
     } catch (err: any) {
       if (disposed || seq !== inboxSeq) return;
       inboxError = err?.message || '读取收件箱失败';
     } finally {
-      clearLoadingTimer('inbox');
       if (!disposed && seq === inboxSeq) {
+        clearLoadingTimer('inbox');
         inboxLoading = false;
         inboxShowLoading = false;
         renderInbox();
@@ -1537,7 +1543,7 @@ export function mountEvolutionView(
     const matchedWs = item.workspaceHash
       ? (observedWorkspaces.find((w) => w.workspaceHash === item.workspaceHash)?.workspaceRoot || item.workspaceRoot || '')
       : '';
-    const wsRoot = matchedWs || selectedWorkspaceRoot || '';
+    const wsRoot = matchedWs || (!isReport(item) && selectedWorkspaceRoot) || '';
     if (action !== 'reject' && INDIVIDUAL_CHANGES.has(item.targetKind)) {
       decidingIds.add(item.id);
       triggerBtn.disabled = true;
@@ -1549,7 +1555,7 @@ export function mountEvolutionView(
       }
       return;
     }
-    const effectiveKind: EvolutionTargetKind = action === 'reject'
+    const effectiveKind: EvolutionTargetKind = action === 'reject' || isReport(item)
       ? item.targetKind
       : (chosenTargetKind || selectedProposalTargets.get(item.id) || item.targetKind);
     const effectiveAction: 'approve_private' | 'approve_shared' | 'reject' = action === 'reject'
@@ -1559,6 +1565,18 @@ export function mountEvolutionView(
     let restoreActionFocusOnCancel = false;
     const predictedPath = resolveProposalSharedPath(item, effectiveKind);
 
+    if (effectiveAction !== 'reject' && requiresReview(item)) {
+      if (!item.memoryBefore || choiceDialog.isOpen()) return;
+      const review = reviewDescription(item);
+      const answer = await choiceDialog.ask({
+        title: '确认' + review.target,
+        message: review.effect,
+        lines: [item.workspaceName || item.workspaceHash, item.memoryBefore.title || '', review.reason],
+        danger: review.danger,
+        okLabel: '批准' + review.label
+      });
+      if (!answer.ok || disposed) return;
+    }
     if (effectiveAction !== 'reject' && REPO_SHARED_WRITE_KINDS.has(effectiveKind)) {
       if (isElementFocusableSafe(triggerBtn)) triggerBtn.focus();
       const confirmed = await confirmSharedWrite(
@@ -1582,7 +1600,7 @@ export function mountEvolutionView(
     decidingIds.add(item.id);
     renderInbox();
     try {
-      const firstRes: any = await options.callHost('evolution.decideProposal', requestPayload);
+      let firstRes: any = await options.callHost('evolution.decideProposal', requestPayload);
       if (disposed) return;
 
       if (firstRes && firstRes.requiresConfirmation === true && !hasSharedWriteConfirm) {
@@ -1599,24 +1617,29 @@ export function mountEvolutionView(
           restoreActionFocusOnCancel = true;
           return;
         }
-        await options.callHost('evolution.decideProposal', {
+        firstRes = await options.callHost('evolution.decideProposal', {
           ...requestPayload,
           confirmSharedWrite: true
         });
         if (disposed) return;
       }
 
+      if (firstRes?.ok !== true || firstRes.requiresConfirmation) {
+        throw new Error(firstRes?.error || '未确认审批结果，请刷新核对');
+      }
       selectedProposalTargets.delete(item.id);
       const label = effectiveAction === 'reject'
         ? '已驳回提案'
         : `已按「${TARGET_KIND_META[effectiveKind]?.label || effectiveKind}」采纳提案`;
       options.onStatus?.(`${label}：${item.title}`);
+      setTaskFeedback(`${label}：${item.title}${firstRes.indexPending ? ' · 索引待更新' : ''}`);
       memoryConsole.markStale();
       skillLibrary.markStale();
       await Promise.all([loadSummary(), loadInbox()]);
     } catch (err: any) {
       if (!disposed) {
         options.onStatus?.(`提案处理失败：${err?.message || '请重试'}`, true);
+        setTaskFeedback(`提案处理失败：${err?.message || '请重试'}`, true);
       }
     } finally {
       decidingIds.delete(item.id);
@@ -1655,6 +1678,7 @@ export function mountEvolutionView(
     onNavigateConversation: options.onNavigateConversation,
     onOpenImportSettings: () => setActiveSubtab('migration'),
     onOpenInbox: (rules, memoryId) => {
+      linkedProposalId = 0;
       if (rules) changeReview.openRules(memoryId);
       else {
         inboxStatusFilter = 'pending';
@@ -1663,7 +1687,40 @@ export function mountEvolutionView(
       inboxLoadedOnce = false;
       setActiveSubtab('inbox');
     },
+    onOpenReport: openReport,
     onDataChanged: () => { inboxLoadedOnce = false; void loadSummary(); }
+  });
+  function openReport(id: number) {
+    activity.selectReport(id);
+    setActiveSubtab('reports');
+    btnSubReports.focus();
+  }
+  function openMemory(id: number) {
+    setActiveSubtab('memories');
+    memoryConsole.showMemory(id);
+  }
+  const activity = mountEvolutionActivity(panelDashboard, panelReports, {
+    callHost: options.callHost,
+    workspaceHash: getSelectedWorkspaceHash,
+    workspaceName: (hash) => resolveWorkspaceDisplay(hash)?.name || '全局',
+    settings: options.onOpenEvolutionSettings,
+    busy: () => activeQuickTaskKind !== null,
+    conversation: options.onNavigateConversation,
+    openReport,
+    openMemory,
+    openProposal(id) {
+      linkedProposalId = id;
+      inboxStatusFilter = '';
+      inboxKindFilter = '';
+      batchSelected.clear();
+      inboxLoadedOnce = false;
+      inboxItems = [];
+      inboxShowLoading = true;
+      renderInbox();
+      setActiveSubtab('inbox');
+      btnSubInbox.focus();
+    },
+    reconsider: (id, topic) => { void confirmLaunch('reconsider', id, topic); }
   });
   const skillLibrary = mountSkillLibrary(panelSkills, {
     callHost: options.callHost,
@@ -2024,39 +2081,72 @@ export function mountEvolutionView(
     }
   }
 
-  async function runQuickTask(kind: 'mining' | 'evolve' | 'bridge') {
+  async function confirmLaunch(kind: 'global' | 'review' | 'reconsider', decisionId?: number, topic?: string) {
+    if (activeQuickTaskKind || choiceDialog.isOpen()) return;
+    const message = kind === 'reconsider'
+      ? '仅对这一个剔除主题发起定点重审。发起后原结论保持不变，只有新报告得出不同结论才记为改判。'
+      : kind === 'review' ? '复审全部工作区与全局记忆，核对失守、漏送、重复或过时的证据。'
+        : '汇总全部工作区和项目外的偏好与工具链证据，提议全局记忆或天工规则。';
+    const answer = await choiceDialog.ask({
+      title: kind === 'reconsider' ? '申请改判 · 定点重审' : kind === 'review' ? '发起记忆复审' : '发起全局提炼',
+      message,
+      lines: [topic ? `判断 #${decisionId} · ${topic}` : '', '会在「天工演进」启动强模型会话，消耗模型配额。提案需在收件箱审批。'],
+      okLabel: '确认发起'
+    });
+    if (answer.ok && !disposed) await runQuickTask(kind, decisionId);
+  }
+
+  async function runQuickTask(kind: QuickTask, decisionId?: number) {
     if (activeQuickTaskKind !== null) return;
     const seq = ++quickTaskSeq;
-    const method = kind === 'mining'
-      ? 'evolution.runMiningNow'
-      : (kind === 'evolve' ? 'evolution.runSemanticEvolveNow' : 'evolution.syncMemoriesNow');
-    const label = kind === 'mining' ? '演进挖掘' : (kind === 'evolve' ? '语义提炼' : '记忆同步');
+    const launch = kind !== 'mining' && kind !== 'bridge';
+    const method = kind === 'mining' ? 'evolution.runMiningNow' : kind === 'bridge' ? 'evolution.syncMemoriesNow' :
+      kind === 'reconsider' ? 'evolution.reconsider' : 'evolution.runSemanticEvolveNow';
+    const label = { mining: '演进挖掘', bridge: '记忆同步', semantic: '语义提炼',
+      global: '全局提炼', review: '记忆复审', reconsider: '定点重审' }[kind];
     activeQuickTaskKind = kind;
     syncQuickTaskButtons();
     setTaskFeedback(`正在执行${label}…`, false);
     options.onStatus?.(`正在执行${label}…`);
     try {
       const wsRoot = selectedWorkspaceRoot;
-      const res = await options.callHost(method, { workspaceRoot: wsRoot || undefined }) as Record<string, unknown> | null;
+      const params = kind === 'reconsider' ? { decisionId } : kind === 'global' || kind === 'review' ? { kind } :
+        { ...(kind === 'semantic' ? { kind } : {}), workspaceRoot: wsRoot || undefined };
+      const res = await options.callHost(method, params, launch ? 90_000 : undefined) as Record<string, unknown> | null;
       if (disposed) return;
       if (seq === quickTaskSeq) {
         const customSummary = typeof res?.summary === 'string' ? res.summary.trim() : '';
         const isSkipped = Boolean(res?.skipped);
-        const isFailed = !isSkipped && res?.ok === false;
+        const isFailed = !isSkipped && (res?.ok === false || (launch && res?.ok !== true));
+        const success = !launch ? `已完成${label}` : res?.alreadyRunning ? `${label}会话已在运行` :
+          res?.runId || res?.conversationId ? `已启动${label}，等待报告` : `尚未确认${label}进度，请刷新报告`;
         let feedbackText = isFailed
           ? `${label}失败（${String(res?.reason || res?.code || '内部异常').trim() || '内部异常'}）`
-          : `已完成${label}`;
+          : success;
         if (customSummary) {
           feedbackText = customSummary;
         } else if (isSkipped) {
-          feedbackText = `${label}已跳过（${formatSkippedReason(res?.reason)}）`;
+          feedbackText = `${label}已跳过（${formatSkippedReason(res?.reason || res?.code)}）`;
         }
         setTaskFeedback(feedbackText, isFailed);
-        const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : `已完成${label}`);
+        if (launch && Number.isSafeInteger(res?.runId) && Number(res?.runId) > 0) {
+          const id = Number(res?.runId);
+          const link = createButton(`查看报告 #${id}`, 'btn btn-sm', 'btn-evo-launched-report');
+          link.addEventListener('click', () => openReport(id));
+          taskFeedbackEl.appendChild(link);
+        }
+        if (launch && options.onNavigateConversation && typeof res?.conversationId === 'string' && /^[a-z0-9_-]{1,128}$/i.test(res.conversationId)) {
+          const id = res.conversationId;
+          const link = createButton('打开会话', 'btn btn-sm', 'btn-evo-launched-session');
+          link.addEventListener('click', () => options.onNavigateConversation?.(id));
+          taskFeedbackEl.appendChild(link);
+        }
+        const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : success);
         const shortStatus = feedbackText.length > 36 ? fallbackShort : feedbackText;
         options.onStatus?.(shortStatus, isFailed);
       }
-      await refreshAllData();
+      if (!launch) await refreshAllData();
+      else if (activeSubtab === 'reports' || activeSubtab === 'dashboard') await activity.load(activeSubtab);
     } catch (err: any) {
       if (!disposed && seq === quickTaskSeq) {
         const errMsg = `${label}失败：${err?.message || '请重试'}`;
@@ -2086,6 +2176,7 @@ export function mountEvolutionView(
     else if (activeSubtab === 'skills') await skillLibrary.load();
     else if (activeSubtab === 'migration') await migrationImport.load();
     else if (activeSubtab === 'review') await reviewChecklist.load();
+    else if (activeSubtab === 'reports' || activeSubtab === 'dashboard') await activity.load(activeSubtab);
     else await loadPolicy();
   }
 
@@ -2099,6 +2190,8 @@ export function mountEvolutionView(
     const pairs: Array<[EvolutionSubtabId, HTMLButtonElement, HTMLElement]> = [
       ['inbox', btnSubInbox, panelInbox],
       ['memories', btnSubMemories, panelMemories],
+      ['dashboard', btnSubDashboard, panelDashboard],
+      ['reports', btnSubReports, panelReports],
       ['skills', btnSubSkills, panelSkills],
       ['migration', btnSubMigration, panelMigration],
       ['review', btnSubReview, panelReview],
@@ -2116,6 +2209,8 @@ export function mountEvolutionView(
     }
     if (tab === 'inbox' && !inboxLoadedOnce) {
       void loadInbox();
+    } else if (tab === 'reports' || tab === 'dashboard') {
+      void activity.load(tab);
     } else if (tab === 'memories' && !memoryConsole.isLoadedOnce()) {
       void memoryConsole.load();
     } else if (tab === 'skills' && !skillLibrary.isLoadedOnce()) {
@@ -2133,6 +2228,8 @@ export function mountEvolutionView(
   const subtabBtns: Array<[EvolutionSubtabId, HTMLButtonElement]> = [
     ['inbox', btnSubInbox],
     ['memories', btnSubMemories],
+    ['dashboard', btnSubDashboard],
+    ['reports', btnSubReports],
     ['skills', btnSubSkills],
     ['migration', btnSubMigration],
     ['review', btnSubReview],
@@ -2158,6 +2255,10 @@ export function mountEvolutionView(
 
   wsSelect.addEventListener('change', () => {
     selectedWorkspaceRoot = wsSelect.value;
+    activity.reset();
+    memoryConsole.clearLink();
+    if (linkedProposalId) inboxStatusFilter = 'pending';
+    linkedProposalId = 0;
     selectedProposalTargets.clear();
     batchSelected.clear();
     markAllSubviewsStale();
@@ -2165,7 +2266,9 @@ export function mountEvolutionView(
   });
 
   btnMineNow.addEventListener('click', () => { void runQuickTask('mining'); });
-  btnSemanticEvolve.addEventListener('click', () => { void runQuickTask('evolve'); });
+  btnSemanticEvolve.addEventListener('click', () => { void runQuickTask('semantic'); });
+  btnGlobal.addEventListener('click', () => { void confirmLaunch('global'); });
+  btnReview.addEventListener('click', () => { void confirmLaunch('review'); });
   btnBridgeNow.addEventListener('click', () => { void runQuickTask('bridge'); });
   btnRefreshAll.addEventListener('click', () => { void refreshAllData(); });
 
@@ -2198,6 +2301,11 @@ export function mountEvolutionView(
     },
     notifyEvolutionUpdated: (payload) => {
       if (disposed) return;
+      const action = (payload as { action?: string })?.action;
+      if (action === 'evolveRun' || action === 'autoEvolveSetting') {
+        if (activeSubtab === 'reports' || activeSubtab === 'dashboard') void activity.load(activeSubtab);
+        return;
+      }
       const candidate = payload && typeof payload === 'object' && 'summary' in (payload as Record<string, unknown>)
         ? (payload as Record<string, unknown>).summary
         : payload;
@@ -2219,7 +2327,8 @@ export function mountEvolutionView(
       if (activeBefore !== 'memories') memoryConsole.markStale();
       if (activeBefore !== 'skills') skillLibrary.markStale();
       if (activeBefore !== 'migration') migrationImport.markStale();
-      if (activeBefore === 'inbox' || activeBefore === 'memories' || activeBefore === 'skills' || activeBefore === 'migration') {
+      if (activeBefore === 'inbox' || activeBefore === 'memories' || activeBefore === 'skills' || activeBefore === 'migration' ||
+          activeBefore === 'reports' || activeBefore === 'dashboard') {
         void loadActiveSubview();
       }
     },
@@ -2240,6 +2349,7 @@ export function mountEvolutionView(
       policySeq += 1;
       clearLoadingTimer('inbox');
       clearLoadingTimer('policy');
+      activity.reset();
       memoryConsole.dispose();
       skillLibrary.dispose();
       migrationImport.dispose();

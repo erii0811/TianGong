@@ -10,6 +10,7 @@
 
 import type { EvolutionMemoryItem, EvolutionMemoryScope, InsightsHostCaller } from './insights-types';
 import { createConstraintSection } from './memory-constraints';
+import { REVIEW_LABELS } from './evolution-review-view';
 import {
   ACTOR_LABELS,
   CHANNEL_LABELS,
@@ -55,10 +56,13 @@ export interface MemoryConsoleDeps {
   onNavigateConversation?: (conversationId: string) => void;
   onOpenImportSettings?: () => void;
   onOpenInbox: (rules: boolean, memoryId?: number) => void;
+  onOpenReport: (runId: number) => void;
   onDataChanged?: () => void;
 }
 
 export interface MemoryConsoleController {
+  showMemory: (id: number) => void;
+  clearLink: () => void;
   load: () => Promise<void>;
   isLoadedOnce: () => boolean;
   markStale: () => void;
@@ -102,6 +106,7 @@ interface ConsoleState {
 }
 
 interface DetailRevision {
+  evidence?: { operation?: string; group?: number[]; runId?: number };
   id: number;
   ts: number;
   action: string;
@@ -236,6 +241,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   const constraints = new Map<number, { key: string; element: HTMLElement }>();
   const busy = new Set<number>();
   let editingId = 0;
+  let linkedMemoryId = 0;
 
   let addOpen = false;
   let addSubmitting = false;
@@ -370,12 +376,15 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         li.appendChild(createEl('span', 'status-pill is-muted', '已撤销'));
       } else if (RULE_REVISIONS.has(rev.action)) {
         li.appendChild(createEl('span', 'hint', '请在收件箱的规则记录中管理'));
+      } else if (rev.action === 'review_rollback') {
+        li.appendChild(createEl('span', 'hint', '撤销记录'));
       } else {
         const undoBtn = createButton('撤销', 'btn btn-sm btn-ghost');
         undoBtn.setAttribute('data-evo-undo-revision', String(rev.revisionId));
         undoBtn.addEventListener('click', () => {
           void undoRevision(rev.revisionId, rev.memoryId, `撤销「${rev.title}」的这次${REVISION_ACTION_LABELS[rev.action] || '修改'}？`, rev.action === 'create'
             ? '撤销新建会删除这条记忆，修订历史保留原文，可再次撤销恢复。'
+            : rev.action === 'review' ? '这次复审影响的记忆将整组还原。拆分新增的记忆将移除。'
             : '记忆恢复为修改前的内容，修订历史保留这次修改。');
         });
         li.appendChild(undoBtn);
@@ -455,7 +464,10 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       sel.appendChild(opt);
     }
     sel.value = value;
-    sel.addEventListener('change', () => onChange(sel.value));
+    sel.addEventListener('change', () => {
+      clearLink();
+      onChange(sel.value);
+    });
     item.append(lbl, sel);
     return item;
   }
@@ -500,6 +512,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     qInput.value = filters.query;
     qInput.addEventListener('input', () => { filters.query = qInput.value; });
     qInput.addEventListener('change', () => {
+      clearLink();
       filters.query = qInput.value.trim();
       void loadMemories();
     });
@@ -795,6 +808,23 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   function renderList() {
     if (editingId && listBox.querySelector(`#evo-mc-edit-${editingId}`)) return;
     listBox.textContent = '';
+    if (linkedMemoryId) {
+      const id = linkedMemoryId;
+      const leave = createButton(`查看关联记忆 #${id} · 返回筛选列表`, 'btn btn-sm', 'btn-evo-leave-memory');
+      leave.addEventListener('click', () => {
+        if (editingId) {
+          deps.onStatus?.('请先完成或取消编辑', true);
+          return;
+        }
+        linkedMemoryId = 0;
+        expanded.delete(id);
+        renderList();
+      });
+      listBox.appendChild(leave);
+      const detail = details.get(id);
+      listBox.appendChild(detail?.data ? renderRow(detail.data.memory) : renderDetail({ id } as EvolutionMemoryItem));
+      return;
+    }
     if (showLoading && !loadedOnce) {
       listBox.appendChild(renderStateBox('正在加载记忆台…'));
       return;
@@ -947,6 +977,10 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
 
   // ---------------- 详情 ----------------
   function toggleDetail(id: number) {
+    if (id === linkedMemoryId) {
+      if (editingId) return;
+      linkedMemoryId = 0;
+    }
     if (expanded.has(id)) {
       expanded.delete(id);
       details.delete(id);
@@ -961,12 +995,24 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   }
 
   function openDetailById(id: number) {
-    if (!items.some((m) => m.id === id)) {
-      filters.query = '';
-      filters.status = '';
+    if (editingId) {
+      deps.onStatus?.('请先完成或取消正在编辑的记忆', true);
+      return;
     }
+    if (linkedMemoryId && linkedMemoryId !== id) expanded.delete(linkedMemoryId);
+    linkedMemoryId = id;
     expanded.add(id);
-    void loadMemories();
+    details.delete(id);
+    void loadDetail(id);
+    renderList();
+    listBox.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function clearLink() {
+    if (linkedMemoryId && !editingId) {
+      expanded.delete(linkedMemoryId);
+      linkedMemoryId = 0;
+    }
   }
 
   async function loadDetail(id: number, redraw = true) {
@@ -975,7 +1021,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     try {
       const res = await deps.callHost('evolution.getMemoryDetail', { id }) as Partial<MemoryDetail> | null;
       if (disposed || details.get(id) !== request) return;
-      if (!res || !res.memory) {
+      if (!res || !res.memory || res.memory.id !== id) {
         details.set(id, { loading: false, error: '记忆详情为空', data: null });
       } else {
         details.set(id, {
@@ -1232,7 +1278,20 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         li.setAttribute('data-revision-id', String(rev.id));
         const tierChange = rev.before?.tier !== rev.after?.tier && rev.before && rev.after ? `（档位 ${rev.before.tier} -> ${rev.after.tier}）` : '';
         li.appendChild(createEl('span', 'evo-mc-timeline-text', `${REVISION_ACTION_LABELS[rev.action] || rev.action} · ${ACTOR_LABELS[rev.actor] || rev.actor}${rev.reason ? ` · ${rev.reason}` : ''}${tierChange}`));
-        const undoable = !rev.rolledBackMs && rev.actor !== 'import' && rev.action !== 'convert' && m.sourceType !== 'external' &&
+        const review = rev.action === 'review' || rev.action === 'review_rollback';
+        const group = review && Array.isArray(rev.evidence?.group) ? rev.evidence.group : [];
+        const affected = group.map(id => '#' + id).join('、');
+        if (review) {
+          const op = REVIEW_LABELS[rev.evidence?.operation || ''] || '修订';
+          li.appendChild(createEl('span', 'hint', [op, affected].filter(Boolean).join(' · ')));
+          const runId = Number(rev.evidence?.runId);
+          if (Number.isSafeInteger(runId) && runId > 0) {
+            const link = createButton(`报告 #${runId}`, 'btn btn-sm btn-ghost');
+            link.addEventListener('click', () => deps.onOpenReport(runId));
+            li.appendChild(link);
+          }
+        }
+        const undoable = !rev.rolledBackMs && rev.action !== 'review_rollback' && rev.actor !== 'import' && rev.action !== 'convert' && m.sourceType !== 'external' &&
           !RULE_REVISIONS.has(rev.action) && m.tier !== 'T4' && (m.tier !== 'T3' || GUARD_REVISIONS.has(rev.action)) &&
           !(m.scope === 'project_shared' && contentChanged(rev));
         if (rev.rolledBackMs) {
@@ -1242,6 +1301,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
           undoBtn.setAttribute('data-evo-undo-revision', String(rev.id));
           undoBtn.addEventListener('click', () => {
             void undoRevision(rev.id, m.id, `撤销这次${REVISION_ACTION_LABELS[rev.action] || '修改'}？`,
+              review && group.length > 1 ? `将整组还原 ${affected}。${rev.evidence?.operation === 'split' ? '拆分新增的记忆也将移除。' : '合并时归档的记忆也会恢复。'}` :
               GUARD_REVISIONS.has(rev.action) ? `恢复到 ${rev.before?.tier || '原档位'} 及当时的守卫设置，可能重新拦截命令。`
                 : '记忆恢复为这次修改之前的内容，撤销也会记入修订历史。');
           });
@@ -1501,6 +1561,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     try {
       const result = await deps.callHost('evolution.rollbackRevision', { revisionId, memoryId });
       if (disposed) return;
+      if (result?.ok === false) throw new Error(result.error || '未确认撤销结果，请刷新核对');
       deps.onStatus?.(`已撤销修订 #${revisionId}${result?.permitPending ? ' · 守卫许可待同步' : ''}${result?.indexPending ? ' · 索引待更新' : ''}`);
       await afterChange();
     } catch (err) {
@@ -1552,8 +1613,9 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       }) as { items?: EvolutionMemoryItem[]; memories?: EvolutionMemoryItem[] } | EvolutionMemoryItem[] | null;
       if (disposed || mySeq !== seq) return;
       items = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res!.items! : (Array.isArray(res?.memories) ? res!.memories! : []));
-      const open = items.filter(m => expanded.has(m.id) && editingId !== m.id);
-      if (open.length) await Promise.all(open.map(m => loadDetail(m.id, false)));
+      const open = items.filter(m => expanded.has(m.id) && editingId !== m.id).map(m => m.id);
+      if (linkedMemoryId && editingId !== linkedMemoryId && !open.includes(linkedMemoryId)) open.push(linkedMemoryId);
+      if (open.length) await Promise.all(open.map(id => loadDetail(id, false)));
       if (disposed || mySeq !== seq) return;
       loadedOnce = true;
       loadError = '';
@@ -1583,6 +1645,8 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   }
 
   return {
+    showMemory: openDetailById,
+    clearLink,
     load: async () => {
       if (disposed) return;
       render();

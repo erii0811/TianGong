@@ -1547,6 +1547,10 @@ function ensureEvolutionMounted() {
     onPendingCountChange: updateEvolutionBadge,
     onStatus: setStatus,
     onOpenSettingsSection: openSettingsSection,
+    onOpenEvolutionSettings: () => {
+      openSettingsSection('agent');
+      shadowRoot.getElementById('evo-auto-enabled')?.focus();
+    },
     onNavigateConversation: options.onNavigateConversation
   });
   if (lastEvolutionSummary) {
@@ -2319,6 +2323,7 @@ function renderSettings(settings: any) {
     const evo = qg.evolution || {};
     const evoEnabledEl = shadowRoot.getElementById('evo-enabled') as HTMLInputElement | null;
     if (evoEnabledEl) evoEnabledEl.checked = evo.enabled !== false;
+    ($('evo-auto-enabled') as HTMLInputElement).checked = evo.autoEvolveEnabled !== false;
     const evoFrictionEl = shadowRoot.getElementById('evo-friction-enabled') as HTMLInputElement | null;
     if (evoFrictionEl) evoFrictionEl.checked = evo.frictionCollectionEnabled !== false;
     const evoRecallEl = shadowRoot.getElementById('evo-recall-enabled') as HTMLInputElement | null;
@@ -2801,6 +2806,8 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
           throw new Error('服务端未返回已保存的配置');
         }
         currentSettings = sc.settings;
+        const autoEvolve = $('evo-auto-enabled') as HTMLInputElement;
+        if (!autoEvolve.disabled) autoEvolve.checked = sc.settings.modules.quotaGuard.evolution?.autoEvolveEnabled !== false;
         shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
@@ -3551,6 +3558,38 @@ function commitModalShortcutInput(inputEl: HTMLInputElement) {
   scheduleSave(0, true);
 }
 
+// 自动提炼会消耗配额。只在用户直接操作开关时提交单个字段，其他表单保存不带这个值。
+function saveAutoEvolve(input: HTMLInputElement) {
+  if (disposed || isRendering || !currentSettings || input.disabled) return;
+  const enabled = input.checked;
+  const epoch = stateEpoch;
+  input.disabled = true;
+  setStatus('正在保存自动提炼设置…');
+  pendingSaveChain = pendingSaveChain.then(async () => {
+    try {
+      if (epoch !== stateEpoch) return;
+      const result = await options.callHost('panel.saveSettings', {
+        patch: { modules: { quotaGuard: { evolution: { autoEvolveEnabled: enabled } } } }
+      });
+      if (disposed || epoch !== stateEpoch) return;
+      if (result?.settings?.modules?.quotaGuard?.evolution?.autoEvolveEnabled !== enabled) {
+        throw new Error('未确认保存结果，请刷新设置核对');
+      }
+      const guard = currentSettings.modules.quotaGuard;
+      guard.evolution = { ...guard.evolution, autoEvolveEnabled: enabled };
+      input.checked = enabled;
+      setStatus(enabled ? '已开启自动提炼与记忆复审' : '已关闭自动提炼与记忆复审');
+      evolutionView?.notifyEvolutionUpdated({ action: 'autoEvolveSetting' });
+    } catch (err: any) {
+      if (disposed || epoch !== stateEpoch) return;
+      input.checked = currentSettings.modules.quotaGuard.evolution?.autoEvolveEnabled !== false;
+      setStatus(`自动提炼设置保存失败：${err?.message || '请重试'}`, true);
+    } finally {
+      input.disabled = false;
+    }
+  });
+}
+
 function bindSettingsFormEvents(formEl: HTMLElement) {
   formEl.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -3562,6 +3601,10 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   formEl.addEventListener('change', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    if (target.id === 'evo-auto-enabled') {
+      saveAutoEvolve(target as HTMLInputElement);
+      return;
+    }
     if (target.id === 'insights-modal-shortcut') {
       commitModalShortcutInput(target as HTMLInputElement);
       return;

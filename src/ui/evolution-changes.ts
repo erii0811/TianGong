@@ -1,5 +1,6 @@
 /** 收件箱逐项审批与维护。审批绑定服务端预览，撤销、排队和立即执行分别调用专用接口。 */
 import type { EvolutionInboxItem, EvolutionTargetKind, InsightsHostCaller } from './insights-types';
+import { REVIEW_GATE, isReport } from './evolution-review-view';
 import {
   createButton, createEl, errorMessage, formatDateTime, TIER_LABELS, type ChoiceDialogController
 } from './evolution-common';
@@ -158,7 +159,7 @@ export function createChangeReview(deps: ReviewDeps) {
     }
   }
 
-  async function confirmPatch(p: Patch, action: 'approve' | 'now' | 'undo' | 'cancel') {
+  async function confirmPatch(p: Patch, action: 'approve' | 'now' | 'undo' | 'cancel', reviewGate = '') {
     const cancel = action === 'cancel';
     const rollback = p.status === 'rollback_queued';
     const undo = action === 'undo' || p.status === 'undo_queued' || rollback;
@@ -173,7 +174,7 @@ export function createChangeReview(deps: ReviewDeps) {
       title: `${verb} · ${PATCH_TARGETS[p.target]} #${p.proposalId}`,
       message: [cancel ? '仅取消本次排队。' : p.notice, !cancel && managed ? CACHE_NOTE : ''].filter(Boolean).join('\n'),
       lines: [
-        p.path, p.outputPath && p.outputPath !== p.path ? `仅导出至 ${p.outputPath}` : '',
+        reviewGate, p.path, p.outputPath && p.outputPath !== p.path ? `仅导出至 ${p.outputPath}` : '',
         rollback ? '只回退已写入的补丁，保留当前记忆和档位。' :
           p.memoryId ? `记忆 #${p.memoryId} · ${undo ? 'T4 → ' + p.fromTier : p.fromTier + ' → T4'}` : '',
         undo ? '原审批差异（撤销将还原下列修改）' : '审批差异', p.diff
@@ -225,13 +226,15 @@ export function createChangeReview(deps: ReviewDeps) {
             (item.targetKind === 'tier_change' && p.toTier !== item.draftPayload.toTier)) {
           throw new Error(p?.error || '预览已失效，请重新核对');
         }
+        const gate = isReport(item) && item.evidence.sourceKind === 'review' &&
+          (item.targetKind === 'rule_patch' || p.toTier === 'T3') ? REVIEW_GATE : '';
         if (item.targetKind === 'rule_patch') {
-          approval = await confirmPatch(p, 'approve');
+          approval = await confirmPatch(p, 'approve', gate);
         } else {
           const answer = await dialog.ask({
             title: '核对记忆档位变更',
             message: '批准后调整这条记忆的送达方式。可在记忆详情的时间线撤销。',
-            lines: tierLines(p, workspaceRoot || item.workspaceName || ''), okLabel: '批准调档', danger: p.guard?.mode === 'deny'
+            lines: [gate, ...tierLines(p, workspaceRoot || item.workspaceName || '')], okLabel: '批准调档', danger: p.guard?.mode === 'deny'
           });
           approval = answer.ok ? { approvalHash: p.approvalHash } : null;
         }

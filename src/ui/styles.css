@@ -4979,6 +4979,95 @@ dialog::backdrop {
   display: none !important;
 }
 
+.evo-subbar .subtab-group,
+.evo-activity-links,
+.evo-activity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.evo-subbar .subtab-group {
+  gap: 2px;
+}
+
+.evo-quick-actions,
+.evo-ws-picker,
+.evo-ws-picker select,
+.evo-summary-stats,
+.evo-root .inline-metric-chip,
+.evo-activity .btn-link {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.evo-task-feedback .btn {
+  margin-inline-start: 0.4rem;
+}
+
+.evo-activity,
+.evo-review-effect {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.evo-activity p,
+.evo-review-effect {
+  margin: 0;
+}
+
+.evo-activity-row {
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid var(--border-secondary);
+  justify-content: space-between;
+}
+
+.evo-activity-row .btn-link {
+  text-align: start;
+}
+
+.evo-health-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr));
+  gap: 0.4rem;
+}
+
+.evo-health-metric {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.45rem;
+  border: 1px solid var(--border-secondary);
+  border-radius: 8px;
+  background: var(--bg-primary);
+}
+
+.evo-policy-values {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.35rem 0.65rem;
+  max-inline-size: 30rem;
+  margin: 0.25rem 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-policy-values dd {
+  margin: 0;
+  text-align: end;
+}
+
+.evo-policy-delta {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .evo-tabular {
   font-variant-numeric: tabular-nums;
 }

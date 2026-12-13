@@ -1388,6 +1388,14 @@
 
                           <div class="field-row switch-row">
                             <div class="field-meta">
+                              <label for="evo-auto-enabled">自动语义提炼与记忆复审</label>
+                              <span id="evo-auto-enabled-hint" class="hint">默认开启。在宿主空闲且配额充足时启动强模型会话，按线索提炼项目（每项目每天最多一次），并按周或证据触发全局提炼和复审。消耗模型配额，提案仍需审批。关闭后仍可手动发起。</span>
+                            </div>
+                            <input id="evo-auto-enabled" name="evolution.autoEvolveEnabled" type="checkbox" switch aria-describedby="evo-auto-enabled-hint">
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
                               <label for="evo-recall-enabled">启用记忆送达</label>
                               <span id="evo-recall-enabled-hint" class="hint">新会话开局补注记忆索引（子代理与蜂群 worker 补注与任务相关的精简版），命中报错类别、命令、路径、关键词或行为条件时提醒全文</span>
                             </div>

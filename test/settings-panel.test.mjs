@@ -3982,7 +3982,7 @@ test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态
             alreadyRunning: false,
             code: 'LAUNCHED',
             conversationId: 'conv-evolve-ui-001',
-            summary: '已为「DemoWorkspace」拉起轻量语义提炼会话（flash · conv-evo），完成后待审提案将自动同步到收件箱。'
+            summary: '已为「DemoWorkspace」启动强模型提炼，等待提炼报告。'
           };
         }
         if (method === 'evolution.runMiningNow') {
@@ -4022,7 +4022,9 @@ test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态
 
       // 点击空态直达按钮拉起语义提炼并展示会话摘要
       emptySemBtn.click();
-      await waitFor(() => sr.getElementById('evo-task-feedback').textContent.includes('拉起轻量语义提炼会话'));
+      await waitFor(() => sr.getElementById('evo-task-feedback').textContent.includes('启动强模型提炼'));
+      assert.match(semBtn.title, /强模型.*flash.*机械取证/);
+      assert.equal(session.rpcCalls.find(c => c.method === 'evolution.runSemanticEvolveNow').params.kind, 'semantic');
       assert.equal(sr.getElementById('evo-task-feedback').classList.contains('is-error'), false);
 
       // 未接通本地会话接口降级时显红提示手动 /evolve
@@ -5652,7 +5654,7 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
   }
 });
 
-async function withChangePanel(check, overrides = {}) {
+async function withChangePanel(check, overrides = {}, mountOptions = {}) {
   const settings = cloneDefaults();
   const now = Date.now();
   const patterns = ['node -e :escaped_quote', 'python :heredoc'];
@@ -5683,6 +5685,7 @@ async function withChangePanel(check, overrides = {}) {
   const calibrations = [];
   const session = await mountPanelInMockSandbox({
     initialSettings: settings,
+    mountOptions,
     callHostImpl: async (method, params) => {
       if (overrides[method]) return overrides[method](params);
       if (method === 'panel.getState') return { settings, events: [], catalog: { models: [] } };
@@ -5739,6 +5742,376 @@ async function withChangePanel(check, overrides = {}) {
     session.panel.unmount();
   }
 }
+
+test('隔离演进库经实际 RPC 展示报告、证据和实时审批状态，自动提炼只保存单项', async t => {
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { getEvolveRunsRoot } = await import('../src/core/evolve-workspace.mjs');
+  const { createCdpBridge } = await import('../src/sidecar/cdp-bridge.mjs');
+  const { createServerSupervisor } = await import('../src/modules/dev-servers/supervisor.mjs');
+  const { insertFrictionSignals, listInboxProposals } = await import('../src/core/evolution-store.mjs');
+  const { startEvolutionRun, attachEvolutionRun, importEvolutionReport } = await import('../src/core/evolution-reports.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'tg-evo-dom-'));
+  const ctx = { dataDir: join(root, 'data'), now: Date.now() };
+  const supervisor = createServerSupervisor(ctx);
+  const bridge = createCdpBridge({
+    dataDir: ctx.dataDir, supervisor, appDataDir: join(root, 'app'), pluginRoot: join(root, 'plugin'), portFile: join(root, 'absent')
+  });
+  let session;
+  t.after(async () => {
+    session?.panel.unmount();
+    await bridge.stop();
+    await supervisor.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const initialSettings = saveSettings({ modules: { devServers: { autoEnableCdp: false } } }, ctx);
+  assert.equal(initialSettings.modules.quotaGuard.evolution.autoEvolveEnabled, true);
+  const runDir = join(getEvolveRunsRoot(ctx), 'panel-report');
+  mkdirSync(runDir, { recursive: true });
+  const topics = ['instruction', 'tests'].map((category, i) => {
+    const result = insertFrictionSignals([{
+      uid: 'demo-' + i, ts: ctx.now - i, workspaceHash: '', signalType: 'user_feedback',
+      conversationId: 'demo-' + i, payload: { category }
+    }], ctx);
+    assert.equal(result.inserted, 1);
+    return { topicKey: 'user_feedback:' + category, workspaceHash: '', signalIds: [i + 1], allowedTargets: ['memory_global'], snapshot: {} };
+  });
+  const started = startEvolutionRun({ ...ctx, runDir, kind: 'global', topics, automatic: true });
+  assert.equal(started.ok, true, started.error);
+  const { runId } = started;
+  assert.equal(attachEvolutionRun({ ...ctx, runId, conversationId: 'demo-round' }).ok, true);
+  const file = join(runDir, 'proposals.json');
+  writeFileSync(file, JSON.stringify({
+    runId,
+    decisions: [
+      { topicKey: topics[0].topicKey, verdict: 'accepted', reason: '有重复证据', proposalIndexes: [0] },
+      { topicKey: topics[1].topicKey, verdict: 'discarded', reason: '尚无足够证据' }
+    ],
+    proposals: [{ title: '核验环境', targetKind: 'memory_global', draftPayload: { guidance: '优先核实环境信息。' } }]
+  }));
+  const imported = importEvolutionReport({ ...ctx, runId, file });
+  assert.equal(imported.ok, true, imported.error);
+  const id = listInboxProposals(ctx)[0].id;
+  const methods = new Set(['panel.getState', 'panel.saveSettings', 'evolution.listInbox', 'evolution.getSummary',
+    'evolution.listReports', 'evolution.getReport', 'evolution.getDashboard', 'evolution.decideProposal']);
+  const opened = [];
+  session = await mountPanelInMockSandbox({
+    initialSettings, mountOptions: { onNavigateConversation: value => opened.push(value) },
+    callHostImpl: async (method, params) => methods.has(method) ? bridge.dispatchRpc(method, structuredClone(params || {})) : {}
+  });
+  const { shadowRoot: sr, panel, rpcCalls } = session;
+  const sw = sr.getElementById('evo-auto-enabled');
+  assert.equal(sw.checked, true);
+  sw.checked = false;
+  sw.dispatch('change');
+  await waitFor(() => !sw.disabled && !loadSettings(ctx).modules.quotaGuard.evolution.autoEvolveEnabled);
+  assert.deepEqual(rpcCalls.find(c => c.method === 'panel.saveSettings').params.patch,
+    { modules: { quotaGuard: { evolution: { autoEvolveEnabled: false } } } });
+  const toggle = sr.getElementById('ui-craft-static-audit');
+  saveSettings({ modules: { quotaGuard: { evolution: { autoEvolveEnabled: true } } } }, ctx);
+  toggle.checked = !toggle.checked;
+  toggle.dispatch('change');
+  await waitFor(() => rpcCalls.filter(c => c.method === 'panel.saveSettings').length === 2);
+  assert.equal(loadSettings(ctx).modules.quotaGuard.evolution.autoEvolveEnabled, true);
+  assert.equal(sw.checked, true);
+  assert.equal(rpcCalls.filter(c => c.method === 'panel.saveSettings')[1].params.patch.modules.quotaGuard.evolution.autoEvolveEnabled, undefined);
+  panel.selectTab('evolution');
+  sr.getElementById('evo-subtab-dashboard').click();
+  await waitFor(() => sr.querySelector('[data-evo-schedule="pending"]'));
+  sr.getElementById('evo-subtab-reports').click();
+  const reports = sr.getElementById('evo-panel-reports');
+  await waitFor(() => reports.querySelector('[data-evo-report]'));
+  assert.match(reports.textContent, /全局提炼.*自动.*gemini-4-neon-xhigh.*采纳 1.*合并 0.*剔除 1/);
+  reports.querySelector('[data-evo-report]').click();
+  await waitFor(() => reports.querySelector('[data-evo-reconsider]'));
+  assert.match(reports.textContent, /有重复证据.*待审批.*尚无足够证据/);
+  reports.querySelector('[data-conversation-id="demo-round"]').click();
+  reports.querySelector('[data-conversation-id="demo-0"]').click();
+  assert.deepEqual(opened, ['demo-round', 'demo-0']);
+  reports.querySelector('[data-evo-proposal]').click();
+  await waitFor(() => sr.getElementById('btn-evo-leave-proposal') && sr.querySelector('[data-proposal-id="' + id + '"]'));
+  assert.ok(rpcCalls.some(c => c.method === 'evolution.listInbox' && c.params.proposalId === id));
+  const card = () => sr.querySelector('[data-proposal-id="' + id + '"]');
+  assert.match(card().textContent, /优先核实环境信息/);
+  card().querySelector('[data-evo-action="reject"]').click();
+  await waitFor(() => card()?.textContent.includes('已驳回'));
+  assert.equal(listInboxProposals(ctx)[0].status, 'rejected');
+  card().querySelector('[data-evo-report]').click();
+  await waitFor(() => reports.textContent.includes('已驳回'));
+  assert.match(reports.textContent, /采纳 1.*已驳回/);
+});
+
+test('看板按项目显示守不住、漏送与候选，周校准保留全局口径，调度错误可恢复', async () => {
+  const policy = { projectSignals: 10, globalSignals: 10, minEvidenceSessions: 2, missedSessions: 2, reminderCount: 5 };
+  const feedback = { approved: 1, rejected: 2, undone: 1, discarded: 4, overturned: 1, overturnRate: 0.25 };
+  const ts = Date.now();
+  const data = {
+    ok: true, healthCounts: { effective: 2, not_holding: 1, under_delivered: 1 }, policy,
+    notHolding: [{ id: 1, title: '解析异常', tier: 'T2', workspaceHash: 'demo' }],
+    underDelivered: [{ id: 2, title: '提醒不足', tier: 'T1', workspaceHash: 'demo' }],
+    candidates: [{ memoryId: 1, proposalId: 12, fromTier: 'T2', toTier: 'T3', title: '提高档位', workspaceHash: 'demo' }],
+    schedule: { enabled: true, reason: 'low_quota', message: '剩余配额不足，已暂停', ts, nextEligibleMs: ts + 10000 },
+    calibrations: [{ ts, sinceMs: ts - 604800000, feedback, healthFeedback: feedback,
+      extractionReason: '提高证据门槛', healthReason: '沿用原门槛', before: { ...policy, projectSignals: 9 }, after: policy }]
+  };
+  let fail = true;
+  await withChangePanel(async (sr, calls) => {
+    const page = sr.getElementById('evo-panel-dashboard');
+    const tab = sr.getElementById('evo-subtab-dashboard');
+    tab.click();
+    await waitFor(() => page.textContent.includes('看板暂时无法读取'));
+    fail = false;
+    page.querySelector('button').click();
+    await waitFor(() => page.querySelector('[data-evo-memory="1"]'));
+    assert.deepEqual(calls('getDashboard')[0], {});
+    assert.match(page.textContent, /剩余配额不足.*最早可再次启动.*全部工作区.*守不住.*解析异常.*漏送.*提醒不足.*T2 → T3/);
+    assert.match(page.textContent, /全局.*提高证据门槛.*25\.0%.*沿用原门槛.*9 → 10/);
+    const picker = sr.getElementById('evo-workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => calls('getDashboard').some(p => p.workspaceHash === 'demo') && page.textContent.includes('记忆健康 · demo'));
+    page.querySelector('[data-evo-memory="1"]').click();
+    await waitFor(() => sr.getElementById('evo-mc-detail-1')?.textContent.includes('保存为脚本后执行'));
+    assert.match(sr.querySelector('[data-memory-toggle="1"]').textContent, /脚本写法/);
+    assert.ok(calls('getMemoryDetail').some(p => p.id === 1));
+    sr.getElementById('btn-evo-leave-memory').click();
+    tab.click();
+    await waitFor(() => page.querySelector('[data-evo-proposal="12"]'));
+    page.querySelector('[data-evo-proposal="12"]').click();
+    await waitFor(() => sr.querySelector('[data-proposal-id="12"]'));
+    assert.equal(sr.querySelectorAll('[data-proposal-id]').length, 1);
+    assert.equal(calls('listInbox').at(-1).proposalId, 12);
+    tab.click();
+    await waitFor(() => sr.getElementById('btn-evo-auto-settings'));
+    sr.getElementById('btn-evo-auto-settings').click();
+    assert.equal(sr.getElementById('sec-settings-agent').hidden, false);
+  }, { 'evolution.getDashboard': () => fail ? { ok: false, reason: 'dashboard_unavailable' } : data });
+});
+
+test('定点改判须二次确认，分页、失败重试、维持原判与实际改判均按回合返回值显示', async () => {
+  const report = {
+    runId: 20, kind: 'semantic', workspaceHash: 'demo', conversationId: 'demo-round', startedMs: Date.now(),
+    model: 'gemini-4-neon-xhigh', status: 'completed', summary: { accepted: 0, merged: 20, discarded: 1, topicCount: 21 }
+  };
+  const decisions = Array.from({ length: 21 }, (_, i) => ({
+    id: i + 1, topicKey: '主题-' + i, verdict: i ? 'merged' : 'discarded', reason: '原始依据 <script>', model: report.model,
+    proposalIds: [], evidence: { workspaceHash: 'demo', sessions: [], memoryIds: [], signalIds: [], eventIds: [i + 1] },
+    canReconsider: !i
+  }));
+  let fail = true;
+  await withChangePanel(async (sr, calls) => {
+    const reports = sr.getElementById('evo-panel-reports');
+    const byLabel = text => reports.querySelectorAll('button').find(el => el.textContent === text);
+    sr.getElementById('evo-subtab-reports').click();
+    await waitFor(() => byLabel('下一页'));
+    byLabel('下一页').click();
+    await waitFor(() => byLabel('上一页'));
+    assert.equal(calls('listReports').at(-1).beforeId, 11);
+    byLabel('上一页').click();
+    await waitFor(() => reports.querySelector('[data-evo-report="20"]'));
+    reports.querySelector('[data-evo-report="20"]').click();
+    await waitFor(() => byLabel('下一组主题'));
+    assert.equal(reports.querySelectorAll('script').length, 0);
+    assert.match(reports.textContent, /原始依据 <script>/);
+    byLabel('下一组主题').click();
+    assert.match(reports.textContent, /主题-20/);
+    byLabel('上一组主题').click();
+    const retry = () => reports.querySelector('[data-evo-reconsider="1"]');
+    retry().click();
+    assert.match(sr.getElementById('evo-choice-dialog').textContent, /定点重审.*原结论保持不变.*消耗模型配额/);
+    sr.getElementById('evo-choice-cancel').click();
+    assert.equal(calls('reconsider').length, 0);
+    retry().click();
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => retry() && !retry().disabled && sr.getElementById('evo-task-feedback').textContent.includes('证据不足'));
+    assert.equal(sr.getElementById('btn-evo-launched-report'), null);
+    fail = false;
+    retry().click();
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => sr.getElementById('btn-evo-launched-report') && reports.textContent.includes('重审进行中'));
+    assert.deepEqual(calls('reconsider'), [{ decisionId: 1 }, { decisionId: 1 }]);
+    assert.equal(Boolean(retry()), false);
+    assert.doesNotMatch(reports.textContent, /已改判/);
+    decisions[0].reconsiderStatus = 'completed';
+    sr.getElementById('btn-evo-refresh').click();
+    await waitFor(() => reports.textContent.includes('维持剔除'));
+    decisions[0].overturnedMs = Date.now();
+    sr.getElementById('btn-evo-refresh').click();
+    await waitFor(() => reports.textContent.includes('已改判'));
+    reports.querySelector('[data-evo-report="21"]').click();
+    await waitFor(() => reports.textContent.includes('等待报告'));
+    byLabel('返回报告列表').click();
+    await waitFor(() => byLabel('下一页'));
+    const picker = sr.getElementById('evo-workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => reports.textContent.includes('暂无提炼报告'));
+    assert.equal(calls('listReports').at(-1).workspaceHash, 'demo');
+  }, {
+    'evolution.listReports': ({ beforeId, workspaceHash }) => ({
+      ok: true, reports: workspaceHash ? [] : Array.from({ length: beforeId ? 1 : 11 }, (_, i) => ({ ...report, runId: (beforeId || 21) - 1 - i }))
+    }),
+    'evolution.getReport': ({ runId }) => runId === 20 ? { ok: true, report, decisions } :
+      { ok: true, report: { ...report, runId, kind: 'reconsider', status: 'running' }, decisions: [] },
+    'evolution.reconsider': () => {
+      if (fail) return { ok: false, summary: '证据不足，无法发起' };
+      Object.assign(decisions[0], { canReconsider: false, reconsiderRunId: 21, reconsiderStatus: 'running' });
+      return { ok: true, runId: 21, conversationId: 'demo-retry' };
+    }
+  });
+});
+
+test('全局提炼与复审不带项目，启动广播不丢失正在填写的记忆', async () => {
+  await withChangePanel(async (sr, calls, session) => {
+    const picker = sr.getElementById('evo-workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => calls('listInbox').some(p => p.workspaceHash));
+    sr.getElementById('evo-subtab-memories').click();
+    await waitFor(() => sr.querySelector('[data-memory-toggle="1"]'));
+    sr.getElementById('btn-evo-toggle-add-memory').click();
+    const title = sr.getElementById('evo-new-mem-title');
+    title.value = '未提交草稿';
+    title.dispatch('input');
+    for (const kind of ['global', 'review']) {
+      sr.getElementById('btn-evo-' + kind).click();
+      assert.match(sr.getElementById('evo-choice-dialog').textContent, /全部工作区.*强模型.*配额/);
+      sr.getElementById('evo-choice-ok').click();
+      await waitFor(() => calls('runSemanticEvolveNow').some(p => p.kind === kind));
+      assert.deepEqual(calls('runSemanticEvolveNow').at(-1), { kind });
+      session.panel.notifyEvolutionUpdated({ action: 'evolveRun' });
+      assert.equal(title, sr.getElementById('evo-new-mem-title'));
+      assert.equal(title.value, '未提交草稿');
+      assert.doesNotMatch(sr.getElementById('evo-task-feedback').textContent, /已完成/);
+    }
+    assert.match(sr.getElementById('evo-task-feedback').textContent, /没有符合条件/);
+  }, { 'evolution.runSemanticEvolveNow': ({ kind }) => kind === 'global' ? { ok: true, runId: 27 } :
+    { ok: false, skipped: true, code: 'NO_TOPICS', summary: '没有符合条件的主题，未启动会话。' } });
+});
+
+test('快速切换工作区时舍弃迟到的报告，失败可重试，复审硬档审批前提示条件', async () => {
+  let complete;
+  let unavailable = true;
+  await withChangePanel(async (sr, calls) => {
+    const button = sr.querySelector('[data-proposal-id="11"]').querySelector('[data-evo-action="approve_private"]');
+    button.click();
+    await waitFor(() => sr.getElementById('evo-choice-dialog').open);
+    assert.match(sr.getElementById('evo-choice-lines').textContent, /批准改写.*两个不同会话失守/);
+    sr.getElementById('evo-choice-cancel').click();
+    const pane = sr.getElementById('evo-panel-reports');
+    sr.getElementById('evo-subtab-reports').click();
+    await waitFor(() => complete);
+    const picker = sr.getElementById('evo-workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => pane.textContent.includes('暂时无法读取报告'));
+    unavailable = false;
+    pane.querySelector('button').click();
+    await waitFor(() => pane.textContent.includes('等待报告超时'));
+    complete({ ok: true, reports: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(pane.textContent, /demo.*等待报告超时/);
+    assert.equal(calls('decideProposal').length, 0);
+  }, {
+    'evolution.listInbox': () => ({ items: [{
+      id: 11, title: '提高记忆档位', targetKind: 'rule_patch', workspaceHash: 'demo', status: 'pending',
+      evidence: { source: 'evolve_report', sourceKind: 'review', runId: 1 }, draftPayload: { memoryId: 1, target: 'project' }
+    }] }),
+    'evolution.listReports': ({ workspaceHash }) => !workspaceHash ? new Promise(resolve => { complete = resolve; }) :
+      unavailable ? { ok: false, error: '暂时无法读取报告' } : { ok: true, reports: [{
+        runId: 2, kind: 'review', workspaceHash: 'demo', status: 'failed', model: 'gemini-4-neon-xhigh',
+        summary: { reason: 'report_timeout', automatic: true, topicCount: 1 }
+      }] }
+  });
+});
+
+function reviewInbox() {
+  const evidence = { source: 'evolve_report', sourceKind: 'review', runId: 19, sessions: ['demo-session'] };
+  const memoryBefore = { id: 1, title: '原题', scope: 'project_private', body: '初始做法' };
+  const changes = [
+    ['expand_scope', {}],
+    ['merge', { mergeIds: [5, 6] }],
+    ['split', { parts: [{ title: '独立适用条件', guidance: '单独核对' }] }],
+    ['retire', { action: 'forget', patch: {} }],
+    ['verify', { patch: { reviewDueMs: Date.UTC(2030, 1, 3) } }],
+    ['merge', { patch: { duplicateOf: { memoryId: 88 } } }],
+    ['rewrite', {}], ['supersede', {}]
+  ];
+  return [
+    { id: 11, targetKind: 'memory_global', workspaceHash: '', draftPayload: { guidance: '全局偏好' },
+      evidence: { ...evidence, sourceKind: 'global' } },
+    { id: 12, targetKind: 'memory_private', workspaceHash: 'demo', draftPayload: {}, evidence: {} },
+    ...changes.map(([operation, extra], i) => ({
+      id: 13 + i, targetKind: 'memory_update', workspaceHash: 'demo', memoryBefore,
+      evidence: { ...evidence, expansionEventIds: [207] },
+      draftPayload: { memoryId: 1, reason: '另一个项目也曾失守', action: 'update', operation, patch: { body: '新做法' }, ...extra }
+    }))
+  ].map(item => ({ ...item, status: 'pending', title: '提案 ' + item.id, createdMs: Date.now() }));
+}
+
+test('具名提案锁定落地范围，复审操作逐项确认，批量操作不包含复审', async () => {
+  const inbox = reviewInbox();
+  await withChangePanel(async (sr, calls) => {
+    const card = id => sr.querySelector('[data-proposal-id="' + id + '"]');
+    assert.equal(Boolean(card(11).querySelector('[data-evo-target-select]')), false);
+    assert.ok(card(12).querySelector('[data-evo-target-select]'));
+    for (const { id } of inbox.slice(2)) assert.equal(Boolean(card(id).querySelector('[data-evo-select]')), false);
+    for (const [id, text] of [[13, /项目私有.*全局/], [14, /归档.*#5.*#6/], [15, /独立适用条件.*单独核对/],
+      [16, /退役.*归档/], [17, /2030/], [18, /标注.*外部.*#88/], [19, /改写/], [20, /取代/]]) {
+      assert.match(card(id).textContent, text);
+    }
+    card(13).querySelector('[data-evo-action="approve_private"]').click();
+    await waitFor(() => sr.getElementById('evo-choice-dialog').open);
+    assert.match(sr.getElementById('evo-choice-dialog').textContent, /扩大作用域.*另一个项目也曾失守/);
+    assert.equal(calls('decideProposal').length, 0);
+    sr.getElementById('evo-choice-cancel').click();
+    card(15).querySelector('[data-evo-action="approve_private"]').click();
+    await waitFor(() => sr.getElementById('evo-choice-dialog').open);
+    assert.match(sr.getElementById('evo-choice-dialog').textContent, /整组/);
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => calls('decideProposal').length);
+    assert.equal(calls('decideProposal')[0].proposalId, 15);
+    await waitFor(() => sr.getElementById('evo-task-feedback').textContent.includes('证据已变化'));
+    const picker = sr.getElementById('evo-workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => calls('listInbox').some(p => p.workspaceHash === 'demo'));
+    const all = sr.getElementById('evo-batch-select-all');
+    all.checked = true;
+    all.dispatch('change');
+    sr.getElementById('btn-evo-batch-approve').click();
+    await waitFor(() => calls('decideProposal').length >= 3);
+    const batch = calls('decideProposal').slice(1);
+    assert.deepEqual(batch.map(p => p.proposalId), [11, 12]);
+    assert.equal(batch[0].workspaceRoot, undefined);
+    assert.equal(batch[0].targetKind, 'memory_global');
+  }, {
+    'evolution.listInbox': () => ({ items: inbox }),
+    'evolution.decideProposal': p => p.proposalId === 15 ? { ok: false, error: '证据已变化' } : { ok: true }
+  });
+});
+
+test('复审时间线标明组内记忆，撤销会提示整组还原，反向记录不可撤销', async () => {
+  await withChangePanel(async (sr, calls) => {
+    sr.getElementById('evo-subtab-memories').click();
+    await waitFor(() => sr.querySelector('[data-memory-toggle="1"]'));
+    sr.querySelector('[data-memory-toggle="1"]').click();
+    await waitFor(() => sr.querySelector('[data-evo-undo-revision="41"]'));
+    assert.equal(Boolean(sr.querySelector('[data-evo-undo-revision="42"]')), false);
+    assert.match(sr.getElementById('evo-mc-detail-1').textContent, /合并.*#5/);
+    sr.querySelector('[data-evo-undo-revision="41"]').click();
+    assert.match(sr.getElementById('evo-choice-dialog').textContent, /整组.*#5/);
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => calls('rollbackRevision').length);
+    assert.equal(calls('rollbackRevision')[0].revisionId, 41);
+  }, {
+    'evolution.getMemoryDetail': () => ({
+      memory: { id: 1, title: '脚本', scope: 'project_private', sourceType: 'native', tier: 'T2', status: 'active' },
+      revisions: ['review', 'review_rollback'].map((action, i) => ({
+        id: 41 + i, action, actor: 'approval', ts: Date.now(), evidence: { operation: 'merge', group: [1, 5], runId: 19 }
+      }))
+    })
+  });
+});
 
 test('审批面板只批量采纳普通项，逐项核对档位校准、当前值和单项撤销', async () => {
   await withChangePanel(async (sr, calls, session) => {

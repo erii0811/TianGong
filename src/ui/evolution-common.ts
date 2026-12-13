@@ -91,6 +91,8 @@ export const EXTERNAL_STATE_LABELS: Record<string, { label: string; tone: string
 };
 
 export const REVISION_ACTION_LABELS: Record<string, string> = {
+  review: '复审',
+  review_rollback: '撤销复审',
   create: '新建',
   update: '修订',
   forget: '删除',
@@ -122,6 +124,7 @@ export const ACTOR_LABELS: Record<string, string> = {
 };
 
 export const EVENT_TYPE_LABELS: Record<string, string> = {
+  archived: '归档',
   created: '记下',
   updated: '修订',
   forgotten: '删除',
