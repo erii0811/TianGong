@@ -6,10 +6,12 @@
  * - 读取容忍 UTF-8 BOM；文件损坏时先把原文件备份到天工目录 backups/ 再重写，不悄悄丢掉旧记录
  */
 
-import { existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
-import { getTiangongBackupsDir, resolveTiangongHome } from './tiangong-home.mjs';
+import { parseCheckedJson } from './checked-json.mjs';
+import { assertManagedFile, getTiangongBackupsDir, resolveTiangongHome, unsafeToBackupBytes } from './tiangong-home.mjs';
 
 export const MIGRATION_STATUS_VERSION = 1;
 const MAX_STATUS_BYTES = 1024 * 1024;
@@ -30,47 +32,40 @@ function emptyStatus() {
   return { version: MIGRATION_STATUS_VERSION, evolutionDb: null, product: null, relocation: null, repos: {} };
 }
 
-/**
- * 读迁移状态文件：{ status, corrupt, buf }。corrupt 表示文件在但读不出（损坏、超限、不是对象），buf 为原始字节（可备份时）
- */
+/** 只允许备份经检查的语法损坏文件。链接、检查失败与读失败都不能当作「文件不存在」。 */
 function loadMigrationStatus(p) {
+  assertManagedFile(dirname(dirname(p)), p);
+  const st = lstatSync(p, { throwIfNoEntry: false });
+  if (!st) return { status: emptyStatus(), corrupt: false, buf: null };
+  if (st.size > MAX_STATUS_BYTES) throw new Error('迁移状态超过大小上限');
+  const buf = readFileSyncWithRetry(p, { encoding: null });
+  if (!buf || buf.length !== st.size) throw new Error('迁移状态读取不完整');
+  let parsed;
   try {
-    if (!existsSync(p)) return { status: emptyStatus(), corrupt: false, buf: null };
-    const st = statSync(p);
-    if (!st.isFile()) return { status: emptyStatus(), corrupt: true, buf: null };
-    if (st.size <= 0) return { status: emptyStatus(), corrupt: false, buf: null };
-    const buf = readFileSyncWithRetry(p, { encoding: null });
-    if (!Buffer.isBuffer(buf)) return { status: emptyStatus(), corrupt: false, buf: null };
-    if (buf.length > MAX_STATUS_BYTES) return { status: emptyStatus(), corrupt: true, buf };
-    const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    let parsed;
-    try {
-      parsed = JSON.parse((hasBom ? buf.subarray(3) : buf).toString('utf8'));
-    } catch {
-      return { status: emptyStatus(), corrupt: true, buf };
-    }
-    if (!isPlainObject(parsed)) return { status: emptyStatus(), corrupt: true, buf };
-    return {
-      status: {
-        version: MIGRATION_STATUS_VERSION,
-        evolutionDb: isPlainObject(parsed.evolutionDb) ? parsed.evolutionDb : null,
-        product: isPlainObject(parsed.product) ? parsed.product : null,
-        relocation: isPlainObject(parsed.relocation) ? parsed.relocation : null,
-        repos: isPlainObject(parsed.repos) ? parsed.repos : {}
-      },
-      corrupt: false,
-      buf: null
-    };
-  } catch {
-    return { status: emptyStatus(), corrupt: false, buf: null };
+    parsed = parseCheckedJson(new TextDecoder('utf8', { fatal: true }).decode(buf));
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
   }
+  if (!isPlainObject(parsed)) return { status: emptyStatus(), corrupt: true, buf };
+  return {
+    status: {
+      version: MIGRATION_STATUS_VERSION,
+      evolutionDb: isPlainObject(parsed.evolutionDb) ? parsed.evolutionDb : null,
+      product: isPlainObject(parsed.product) ? parsed.product : null,
+      relocation: isPlainObject(parsed.relocation) ? parsed.relocation : null,
+      repos: isPlainObject(parsed.repos) ? parsed.repos : {}
+    },
+    corrupt: false,
+    buf
+  };
 }
 
-/**
- * 读取迁移状态（缺失、超限或损坏时返回空结构；容忍 UTF-8 BOM）
- */
 export function readMigrationStatus(tiangongHome) {
-  return loadMigrationStatus(getMigrationStatusPath(tiangongHome)).status;
+  try {
+    return loadMigrationStatus(getMigrationStatusPath(tiangongHome)).status;
+  } catch {
+    return emptyStatus();
+  }
 }
 
 function sanitize(value) {
@@ -87,14 +82,17 @@ function sanitize(value) {
 /**
  * 迁移状态文件损坏时，重写前先把原字节备份到 <天工目录>/backups/<时间>/state/migration.json（Fail-Open）
  */
-function backupCorruptStatus(tiangongHome, buf) {
-  if (!Buffer.isBuffer(buf)) return;
-  try {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    atomicWriteFileSync(join(getTiangongBackupsDir(tiangongHome), stamp, 'state', 'migration.json'), buf);
-  } catch {
-    // 备份失败不影响记录迁移结果
-  }
+function backupCorruptStatus(home, buf) {
+  if (unsafeToBackupBytes(buf)) throw new Error('无法生成安全的迁移状态备份');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomBytes(6).toString('hex');
+  const dest = join(getTiangongBackupsDir(home), stamp, 'state', 'migration.json');
+  const check = () => {
+    assertManagedFile(home, dest);
+    if (existsSync(dest)) throw new Error('备份路径已被占用');
+  };
+  check();
+  atomicWriteFileSync(dest, buf, { beforeReplace: check });
+  if (!readFileSync(dest).equals(buf)) throw new Error('备份未通过校验');
 }
 
 /**
@@ -103,6 +101,8 @@ function backupCorruptStatus(tiangongHome, buf) {
 export function updateMigrationStatus(mutate, tiangongHome) {
   try {
     const p = getMigrationStatusPath(tiangongHome);
+    const home = resolveTiangongHome(tiangongHome);
+    assertManagedFile(home, p + '.lock');
     return withFileLockSync(`${p}.lock`, () => {
       const loaded = loadMigrationStatus(p);
       const current = loaded.status;
@@ -119,8 +119,15 @@ export function updateMigrationStatus(mutate, tiangongHome) {
       const payload = sanitize({ ...next, version: MIGRATION_STATUS_VERSION, repos });
       // 内容没变就不重写（钩子等高频调用方不反复落盘）
       if (existsSync(p) && !loaded.corrupt && JSON.stringify(payload) === before) return payload;
-      if (loaded.corrupt) backupCorruptStatus(tiangongHome, loaded.buf);
-      atomicWriteFileSync(p, `${JSON.stringify(payload, null, 2)}\n`);
+      const text = JSON.stringify(payload, null, 2) + '\n';
+      if (Buffer.byteLength(text) > MAX_STATUS_BYTES) return null;
+      parseCheckedJson(text);
+      if (loaded.corrupt) backupCorruptStatus(home, loaded.buf);
+      atomicWriteFileSync(p, text, { beforeReplace() {
+        assertManagedFile(home, p);
+        const current = readFileSyncWithRetry(p, { encoding: null });
+        if (loaded.buf ? !current?.equals(loaded.buf) : current) throw new Error('迁移状态已变化');
+      } });
       return payload;
     }, { timeoutMs: 3000, staleMs: 30000 });
   } catch {

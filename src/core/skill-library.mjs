@@ -22,7 +22,6 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -32,17 +31,24 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync
+  statSync,
+  writeFileSync
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
+import { decodeTextFile, decodeUtf8Text } from './text-file-encoding.mjs';
 import { probeClaudeConfigDir, resolveClaudeConfigDir } from './claude-source.mjs';
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { resolveHostConfigRoot } from './prefix-fingerprint.mjs';
 import {
+  assertManagedFile,
   getTiangongBackupsDir,
+  readManagedRecord,
   readTiangongConfig,
   resolveTiangongHomeForData,
+  unsafeMemoryPath,
+  unsafeToBackupBytes,
   updateTiangongConfig
 } from './tiangong-home.mjs';
 
@@ -93,7 +99,7 @@ function pathKey(p) {
  */
 export function isValidSkillName(name) {
   const n = String(name ?? '');
-  if (!n || Array.from(n).length > 64 || n !== n.trim()) return false;
+  if (!n || Array.from(n).length > 64 || n !== n.trim() || unsafeMemoryPath(n)) return false;
   if (n.startsWith('.') || /[. ]$/.test(n)) return false;
   return !/[\\/:*?"<>|\u0000-\u001f]/.test(n);
 }
@@ -413,13 +419,10 @@ export function skillListingKey(skillText) {
 function readTextFileBounded(filePath, maxBytes = MAX_SKILL_FILE_BYTES) {
   try {
     const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) return null;
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.nlink !== 1 || lst.size > maxBytes) return null;
     const buf = readFileSync(filePath);
-    try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '');
-    } catch {
-      return null;
-    }
+    const text = decodeUtf8Text(buf);
+    return text === null || unsafeMemoryPath(text) ? null : text;
   } catch {
     return null;
   }
@@ -499,6 +502,7 @@ function readDirHashes(dir) {
 function hostSkillDirKind(root, dir) {
   let st;
   try {
+    if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) return 'link';
     st = lstatSync(dir);
   } catch (err) {
     return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? 'missing' : 'unreadable';
@@ -542,37 +546,78 @@ function safeDirectory(root, child) {
   return kind === 'dir' || kind === 'missing';
 }
 
-// 不能用跳过链接、忽略读失败的展示清单决定是否可整目录替换。备份与替换前要求所有文件都可独立还原。
-function checkedFiles(dir) {
+// 只检查原字节，不改写脚本、参数或附件。二进制附件仍按常用编码查找明文。
+function checkSkillBytes(rel, bytes) {
+  if (!isSafeSkillRelPath(rel) || unsafeMemoryPath(rel)) throw new Error('技能文件路径不安全，已保留原件');
+  const utf8 = decodeUtf8Text(bytes);
+  if (/^(?:SKILL\.md|hosts\/(?:antigravity|claude)\.md)$/i.test(rel) && (utf8 === null || bytes.length > MAX_SKILL_FILE_BYTES)) {
+    throw new Error('技能正文或覆盖层不是 UTF-8 文本或超出大小上限');
+  }
+  const text = utf8 ?? decodeTextFile(bytes).text;
+  if (utf8 === null && unsafeToBackupBytes(bytes)) throw new Error('附件含疑似凭据或检查失败');
+  if (text == null) {
+    if (/\.(?:md|jsonl?|ini|conf|ya?ml|toml|txt)$/i.test(rel)) throw new Error('无法检查技能附件编码');
+    return;
+  }
+  if (text.includes('[已脱敏:')) throw new Error('不能把脱敏占位值写入技能');
+  if (/\.json$/i.test(rel)) parseCheckedJson(text);
+  else if (/\.jsonl$/i.test(rel)) {
+    for (const line of text.split(/\r?\n/)) if (line.trim()) parseCheckedJson(line);
+  } else requireCredentialFree(text);
+}
+
+// 不能用跳过链接、忽略读失败的展示清单决定是否可整目录替换。只允许将检查过的字节写入备份和收归副本。
+function checkedFiles(dir, contents, directories, modes) {
   const files = Object.create(null);
+  if (unsafeMemoryPath(dir)) throw new Error('技能目录含疑似凭据');
   let bytes = 0;
   let entries = 0;
   const walk = (cur, prefix) => {
     if (hostSkillDirKind(dirname(cur), cur) !== 'dir') throw new Error('技能目录包含链接或无法读取，已保留原件');
     for (const name of readdirSync(cur)) {
+      const rel = prefix + name;
+      if (!isSafeSkillRelPath(rel) || unsafeMemoryPath(rel)) throw new Error('技能文件名不安全，已保留原件');
       const path = join(cur, name);
       const entry = lstatSync(path);
       if (++entries > MAX_SKILL_EXTRA_FILES * 3 || (bytes += entry.size) > MAX_SKILL_TOTAL_BYTES + MAX_SKILL_FILE_BYTES * 3) {
         throw new Error('技能目录超过安全校验上限，请手工处理');
       }
-      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(path, prefix + name + '/');
-      else if (entry.isFile() && entry.nlink === 1) files[prefix + name] = sha256(readFileSync(path));
-      else throw new Error('技能包含链接或非常规文件，请手工合并');
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        directories?.push(rel);
+        walk(path, rel + '/');
+      } else if (entry.isFile() && entry.nlink === 1) {
+        const buf = readFileSync(path);
+        if (buf.length !== entry.size) throw new Error('技能文件在检查期间发生变化');
+        checkSkillBytes(rel, buf);
+        files[rel] = sha256(buf);
+        contents?.set(rel, buf);
+        modes?.set(rel, entry.mode & 0o777);
+      } else throw new Error('技能包含链接或非常规文件，请手工合并');
     }
   };
   walk(dir, '');
   return files;
 }
 
-function backupDir(srcDir, home, label, nowMs) {
-  const files = checkedFiles(srcDir);
+function backupDir(srcDir, home, label, nowMs, expected) {
+  const contents = new Map();
+  const directories = [];
+  const modes = new Map();
+  const files = checkedFiles(srcDir, contents, directories, modes);
+  if (expected && !sameHashes(expected, files)) throw new Error('技能文件已变化，请重新检查');
   const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
   const root = getTiangongBackupsDir(home);
   if (!safeDirectory(home, root)) throw new Error('备份根目录不是普通目录');
   mkdirSync(root, { recursive: true });
   // 同毫秒的收归、覆盖不能共用并改写上一次备份。
   const dest = join(mkdtempSync(join(root, stamp + '-')), ...label.split('/'));
-  cpSync(srcDir, dest, { recursive: true, errorOnExist: true, force: false });
+  mkdirSync(dest, { recursive: true });
+  for (const rel of directories) mkdirSync(join(dest, rel), { recursive: true });
+  for (const [rel, buf] of contents) {
+    const path = join(dest, rel);
+    assertManagedFile(home, path);
+    writeFileSync(path, buf, { flag: 'wx', mode: modes.get(rel) });
+  }
   if (!sameHashes(files, checkedFiles(dest))) throw new Error('备份校验失败，已保留原件');
   return dest;
 }
@@ -607,41 +652,42 @@ function sanitizeManifestHosts(rawHosts) {
   return { hosts, dropped };
 }
 
-function readSkillManifestReport(opts = {}) {
-  try {
-    const p = getSkillManifestPath(opts);
-    const st = statSync(p, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MANIFEST_BYTES) return { manifest: emptyManifest(), dropped: 0 };
-    const buf = readFileSyncWithRetry(p, { encoding: null });
-    if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return { manifest: emptyManifest(), dropped: 0 };
-    const parsed = JSON.parse(buf.toString('utf8'));
-    if (!isPlainObject(parsed)) return { manifest: emptyManifest(), dropped: 0 };
-    const { hosts, dropped } = sanitizeManifestHosts(parsed.hosts);
-    return {
-      manifest: {
-        ...emptyManifest(),
-        ...parsed,
-        hosts,
-        library: isPlainObject(parsed.library) ? parsed.library : {},
-        pending: isPlainObject(parsed.pending) ? parsed.pending : {}
-      },
-      dropped
-    };
-  } catch {
-    return { manifest: emptyManifest(), dropped: 0 };
-  }
+function manifestRecord(opts) {
+  return readManagedRecord(homeOf(opts), getSkillManifestPath(opts), { maxBytes: MAX_MANIFEST_BYTES });
+}
+
+function readSkillManifestReport(record) {
+  const parsed = record.value;
+  if (!parsed) return { manifest: emptyManifest(), dropped: 0 };
+  const { hosts, dropped } = sanitizeManifestHosts(parsed.hosts);
+  return {
+    manifest: {
+      ...emptyManifest(),
+      ...parsed,
+      hosts,
+      library: isPlainObject(parsed.library) ? parsed.library : {},
+      pending: isPlainObject(parsed.pending) ? parsed.pending : {}
+    },
+    dropped
+  };
 }
 
 export function readSkillManifest(opts = {}) {
-  return readSkillManifestReport(opts).manifest;
-}
-
-function writeSkillManifest(manifest, opts = {}) {
-  atomicWriteFileSync(getSkillManifestPath(opts), `${JSON.stringify({ ...manifest, version: MANIFEST_VERSION }, null, 2)}\n`);
+  try {
+    return readSkillManifestReport(manifestRecord(opts)).manifest;
+  } catch {
+    return emptyManifest();
+  }
 }
 
 function withManifestLock(opts, fn) {
-  return withFileLockSync(`${getSkillManifestPath(opts)}.lock`, fn, { timeoutMs: 5000, staleMs: 60 * 1000 });
+  const lock = getSkillManifestPath(opts) + '.lock';
+  assertManagedFile(homeOf(opts), lock);
+  return withFileLockSync(lock, () => {
+    const record = manifestRecord(opts);
+    const { manifest, dropped } = readSkillManifestReport(record);
+    return fn({ manifest, dropped, save: () => record.write({ ...manifest, version: MANIFEST_VERSION }) });
+  }, { timeoutMs: 5000, staleMs: 60 * 1000 });
 }
 
 /**
@@ -721,6 +767,13 @@ export function listLibrarySkills(opts = {}, { strict = false } = {}) {
       out.push(item);
       continue;
     }
+    try {
+      checkedFiles(dir);
+    } catch {
+      item.error = '包含疑似凭据、链接或无法安全检查的文件，已保留原件';
+      out.push(item);
+      continue;
+    }
     const baseText = readTextFileBounded(join(dir, SKILL_FILENAME));
     if (baseText === null) {
       item.error = 'SKILL.md 缺失、超出大小或不是 UTF-8 文本';
@@ -757,8 +810,12 @@ export function renderSkillFiles(skill, hostId) {
   const text = renderSkillForHost(skill.baseText, skill.overlays?.[hostId] ?? null);
   files.set(SKILL_FILENAME, Buffer.from(text.replace(/^\uFEFF/, ''), 'utf8'));
   for (const rel of skill.files || []) {
-    files.set(rel, readFileSync(join(skill.dir, ...rel.split('/'))));
+    const path = skillFileTarget(skill.dir, rel);
+    if (!path) throw new Error('技能附件路径不安全');
+    assertManagedFile(dirname(skill.dir), path);
+    files.set(rel, readFileSync(path));
   }
+  for (const [rel, buf] of files) checkSkillBytes(rel, buf);
   return files;
 }
 
@@ -830,6 +887,11 @@ function planHost(hctx, library, hostManifest, { names = null, force = [] } = {}
   const released = [];
   const forceSet = new Set(force);
   const desired = hctx.enabled && hctx.available ? library.filter((s) => !s.error && (!names || names.includes(s.name))) : [];
+  if (hctx.enabled && hctx.available) {
+    for (const item of library) {
+      if (item.error && (!names || names.includes(item.name))) conflicts.push({ name: item.name, kind: 'render_failed', message: item.error });
+    }
+  }
   const desiredNames = new Set(desired.map((s) => s.name));
   for (const skill of desired) {
     const dir = join(hctx.root, skill.name);
@@ -1022,10 +1084,10 @@ function finishSkillChanges(changes, committed) {
 }
 
 function withSkillChanges(ctx, result, applyBatch) {
-  return withManifestLock(ctx, () => {
+  return withManifestLock(ctx, (record) => {
     const changes = [];
     try {
-      applyBatch(changes);
+      applyBatch(changes, record);
     } catch (err) {
       result.recovery = finishSkillChanges(changes, false);
       result.written = result.removed = 0;
@@ -1084,9 +1146,8 @@ export function syncSkillLibrary(opts = {}) {
     return cache;
   };
   try {
-    withSkillChanges(ctx, result, (changes) => {
+    withSkillChanges(ctx, result, (changes, { manifest, dropped, save }) => {
       // 不合规的生成记录（技能名或文件路径越界）读入时已丢弃，本轮写回清单时一并去掉
-      const { manifest, dropped } = readSkillManifestReport(ctx);
       result.manifestDropped = dropped;
       const before = JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending });
       const hostsFilter = Array.isArray(opts.hosts) && opts.hosts.length > 0 ? opts.hosts : null;
@@ -1149,7 +1210,7 @@ export function syncSkillLibrary(opts = {}) {
       const changed = dropped > 0 || JSON.stringify({ hosts: manifest.hosts, pending: manifest.pending }) !== before;
       if (changed || mode === 'now') {
         manifest.lastSync = { at: nowMs, mode, written: result.written, removed: result.removed, deferred: result.deferred, conflicts: result.conflicts };
-        writeSkillManifest(manifest, ctx);
+        save();
       }
     });
   } catch (err) {
@@ -1170,17 +1231,22 @@ function readHostSkillVersion(hostId, name, opts) {
   const dirKind = hostSkillDirKind(root, dir);
   if (dirKind === 'missing') return null;
   if (dirKind !== 'dir') return { error: `${HOST_SKILL_DIR_KIND_TEXT[dirKind] || HOST_SKILL_DIR_KIND_TEXT.unreadable}，按用户自管处理，天工不读取也不收归；需要收归时先把它换成普通目录`, code: 'LINKED_SKILL_DIR' };
-  const text = readTextFileBounded(join(dir, SKILL_FILENAME));
-  if (text === null) return null;
-  let files;
   try {
-    files = listExtraFiles(dir, { excludeHosts: false });
+    const extra = new Map();
+    const hashes = checkedFiles(dir, extra);
+    const base = extra.get(SKILL_FILENAME);
+    if (!base) return null;
+    extra.delete(SKILL_FILENAME);
+    if (extra.size > MAX_SKILL_EXTRA_FILES || [...extra.values()].reduce((sum, buf) => sum + buf.length, 0) > MAX_SKILL_TOTAL_BYTES) {
+      return { error: '附带文件超过数量或体积上限', code: 'TOO_LARGE' };
+    }
+    if ([...extra.keys()].some((rel) => /^hosts\//i.test(rel))) {
+      return { error: '附带文件占用覆盖层目录，请手工合并', code: 'FILES_DIFFER' };
+    }
+    return { hostId, dir, text: decodeUtf8Text(base), extra, hashes };
   } catch {
-    return { error: '附带文件超过数量或体积上限', code: 'TOO_LARGE' };
+    return { error: '包含疑似凭据、链接或无法安全检查的文件，已保留原件', code: 'UNSAFE_SKILL' };
   }
-  const extra = new Map();
-  for (const rel of files) extra.set(rel, readFileSync(join(dir, ...rel.split('/'))));
-  return { hostId, dir, text, extra };
 }
 
 /**
@@ -1189,7 +1255,7 @@ function readHostSkillVersion(hostId, name, opts) {
  */
 export function adoptHostSkill(input = {}, opts = {}) {
   const name = String(input.name ?? '');
-  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', '技能名不合法或含疑似凭据');
   const sourceHosts = [...new Set((Array.isArray(input.hosts) ? input.hosts : []).filter((h) => SKILL_HOST_IDS.includes(h)))];
   if (sourceHosts.length === 0) return fail('INVALID_HOST', '至少选择一个来源宿主');
   const primaryHost = sourceHosts.includes(input.primaryHost) ? input.primaryHost : sourceHosts[0];
@@ -1242,37 +1308,43 @@ export function adoptHostSkill(input = {}, opts = {}) {
   }
   const backups = [];
   try {
+    manifestRecord(ctx);
+    for (const [h, text] of Object.entries(overlays)) checkSkillBytes('hosts/' + h + '.md', Buffer.from(text));
     for (const h of sourceHosts) {
-      backups.push({ host: h, path: backupDir(versions[h].dir, home, `skills/${h}/${name}`, nowMs) });
+      backups.push({ host: h, path: backupDir(versions[h].dir, home, `skills/${h}/${name}`, nowMs, versions[h].hashes) });
     }
   } catch (err) {
     return fail('BACKUP_FAILED', `备份宿主原副本失败，已放弃收归：${String(err?.message || err)}`);
   }
-  const tmpDir = join(getSkillLibraryDir(ctx), `.adopt-${randomBytes(4).toString('hex')}`);
+  let tmpDir;
   try {
-    mkdirSync(tmpDir, { recursive: true });
+    assertManagedFile(home, join(libDir, SKILL_FILENAME));
+    mkdirSync(dirname(libDir), { recursive: true });
+    tmpDir = mkdtempSync(join(dirname(libDir), '.adopt-'));
     atomicWriteFileSync(join(tmpDir, SKILL_FILENAME), primary.text);
     for (const [rel, buf] of primary.extra) atomicWriteFileSync(join(tmpDir, ...rel.split('/')), buf);
     for (const [h, text] of Object.entries(overlays)) atomicWriteFileSync(join(tmpDir, SKILL_HOSTS_DIRNAME, `${h}.md`), text);
+    assertManagedFile(home, join(libDir, SKILL_FILENAME));
+    if (existsSync(libDir)) throw new Error('技能目录已被占用');
     renameSync(tmpDir, libDir);
   } catch (err) {
-    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* noop */ }
+    try { if (tmpDir) rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 保留无法清理的临时目录 */ }
     return fail('WRITE_FAILED', `写入技能库失败：${String(err?.message || err)}`);
   }
   try {
-    withManifestLock(ctx, () => {
-      const manifest = readSkillManifest(ctx);
+    withManifestLock(ctx, ({ manifest, save }) => {
       const hostRead = readSkillHostConfig(ctx);
       const hostCfg = hostRead.ok ? hostRead.hosts : hostReadBefore.hosts;
       for (const h of sourceHosts) {
         const hctx = hostContext(h, ctx, hostCfg);
         const hm = hostManifestFor(manifest, hctx);
-        const onDisk = readDirHashes(versions[h].dir) || {};
+        const onDisk = checkedFiles(versions[h].dir);
+        if (!sameHashes(onDisk, versions[h].hashes)) throw new Error('宿主技能已变化，仍由用户自行管理');
         hm.skills[name] = { files: onDisk, listingKey: skillListingKey(versions[h].text), generatedAt: nowMs, adoptedAt: nowMs };
         manifest.hosts[h] = hm;
       }
       manifest.library[name] = { origin: 'adopt', adoptedFrom: sourceHosts, primaryHost, createdAt: nowMs };
-      writeSkillManifest(manifest, ctx);
+      save();
     });
   } catch (err) {
     return fail('MANIFEST_FAILED', `技能已进技能库，但写生成清单失败：${String(err?.message || err)}`);
@@ -1299,13 +1371,14 @@ export function adoptHostSkill(input = {}, opts = {}) {
 export function previewSkillForHost(input = {}, opts = {}) {
   const name = String(input.name ?? '');
   const hostId = String(input.host ?? '');
-  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', '技能名不合法或含疑似凭据');
   if (!SKILL_HOST_IDS.includes(hostId)) return fail('INVALID_HOST', `未知的宿主：${hostId}`);
   const ctx = { ...opts, tiangongHome: homeOf(opts) };
   const skill = listLibrarySkills(ctx).find((s) => s.name === name);
   if (!skill) return fail('NOT_FOUND', `技能库里没有「${name}」`);
   if (skill.error) return fail('INVALID_SKILL', skill.error);
   const rendered = renderSkillForHost(skill.baseText, skill.overlays[hostId] ?? null);
+  if (unsafeMemoryPath(rendered)) return fail('UNSAFE_SKILL', '渲染结果包含疑似凭据');
   const available = probeSkillHost(hostId, ctx).available;
   const hostRoot = resolveSkillHostRoot(hostId, ctx);
   const dirKind = available ? hostSkillDirKind(hostRoot, join(hostRoot, name)) : 'missing';
@@ -1343,7 +1416,7 @@ function ensureSkillFrontmatter(content, name, description) {
  */
 export function installSkillFromDraft(input = {}, opts = {}) {
   const name = String(input.name ?? '').trim();
-  if (!isValidSkillName(name)) return fail('INVALID_NAME', `技能名不合法：${name}`);
+  if (!isValidSkillName(name)) return fail('INVALID_NAME', '技能名不合法或含疑似凭据');
   const content = String(input.content ?? '');
   if (!content.trim()) return fail('EMPTY_CONTENT', '技能内容为空');
   if (Buffer.byteLength(content, 'utf8') > MAX_SKILL_FILE_BYTES) return fail('TOO_LARGE', '技能内容超出大小上限');
@@ -1356,25 +1429,33 @@ export function installSkillFromDraft(input = {}, opts = {}) {
   let replaced = false;
   let backup = '';
   try {
+    requireCredentialFree(input);
+    checkSkillBytes(SKILL_FILENAME, Buffer.from(text));
+    manifestRecord(ctx);
     if (!safeDirectory(home, dirname(dir)) || !safeDirectory(dirname(dir), dir)
       || isSymlinkPath(filePath) || (existsSync(filePath) && lstatSync(filePath).nlink !== 1)) {
       return fail('LINKED_SKILL_DIR', '技能库或同名技能包含链接或不可读，已保留草案，请手工合并');
     }
+    const original = existsSync(dir) ? checkedFiles(dir) : {};
     if (existsSync(filePath)) {
       const prev = readTextFileBounded(filePath);
       if (prev !== null && canonicalSkillText(prev) === canonicalSkillText(text)) {
         return { ok: true, name, dir, filePath, replaced: false, unchanged: true };
       }
-      backup = backupDir(dir, home, `skills/library/${name}`, nowMs);
+      backup = backupDir(dir, home, `skills/library/${name}`, nowMs, original);
       replaced = true;
     }
-    atomicWriteFileSync(filePath, text);
+    assertManagedFile(home, filePath);
+    atomicWriteFileSync(filePath, text, { beforeReplace() {
+      assertManagedFile(home, filePath);
+      const current = existsSync(filePath) ? sha256(readFileSync(filePath)) : undefined;
+      if (current !== original[SKILL_FILENAME]) throw new Error('技能文件已变化，请重新检查');
+    } });
   } catch (err) {
     return fail('WRITE_FAILED', `写入技能库失败：${String(err?.message || err)}`);
   }
   try {
-    withManifestLock(ctx, () => {
-      const manifest = readSkillManifest(ctx);
+    withManifestLock(ctx, ({ manifest, save }) => {
       const prev = isPlainObject(manifest.library[name]) ? manifest.library[name] : {};
       manifest.library[name] = {
         ...prev,
@@ -1384,7 +1465,7 @@ export function installSkillFromDraft(input = {}, opts = {}) {
         createdAt: Number(prev.createdAt || nowMs),
         updatedAt: nowMs
       };
-      writeSkillManifest(manifest, ctx);
+      save();
     });
   } catch {
     // 元信息写失败不影响技能入库
@@ -1403,6 +1484,7 @@ export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = 
   const src = draftsDir;
   const out = { migrated: 0, skipped: 0, failed: 0, items: [], backup: '' };
   let names = [];
+  let originals;
   try {
     if (!src) return out;
     if (!safeDirectory(dirname(src), src)) {
@@ -1410,8 +1492,12 @@ export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = 
       out.items.push({ file: '', action: 'failed', error: '旧草案目录是链接或不可读，已跳过' });
       return out;
     }
-    names = readdirSync(src, { withFileTypes: true }).filter((e) => e.isFile() && /\.md$/i.test(e.name)).map((e) => e.name).sort();
+    if (!existsSync(src)) return out;
+    originals = checkedFiles(src);
+    names = Object.keys(originals).filter((name) => !name.includes('/') && /\.md$/i.test(name)).sort();
   } catch {
+    out.failed++;
+    out.items.push({ file: '', action: 'failed', error: '旧草案目录含疑似凭据、链接或无法检查，已保留原件' });
     return out;
   }
   for (const file of names) {
@@ -1439,7 +1525,8 @@ export function migrateLegacySkillDrafts({ dataDir, draftsDir, now, ...opts } = 
   }
   if (out.failed === 0) {
     try {
-      out.backup = backupDir(src, home, 'plugin-data/evolution-drafts', nowMs);
+      out.backup = backupDir(src, home, 'plugin-data/evolution-drafts', nowMs, originals);
+      if (!sameHashes(originals, checkedFiles(src))) throw new Error('旧草案在迁移期间发生变化，请重新检查');
       rmSync(src, { recursive: true, force: true });
     } catch (err) {
       out.failed += 1;

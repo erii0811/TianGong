@@ -109,6 +109,7 @@ import {
   sanitizeSettings,
   saveSettings
 } from '../core/settings.mjs';
+import { parseCheckedJson, requireCredentialFree } from '../core/checked-json.mjs';
 import {
   acknowledgeReleaseNotes,
   readInstalledVersion,
@@ -1755,7 +1756,7 @@ export function createCdpBridge(options = {}) {
       }
 
       case 'panel.resetSettings': {
-        const settings = resetSettings({ dataDir });
+        const settings = resetSettings({ dataDir, strict: true });
         await notifySettingsChanged();
         const state = buildPanelStatePayload();
         return {
@@ -3374,9 +3375,9 @@ export function createCdpBridge(options = {}) {
             throw createCodedError('拒绝包含 UTF-8 BOM 的配置 JSON，请先移除 BOM 头。', 'BOM_REJECTED', 400);
           }
           try {
-            parsedRaw = JSON.parse(params.settingsJson);
+            parsedRaw = parseCheckedJson(params.settingsJson);
           } catch {
-            throw createCodedError('导入配置 JSON 语法非法。', 'INVALID_JSON', 400);
+            throw createCodedError('导入配置 JSON 语法错误、无法无损读取或含疑似凭据。', 'INVALID_JSON', 400);
           }
         } else {
           if (!isPlainObject(params?.settings)) {
@@ -3386,7 +3387,11 @@ export function createCdpBridge(options = {}) {
           if (jsonLen > MAX_IMPORT_SETTINGS_BYTES) {
             throw createCodedError('导入配置大小超过 256KB 安全上限。', 'PAYLOAD_TOO_LARGE', 413);
           }
-          parsedRaw = params.settings;
+          try {
+            parsedRaw = requireCredentialFree(params.settings);
+          } catch {
+            throw createInvalidParamsError('导入配置含疑似凭据或检查失败。');
+          }
         }
 
         if (!isPlainObject(parsedRaw)) {

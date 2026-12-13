@@ -15,6 +15,8 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { countLegacyClaudeTriggers, invalidateLegacyClaudeTriggers } from './claude-trigger-migration.mjs';
 import { inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
+import { checkJsonSource } from './checked-json.mjs';
+import { unsafeToBackupBytes } from './tiangong-home.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import {
@@ -44,44 +46,6 @@ function quoteIdent(name) {
 function looksLikeJson(text) {
   const t = text.trimStart();
   return t.startsWith('{') || t.startsWith('[');
-}
-
-/**
- * JSON.parse 会合并重复键、舍入数值。先由解析器验证语法，再线性核对原始键数和数值，
- * 无法无损写回时保留原件。不能把合法 JSON 的遍历、序列化异常当作普通文本重写。
- */
-function checkJsonSource(text, value) {
-  let keys = 0;
-  let depth = 0;
-  let numbersSafe = true;
-  let serverArgs = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') {
-      while (++i < text.length && text[i] !== '"') if (text[i] === '\\') i++;
-    } else if (c === '[' || c === '{') {
-      // 控制带缩进输出的内存放大，也避免旧版运行时序列化栈溢出。
-      if (++depth > 1024) throw new Error('超过 JSON 维护深度上限');
-    } else if (c === ']' || c === '}') {
-      depth--;
-    } else if (c === ':') {
-      keys++;
-    } else if (c === '-' || (c >= '0' && c <= '9')) {
-      const start = i;
-      while (i + 1 < text.length && /[0-9eE.+-]/.test(text[i + 1])) i++;
-      const raw = text.slice(start, i + 1);
-      if (JSON.stringify(Number(raw)) !== raw || (Number.isInteger(Number(raw)) && !Number.isSafeInteger(Number(raw)))) numbersSafe = false;
-    }
-  }
-  const pending = [value];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (!Array.isArray(node)) keys -= Object.keys(node).length;
-    if (Array.isArray(node.runtimeArgs)) serverArgs = true;
-    for (const child of Object.values(node)) if (child && typeof child === 'object') pending.push(child);
-  }
-  return { duplicate: keys !== 0, numbersSafe, serverArgs };
 }
 
 function changedLocation(before, after) {
@@ -659,6 +623,11 @@ function readTextSource(filePath, maxBytes) {
       if (!/[\u0001-\u0008\u000b\u000e-\u001f]/.test(text)) return { text, buf, bom, st, writable: true };
     } catch { /* 尝试识别其他编码，仅扫描 */ }
   }
+  // 技能附带的二进制资源不能按普通文本回写。扩展名与二进制特征缺一不可。
+  if (/\.(?:bin|png|jpe?g|gif|webp|ico|bmp|woff2?|ttf|otf|pdf|zip|gz|7z|wasm)$/i.test(filePath)
+      && (buf.includes(0) || /[\u0001-\u0008\u000b\u000e-\u001f]/.test(buf.toString('latin1')))) {
+    return { binary: true, buf, writable: false };
+  }
   const decoded = decodeTextFile(buf);
   return decoded.ok && !decoded.text.includes('\0')
     ? { text: decoded.text, writable: false }
@@ -668,6 +637,13 @@ function readTextSource(filePath, maxBytes) {
 export function scanTextFile(filePath, { maxBytes = MAX_TEXT_FILE_BYTES } = {}) {
   try {
     const src = readTextSource(filePath, maxBytes);
+    if (src.binary) {
+      // 两种字节对齐都要覆盖，文件头不保证 UTF-16 字符串从偶数位置开始。
+      const unsafe = unsafeToBackupBytes(src.buf);
+      return unsafe
+        ? { ok: false, binary: true, reason: 'binary_review', count: 1, labels: ['二进制附件含疑似凭据或无法完整检查'] }
+        : { ok: true, binary: true, count: 0, labels: [] };
+    }
     const res = src.text ? countTextSecrets(src.text, jsonKindOf(filePath)) : { count: 0, labels: [] };
     const reason = src.error || (res.failed && 'invalid_content');
     return reason ? { ...res, ok: false, reason } : { ...res, ok: true };
@@ -682,6 +658,7 @@ export function redactTextFile(filePath, { lockPath = '', maxBytes = MAX_TEXT_FI
   const run = () => {
     const src = readTextSource(filePath, maxBytes);
     if (src.error) return failure(src.error);
+    if (src.binary) return failure('binary_review');
     if (!src.text) return { changed: false, count: 0 };
     const kind = jsonKindOf(filePath);
     const res = redactTextContent(src.text, kind);
@@ -771,7 +748,7 @@ export function scanDirectorySecrets(root, options = {}) {
     count = Math.max(count, res.count);
     if (count > 0) {
       result.total += count;
-      result.files.push({ file: display(file), kind: db ? 'database' : 'text', count, labels: [...labels] });
+      result.files.push({ file: display(file), kind: db ? 'database' : res.binary ? 'binary' : 'text', count, labels: [...labels] });
     }
   }
   result.clean = result.ok && result.total === 0;

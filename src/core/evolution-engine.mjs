@@ -6,6 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { parseLosslessJson } from './checked-json.mjs';
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -2353,9 +2354,9 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         if (text === null) return { ok: false, reason: 'invalid_encoding', error: '.tiangong/memory.json 不是有效的 UTF-8，请另存为 UTF-8 无 BOM 后重试' };
         let parsed;
         try {
-          parsed = JSON.parse(text);
+          parsed = parseLosslessJson(text);
         } catch {
-          return { ok: false, reason: 'invalid_json', error: '.tiangong/memory.json JSON 语法损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/memory.json 语法损坏或无法无损回写，已保留原件' };
         }
         if (!isPlainObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
           return { ok: false, reason: 'invalid_schema', error: '.tiangong/memory.json Schema 非法（需 version:1 与 entries 数组），拒绝写入' };
@@ -2364,10 +2365,10 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         if (refused) return refused;
         existedBefore = true;
         prevBuf = Buffer.from(rawBuf);
-        doc = {
-          version: 1,
-          entries: parsed.entries.filter((e) => isPlainObject(e))
-        };
+        if (!parsed.entries.every(isPlainObject)) {
+          return { ok: false, reason: 'invalid_schema', error: '.tiangong/memory.json 含无法识别的条目，已保留原件' };
+        }
+        doc = { ...parsed, entries: [...parsed.entries] };
       }
 
       const normTitle = entry.title.trim();
@@ -2380,7 +2381,7 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
         const prev = doc.entries[idx];
         const { matchTitle: _ignored, ...cleanEntry } = entry;
         doc.entries[idx] = {
-          ...sanitizePlainObject(prev),
+          ...prev,
           ...sanitizePlainObject(cleanEntry),
           category: entry.category || String(prev.category || 'general'),
           title: normTitle,
@@ -2455,9 +2456,9 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
         if (text === null) return { ok: false, reason: 'invalid_encoding', error: '.tiangong/hygiene.json 不是有效的 UTF-8，请另存为 UTF-8 无 BOM 后重试' };
         let parsed;
         try {
-          parsed = JSON.parse(text);
+          parsed = parseLosslessJson(text);
         } catch {
-          return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json JSON 语法损坏，拒绝写入' };
+          return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json 语法损坏或无法无损回写，已保留原件' };
         }
         if (!isPlainObject(parsed)) {
           return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json 根节点必须为对象，拒绝写入' };
@@ -2468,7 +2469,7 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
         const refused = rejectUnsafeDocument(parsed);
         if (refused) return refused;
         doc = {
-          ...sanitizePlainObject(parsed),
+          ...parsed,
           customRules: Array.isArray(parsed.customRules) ? [...parsed.customRules] : []
         };
       }
@@ -2481,7 +2482,8 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
       };
       const existingIdx = doc.customRules.findIndex((r) => isPlainObject(r) && r.pattern === rule.pattern);
       if (existingIdx >= 0) {
-        doc.customRules[existingIdx] = nextRule;
+        const { files: _previousScope, ...previous } = doc.customRules[existingIdx];
+        doc.customRules[existingIdx] = { ...previous, ...nextRule };
       } else {
         doc.customRules.push(nextRule);
       }

@@ -27,8 +27,10 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { mergeRepoMigrationStatus, readMigrationStatus, reconcileRepoMigrationRecord } from './migration-status.mjs';
-import { decodeUtf8Text, textEol } from './text-file-encoding.mjs';
-import { resolveTiangongHome } from './tiangong-home.mjs';
+import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
+import { decodeTextFile, decodeUtf8Text, textEol } from './text-file-encoding.mjs';
+import { assertManagedFile, readManagedRecord, resolveTiangongHome, unsafeMemoryPath } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 export const REPO_TIANGONG_DIRNAME = '.tiangong';
@@ -127,11 +129,12 @@ function isInside(root, target) {
 
 function readJsonSafe(filePath, maxBytes = MAX_POLICY_PEEK_BYTES) {
   try {
+    assertManagedFile(dirname(dirname(filePath)), filePath);
     const st = statSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
     const buf = readFileSync(filePath);
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return null;
-    const parsed = JSON.parse(decodeUtf8Text(buf));
+    const parsed = parseCheckedJson(decodeUtf8Text(buf));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
@@ -233,13 +236,16 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     .map((r) => String(r || '').replace(/\\/g, '/').replace(/^\/+/, ''))
     .filter(Boolean))];
   if (rels.length === 0) return { ok: true, added: [], present: [], excludePath: String(knownPath || '') };
+  if ([root, comment, ...rels].some(unsafeMemoryPath)) {
+    return { ok: false, added: [], present: [], excludePath: '', code: 'SECRET_DETECTED', error: '排除项包含疑似凭据，请手工处理' };
+  }
   let excludePath = cachedExcludePath(root, knownPath);
   if (!excludePath) {
     try {
       excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
     } catch (err) {
       if (!isRepo && !isInsideGitWorkTree(root)) return { ok: true, notRepo: true, added: [], present: [], excludePath: '' };
-      return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: String(err?.message || err).slice(0, 300) };
+      return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: redactCredentialText(err?.message || err).slice(0, 300) };
     }
     if (!excludePath) return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: 'git 未返回排除文件位置' };
     if (!isAbsolute(excludePath)) excludePath = join(root, excludePath);
@@ -281,18 +287,21 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     }
     return { ok: true, added, present, excludePath };
   } catch (err) {
-    return { ok: false, added: [], present: [], excludePath, code: String(err?.code || 'ERROR'), error: String(err?.message || err).slice(0, 300) };
+    return { ok: false, added: [], present: [], excludePath, code: String(err?.code || 'ERROR'), error: redactCredentialText(err?.message || err).slice(0, 300) };
   }
 }
 
-function sameFileContent(a, b) {
-  try {
-    const ba = readFileSync(a);
-    const bb = readFileSync(b);
-    return ba.length === bb.length && ba.equals(bb);
-  } catch {
-    return false;
-  }
+// 迁移只移动经过检查的原件。可严格解码的旧编码只移动原字节，不改写里面的引用。
+function inspectLegacyFile(root, path) {
+  assertManagedFile(root, path);
+  const st = lstatSync(path);
+  if (st.size > 4 * 1024 * 1024) throw new Error('原件超出检查大小上限');
+  const bytes = readFileSync(path);
+  const decoded = decodeTextFile(bytes);
+  if (!decoded.ok || decoded.text.includes('\0')) throw new Error('编码无法确认');
+  if (path.endsWith('.json')) parseCheckedJson(decoded.text);
+  else requireCredentialFree(decoded.text);
+  return bytes;
 }
 
 function legacyToNewRel(legacyRel) {
@@ -306,8 +315,10 @@ function legacyToNewRel(legacyRel) {
 /**
  * 迁移后改写过程状态文件里记录的旧相对路径（接力状态的 boardFile / charterFiles 等字符串值）
  */
-function rewriteMovedPathsInJson(filePath) {
-  const doc = readJsonSafe(filePath, 4 * 1024 * 1024);
+function rewriteMovedPathsInJson(filePath, original) {
+  const text = decodeUtf8Text(original);
+  if (text === null) return false;
+  const doc = parseCheckedJson(text);
   if (!doc) return false;
   let changed = false;
   const walk = (node) => {
@@ -321,14 +332,24 @@ function rewriteMovedPathsInJson(filePath) {
     }
     if (Array.isArray(node)) return node.map(walk);
     if (node && typeof node === 'object') {
-      const out = {};
+      const out = Object.create(null);
       for (const [k, v] of Object.entries(node)) out[k] = walk(v);
       return out;
     }
     return node;
   };
   const next = walk(doc);
-  if (changed) atomicWriteFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`);
+  if (changed) {
+    const check = () => {
+      assertManagedFile(dirname(dirname(filePath)), filePath);
+      if (!readFileSync(filePath).equals(original)) throw new Error('文件已变化');
+    };
+    const eol = textEol(text);
+    const bom = original.subarray(0, 3).equals(Buffer.from('\uFEFF')) ? '\uFEFF' : '';
+    const output = JSON.stringify(requireCredentialFree(next), null, 2).replaceAll('\n', eol);
+    check();
+    atomicWriteFileSync(filePath, bom + output + eol, { beforeReplace: check });
+  }
   return changed;
 }
 
@@ -362,9 +383,12 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
     absRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: false, requireExists: true });
     wsHash = computeWorkspaceHash(absRoot, { requireExists: false });
   } catch (err) {
-    return { ok: false, state: 'invalid_workspace', error: String(err?.message || err) };
+    return { ok: false, state: 'invalid_workspace', error: redactCredentialText(err?.message || err) };
   }
   const nowMs = Number(now) || Date.now();
+  if (unsafeMemoryPath(absRoot) || unsafeMemoryPath(workspaceRoot)) {
+    return { ok: false, state: 'invalid_workspace', error: '工作区路径含疑似凭据，已停止迁移' };
+  }
   const candidates = listLegacyCandidates(absRoot);
   if (candidates.length === 0) return { ok: true, state: 'nothing', moved: [], deduplicated: [], conflicts: [], skipped: [], excluded: [], excludePending: [] };
 
@@ -417,9 +441,10 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
 function moveLegacyFilesLocked(absRoot) {
   const tgDir = getRepoTiangongDir(absRoot);
   try {
+    assertManagedFile(absRoot, join(tgDir, MIGRATE_LOCK_NAME));
     mkdirSync(tgDir, { recursive: true });
   } catch (err) {
-    return { ok: false, state: 'failed', error: String(err?.message || err), moved: [], conflicts: [] };
+    return { ok: false, state: 'failed', error: redactCredentialText(err?.message || err), moved: [], conflicts: [] };
   }
   try {
     return withFileLockSync(join(tgDir, MIGRATE_LOCK_NAME), () => {
@@ -460,6 +485,14 @@ function moveLegacyFilesLocked(absRoot) {
             continue;
           }
           const wasIgnored = gitInfo.ignored.has(legacyRel);
+          let original;
+          try {
+            original = inspectLegacyFile(absRoot, c.src);
+          } catch (err) {
+            const reason = err?.code === 'SECRET_DETECTED' ? 'secret_detected' : (err?.code ? 'error' : 'unverified');
+            skipped.push({ from: legacyRel, to: targetRel, reason, code: err?.code || 'CHECK_FAILED' });
+            continue;
+          }
           // 单个文件失败（被占用、权限）记入跳过并继续处理其余文件，已移走的文件照样保持原有忽略状态
           try {
             const dest = lstatSync(target, { throwIfNoEntry: false });
@@ -468,7 +501,9 @@ function moveLegacyFilesLocked(absRoot) {
               continue;
             }
             if (dest) {
-              if (sameFileContent(c.src, target)) {
+              if (dest.isFile() && dest.size === original.length && readFileSync(target).equals(original)) {
+                assertManagedFile(absRoot, c.src);
+                if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
                 unlinkSync(c.src);
                 deduplicated.push({ from: legacyRel, to: targetRel });
                 if (wasIgnored) toExclude.push(targetRel);
@@ -477,6 +512,10 @@ function moveLegacyFilesLocked(absRoot) {
               }
               continue;
             }
+            assertManagedFile(absRoot, c.src);
+            if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
+            assertManagedFile(absRoot, target);
+            if (existsSync(target)) throw new Error('迁移目标已被占用');
             renameSync(c.src, target);
           } catch (err) {
             skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
@@ -486,7 +525,7 @@ function moveLegacyFilesLocked(absRoot) {
           if (wasIgnored) toExclude.push(targetRel);
           if (c.key === 'relayState' || c.key === 'blueprint') {
             try {
-              rewriteMovedPathsInJson(target);
+              rewriteMovedPathsInJson(target, original);
             } catch {
               // 状态文件路径改写失败不影响迁移
             }
@@ -526,7 +565,7 @@ function moveLegacyFilesLocked(absRoot) {
       };
     }, { timeoutMs: 3000, staleMs: 30000 });
   } catch (err) {
-    return { ok: false, state: 'failed', error: String(err?.message || err), moved: [], conflicts: [] };
+    return { ok: false, state: 'failed', error: redactCredentialText(err?.message || err), moved: [], conflicts: [] };
   }
 }
 
@@ -649,8 +688,7 @@ function readFollowUps(tiangongHome) {
     const p = checkCachePath(tiangongHome);
     const st = statSync(p, { throwIfNoEntry: false });
     if (!st || !st.isFile() || st.size > 512 * 1024) return null;
-    const parsed = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    return isPlainObjectValue(parsed) ? parsed : null;
+    return readManagedRecord(resolveTiangongHome(tiangongHome), p, { maxBytes: 512 * 1024 }).value;
   } catch {
     return null;
   }
@@ -659,8 +697,11 @@ function readFollowUps(tiangongHome) {
 function updateFollowUps(tiangongHome, mutate) {
   try {
     const p = checkCachePath(tiangongHome);
+    const home = resolveTiangongHome(tiangongHome);
+    assertManagedFile(home, p + '.lock');
     withFileLockSync(`${p}.lock`, () => {
-      const prev = readFollowUps(tiangongHome) || {};
+      const record = readManagedRecord(home, p, { maxBytes: 512 * 1024 });
+      const prev = record.value || {};
       const doc = {
         repos: isPlainObjectValue(prev.repos) ? prev.repos : {},
         retryAt: isPlainObjectValue(prev.retryAt) ? prev.retryAt : {},
@@ -679,13 +720,14 @@ function updateFollowUps(tiangongHome, mutate) {
       const empty = Object.keys(doc.repos).length === 0 && Object.keys(doc.retryAt).length === 0 && Object.keys(doc.pendingExcludes).length === 0;
       if (empty) {
         try {
+          record.check();
           unlinkSync(p);
         } catch {
           // 删不掉时下次再删
         }
         return;
       }
-      atomicWriteFileSync(p, `${JSON.stringify(doc)}\n`);
+      record.write(doc);
     }, { timeoutMs: 500, staleMs: 10000 });
   } catch {
     // 检查状态写不进时下次再检查一次，不影响结果
@@ -854,6 +896,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
   try {
     const root = String(workspaceRoot || '').trim();
     if (!root) return { ok: true, state: 'nothing' };
+    if (unsafeMemoryPath(root)) return { ok: false, state: 'invalid_workspace', error: '工作区路径含疑似凭据，已停止迁移' };
     const absRoot = resolve(root);
     const probe = probeLegacyDir(absRoot);
     if (checkedRepos.get(absRoot) === probe.stamp) return { ok: true, state: 'nothing' };
@@ -903,7 +946,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
     }
     return result;
   } catch (err) {
-    return { ok: false, state: 'failed', error: String(err?.message || err) };
+    return { ok: false, state: 'failed', error: redactCredentialText(err?.message || err) };
   }
 }
 

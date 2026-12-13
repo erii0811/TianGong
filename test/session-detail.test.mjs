@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -2629,6 +2630,11 @@ test('session-detail: guardContext 全链路聚合、逃生口剥离代码块、
     assert.equal(corruptRes.found, true);
     assert.equal(corruptRes.guardContext.hasAnyActiveSignal, false);
     assert.equal(corruptRes.guardContext.uiCraftMode, 'default');
+    assert.equal(readFileSync(settingsPath, 'utf8'), '<<<broken-settings>>>');
+    assert.throws(() => saveSettings({}, { dataDir: env.dataDir, replace: true }), SyntaxError);
+    assert.equal(readFileSync(settingsPath, 'utf8'), '<<<broken-settings>>>');
+    // 恢复本测试写入损坏配置前的空目录状态，下一场景从有效配置开始。
+    rmSync(settingsPath);
 
     // 3. 全量 guardContext 聚合 + 逃生口提取（最新 USER_INPUT、剥离代码块与反引号、防误匹配、去重保序）+ 窗口投影透传
     const richConv = 'conv-guard-rich';

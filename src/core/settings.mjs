@@ -6,7 +6,6 @@
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import {
-  atomicWriteFileSync,
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
@@ -22,6 +21,8 @@ import {
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
 import { PROJECT_PROFILES } from './evolution-contract.mjs';
+import { requireCredentialFree } from './checked-json.mjs';
+import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
 
 export const SCHEMA_VERSION = 7;
 
@@ -320,7 +321,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const rem = isPlainObject(ins.reminders) ? ins.reminders : dins.reminders;
   const searchCfg = isPlainObject(ins.search) ? ins.search : dins.search;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
-  const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
+  const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim()) && !unsafeMemoryPath(au.repository)
     ? au.repository.trim()
     : defaults.autoUpdate.repository;
 
@@ -339,7 +340,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
-    ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter(Boolean))]
+    ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter((s) => s && !unsafeMemoryPath(s)))]
     : [...dqg.modelRouting.readOnlySubagentTypes];
 
   const swarm5hHard = clampNumber(q.swarm5hHardWindDownPct, dqg.quota.swarm5hHardWindDownPct, 0, 100);
@@ -625,13 +626,16 @@ export function loadSettings({ dataDir, throwOnIoError = false } = {}) {
 export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
   const dir = getPluginDataDir(dataDir);
   const target = join(dir, 'settings.json');
+  assertManagedFile(dir, target + '.lock');
+  requireCredentialFree(patchOrFull);
   return withFileLockSync(`${target}.lock`, () => {
-    const base = replace ? cloneDefaults() : loadSettings({ dataDir: dir, throwOnIoError: true });
+    const record = readManagedRecord(dir, target);
+    const base = replace || !record.value ? cloneDefaults() : sanitizeSettings(record.value, { dataDir: dir });
     const next = sanitizeSettings(
       replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}),
       { dataDir: dir }
     );
-    atomicWriteFileSync(target, JSON.stringify(next, null, 2) + '\n');
+    record.write(next);
     return next;
   });
 }
@@ -639,6 +643,12 @@ export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
 /**
  * 一键恢复默认配置
  */
-export function resetSettings({ dataDir } = {}) {
-  return saveSettings(cloneDefaults(), { dataDir, replace: true });
+export function resetSettings({ dataDir, strict = false } = {}) {
+  try {
+    return saveSettings(cloneDefaults(), { dataDir, replace: true });
+  } catch (error) {
+    // JSON 语法损坏时读取已按默认值运行。保留原文件供人工修正，避免借重置覆盖用户原文。
+    if (!strict && error instanceof SyntaxError) return cloneDefaults();
+    throw error;
+  }
 }

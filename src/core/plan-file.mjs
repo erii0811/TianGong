@@ -3,6 +3,7 @@
  * 路径、命令、外部标识不可改写为占位值，命中时保留原件并交给调用方提示或放弃本次操作。
  */
 import { lstatSync } from 'node:fs';
+import { parseLosslessJson } from './checked-json.mjs';
 import { dirname, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
@@ -66,13 +67,14 @@ function readPlanText(file, workspaceRoot) {
 
 export function readPlanJson(file) {
   const input = readPlanText(file);
-  return input ? JSON.parse(input.text) : null;
+  return input ? parseLosslessJson(input.text) : null;
 }
 
 export function withPlanFileLock(file, callback, workspaceRoot) {
   checkPlanPath(file, workspaceRoot);
   return withFileLockSync(file + '.lock', () => {
     const old = readPlanText(file, workspaceRoot);
+    if (old && /\.json$/i.test(file)) parseLosslessJson(old.text);
     const write = (value) => {
       const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n';
       const formatted = old?.text.includes('\r\n') ? text.replace(/\r?\n/g, '\r\n') : text;

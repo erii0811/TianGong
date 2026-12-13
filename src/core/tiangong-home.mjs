@@ -11,6 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { checkJsonSource, parseCheckedJson } from './checked-json.mjs';
 import { findCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
 
 /** 操作路径不能通过替换文本修补。拒绝旧清洗结果作为新的读写目标。 */
@@ -21,13 +22,22 @@ export function unsafeMemoryPath(path) {
 
 /** 原件备份必须能按字节还原，任一常用编码检出凭据或检查失败就不生成副本。 */
 export function unsafeToBackupBytes(bytes) {
-  for (const encoding of ['utf-8', 'utf-16le', 'utf-16be', 'gbk', 'big5', 'euc-kr', 'shift_jis', 'windows-1252']) {
+  // 二进制容器中的 UTF-16 文本可能从奇数字节开始，两种字节序都检查两种对齐方式。
+  for (const [encoding, offset = 0] of [
+    ['utf-8'], ['utf-16le'], ['utf-16be'], ['utf-16le', 1], ['utf-16be', 1],
+    ['gbk'], ['big5'], ['euc-kr'], ['shift_jis'], ['windows-1252']
+  ]) {
     try {
-      const text = new TextDecoder(encoding).decode(bytes);
+      const text = new TextDecoder(encoding).decode(bytes.subarray(offset));
       if (findCredentials(text).length) return true;
       if (/^\s*[[{]/.test(text)) {
         let parsed;
-        try { parsed = JSON.parse(text); } catch { continue; }
+        try { parsed = JSON.parse(text); } catch {
+          // 语法损坏时无法从转义序列还原键名和值，不能把原件当作已检查过的明文。
+          if (/\\u[\da-f]{4}/i.test(text)) return true;
+          continue;
+        }
+        if (checkJsonSource(text, parsed).duplicate) return true;
         const result = redactCredentialsDeep(parsed);
         if (result.count || result.failed) return true;
       }
@@ -63,6 +73,7 @@ const CONFIG_UNREADABLE_TEXT = Object.freeze({
   encoding: '不是 UTF-8 文本',
   empty: '是空文件',
   parse_error: '不是合法的 JSON',
+  unchecked: '含疑似凭据或无法无损读写',
   not_object: '顶层不是对象'
 });
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
@@ -170,6 +181,45 @@ function checkConfigTarget(path) {
   }
 }
 
+/** 管理目录下的可写文件。包括锁文件在内，写入前要先排除链接和不可直接使用的路径。 */
+export function assertManagedFile(root, path) {
+  if (unsafeMemoryPath(path) || lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() || !isManagedHomePath(root, path)) {
+    throw new Error('文件路径含疑似凭据、链接或不在指定目录内，已保留原件');
+  }
+}
+
+/** 对用户可能手改的配置与管理记录，在替换前再次比对原始字节，防止覆盖并发修改。 */
+export function readManagedRecord(root, path, { maxBytes = 1024 * 1024, allowBom = true } = {}) {
+  const read = () => {
+    assertManagedFile(root, path);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (stat.size > maxBytes) throw new Error('配置文件超过大小上限，已保留原件');
+    const buf = readFileSyncWithRetry(path, { encoding: null });
+    if (!buf || stat.size !== buf.length) throw new Error('配置文件读取不完整，已保留原件');
+    return buf;
+  };
+  const original = read();
+  let value = null;
+  if (original) {
+    if (!allowBom && original.subarray(0, 3).equals(Buffer.from('\uFEFF'))) throw new Error('配置文件不能含 BOM');
+    value = parseCheckedJson(STRICT_UTF8.decode(original));
+    if (!isPlainObject(value)) throw new Error('配置文件顶层不是对象，已保留原件');
+  }
+  function check() {
+    const current = read();
+    if (original ? !current?.equals(original) : current) throw new Error('配置文件已变化，请重新读取');
+  }
+  function write(next) {
+    const content = JSON.stringify(next, null, 2) + '\n';
+    if (Buffer.byteLength(content) > maxBytes) throw new Error('修改后超过配置文件大小上限，已保留原件');
+    if (!isPlainObject(parseCheckedJson(content))) throw new Error('配置文件顶层必须为对象');
+    check();
+    atomicWriteFileSync(path, content, { beforeReplace: check });
+  }
+  return { value, check, write };
+}
+
 export function getGlobalMemoryDir(opts) {
   return join(getTiangongMemoryDir(opts), 'global');
 }
@@ -249,24 +299,16 @@ function loadConfigFile(cfgPath) {
   if (!text.trim()) return { ok: false, reason: 'empty', buf };
   let parsed;
   try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, reason: 'parse_error', buf };
+    parsed = parseCheckedJson(text);
+  } catch (error) {
+    return error instanceof SyntaxError
+      ? { ok: false, reason: 'parse_error', buf }
+      : { ok: false, reason: 'unchecked', buf: null };
   }
   if (!isPlainObject(parsed)) return { ok: false, reason: 'not_object', buf };
-  return { ok: true, exists: true, raw: parsed, hadBom };
+  return { ok: true, exists: true, raw: parsed, hadBom, buf };
 }
 
-function readSmallJsonFile(filePath) {
-  try {
-    const st = statSync(filePath, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size > 64 * 1024) return null;
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * 读不出的 config.json 原样备份到 <天工目录>/backups/<时间>/config.json：同一内容只备份一次（按内容哈希记在 state/config-backup.json），
@@ -277,14 +319,17 @@ function backupUnreadableConfig(home, buf, reason, nowMs = Date.now()) {
     if (unsafeMemoryPath(home) || unsafeToBackupBytes(buf)) return '';
     const sha256 = createHash('sha256').update(buf).digest('hex');
     const statePath = join(home, 'state', CONFIG_BACKUP_STATE_NAME);
-    if (!isManagedHomePath(home, statePath)) return '';
+    assertManagedFile(home, statePath + '.lock');
+    assertManagedFile(home, statePath);
     const known = (doc) => (doc && doc.sha256 === sha256 && typeof doc.path === 'string' && !unsafeMemoryPath(doc.path) &&
       isManagedHomePath(home, doc.path) && isManagedHomePath(getTiangongBackupsDir(home), doc.path) &&
       existsSync(doc.path) && readFileSync(doc.path).equals(buf) ? doc.path : '');
-    const prior = known(readSmallJsonFile(statePath));
+    const state = () => readManagedRecord(home, statePath, { maxBytes: 64 * 1024 });
+    const prior = known(state().value);
     if (prior) return prior;
     return withFileLockSync(`${statePath}.lock`, () => {
-      const again = known(readSmallJsonFile(statePath));
+      const record = state();
+      const again = known(record.value);
       if (again) return again;
       const stamp = new Date(Number(nowMs) || Date.now()).toISOString().replace(/[:.]/g, '-');
       const dest = join(getTiangongBackupsDir(home), stamp, 'config.json');
@@ -294,7 +339,7 @@ function backupUnreadableConfig(home, buf, reason, nowMs = Date.now()) {
       check();
       atomicWriteFileSync(dest, buf, { beforeReplace: check });
       if (!known({ sha256, path: dest })) return '';
-      atomicWriteFileSync(statePath, `${JSON.stringify({ sha256, path: dest, at: Number(nowMs) || Date.now(), reason })}\n`);
+      record.write({ sha256, path: dest, at: Number(nowMs) || Date.now(), reason });
       return dest;
     }, { timeoutMs: 500, staleMs: 10000 });
   } catch {
@@ -324,8 +369,11 @@ function unreadableConfigResult(cfgPath, reason, backupPath, detail = '') {
  */
 export function readTiangongConfig(opts, { now = Date.now() } = {}) {
   const home = resolveTiangongHome(opts);
+  return configResult(home, loadConfigFile(join(home, 'config.json')), now);
+}
+
+function configResult(home, loaded, now) {
   const cfgPath = join(home, 'config.json');
-  const loaded = loadConfigFile(cfgPath);
   if (!loaded.ok) {
     const backupPath = loaded.buf ? backupUnreadableConfig(home, loaded.buf, loaded.reason, now) : '';
     return unreadableConfigResult(cfgPath, loaded.reason, backupPath, loaded.detail || '');
@@ -352,21 +400,35 @@ export function updateTiangongConfig(patch, opts) {
   const home = resolveTiangongHome(opts);
   const cfgPath = join(home, 'config.json');
   try {
-    return withFileLockSync(join(home, 'state', 'config.lock'), () => {
-      const read = readTiangongConfig(home);
+    const lock = join(home, 'state', 'config.lock');
+    assertManagedFile(home, lock);
+    assertManagedFile(home, cfgPath);
+    return withFileLockSync(lock, () => {
+      const loaded = loadConfigFile(cfgPath);
+      const read = configResult(home, loaded, Date.now());
       if (!read.ok) return read;
-      const base = read.exists ? read.raw : buildDefaultTiangongConfig();
+      const base = read.exists ? structuredClone(read.raw) : buildDefaultTiangongConfig();
       const patchObj = typeof patch === 'function' ? patch(base) : patch;
       if (patchObj === null || patchObj === undefined) return { ok: true, config: read.config, changed: false };
       const next = mergeConfigDefaults(base, isPlainObject(patchObj) ? patchObj : {});
       if (next.dirVersion === undefined) next.dirVersion = TIANGONG_DIR_VERSION;
-      const changed = !read.exists || JSON.stringify(next) !== JSON.stringify(base);
+      const changed = !read.exists || JSON.stringify(next) !== JSON.stringify(read.raw);
       if (changed) {
         const inspected = redactCredentialsDeep(next);
         if (inspected.count || inspected.failed) {
           return { ok: false, code: 'SECRET_DETECTED', message: '配置含疑似凭据或检查失败，请手工检查 config.json 后重试' };
         }
-        atomicWriteFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`, { beforeReplace: checkConfigTarget });
+        const content = JSON.stringify(next, null, 2) + '\n';
+        if (Buffer.byteLength(content) > MAX_CONFIG_BYTES) throw new Error('配置文件超过大小上限');
+        parseCheckedJson(content);
+        const check = () => {
+          assertManagedFile(home, cfgPath);
+          const current = readFileSyncWithRetry(cfgPath, { encoding: null });
+          if (loaded.buf ? !current?.equals(loaded.buf) : current) {
+            throw new Error('配置文件已变化，请重新读取');
+          }
+        };
+        atomicWriteFileSync(cfgPath, content, { beforeReplace: check });
       }
       return { ok: true, config: mergeConfigDefaults(buildDefaultTiangongConfig(), next), changed };
     }, { timeoutMs: 3000, staleMs: 30000 });

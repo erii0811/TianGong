@@ -12,6 +12,7 @@
  */
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
+import { assertManagedFile } from '../../core/tiangong-home.mjs';
 import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
 import { readFileSyncWithRetry } from '../../core/atomic-fs.mjs';
 import {
@@ -212,6 +213,8 @@ export function readMemoryIndexForHook(wsHash, opts = {}) {
     const indexPath = getMemoryIndexPathForHook(cleanWs, opts);
     let st;
     try {
+      // 缓存命中也要检查链接，添加硬链接不会改变缓存使用的文件标记。
+      assertManagedFile(resolvePluginDataDir(opts), indexPath);
       st = statSync(indexPath, { bigint: true });
     } catch {
       memoryIndexCache.delete(indexPath);

@@ -6,7 +6,6 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
-  atomicWriteFileSync,
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
@@ -27,6 +26,8 @@ import {
   sanitizeSettings
 } from './settings.mjs';
 import { normalizeModelId } from './models.mjs';
+import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
+import { isManagedHomePath, assertManagedFile, readManagedRecord } from './tiangong-home.mjs';
 import { workspaceHash } from './workspace-key.mjs';
 import { REPO_TIANGONG_DIRNAME, ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 
@@ -398,7 +399,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     } catch {
       realInside = false;
     }
-    if (!realInside) {
+    if (!realInside || !isManagedHomePath(absRoot, cfgPath)) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
         target: '.tiangong/policy.json',
@@ -461,12 +462,12 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
 
     let parsed;
     try {
-      parsed = JSON.parse(rawBuf.toString('utf8'));
+      parsed = parseCheckedJson(new TextDecoder('utf8', { fatal: true }).decode(rawBuf));
     } catch {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
         target: '.tiangong/policy.json',
-        reason: '共享配置文件 JSON 语法损坏，已整文件忽略',
+        reason: '共享配置含疑似凭据、编码错误或无效 JSON，已整文件忽略',
         dataDir,
         now,
         emitEvents
@@ -574,50 +575,48 @@ export function loadPrivatePolicyOverlay(workspaceRoot, { dataDir } = {}) {
   try {
     const filePath = getPrivatePolicyPath(workspaceRoot, { dataDir });
     if (!filePath || !existsSync(filePath)) return null;
-
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size > MAX_REPO_POLICY_BYTES) return null;
-
-    const rawBuf = readFileSyncWithRetry(filePath, { encoding: null });
-    if (!rawBuf || rawBuf.length > MAX_REPO_POLICY_BYTES || hasUtf8BomBytes(rawBuf)) {
-      return null;
-    }
-
-    const parsed = JSON.parse(rawBuf.toString('utf8'));
-    if (!isPlainObject(parsed)) return null;
-    if (parsed.version !== undefined && parsed.version !== 1) return null;
-
-    const rawProfile = typeof parsed.profile === 'string' ? parsed.profile.trim() : '';
-    const profile = VALID_PROFILES_SET.has(rawProfile) ? rawProfile : '';
-
-    const overrides = {};
-    const deniedKeys = [];
-    if (isPlainObject(parsed.overrides)) {
-      for (const [rawKey, rawVal] of flattenOverrideEntries(parsed.overrides)) {
-        const canonKey = canonicalizePolicyKey(rawKey);
-        if (!canonKey || canonKey === 'schemaVersion') continue;
-        if (isHardDeniedPolicyKey(rawKey, { scope: 'private' })) {
-          if (!deniedKeys.includes(canonKey)) deniedKeys.push(canonKey);
-          continue;
-        }
-        if (KEY_REGISTRY.shortToPath.has(canonKey)) {
-          overrides[canonKey] = rawVal;
-        }
-      }
-    }
-
-    return {
-      version: 1,
-      profile,
-      overrides,
-      deniedKeys,
-      lightModeSuggestionDismissed: Boolean(parsed.lightModeSuggestionDismissed),
-      updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0,
-      filePath
-    };
+    return privateOverlay(readPrivateRecord(filePath, dataDir).value, filePath);
   } catch {
     return null;
   }
+}
+
+function readPrivateRecord(filePath, dataDir) {
+  return readManagedRecord(getPluginDataDir(dataDir), filePath, { maxBytes: MAX_REPO_POLICY_BYTES, allowBom: false });
+}
+
+function privateOverlay(parsed, filePath) {
+  if (!parsed) return null;
+  if (parsed.version !== undefined && parsed.version !== 1) throw new Error('无法写回此版本的私有项目策略');
+
+  const rawProfile = typeof parsed.profile === 'string' ? parsed.profile.trim() : '';
+  const profile = VALID_PROFILES_SET.has(rawProfile) ? rawProfile : '';
+
+  const overrides = {};
+  const deniedKeys = [];
+  if (isPlainObject(parsed.overrides)) {
+    for (const [rawKey, rawVal] of flattenOverrideEntries(parsed.overrides)) {
+      const canonKey = canonicalizePolicyKey(rawKey);
+      if (!canonKey || canonKey === 'schemaVersion') continue;
+      if (isHardDeniedPolicyKey(rawKey, { scope: 'private' })) {
+        if (!deniedKeys.includes(canonKey)) deniedKeys.push(canonKey);
+        continue;
+      }
+      if (KEY_REGISTRY.shortToPath.has(canonKey)) {
+        overrides[canonKey] = rawVal;
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    profile,
+    overrides,
+    deniedKeys,
+    lightModeSuggestionDismissed: Boolean(parsed.lightModeSuggestionDismissed),
+    updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0,
+    filePath
+  };
 }
 
 /**
@@ -629,8 +628,11 @@ export function savePrivatePolicyOverlay(workspaceRoot, patch, { dataDir } = {})
     throw new Error('保存私有项目策略失败：工作区路径不能为空。');
   }
 
+  assertManagedFile(getPluginDataDir(dataDir), filePath + '.lock');
+  requireCredentialFree(patch);
   return withFileLockSync(`${filePath}.lock`, () => {
-    const existing = loadPrivatePolicyOverlay(workspaceRoot, { dataDir });
+    const record = readPrivateRecord(filePath, dataDir);
+    const existing = privateOverlay(record.value, filePath);
     const nextOverrides = existing ? { ...existing.overrides } : {};
     let nextProfile = existing?.profile || '';
     let nextDismissed = Boolean(existing?.lightModeSuggestionDismissed);
@@ -677,7 +679,7 @@ export function savePrivatePolicyOverlay(workspaceRoot, patch, { dataDir } = {})
       updatedAt: Date.now()
     };
 
-    atomicWriteFileSync(filePath, JSON.stringify(doc, null, 2) + '\n');
+    record.write({ ...record.value, ...doc });
     return {
       ...doc,
       deniedKeys: [],

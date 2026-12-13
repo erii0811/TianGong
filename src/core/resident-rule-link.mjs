@@ -15,11 +15,12 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
+import { requireCredentialFree } from './checked-json.mjs';
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { resolveHostConfigRoot } from './prefix-fingerprint.mjs';
 import { resolveRuleReference, residentPathKey } from './resident-rules.mjs';
 import { decodeTextFile, describeEncoding, encodeAppendedLine, encodeText, splitLinesWithByteRanges } from './text-file-encoding.mjs';
-import { resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { assertManagedFile, readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 export const TIANGONG_RULES_REL = 'rules/global.md';
 export const RESIDENT_RULE_TITLE = '天工常驻规则';
@@ -60,7 +61,7 @@ function readState(opts) {
   try {
     const p = getStatePath(opts);
     if (!existsSync(p)) return { version: STATE_VERSION, pending: null, lastAction: null, connectInfo: null };
-    const parsed = JSON.parse(readFileSyncWithRetry(p) || '{}');
+    const parsed = readManagedRecord(homeOf(opts), p).value;
     return {
       version: STATE_VERSION,
       pending: parsed?.pending && typeof parsed.pending === 'object' ? parsed.pending : null,
@@ -73,7 +74,12 @@ function readState(opts) {
 }
 
 function writeState(state, opts) {
-  atomicWriteFileSync(getStatePath(opts), `${JSON.stringify({ ...state, version: STATE_VERSION }, null, 2)}\n`);
+  try {
+    readManagedRecord(homeOf(opts), getStatePath(opts)).write({ ...state, version: STATE_VERSION });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -288,9 +294,24 @@ export function getResidentRuleStatus(opts = {}) {
 }
 
 function ensureGlobalRulesFile(globalPath) {
+  assertManagedFile(dirname(dirname(globalPath)), globalPath);
   if (existsSync(globalPath)) return false;
-  atomicWriteFileSync(globalPath, DEFAULT_GLOBAL_RULES);
+  atomicWriteFileSync(globalPath, DEFAULT_GLOBAL_RULES, { beforeReplace() {
+    assertManagedFile(dirname(dirname(globalPath)), globalPath);
+    if (existsSync(globalPath)) throw new Error('常驻规则已变化，已保留原件');
+  } });
   return true;
+}
+
+function replaceRuleBytes(opts, path, original, bytes) {
+  const check = () => {
+    const target = resolveRuleFileTarget(getHostUserRulesPath(opts), opts);
+    if (target.blocked || target.path !== path || unsafeMemoryPath(path)) throw new Error('规则写入目标已变化');
+    const latest = readFileSyncWithRetry(path, { encoding: null });
+    if (original ? !latest?.equals(original) : latest) throw new Error('规则内容已变化，已保留原件');
+  };
+  check();
+  atomicWriteFileSync(path, bytes, { beforeReplace: check });
 }
 
 /**
@@ -308,6 +329,7 @@ function applyConnect(opts, nowMs) {
     const linkInfo = target.link ? { linkTarget: writePath } : {};
     const file = readRuleFile(writePath);
     if (file.text === null) return unreadableResult(file, '写入');
+    requireCredentialFree(file.text);
     const refs = findResidentRuleReferences(file.text, { rulesFilePath, globalPath });
     if (refs.referenced) {
       const createdGlobal = ensureGlobalRulesFile(globalPath);
@@ -316,10 +338,10 @@ function applyConnect(opts, nowMs) {
     const line = buildReferenceLine(globalPath);
     if (!file.exists) {
       const createdGlobal = ensureGlobalRulesFile(globalPath);
-      atomicWriteFileSync(writePath, `${line}\n`);
+      replaceRuleBytes(opts, writePath, null, line + '\n');
       const state = readState(opts);
       state.connectInfo = { rulesFilePath, writeTarget: writePath, addedLeadingEol: false, eol: '\n', encoding: 'utf8', at: nowMs };
-      writeState(state, opts);
+      if (!writeState(state, opts)) throw new Error('引用已追加，接入状态未能保存，请检查');
       return { ok: true, changed: true, createdRulesFile: true, createdGlobal, rulesFilePath, globalPath, encoding: 'UTF-8', ...linkInfo };
     }
     const { eol, addedLeadingEol, appended } = encodeAppendedLine(file.decoded, line);
@@ -331,10 +353,10 @@ function applyConnect(opts, nowMs) {
       };
     }
     const createdGlobal = ensureGlobalRulesFile(globalPath);
-    atomicWriteFileSync(writePath, Buffer.concat([file.buf, appended]));
+    replaceRuleBytes(opts, writePath, file.buf, Buffer.concat([file.buf, appended]));
     const state = readState(opts);
     state.connectInfo = { rulesFilePath, writeTarget: writePath, addedLeadingEol, eol, encoding: file.decoded.encoding, at: nowMs };
-    writeState(state, opts);
+    if (!writeState(state, opts)) throw new Error('引用已追加，接入状态未能保存，请检查');
     return { ok: true, changed: true, createdRulesFile: false, createdGlobal, rulesFilePath, globalPath, encoding: describeEncoding(file.decoded), ...linkInfo };
   }, { timeoutMs: 5000, staleMs: 60 * 1000 });
 }
@@ -357,6 +379,7 @@ function applyDisconnect(opts) {
     const file = readRuleFile(writePath);
     if (!file.exists) return { ok: true, changed: false, alreadyDisconnected: true, rulesFilePath };
     if (file.text === null) return unreadableResult(file, '修改');
+    requireCredentialFree(file.text);
     const lines = splitLinesWithByteRanges(file.buf, file.decoded);
     const refs = findReferencesInLines(lines.map((l) => l.text), { rulesFilePath, globalPath });
     if (refs.lines.length === 0) {
@@ -379,9 +402,9 @@ function applyDisconnect(opts) {
         next = next.subarray(0, next.length - eolBytes.length);
       }
     }
-    atomicWriteFileSync(writePath, next);
+    replaceRuleBytes(opts, writePath, file.buf, next);
     state.connectInfo = null;
-    writeState(state, opts);
+    if (!writeState(state, opts)) throw new Error('引用已删除，撤销状态未能保存，请检查');
     return { ok: true, changed: true, removedLines: refs.lines.length, rulesFilePath, encoding: describeEncoding(file.decoded), ...(target.link ? { linkTarget: writePath } : {}) };
   }, { timeoutMs: 5000, staleMs: 60 * 1000 });
 }
@@ -391,6 +414,21 @@ function applyDisconnect(opts) {
  */
 function precheckRuleFile(opts, action) {
   const target = resolveRuleFileTarget(getHostUserRulesPath(opts), opts);
+  try {
+    const home = homeOf(opts);
+    const globalPath = getTiangongRulesPath(opts);
+    if ([target.path, getHostUserRulesPath(opts), globalPath].some(unsafeMemoryPath)) throw new Error();
+    assertManagedFile(home, getStatePath(opts) + '.lock');
+    readManagedRecord(home, getStatePath(opts));
+    if (action === 'connect') {
+      assertManagedFile(home, globalPath);
+      const global = readRuleFile(globalPath);
+      if (global.text === null) throw new Error();
+      requireCredentialFree(global.text);
+    }
+  } catch {
+    return { ok: false, code: 'RULES_UNSAFE', message: '常驻规则、文件路径或接入状态含疑似凭据或无法检查，已保留原件' };
+  }
   if (target.blocked) {
     if (action === 'disconnect' && danglingWithoutTarget(target)) return null;
     return linkBlockedResult(target, action === 'disconnect' ? '修改' : '写入');
@@ -398,6 +436,7 @@ function precheckRuleFile(opts, action) {
   const file = readRuleFile(target.path);
   if (!file.exists) return null;
   if (file.text === null) return unreadableResult(file, '写入');
+  if (unsafeMemoryPath(file.text)) return { ok: false, code: 'RULES_UNSAFE', message: '规则含疑似凭据，已保留原件，请手工检查' };
   return null;
 }
 
@@ -421,7 +460,7 @@ export function requestResidentRuleChange(action, opts = {}) {
   if (cache && !cache.cold) {
     const state = readState(opts);
     state.pending = { action, requestedAt: nowMs, reason: cache.reason, coolAt: cache.coolAt || 0 };
-    writeState(state, opts);
+    if (!writeState(state, opts)) return { ok: false, applied: false, queued: false, code: 'STATE_WRITE_FAILED' };
     return { ok: true, applied: false, queued: true, cache };
   }
   return applyNow(action, opts, nowMs, cache);
@@ -437,7 +476,7 @@ function applyNow(action, opts, nowMs, cache) {
   const state = readState(opts);
   state.pending = null;
   state.lastAction = { action, at: nowMs, ok: result.ok !== false, changed: Boolean(result.changed), ...(result.code ? { code: result.code } : {}) };
-  writeState(state, opts);
+  if (!writeState(state, opts)) return { ok: false, applied: result.ok !== false, queued: false, result, code: 'STATE_WRITE_FAILED' };
   return { ok: result.ok !== false, applied: result.ok !== false, queued: false, result, ...(cache ? { cache } : {}) };
 }
 
@@ -452,6 +491,8 @@ export function processPendingResidentRuleChange(opts = {}) {
   const nowMs = nowOf(opts.now);
   const cache = cacheStateOf(opts, nowMs);
   if (!cache.cold) return { ok: true, processed: false, waiting: true, cache };
+  const blocked = precheckRuleFile(opts, state.pending.action);
+  if (blocked) return { ok: false, processed: false, result: blocked };
   const res = applyNow(state.pending.action, opts, nowMs, cache);
   return { ok: res.ok, processed: true, ...res };
 }
@@ -463,6 +504,6 @@ export function cancelPendingResidentRuleChange(opts = {}) {
   const state = readState(opts);
   if (!state.pending) return { ok: true, cancelled: false };
   state.pending = null;
-  writeState(state, opts);
+  if (!writeState(state, opts)) return { ok: false, cancelled: false, code: 'STATE_WRITE_FAILED' };
   return { ok: true, cancelled: true };
 }

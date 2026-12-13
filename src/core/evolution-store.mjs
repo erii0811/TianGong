@@ -83,6 +83,7 @@ import {
 } from './secret-scan.mjs';
 import { getRepoTiangongPath } from './repo-tiangong.mjs';
 import {
+  assertManagedFile,
   findProjectMemoryDir,
   listProjectMemoryDirs,
   resolveProjectMemoryDir,
@@ -428,6 +429,8 @@ export function recordWorkspaceMeta(
     const dir = resolveProjectMemoryDir(wsHash, { workspaceRoot: cleanRoot, name: cleanName, create: true, tiangongHome });
     if (!dir || unsafeMemoryPath(dir)) return false;
     const metaPath = join(dir, 'workspace.json');
+    const checkMeta = () => assertManagedFile(tiangongHome, metaPath);
+    checkMeta();
     const sigBase = `${cleanRoot}\0${cleanName}`;
     const hasReviewUpdate = lastEvolveReviewMs !== undefined && lastEvolveReviewMs !== null;
     const cached = workspaceMetaWriteCache.get(metaPath);
@@ -455,7 +458,7 @@ export function recordWorkspaceMeta(
       updatedMs: normalizeNowMs(now),
       ...(reviewMs > 0 ? { lastEvolveReviewMs: reviewMs } : {})
     };
-    atomicWriteFileSync(metaPath, JSON.stringify(payload, null, 2) + '\n');
+    atomicWriteFileSync(metaPath, JSON.stringify(payload, null, 2) + '\n', { beforeReplace: checkMeta });
     try {
       const st = statSync(metaPath, { bigint: true });
       const stamp = st.isFile() && st.size > 0n ? `${st.mtimeNs}:${st.size}:${st.ino}` : '';
@@ -473,9 +476,10 @@ export function recordWorkspaceMeta(
   }
 }
 
-function readWorkspaceMetaFile(metaPath, fallbackHash) {
+function readWorkspaceMetaFile(metaPath, fallbackHash, dataDir) {
   let st;
   try {
+    assertManagedFile(resolveTiangongHomeForData(dataDir), metaPath);
     st = statSync(metaPath);
   } catch {
     return null;
@@ -518,7 +522,7 @@ export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
     if (!wsHash) return null;
     const dir = findProjectMemoryDir(wsHash, { tiangongHome: resolveTiangongHomeForData(dataDir) });
     if (!dir) return null;
-    return readWorkspaceMetaFile(join(dir, 'workspace.json'), wsHash);
+    return readWorkspaceMetaFile(join(dir, 'workspace.json'), wsHash, dataDir);
   } catch {
     return null;
   }
@@ -533,7 +537,7 @@ export function listRecordedWorkspaceMetas({ dataDir } = {}) {
     for (const dir of listProjectMemoryDirs({ tiangongHome: resolveTiangongHomeForData(dataDir) })) {
       let meta = null;
       try {
-        meta = readWorkspaceMetaFile(join(dir, 'workspace.json'), '');
+        meta = readWorkspaceMetaFile(join(dir, 'workspace.json'), '', dataDir);
       } catch {
         meta = null;
       }
@@ -3282,7 +3286,9 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
 
   const indexPath = getMemoryIndexPath(wsHash, dataDir);
   try {
-    atomicWriteFileSync(indexPath, jsonText);
+    const checkIndex = () => assertManagedFile(resolveDataDirArg(dataDir), indexPath);
+    checkIndex();
+    atomicWriteFileSync(indexPath, jsonText, { beforeReplace: checkIndex });
     try {
       const st = statSync(indexPath, { bigint: true });
       if (st.isFile() && st.size > 0n) {
@@ -3306,6 +3312,7 @@ export function readMemoryIndex(workspaceHash, { dataDir } = {}) {
   const indexPath = getMemoryIndexPath(workspaceHash, dataDir);
   let st;
   try {
+    assertManagedFile(resolveDataDirArg(dataDir), indexPath);
     st = statSync(indexPath, { bigint: true });
   } catch {
     memoryIndexCache.delete(indexPath);
