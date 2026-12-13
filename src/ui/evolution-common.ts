@@ -99,6 +99,11 @@ export const REVISION_ACTION_LABELS: Record<string, string> = {
   restore: '恢复',
   health_adjust: '调整送达',
   health_rollback: '还原送达',
+  tier_change: '审批调档',
+  tier_rollback: '还原档位与守卫',
+  guard_narrow: '收窄守卫',
+  rule_patch: '应用常驻规则',
+  rule_patch_undo: '撤销常驻规则',
   anchor_adjust: '校正锚点行号',
   anchor_rollback: '还原锚点行号',
   migrate: '自动调整',
@@ -131,6 +136,8 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
   guard_block: '守卫拦截',
   guard_pass: '守卫放行',
   guard_false_block: '守卫误拦',
+  rule_patch: '已应用补丁',
+  rule_patch_undo: '已撤销补丁',
   anchor_verified: '锚点核实',
   anchor_broken: '锚点失效',
   health_adjusted: '健康状态调整',
@@ -145,6 +152,7 @@ export const CHANNEL_LABELS: Record<string, string> = {
   dispatch_brief: '派工补注',
   context_reminder: '情境提醒',
   guard: '命令守卫',
+  rule_patch: '常驻规则',
   memory_get: '读取全文',
   memory_search: '检索',
   memory_health: '送达策略',
@@ -279,7 +287,7 @@ export function createChoiceDialog(idPrefix: string): ChoiceDialogController {
     msgEl.textContent = req.message;
     linesBox.textContent = '';
     const lines = Array.isArray(req.lines) ? req.lines.filter(Boolean) : [];
-    for (const line of lines) linesBox.appendChild(createEl('code', 'evo-confirm-path-code', line));
+    for (const line of lines) linesBox.appendChild(createEl('code', 'evo-confirm-path-code evo-mc-text', line));
     if (lines.length === 0) linesBox.setAttribute('hidden', '');
     else linesBox.removeAttribute('hidden');
     choicesBox.textContent = '';

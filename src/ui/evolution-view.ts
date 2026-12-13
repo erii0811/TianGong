@@ -26,6 +26,7 @@ import {
   extractQuotes
 } from './evolution-common';
 import { mountMemoryConsole } from './memory-console-view';
+import { createChangeReview, changeDescription, INDIVIDUAL_CHANGES } from './evolution-changes';
 import { mountMigrationImport } from './migration-import-view';
 import { mountReviewChecklist } from './review-checklist-view';
 import { mountSkillLibrary } from './skill-library-view';
@@ -63,6 +64,8 @@ const TARGET_KIND_META: Record<EvolutionTargetKind, { label: string; tone: strin
   memory_stack: { label: '技术栈记忆', tone: 'is-info' },
   memory_global: { label: '全局记忆', tone: 'is-ok' },
   memory_update: { label: '记忆修订', tone: 'is-info' },
+  tier_change: { label: '档位变更', tone: 'is-warn' },
+  rule_patch: { label: '规则补丁', tone: 'is-warn' },
   hygiene_rule: { label: '仓库卫生规则', tone: 'is-warn', sharedPath: '.tiangong/hygiene.json' },
   checklist_item: { label: '审改检查项', tone: 'is-warn', sharedPath: '.tiangong/review-checklist.md' },
   skill_draft: { label: '技能草案', tone: 'is-info' },
@@ -231,8 +234,12 @@ function getApproveButtonMeta(kind: EvolutionTargetKind, draft?: EvolutionInboxI
       return { label: '写入仓库共享', action: 'approve_shared' };
     case 'skill_draft':
       return { label: '加入技能库', action: 'approve_private' };
+    case 'tier_change':
+      return { label: '核对档位与守卫', action: 'approve_private' };
+    case 'rule_patch':
+      return { label: '预览规则差异', action: 'approve_private' };
     case 'tiangong_calibration':
-      return { label: '确认校准建议', action: 'approve_private' };
+      return { label: '核对设置变更', action: 'approve_private' };
     case 'stale_cleanup':
       if (draft?.action === 'downgrade') return { label: '改为按需检索', action: 'approve_private' };
       return { label: '确认归档清理', action: 'approve_private' };
@@ -298,15 +305,10 @@ function buildRecommendationInfo(
         reason: rawReason
       };
     }
-    case 'tiangong_calibration': {
-      const settingPath = typeof draft.settingPath === 'string' && draft.settingPath.trim()
-        ? draft.settingPath.trim()
-        : '策略参数';
-      return {
-        summary: `天工参数校准（${settingPath} · 仅记录确认建议，需手动调整设置）`,
-        reason: rawReason
-      };
-    }
+    case 'rule_patch':
+    case 'tier_change':
+    case 'tiangong_calibration':
+      return { summary: changeDescription(item), reason: rawReason };
     case 'stale_cleanup': {
       if (isLegacyCleanup(item)) return {
         summary: item.status === 'pending' ? '旧清理提案已失效。请驳回，天工会按当前使用情况重新评估。' : '旧版记忆清理记录',
@@ -557,7 +559,7 @@ export function mountEvolutionView(
   const confirmMsgEl = createEl('p', 'evo-confirm-msg');
   confirmMsgEl.id = 'evo-confirm-message';
   const confirmPathBox = createEl('div', 'evo-confirm-path-box');
-  const confirmPathLabel = createEl('span', 'evo-confirm-path-label', '目标相对路径：');
+  const confirmPathLabel = createEl('span', 'evo-confirm-path-label', '目标路径');
   const confirmPathCode = createEl('code', 'evo-confirm-path-code');
   confirmPathCode.id = 'evo-confirm-path';
   confirmPathBox.append(confirmPathLabel, confirmPathCode);
@@ -572,6 +574,21 @@ export function mountEvolutionView(
   confirmDlg.append(confirmTitleEl, confirmMsgEl, confirmPathBox, confirmActions);
 
   const choiceDialog = createChoiceDialog('evo-choice');
+  const changeReview = createChangeReview({
+    callHost: options.callHost,
+    dialog: choiceDialog,
+    confirmProject: confirmSharedWrite,
+    disposed: () => disposed,
+    feedback(text, isError) {
+      setTaskFeedback(text, isError);
+      options.onStatus?.(text, isError);
+    },
+    async refresh() {
+      memoryConsole.markStale();
+      policyLoadedOnce = false;
+      await Promise.all([loadSummary(), loadInbox()]);
+    }
+  });
   root.append(summaryBar, subbar, panelInbox, panelMemories, panelSkills, panelMigration, panelReview, panelPolicy, confirmDlg, choiceDialog.element);
   container.appendChild(root);
 
@@ -964,7 +981,7 @@ export function mountEvolutionView(
     filterGroup.append(statusItem, kindItem);
     const metaRight = createEl('div', 'toolbar-right');
     metaRight.appendChild(createEl('span', 'events-summary evo-tabular', `当前展示 ${visibleItems.length} 条提案`));
-    const pendingVisible = visibleItems.filter((i) => i.status === 'pending');
+    const pendingVisible = visibleItems.filter((i) => i.status === 'pending' && !INDIVIDUAL_CHANGES.has(i.targetKind));
     for (const id of [...batchSelected]) {
       if (!pendingVisible.some((i) => i.id === id)) batchSelected.delete(id);
     }
@@ -977,7 +994,7 @@ export function mountEvolutionView(
       selAll.id = 'evo-batch-select-all';
       selAll.checked = selectedCount > 0 && selectedCount === pendingVisible.length;
       selAll.disabled = decidingBatch.active;
-      const selAllLabel = createEl('label', 'evo-inline-label', '全选');
+      const selAllLabel = createEl('label', 'evo-inline-label', '全选可批量项');
       selAllLabel.setAttribute('for', 'evo-batch-select-all');
       selAll.addEventListener('change', () => {
         batchSelected.clear();
@@ -1000,7 +1017,7 @@ export function mountEvolutionView(
       metaRight.appendChild(batchBox);
     }
     toolbar.append(filterGroup, metaRight);
-    panelInbox.appendChild(toolbar);
+    panelInbox.append(toolbar, changeReview.root);
 
     if (inboxShowLoading && !inboxLoadedOnce) {
       const box = createEl('div', 'evo-state-box');
@@ -1086,7 +1103,7 @@ export function mountEvolutionView(
 
       const head = createEl('div', 'evo-item-head');
       const titleWrap = createEl('div', 'evo-item-title-wrap');
-      if (item.status === 'pending' && visibleItems.filter((i) => i.status === 'pending').length > 1) {
+      if (pendingVisible.length > 1 && pendingVisible.includes(item)) {
         const pick = createEl('input', 'evo-batch-pick') as HTMLInputElement;
         pick.type = 'checkbox';
         pick.setAttribute('data-evo-select', String(item.id));
@@ -1391,7 +1408,7 @@ export function mountEvolutionView(
 
   async function handleBatchDecision(kind: 'approve' | 'reject') {
     if (decidingBatch.active) return;
-    const targets = inboxItems.filter((i) => batchSelected.has(i.id) && i.status === 'pending');
+    const targets = inboxItems.filter((i) => batchSelected.has(i.id) && i.status === 'pending' && !INDIVIDUAL_CHANGES.has(i.targetKind));
     if (targets.length === 0) return;
     const plan = targets.map((item) => {
       const effectiveKind: EvolutionTargetKind = kind === 'reject'
@@ -1473,6 +1490,7 @@ export function mountEvolutionView(
 
   async function loadInbox() {
     const seq = ++inboxSeq;
+    void changeReview.load();
     inboxLoading = true;
     inboxError = '';
     clearLoadingTimer('inbox');
@@ -1515,10 +1533,22 @@ export function mountEvolutionView(
     triggerBtn: HTMLButtonElement,
     chosenTargetKind?: EvolutionTargetKind
   ) {
+    if (decidingIds.has(item.id)) return;
     const matchedWs = item.workspaceHash
       ? (observedWorkspaces.find((w) => w.workspaceHash === item.workspaceHash)?.workspaceRoot || item.workspaceRoot || '')
       : '';
     const wsRoot = matchedWs || selectedWorkspaceRoot || '';
+    if (action !== 'reject' && INDIVIDUAL_CHANGES.has(item.targetKind)) {
+      decidingIds.add(item.id);
+      triggerBtn.disabled = true;
+      try {
+        await changeReview.approve(item, matchedWs);
+      } finally {
+        decidingIds.delete(item.id);
+        if (!disposed) renderInbox();
+      }
+      return;
+    }
     const effectiveKind: EvolutionTargetKind = action === 'reject'
       ? item.targetKind
       : (chosenTargetKind || selectedProposalTargets.get(item.id) || item.targetKind);
@@ -1624,7 +1654,16 @@ export function mountEvolutionView(
     onStatus: (text, isError) => options.onStatus?.(text, isError),
     onNavigateConversation: options.onNavigateConversation,
     onOpenImportSettings: () => setActiveSubtab('migration'),
-    onDataChanged: () => { void loadSummary(); }
+    onOpenInbox: rules => {
+      if (rules) changeReview.openRules();
+      else {
+        inboxStatusFilter = 'pending';
+        inboxKindFilter = '';
+      }
+      inboxLoadedOnce = false;
+      setActiveSubtab('inbox');
+    },
+    onDataChanged: () => { inboxLoadedOnce = false; void loadSummary(); }
   });
   const skillLibrary = mountSkillLibrary(panelSkills, {
     callHost: options.callHost,

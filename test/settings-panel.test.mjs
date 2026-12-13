@@ -5583,6 +5583,276 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
   }
 });
 
+async function withChangePanel(check, overrides = {}) {
+  const settings = cloneDefaults();
+  const now = Date.now();
+  const patterns = ['node -e :escaped_quote', 'python :heredoc'];
+  const guard = { mode: 'warn', patterns };
+  const calibration = { version: 1, total: 125, warnRisk: 1, denyRisk: 2, warn: true, deny: false };
+  const memories = ['T2', 'T3', 'T4'].map((tier, i) => ({
+    id: i + 1, tier, scope: 'project_private', workspaceHash: 'demo', sourceType: 'native',
+    memoryType: 'lesson', title: '脚本写法 ' + tier, guidance: '保存为脚本后执行', status: 'active',
+    health: 'observing', triggers: [], updatedMs: now, createdMs: now
+  }));
+  const patch = {
+    ok: true, proposalId: 11, path: 'D:/demo/.agents/rules/tiangong.md', outputPath: 'D:/demo/.agents/rules/tiangong.md',
+    target: 'project', requiresProjectConfirmation: true, diff: '@@ -1 +1,2 @@\n 规范\n+执行前检查', notice: '仅写项目专用片段',
+    approvalHash: 'from-preview', memoryId: 1, fromTier: 'T2', toTier: 'T4'
+  };
+  const change = { memoryId: 1, fromTier: 'T2', toTier: 'T3', reason: '多次复发', guard };
+  const settingPath = 'uiCraft.autoInjectEnabled';
+  const drafts = [
+    ['rule_patch', { target: 'project', memoryId: 1, text: '执行前检查' }],
+    ['tier_change', change],
+    ['tiangong_calibration', { settingPath, currentValue: true, suggestedValue: false }],
+    ['memory_private', {}], ['memory_global', {}]
+  ];
+  const inbox = drafts.map(([targetKind, draftPayload], i) => ({
+    id: i + 11, targetKind, draftPayload, status: 'pending', workspaceHash: 'demo', title: targetKind, createdMs: now
+  }));
+  const patches = [];
+  const calibrations = [];
+  const session = await mountPanelInMockSandbox({
+    initialSettings: settings,
+    callHostImpl: async (method, params) => {
+      if (overrides[method]) return overrides[method](params);
+      if (method === 'panel.getState') return { settings, events: [], catalog: { models: [] } };
+      if (method === 'evolution.getSummary') return {
+        observedWorkspaces: [{ name: 'demo', workspaceRoot: 'D:/demo', workspaceHash: 'demo' }],
+        inboxByStatus: { pending: inbox.filter(i => i.status === 'pending').length }
+      };
+      if (method === 'evolution.listInbox') return { items: inbox.filter(i => !params.status || params.status === i.status) };
+      if (method === 'evolution.listRulePatches') return { items: patches };
+      if (method === 'evolution.listCalibrations') return { items: calibrations };
+      if (method === 'evolution.previewChange') return params.proposalId === 11 ? patch : {
+        ok: true, proposalId: 12, ...change, title: memories[0].title, scope: 'project_private', workspaceHash: 'demo',
+        guidance: memories[0].guidance, approvalHash: 'guard-preview', calibration
+      };
+      if (method === 'evolution.decideProposal') {
+        const item = inbox.find(i => i.id === params.proposalId);
+        item.status = 'approved';
+        if (item.id === 11) {
+          patches.push({ ...patch, status: 'queued', reason: 'warm', queued: true });
+          return patches[0];
+        }
+        if (item.id === 13) calibrations.push({ id: 23, settingPath, before: true, after: false, ts: now });
+        return { ok: true, proposalId: item.id, tier: 'T3', permitPending: true };
+      }
+      if (method === 'evolution.applyRulePatchNow' || method === 'evolution.undoRulePatch' || method === 'evolution.cancelRulePatch') {
+        const undo = method === 'evolution.undoRulePatch';
+        patches[0] = { ...patch, status: undo ? 'undo_queued' : 'applied', queued: undo };
+        return patches[0];
+      }
+      if (method === 'evolution.undoCalibration') {
+        calibrations[0].undoneMs = now;
+        return { ok: true };
+      }
+      if (method === 'evolution.listMemories') return { items: memories };
+      if (method === 'evolution.getMemoryDetail') return {
+        memory: memories.find(m => m.id === params.id),
+        revisions: [{ id: 30 + params.id, action: params.id === 3 ? 'rule_patch' : 'tier_change', actor: 'approval', ts: now }],
+        events: [{ eventType: 'guard_pass', channel: 'guard', ts: now, detail: { passKind: 'once', patterns, mode: 'warn' } }]
+      };
+      if (method === 'evolution.getGuardOptions') return {
+        patterns, guard: params.memoryId === 2 ? guard : null,
+        calibration: params.patterns?.length === 1 ? { ...calibration, denyRisk: 0, warnRisk: 0, deny: true } : calibration
+      };
+      if (method === 'evolution.proposeChange') return { ok: true, proposalId: 35 };
+      return {};
+    }
+  });
+  try {
+    const sr = session.shadowRoot;
+    session.panel.selectTab('evolution');
+    await waitFor(() => sr.querySelector('[data-proposal-id="11"]'));
+    await check(sr, method => session.rpcCalls.filter(c => c.method === 'evolution.' + method).map(c => c.params), session);
+  } finally {
+    session.panel.unmount();
+  }
+}
+
+test('审批面板只批量采纳普通项，逐项核对档位校准、当前值和单项撤销', async () => {
+  await withChangePanel(async (sr, calls, session) => {
+    const byId = id => sr.getElementById('evo-' + id);
+    const approve = id => sr.querySelector('[data-proposal-id="' + id + '"]').querySelector('[data-evo-action="approve_private"]').click();
+    for (const id of [11, 12, 13]) assert.ok(!sr.querySelector('[data-evo-select="' + id + '"]'), '不能批量审批 #' + id);
+    byId('batch-select-all').checked = true;
+    byId('batch-select-all').dispatch('change');
+    assert.match(byId('batch-count').textContent, /已选 2 条/);
+    sr.getElementById('btn-evo-batch-approve').click();
+    await waitFor(() => !sr.querySelector('[data-proposal-id="14"]'));
+    assert.deepEqual(calls('decideProposal').map(c => c.proposalId), [14, 15]);
+    approve(12);
+    await waitFor(() => byId('choice-dialog').open);
+    const preview = byId('choice-dialog').textContent;
+    for (const text of ['T2', 'T3', 'node -e', '1/125', '2/125', '1%', '零误拦', 'run_command', 'worker', '保存为脚本后执行']) {
+      assert.ok(preview.includes(text), text);
+    }
+    byId('choice-ok').click();
+    await waitFor(() => !sr.querySelector('[data-proposal-id="12"]'));
+    assert.equal(calls('decideProposal').at(-1).approvalHash, 'guard-preview');
+    assert.match(byId('task-feedback').textContent, /许可待同步/);
+    approve(13);
+    await waitFor(() => byId('choice-dialog').open);
+    for (const text of ['本机', 'uiCraft.autoInjectEnabled', 'true', 'false']) assert.ok(byId('choice-dialog').textContent.includes(text));
+    byId('choice-ok').click();
+    await waitFor(() => sr.querySelector('[data-undo-calibration="23"]'));
+    sr.querySelector('[data-undo-calibration="23"]').click();
+    await waitFor(() => byId('choice-dialog').open);
+    byId('choice-ok').click();
+    await waitFor(() => !sr.querySelector('[data-undo-calibration="23"]'));
+    assert.deepEqual(calls('undoCalibration'), [{ id: 23 }]);
+    assert.ok(!session.rpcCalls.some(c => c.method === 'panel.saveSettings'));
+  });
+});
+
+test('规则审批先展示真实差异并二次确认项目，热缓存排队、立即生效、撤销和取消按实际结果反馈', async () => {
+  await withChangePanel(async (sr, calls) => {
+    const byId = id => sr.getElementById('evo-' + id);
+    const approve = () => sr.querySelector('[data-proposal-id="11"]').querySelector('[data-evo-action="approve_private"]').click();
+    const confirm = async () => {
+      await waitFor(() => byId('choice-dialog').open);
+      assert.match(byId('choice-dialog').textContent, /缓存/);
+      byId('choice-ok').click();
+      await waitFor(() => byId('confirm-dialog').open);
+      assert.match(byId('confirm-path').textContent, /tiangong\.md/);
+    };
+    approve();
+    await waitFor(() => byId('choice-dialog').open || calls('decideProposal').length);
+    assert.equal(calls('decideProposal').length, 0, '必须预览后审批');
+    assert.match(byId('choice-dialog').textContent, /@@ -1 \+1,2 @@\n 规范\n\+执行前检查/);
+    await confirm();
+    byId('confirm-cancel').click();
+    await waitFor(() => !sr.querySelector('[data-proposal-id="11"]').querySelector('[data-evo-action="approve_private"]').disabled);
+    assert.equal(calls('decideProposal').length, 0);
+    approve();
+    await confirm();
+    byId('confirm-ok').click();
+    await waitFor(() => sr.querySelector('[data-patch-now="11"]'));
+    assert.equal(calls('decideProposal')[0].approvalHash, 'from-preview');
+    assert.equal(calls('decideProposal')[0].workspaceRoot, 'D:/demo');
+    assert.equal(calls('decideProposal')[0].confirmProject, true);
+    assert.ok(!calls('decideProposal')[0].immediate);
+    assert.match(byId('task-feedback').textContent, /排队/);
+    sr.querySelector('[data-patch-now="11"]').click();
+    await confirm();
+    byId('confirm-ok').click();
+    await waitFor(() => sr.querySelector('[data-patch-undo="11"]'));
+    assert.equal(calls('applyRulePatchNow')[0].expectedStatus, 'queued');
+    assert.equal(calls('applyRulePatchNow')[0].confirmProject, true);
+    assert.equal(calls('applyRulePatchNow')[0].immediate, true);
+    assert.equal(calls('applyRulePatchNow')[0].approvalHash, 'from-preview');
+    sr.querySelector('[data-patch-undo="11"]').click();
+    await confirm();
+    byId('confirm-ok').click();
+    await waitFor(() => sr.querySelector('[data-patch-cancel="11"]'));
+    assert.equal(calls('undoRulePatch')[0].expectedStatus, 'applied');
+    assert.equal(calls('undoRulePatch')[0].confirmProject, true);
+    assert.equal(calls('undoRulePatch')[0].immediate, false);
+    sr.querySelector('[data-patch-cancel="11"]').click();
+    await waitFor(() => byId('choice-dialog').open);
+    byId('choice-ok').click();
+    await waitFor(() => calls('cancelRulePatch').length);
+    assert.equal(calls('cancelRulePatch')[0].expectedStatus, 'undo_queued');
+  });
+});
+
+test('审批面板拒绝过期预览和未达标的严格模式，写入冲突后不重试批准', async () => {
+  let stale = true;
+  await withChangePanel(async (sr, calls) => {
+    const button = id => sr.querySelector('[data-proposal-id="' + id + '"]').querySelector('[data-evo-action="approve_private"]');
+    const feedback = () => sr.getElementById('evo-task-feedback').textContent;
+    button(11).click();
+    await waitFor(() => feedback().includes('预览已失效') && !button(11).disabled);
+    button(12).click();
+    await waitFor(() => feedback().includes('零误拦') && !button(12).disabled);
+    assert.equal(calls('decideProposal').length, 0);
+    assert.equal(sr.getElementById('evo-choice-dialog').open, false);
+    stale = false;
+    button(11).click();
+    await waitFor(() => sr.getElementById('evo-choice-dialog').open);
+    const immediate = sr.getElementById('evo-choice-choice-1');
+    immediate.checked = true;
+    immediate.dispatch('change');
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => sr.getElementById('evo-confirm-dialog').open);
+    assert.match(sr.getElementById('evo-confirm-message').textContent, /缓存/);
+    sr.getElementById('evo-confirm-ok').click();
+    await waitFor(() => feedback().includes('目标已变化') && !button(11).disabled);
+    assert.equal(calls('decideProposal').length, 1);
+    assert.equal(calls('decideProposal')[0].approvalHash, 'bound-version');
+    assert.equal(calls('decideProposal')[0].immediate, true);
+    assert.equal(calls('decideProposal')[0].confirmProject, true);
+    assert.ok(calls('listRulePatches').length >= 2, '失败后要更新实际队列');
+  }, {
+    'evolution.previewChange': ({ proposalId }) => proposalId === 11 ? {
+      ok: true, memoryId: 1, proposalId: stale ? 99 : proposalId, target: 'project', path: 'D:/demo/.agents/rules/tiangong.md',
+      outputPath: 'D:/demo/.agents/rules/tiangong.md', approvalHash: 'bound-version', diff: '+新条款'
+    } : {
+      ok: true, memoryId: 1, proposalId, toTier: 'T3', approvalHash: 'invalid-guard',
+      guard: { mode: 'deny', patterns: ['node -e :escaped_quote'] },
+      calibration: { version: 1, total: 300, deny: false, warn: true, warnRisk: 1, denyRisk: 2 }
+    },
+    'evolution.decideProposal': () => { throw new Error('目标已变化，请重新预览'); }
+  });
+});
+
+test('记忆台仅以提案请求 T3、T4 和降档，不能直接套用硬档或通用撤销规则', async () => {
+  await withChangePanel(async (sr, calls) => {
+    sr.getElementById('evo-subtab-memories').click();
+    const detail = async id => {
+      await waitFor(() => sr.querySelector('[data-memory-toggle="' + id + '"]'));
+      sr.querySelector('[data-memory-toggle="' + id + '"]').click();
+      await waitFor(() => sr.getElementById('evo-mc-tier-' + id));
+      return sr.getElementById('evo-mc-detail-' + id);
+    };
+    const t4 = await detail(3);
+    assert.ok(!t4.querySelector('[data-evo-undo-revision="33"]'), 'T4 应通过规则队列撤销');
+    const t3 = await detail(2);
+    assert.match(t3.textContent, /单次放行/);
+    const select = (node, value) => { node.value = value; node.dispatch('change'); };
+    const propose = async (id, target) => {
+      sr.getElementById('evo-constraint-open-' + id).click();
+      const field = name => sr.getElementById('evo-constraint-' + name + '-' + id);
+      select(field('target'), target);
+      if (target === 'T3') {
+        await waitFor(() => field('mode') && field('pattern-0'));
+        assert.equal(field('pattern-0').checked, false, '新守卫不预选无关模式');
+        field('pattern-0').checked = true;
+        field('pattern-1').checked = true;
+        field('pattern-0').dispatch('change');
+        await waitFor(() => field('mode').options.find(o => o.value === 'warn')?.disabled === false);
+        select(field('mode'), 'deny');
+        assert.equal(field('submit').disabled, true, '回放非零误拦不能提严格模式');
+        field('pattern-0').checked = false;
+        field('pattern-0').dispatch('change');
+        await waitFor(() => field('mode').options.find(o => o.value === 'deny')?.disabled === false);
+        select(field('mode'), 'deny');
+      }
+      field('text').value = '执行前核对';
+      field('text').dispatch('input');
+      const count = calls('proposeChange').length;
+      assert.equal(field('submit').disabled, false);
+      field('submit').click();
+      await waitFor(() => calls('proposeChange').length > count);
+      return calls('proposeChange').at(-1);
+    };
+    const down = await propose(2, 'T1');
+    assert.equal(down.draftPayload.toTier, 'T1');
+    assert.equal(down.draftPayload.guard, undefined);
+    await detail(1);
+    select(sr.getElementById('evo-mc-tier-1'), 'T3');
+    assert.equal(calls('setMemoryTier').length, 0);
+    const up = await propose(1, 'T3');
+    assert.deepEqual(up.draftPayload.guard, { mode: 'deny', patterns: ['python :heredoc'] });
+    const rule = await propose(1, 'T4');
+    assert.equal(rule.targetKind, 'rule_patch');
+    assert.equal(rule.draftPayload.target, 'project');
+    assert.equal(rule.draftPayload.text, '执行前核对');
+    assert.equal(calls('decideProposal').length, 0);
+  });
+});
+
 async function withDivergedPanel(divergence, check) {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-diverged-'));
   const now = Date.now();
