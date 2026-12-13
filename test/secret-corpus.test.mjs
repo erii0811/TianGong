@@ -12,8 +12,11 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { validateMemorySaveInput } from '../src/core/memory-routing.mjs';
-import { CREDENTIAL_RULES, findCredentials, redactCredentials, redactCredentialsDeep } from '../src/core/privacy-redact.mjs';
+import { validateMemoryPatch, validateMemorySaveInput } from '../src/core/memory-routing.mjs';
+import {
+  CREDENTIAL_RULES, findCredentials, redactCredentials, redactCredentialsDeep,
+  redactIndexSecrets, redactTriggerValuesInContext
+} from '../src/core/privacy-redact.mjs';
 
 // 合成凭据样本（仅测试用）
 const V = 'Pz8!kLm2Qa';
@@ -34,6 +37,21 @@ const PEM_TAIL = '-----END RSA ' + 'PRIVATE KEY-----';
 // =============================================================================
 
 const CREDENTIAL_CORPUS = {
+  // 第 2 轮横向复查：长说明、同一口令里的 @ 与 /、.pgpass 的单标签主机和转义字段
+  'r2-sweep-a': [
+    ['zh_desc_6', `密码现已经改成为 ${V}`, V],
+    ['zh_desc_7', `密码已由运维改成为 ${V}`, V],
+    ['zh_desc_admin', `密码已经被管理员改为 ${V}`, V],
+    ['zh_note_16', `口令（${'甲'.repeat(16)}）：${V}`, V],
+    ['zh_note_17', `口令(${'甲'.repeat(17)})：${V}`, V],
+    ['zh_note_admin', `密码（由系统管理员于本次部署后统一完成更换）：${V}`, V],
+    ['url_at_slash', `https://u:P@ss/word${V}@example.invalid/r`, V],
+    ['url_slash_at', `redis://:${H}/ab@cd/${V}@db:6379/0`, V],
+    ['pgpass_db', `db:5432:prod:svc:${V}`, V],
+    ['pgpass_container', `db-primary:25432:shop:app:${V}`, V],
+    ['pgpass_wildcard', `pgsql:*:*:app:${V}`, V],
+    ['pgpass_escapes', `db:5432:shop\\:east:svc\\\\name:${H}\\:${V}`, V]
+  ],
   // 方案 W1a「脱敏·规则覆盖」点名的写法（口令参数、赋值、中文标签、连接串、前缀类令牌与密钥）与 §15 验收记录列出的写法
   'plan-w1a': [
     ['long_password_space', `node deploy.mjs --password ${H}`, H],
@@ -239,6 +257,21 @@ const CREDENTIAL_CORPUS = {
 // =============================================================================
 
 const NORMAL_CORPUS = {
+  'r2-sweep-a': [
+    ['zh_password_meta', '密码的最小长度已经由管理员改为 12345678'],
+    ['zh_note_meta', '密码（有效期）：20261231'],
+    ['zh_note_length', '密码（最小长度）：12345678'],
+    ['zh_admin_meta', '密码管理中心的注册时间为 20261231'],
+    ['pgpass_port', `db:65536:prod:svc:${V}`],
+    ['pgpass_zero', `db:0:prod:svc:${V}`],
+    ['pgpass_more_fields', `db:5432:prod:svc:extra:${V}`],
+    ['pgpass_less_fields', `db:5432:prod:${V}`],
+    ['pgpass_comment', `#db:5432:prod:svc:${V}`],
+    ['pgpass_redis_key', 'cache:123:user:42:profileData1'],
+    ['pgpass_fragment', `配置片段 db:5432:prod:svc:${V} 只是举例`],
+    ['url_host_port_query', 'https://cdn.example.invalid:443/q?email=user@example.invalid'],
+    ['url_host_port_package', 'https://cdn.example.invalid:443/npm/@org/package@2/dist']
+  ],
   // 第 2 轮验收点名的普通命令（t12 task 组 15 条）与 W1R1-23 的 4 条
   'named-normal': [
     ['ssh_p', 'ssh -p 22 user@host'],
@@ -363,6 +396,79 @@ function memorySaveRejected(text) {
   const res = validateMemorySaveInput({ type: 'reference', title: '语料样本', body: `写法：${text}` });
   return res.ok === false && res.code === 'SECRET_DETECTED';
 }
+
+test('SA-13 全文索引按固定语料逐条脱敏，保留路径和正常命令，继续去掉控制符与会话地址', () => {
+  const failures = [];
+  for (const [name, text, secret] of Object.values(CREDENTIAL_CORPUS).flat()) {
+    const result = redactIndexSecrets(text);
+    if (result.includes(secret) || !result.includes('[secret]')) failures.push(name);
+  }
+  for (const [name, text] of Object.values(NORMAL_CORPUS).flat()) {
+    if (redactIndexSecrets(text) !== text) failures.push(name);
+  }
+  assert.deepEqual(failures, []);
+  const uri = 'conversation:/' + '/98765432-1234';
+  assert.equal(redactIndexSecrets(`C:/Users/demo/src/\u202E\u0001 ${uri} sqlcmd -P ${V}`, '*'), 'C:/Users/demo/src/ * sqlcmd -P *');
+  assert.equal(redactIndexSecrets(`sql\u0002cmd -P ${V}`), 'sqlcmd -P [secret]');
+  assert.equal(redactIndexSecrets(`prefix\u0002${GH}`), 'prefix[secret]');
+  assert.equal(redactIndexSecrets(`${GH.slice(0, 26)}\u0001${GH.slice(26)}`), '[secret]');
+  assert.equal(redactIndexSecrets(JSON.stringify({ DB_PASSWORD: V + '\\123', keep: '说明' })), '{"DB_PASSWORD":"[secret]","keep":"说明"}');
+  assert.equal(redactIndexSecrets(uri, '$&'), '$&');
+});
+
+test('SA-21 中文长说明和括注只替换口令，属性说明不改写', () => {
+  for (const prefix of ['密码已经被管理员改为 ', '密码（由系统管理员于本次部署后统一完成更换）：', '密码(本次发布后生效)：']) {
+    assert.equal(redactCredentials(prefix + V).text, prefix + '[已脱敏:口令]');
+  }
+  assert.deepEqual(findCredentials('密码（有效期）：20261231'), []);
+});
+
+test('SA-22 同一口令里的 @ 和 / 不提前定界，真实主机、端口、路径、包名和查询参数完整保留', () => {
+  for (const pwd of [`${H}@part/${V}`, `${H}/part@mid/${V}`, `P@ss/word${V}`, `${H}@part/${V}@more/${D}`]) {
+    for (const tail of ['db:5432/prod', '[::1]:5432/prod', 'example.invalid/npm/@org/pkg@1.0', 'db/prod?email=app@site.invalid']) {
+      const prefix = 'postgres://app:';
+      const result = redactCredentials(`${prefix}${pwd}@${tail}`);
+      assert.equal(result.text, `${prefix}[已脱敏:连接串]@${tail}`);
+      assert.equal(redactCredentials(result.text).count, 0);
+    }
+  }
+  for (const tail of ['db.example.invalid/users/user@example.invalid', 'db.example.invalid/npm/pkg@1.0.0', 'db:5432/@org/pkg']) {
+    assert.equal(redactCredentials(`https://app:${V}@${tail}`).text, `https://app:[已脱敏:连接串]@${tail}`);
+  }
+  assert.equal(redactCredentials('postgres://app:P@ss/@db').text, 'postgres://app:[已脱敏:连接串]@db');
+});
+
+test('SA-23 单标签 .pgpass 按五字段识别，转义的冒号与反斜杠不分列', () => {
+  const prefix = 'db-primary:5432:shop\\:east:user\\\\foo:';
+  const result = redactCredentials(`注释\r\n${prefix}${V}\\:${H}\r\n数据库`);
+  assert.equal(result.text, `注释\r\n${prefix}[已脱敏:口令]\r\n数据库`);
+  assert.equal(redactCredentials(result.text).count, 0);
+});
+
+test('SA-24 孤立短参数仅在触发器里识别，端口、路径、其他命令和普通参数可正常匹配', () => {
+  const cases = [
+    [`-P ${V}`, '-P [已脱敏:口令]'], [`-a ${D}`, '-a [已脱敏:口令]'],
+    [`-p '${V}'`, "-p '[已脱敏:口令]'"], [`-P="${H}"`, '-P="[已脱敏:口令]"'],
+    [`-P${V}`, '-P[已脱敏:口令]'], [`-a ${H} *`, '-a [已脱敏:口令] *']
+  ];
+  const ordinary = ['-P 443', '-P 5432', '-p 8080', '-P 65535', '-p 8080:8080', '-a 100', '-a --all',
+    '-P', '-p', '-a', '-p src/build/', '-p ./docs', '-a release', '-p ${DB_PASSWORD}', 'scp -P 2222', 'git add -a README.md'];
+  for (const field of ['commands', 'keywords', 'paths']) {
+    for (const [value, expected] of cases) {
+      assert.deepEqual(findCredentials(value), [], '普通文本不改变口径');
+      assert.deepEqual(redactTriggerValuesInContext({}, [value]), [expected]);
+      const triggers = { [field]: [value] };
+      assert.equal(validateMemorySaveInput({ type: 'lesson', title: '验证', body: '正文', triggers }).code, 'SECRET_DETECTED');
+      assert.equal(validateMemoryPatch({ reason: '补充触发器', triggers }).code, 'SECRET_DETECTED');
+    }
+    for (const value of ordinary) {
+      const triggers = { [field]: [value] };
+      assert.equal(validateMemorySaveInput({ type: 'lesson', title: '验证', body: '正文', triggers }).ok, true, value);
+      assert.equal(validateMemoryPatch({ reason: '补充触发器', triggers }).ok, true, value);
+    }
+  }
+  assert.deepEqual(redactTriggerValuesInContext({}, ordinary), ordinary);
+});
 
 test('回归语料·凭据组：每条都识别，脱敏后不含取值原文，memory_save 校验拒收（按来源分组）', () => {
   const failures = [];
@@ -502,6 +608,10 @@ test('W1R2-19 病态长输入逐条规则线性耗时：a= 与 a:// 重复 5 万
     dotnet_args: 'dotnet user-secrets set ' + 'a '.repeat(25000),
     xml_pairs: 'key="password" value="Ab12cd34" '.repeat(1500),
     pgpass_dots: 'a.'.repeat(25000) + ':5432:d:u:Secret123',
+    pgpass_escapes: 'db:5432:' + '\\:'.repeat(25000) + ':u:Secret123',
+    pgpass_slashes: 'db:5432:' + '\\'.repeat(50000),
+    zh_long_notes: '密码（'.repeat(18000),
+    url_many_hosts: 'x://u:' + 'a@db/'.repeat(10000),
     securestring_pipes: "'a;b' | ConvertTo-SecureString -AsPlainText ".repeat(1100),
     bearer_words: 'Bearer ' + 'abc-'.repeat(12500)
   };

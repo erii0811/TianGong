@@ -652,7 +652,8 @@ const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
 // 中文标签取值的引号（ASCII 引号、反引号、中文引号与直角引号）与对应的收尾引号
 const ZH_QUOTE_CLOSERS = Object.freeze({ '"': '"', "'": "'", '`': '`', '\u201c': '\u201d', '\u2018': '\u2019', '\u300c': '\u300d', '\u300e': '\u300f' });
 // 标签后的说明描述的是口令的属性（长度、次数、有效期、规则、文件、指纹等），后面的数字或词不是取值
-const ZH_DESC_META_RE = /长度|长短|位数|次数|个数|数量|时间|日期|期限|有效期|过期|周期|规则|策略|强度|复杂|格式|要求|提示|字段|参数|变量|选项|文件|路径|目录|位置|哈希|摘要|指纹|公钥|证书|算法|类型|模式|方式|名称|名字|桶|池|学|错|失败|校验|验证|输入|框|管理|生成|存储|加密|解密|轮换|服务|中心/;
+const ZH_DESC_META_RE = /长度|长短|位数|次数|个数|数量|时间|日期|期限|有效期|过期|周期|规则|策略|强度|复杂|格式|要求|提示|字段|参数|变量|选项|文件|路径|目录|位置|哈希|摘要|指纹|公钥|证书|算法|类型|模式|方式|名称|名字/;
+const ZH_DESC_OTHER_RE = /桶|池|学|错|失败|校验|验证|输入|框|管理(?!员)|生成|存储|加密|解密|轮换|服务|中心/;
 // 「账号/密码：A/B」一类写法：标签前是账号、用户名加斜杠时取值按斜杠后段
 const ZH_ACCOUNT_SLASH_RE = /(?:账号|帐号|账户|帐户|用户名|用户|登录名|user(?:name)?|login|account)[ \t]*[/／][ \t]*$/i;
 // 不含数字与大写字母的斜杠分隔小写词（keys/id_rsa）是相对路径，不是口令
@@ -663,33 +664,42 @@ const URL_RUN_STOP_RE = /[\s"'`<>\x00-\x1f\x7f\ufffd]/;
 const URL_HOST_RE = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._~%-]*[A-Za-z0-9])?)/;
 
 /**
- * 带凭据 URL 的口令位置（相对于协议头之后的片段开头）：按「@ 之后紧跟主机名、主机名后面不再是 @」取第一个成立的 @ 定界
- * （口令可以含 @ 与 /：root:P@ssw0rd@localhost、app:Ab12/Cd34@db），没有成立的取最后一个 @（截断在 @ 处的文本）。
+ * 带凭据 URL 的口令位置（相对于协议头之后的片段开头）。口令里的 @ 后可能恰好像主机加路径（P@ss/word@host），
+ * 在同一候选内继续找后面的主机。已到主机端口、查询参数、片段或路径里的 @scope/包名时停止。
  * 用户名不含 / ? #；口令至少 3 字、不是引用或占位；「主机:端口/路径/@包名」里端口加路径不算口令。返回 { start, end } 或 null
  */
 function findUrlPassword(authority) {
-  let at = authority.indexOf('@');
-  if (at < 0) return null;
+  const colon = authority.indexOf(':');
+  if (colon < 0 || /[/?#@]/.test(authority.slice(0, colon))) return null;
+  const from = colon + 1;
+  if (/^\d{1,5}[/?#]/.test(authority.slice(from, from + 6))) return null;
   let chosen = -1;
-  let last = at;
-  while (at >= 0) {
+  let last = -1;
+  let cursor = from;
+  for (let at = authority.indexOf('@', from); at >= 0 && at <= 512; at = authority.indexOf('@', at + 1)) {
+    if (chosen >= from + 3) {
+      const tail = authority.slice(cursor, at);
+      if (/[?#]/.test(tail)) break;
+      // 已有完整的用户、口令和主机时，路径里的包作用域、包版本、域名后的邮箱不是新的主机分隔。
+      const next = authority.slice(at + 1);
+      if (tail.endsWith('/') && /^[\w.-]+\//.test(next)) break;
+      if (tail.startsWith('/') && /^v?\d+\.\d+(?:\.|\/|$)/.test(next)) break;
+      if (authority.slice(chosen + 1, cursor).includes('.') && /^\/(?:[\w.-]+\/)*[a-z._-]+$/i.test(tail) &&
+          /^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(next)) break;
+    }
     last = at;
     const host = URL_HOST_RE.exec(authority.slice(at + 1, at + 301));
-    if (host && authority[at + 1 + host[0].length] !== '@') {
-      chosen = at;
-      break;
-    }
-    at = authority.indexOf('@', at + 1);
+    if (!host) continue;
+    cursor = at + 1 + host[0].length;
+    if (authority[cursor] === '@') continue;
+    chosen = at;
+    if (/^:\d{1,5}(?:[/?#]|$)/.test(authority.slice(cursor, cursor + 7))) break;
   }
   if (chosen < 0) chosen = last;
-  const userinfo = authority.slice(0, chosen);
-  const colon = userinfo.indexOf(':');
-  if (colon < 0 || userinfo.length > 512) return null;
-  const user = userinfo.slice(0, colon);
-  const pwd = userinfo.slice(colon + 1);
-  if (/[/?#]/.test(user) || pwd.includes('#')) return null;
-  if (pwd.length < 3 || /^\d{1,5}\//.test(pwd) || isReferenceOrPlaceholder(pwd)) return null;
-  return { start: colon + 1, end: chosen };
+  if (chosen < from + 3) return null;
+  const pwd = authority.slice(from, chosen);
+  if (pwd.includes('#') || isReferenceOrPlaceholder(pwd)) return null;
+  return { start: from, end: chosen };
 }
 
 /**
@@ -791,7 +801,7 @@ export const CREDENTIAL_RULES = Object.freeze([
       const out = [];
       if (!text.includes('://')) return out;
       // 协议名限长并锚定在词首；用户名允许为空（redis://:口令@主机）。口令里可以有 @ 与 /（P@ssw0rd、Ab12/Cd34）：
-      // 在同一个无空白片段内（到下一个协议头为止、最多 2048 字）按「@ 之后紧跟主机名」定界，依次取第一个能成立的 @
+      // 在同一个无空白片段内（到下一个协议头为止、最多 2048 字）按「@ 之后紧跟主机名」定界
       const re = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//g;
       let m;
       while ((m = re.exec(text)) !== null) {
@@ -1025,19 +1035,22 @@ export const CREDENTIAL_RULES = Object.freeze([
     find(text) {
       const out = [];
       // 中文标签：密码是 X、密码：X、口令 X、密钥=X、令牌为 X（取值必须是 ASCII，排除「密码错误」「令牌数」等普通说法）。
-      // 标签后允许一段括注（密码（测试库）：X）或不超过 6 个汉字的说明（改为、设置为、换成了），说明要以是、为、成、了结尾
+      // 标签后允许一段括注（密码（测试库）：X）或不超过 64 个汉字的说明（改为、设置为、换成了），说明要以是、为、成、了结尾
       // 或后接冒号、等号，且不是长度、次数、有效期、文件、指纹这类属性说明；取值可以包一层引号（ASCII 引号、反引号、中文引号），
       // 全角空格算空白，取值里可以有斜杠（「账号/密码：A/B」取斜杠后段）。
       // 取值必须以字母、数字或常见口令符号开头（排除 "密码" [ref=..]、密钥/token、\n 转义、.vscode/ 等界面、说明与路径文字），
       // 以斜杠结尾的目录与 @scope/包名不算；没有连接词时还要求含数字（排除「请选择密钥 fde-keypair」「SSH密钥 management」）；
       // 「密码、口令」后的纯数字算口令，「密钥、秘钥、令牌」后的纯数字是计数（本轮消耗令牌 350000），不算
-      const re = /(密码|口令|密钥|秘钥|令牌)(?:[（(]([^（）()\r\n]{1,16})[）)]|([\u3400-\u4dbf\u4e00-\u9fff]{1,6}))?[ \t\u3000]*(是|为|[:：=＝])?[ \t\u3000]*/g;
+      const re = /(密码|口令|密钥|秘钥|令牌)(?:[（(]([^（）()\r\n]{1,128})[）)]|([\u3400-\u4dbf\u4e00-\u9fff]{1,64}))?[ \t\u3000]*(是|为|[:：=＝])?[ \t\u3000]*/g;
       let m;
       while ((m = re.exec(text)) !== null) {
         const desc = m[3] || '';
         let connected = Boolean(m[4]);
+        // 说明里也可能起了下一条标签，避免长说明跨过它导致漏报。
+        re.lastIndex = m.index + m[1].length;
+        if (ZH_DESC_META_RE.test(m[2] || desc)) continue;
         if (desc) {
-          if (ZH_DESC_META_RE.test(desc)) continue;
+          if (ZH_DESC_OTHER_RE.test(desc)) continue;
           if (/[是为成了]$/.test(desc)) connected = true;
           else if (!m[4]) continue;
         }
@@ -1107,11 +1120,19 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
-      // PostgreSQL 口令文件（.pgpass）的一行：主机:端口:库:用户:口令（主机是主机名、IP、localhost 或 *，端口是数字或 *）
-      const re = /(?<![\w.:/@\\-])(?:localhost|\*|\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):(?:\d{2,5}|\*):[^\s:'"`]{1,128}:[^\s:'"`]{1,128}:([^\s'"`]{1,256})(?=$|[\s'"`])/g;
+      // .pgpass 五字段，字段内的 \: 与 \\ 各算一个字符。单标签主机容易与冒号分隔的缓存键混淆，
+      // 要求独占一行（允许中文标签前缀）且库名、用户名不纯为编号。带点主机及 localhost 仍允许嵌入文本。
+      const re = /(?<![\w.:/@\\#-])(\*|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(\d{1,5}|\*):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,256})(?=$|[\s'"`])/g;
       let m;
       while ((m = re.exec(text)) !== null) {
-        const value = m[1];
+        const [, host, port, db, user, value] = m;
+        if (port !== '*' && !(Number(port) >= 1 && Number(port) <= 65535)) continue;
+        if (host !== '*' && host !== 'localhost' && !host.includes('.')) {
+          if (/^\d+$/.test(db) || /^\d+$/.test(user)) continue;
+          const before = text.slice(Math.max(0, m.index - 128), m.index);
+          const after = text.slice(re.lastIndex, re.lastIndex + 128);
+          if (!/(?:^|[\r\n：])[ \t]*$/.test(before) || !/^[ \t]*(?:[\r\n]|$)/.test(after)) continue;
+        }
         if (!looksLikeSecretValue(value, { kind: 'password' })) continue;
         const start = m.index + m[0].length - value.length;
         out.push({ start, end: start + value.length });
@@ -1299,13 +1320,13 @@ export function warmUpCredentialRules() {
 /**
  * 把一组片段（相对于原文的位置）替换为「[已脱敏:类别]」
  */
-function applyCredentialSpans(raw, spans) {
+function applyCredentialSpans(raw, spans, replacement = '') {
   if (!Array.isArray(spans) || spans.length === 0) return raw;
   let out = '';
   let cursor = 0;
   for (const span of spans) {
     if (span.start < cursor) continue;
-    out += raw.slice(cursor, span.start) + `${REDACTED_MARK_PREFIX}:${span.label}]`;
+    out += raw.slice(cursor, span.start) + (replacement || `${REDACTED_MARK_PREFIX}:${span.label}]`);
     cursor = span.end;
   }
   return out + raw.slice(cursor);
@@ -1328,7 +1349,42 @@ function mergeSpanList(spans) {
 const CONTEXT_TRIGGER_KIND_ORDER = Object.freeze({ command: 0, keyword: 1, path: 2 });
 
 /**
- * 触发器连同所属记忆的标题、正文合并识别（「-P 口令」这类只有连同命令语境才认得出的写法）：
+ * 触发器常常只写参数片段，不带命令名。在通用规则之外，仅对以选项开头的匹配片段补查 -P、-p、-a。
+ * 忽略端口、转发规则、路径、占位符及普通单词；完整命令仍按命令名判断（例如 git add -a、scp -P）。
+ */
+function collectTriggerSpans(text) {
+  const spans = collectCredentialSpans(text);
+  if (!/^\s*(?:\*\s*)?-/.test(text)) return spans;
+  const flag = /(?:^|\s|^\*)-([Ppa])(?:[ \t]*[=:][ \t]*|[ \t]+|(?=[^\s-]))/g;
+  let m;
+  while ((m = flag.exec(text)) !== null) {
+    if (m[1] === 'a' && m[0].endsWith('a')) continue;
+    const arg = readArgValue(text, flag.lastIndex);
+    if (!arg) continue;
+    const { value, quoted, start } = arg;
+    if (/^\d{1,5}$/.test(value) && Number(value) <= 65535) continue;
+    if (/^(?:[\d.]+:)?\d{1,5}:\d{1,5}(?:\/(?:tcp|udp))?$/i.test(value)) continue;
+    if (/[\\/]$/.test(value) || LOWER_RELATIVE_PATH_RE.test(value) || /^@[a-z0-9-]+\//i.test(value)) continue;
+    if (!looksLikeSecretValue(value, { kind: 'password', minLength: 4, quoted })) continue;
+    spans.push({ id: 'cli_short_password', label: '口令', start, end: start + value.length });
+    flag.lastIndex = arg.end;
+  }
+  return mergeSpanList(spans);
+}
+
+/** 仅用于触发器取值，返回形状与 findCredentials 一致，供截断、规范化和去重前检查。 */
+export function findTriggerCredentials(value) {
+  let text = '';
+  try {
+    text = String(value ?? '');
+    return text ? collectTriggerSpans(text) : [];
+  } catch {
+    return [{ id: REDACTION_ERROR_ID, label: REDACTION_ERROR_LABEL, start: 0, end: text.length }];
+  }
+}
+
+/**
+ * 触发器按匹配片段检查，再连同所属记忆的标题、正文合并识别：
  * 逐条单独识别之外，把标题、正文与各条触发器依次拼成一段（换行与制表符按空格算，同一条记忆视为同一段语境）再识别一次，
  * 落在某条触发器上的片段算作该触发器的凭据。values 为触发器取值数组（调用方按命令、关键词、路径的顺序给出），
  * 返回与 values 一一对应的片段数组（位置相对于各自取值，空数组表示没有凭据）。
@@ -1339,11 +1395,11 @@ export function findContextualTriggerCredentials({ title = '', body = '' } = {},
   const out = list.map(() => []);
   try {
     list.forEach((v, i) => {
-      if (v) out[i] = collectCredentialSpans(v).map(({ start, end, label }) => ({ start, end, label }));
+      if (v) out[i] = collectTriggerSpans(v).map(({ start, end, label }) => ({ start, end, label }));
     });
     const flat = (s) => String(s ?? '').replace(/[\r\n\t\f\v]/g, ' ');
     let text = [flat(title), flat(body)].filter((s) => s.trim()).join(' ');
-    if (!text.trim()) return out;
+    if (!text.trim() && list.length < 2) return out;
     const regions = [];
     list.forEach((v, i) => {
       if (!v) return;
@@ -1352,11 +1408,12 @@ export function findContextualTriggerCredentials({ title = '', body = '' } = {},
       text += flat(v);
     });
     if (regions.length === 0) return out;
+    let first = 0;
     for (const span of collectCredentialSpans(text)) {
-      for (const r of regions) {
-        if (span.end > r.start && span.start < r.end) {
-          out[r.i].push({ start: Math.max(r.start, span.start) - r.start, end: Math.min(r.end, span.end) - r.start, label: span.label });
-        }
+      while (first < regions.length && regions[first].end <= span.start) first += 1;
+      for (let i = first; i < regions.length && regions[i].start < span.end; i += 1) {
+        const r = regions[i];
+        out[r.i].push({ start: Math.max(r.start, span.start) - r.start, end: Math.min(r.end, span.end) - r.start, label: span.label });
       }
     }
     return out.map(mergeSpanList);
@@ -1377,21 +1434,19 @@ export function redactTriggerValuesInContext(context = {}, values = []) {
 
 /**
  * 记忆形状的对象（标题 + 正文 + 触发器，如修订快照、提案草案、提炼会话写回的提案）：按合并口径脱敏其中的触发器取值。
- * 送达索引条目（带 bodyFull 字段）只带截断后的正文，其触发器在库里已按全文核对过，这里不重复按截断正文核对
+ * 无标题的修订补丁、送达索引条目（带 bodyFull 字段）同样检查触发器，截断后的索引正文不参加合并。
  * 返回 { node, count, labels, failed }（没有改动时 node 为原对象；failed 表示识别出错、触发器已整条换成占位）
  */
 function redactMemoryLikeTriggers(node) {
   const none = { node, count: 0, labels: [], failed: false };
   if (!node || typeof node !== 'object' || Array.isArray(node)) return none;
-  if (Object.prototype.hasOwnProperty.call(node, 'bodyFull')) return none;
   const title = typeof node.title === 'string' ? node.title : '';
-  if (!title.trim()) return none;
-  const body = [node.body, node.guidance].find((v) => typeof v === 'string' && v.trim()) || '';
+  const body = Object.hasOwn(node, 'bodyFull') ? '' : [node.body, node.guidance].find((v) => typeof v === 'string' && v.trim()) || '';
   const refs = [];
   if (Array.isArray(node.triggers)) {
     node.triggers.forEach((t, i) => {
-      const kind = String(t?.kind || '');
-      if (t && typeof t === 'object' && kind in CONTEXT_TRIGGER_KIND_ORDER && typeof t.value === 'string') {
+      const kind = t?.kind;
+      if (typeof kind === 'string' && Object.hasOwn(CONTEXT_TRIGGER_KIND_ORDER, kind) && typeof t.value === 'string') {
         refs.push({ src: 'triggers', i, rank: CONTEXT_TRIGGER_KIND_ORDER[kind], value: t.value });
       }
     });
@@ -1426,8 +1481,7 @@ function redactMemoryLikeTriggers(node) {
 }
 
 /**
- * 键名像口令、密钥、令牌（与 secret_assignment 同一套键名判断）时，取值按凭据判断：与「"键": "值"」写法的口径一致
- * （带引号的取值不含引号、反斜杠与换行，最长 256 字，括号算取值的一部分；口令类键名的纯数字取值也算）。返回类别标签或空串
+ * JSON 已经给出了完整边界，键名与赋值规则共用判断。长字符串及含转义字符的字面量不再受文本分词上限约束。
  */
 function keyedCredentialLabel(key, value) {
   let text;
@@ -1437,9 +1491,15 @@ function keyedCredentialLabel(key, value) {
     quoted = true;
   } else if (typeof value === 'number' && Number.isFinite(value)) text = String(value);
   else return '';
-  if (!text || text.length > 256 || /[\r\n"'`\\]/.test(text)) return '';
+  if (!text) return '';
   const kind = credentialKeyKind(key);
   if (!kind) return '';
+  if (quoted && (text.length > 256 || /[\r\n"'`\\]/.test(text))) {
+    const trimmed = text.trim();
+    if (!trimmed || isReferenceOrPlaceholder(trimmed) || looksLikePathValue(trimmed)) return '';
+    if (kind === 'secret' && /^\d+$/.test(trimmed)) return '';
+    return '口令';
+  }
   return looksLikeSecretValue(text, { kind, quoted }) ? '口令' : '';
 }
 
@@ -1450,60 +1510,82 @@ function keyedCredentialLabel(key, value) {
  * - 键名本身含凭据的同样脱敏（撞名时加「#序号」后缀，不丢取值）；
  * - 记忆形状的对象（标题 + 正文 + 触发器）里的触发器连同标题、正文合并识别。
  * 线索、提案入库与库、文件的扫描清洗共用这一口径。返回 { value, count, labels }；有字符串识别出错时该字符串已换成整段占位，
- * 结果另带 failed: true（清洗据此不改写原文、报失败）；遍历本身出错时不返回原对象，换成同类型的空值
+ * 结果另带 failed: true（清洗据此不改写原文、报失败）。使用显式栈，任意深度的合法 JSON 都不截断。
+ * 循环引用只替换回指，普通的共享引用在各自路径分别处理。遍历本身出错时不返回原对象。
  */
 export function redactCredentialsDeep(value) {
   let count = 0;
   let failed = false;
   const labels = new Set();
-  const walk = (node, depth, ancestors) => {
+  const ancestors = new Set();
+  const stack = [];
+  const record = (res) => {
+    if (res.failed) failed = true;
+    count += res.count;
+    for (const label of res.labels) labels.add(label);
+  };
+  const errorValue = () => {
+    failed = true;
+    count += 1;
+    labels.add(REDACTION_ERROR_LABEL);
+    return REDACTION_ERROR_TEXT;
+  };
+  const begin = (node) => {
     if (typeof node === 'string') {
       const res = redactCredentials(node);
-      if (res.failed) failed = true;
-      count += res.count;
-      for (const l of res.labels) labels.add(l);
+      record(res);
       return res.text;
     }
     if (node === null || node === undefined || typeof node !== 'object') return node;
-    if (ancestors.has(node) || depth >= MAX_REDACT_DEPTH) return Array.isArray(node) ? [] : {};
+    if (ancestors.has(node)) return errorValue();
     ancestors.add(node);
-    try {
-      if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1, ancestors));
-      const ctx = redactMemoryLikeTriggers(node);
-      if (ctx.failed) failed = true;
-      count += ctx.count;
-      for (const l of ctx.labels) labels.add(l);
-      const src = ctx.node;
-      const out = {};
-      for (const [key, val] of Object.entries(src)) {
-        if (FORBIDDEN_CLONE_KEYS.has(key)) continue;
-        let outKey = key;
-        const keyRes = redactCredentials(key);
-        if (keyRes.failed) failed = true;
-        if (keyRes.count > 0) {
-          count += keyRes.count;
-          for (const l of keyRes.labels) labels.add(l);
-          outKey = keyRes.text;
-          for (let n = 2; Object.prototype.hasOwnProperty.call(out, outKey) || FORBIDDEN_CLONE_KEYS.has(outKey); n += 1) {
-            outKey = `${keyRes.text}#${n}`;
-          }
-        }
-        const keyedLabel = keyedCredentialLabel(key, val);
-        if (keyedLabel) {
-          count += 1;
-          labels.add(keyedLabel);
-          out[outKey] = `${REDACTED_MARK_PREFIX}:${keyedLabel}]`;
-          continue;
-        }
-        out[outKey] = walk(val, depth + 1, ancestors);
-      }
-      return out;
-    } finally {
-      ancestors.delete(node);
-    }
+    const ctx = redactMemoryLikeTriggers(node);
+    record(ctx);
+    const out = Array.isArray(node) ? new Array(node.length) : {};
+    stack.push({ node, src: ctx.node, out, keys: Object.keys(ctx.node), index: 0 });
+    return out;
   };
   try {
-    const out = walk(value, 0, new Set());
+    const out = begin(value);
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.index === frame.keys.length) {
+        ancestors.delete(frame.node);
+        stack.pop();
+        continue;
+      }
+      const key = frame.keys[frame.index++];
+      let val;
+      try {
+        val = frame.src[key];
+      } catch {
+        val = errorValue();
+      }
+      if (Array.isArray(frame.out) && /^\d+$/.test(key)) {
+        frame.out[key] = begin(val);
+        continue;
+      }
+      const keyRes = redactCredentials(key);
+      record(keyRes);
+      let outKey = keyRes.text;
+      if (keyRes.count > 0) {
+        // 连尚未处理的原键也预留，避免后来的普通键覆盖先脱敏的值。
+        frame.next ??= new Map();
+        let n = frame.next.get(outKey) || 2;
+        while (Object.hasOwn(frame.src, outKey) || Object.hasOwn(frame.out, outKey)) outKey = `${keyRes.text}#${n++}`;
+        frame.next.set(keyRes.text, n);
+      }
+      const label = keyedCredentialLabel(key, val);
+      if (label) {
+        count += 1;
+        labels.add(label);
+      }
+      // 直接定义数据属性，__proto__ 不触发原型 setter，constructor、prototype 等自有键也原样保留。
+      Object.defineProperty(frame.out, outKey, {
+        value: label ? `${REDACTED_MARK_PREFIX}:${label}]` : begin(val),
+        enumerable: true, configurable: true, writable: true
+      });
+    }
     return failed ? { value: out, count, labels: [...labels], failed: true } : { value: out, count, labels: [...labels] };
   } catch {
     labels.add(REDACTION_ERROR_LABEL);
@@ -1511,10 +1593,28 @@ export function redactCredentialsDeep(value) {
   }
 }
 
+// 原始文本和去控制符后的文本都可能有凭据。将原文命中的范围投影到规范化文本后合并，
+// 防止控制符恰好在令牌中间时只替换前半段，或移除后原本有效的词边界消失。
+function indexCredentialText(raw, token) {
+  const strip = (s) => s.replace(BIDI_CONTROL_RE, '').replace(/[\u0000\u0001\u0002]/g, '');
+  const normalized = strip(raw);
+  const spans = collectCredentialSpans(normalized);
+  if (normalized === raw) return applyCredentialSpans(normalized, spans, token);
+  let cursor = 0;
+  let pos = 0;
+  for (const span of collectCredentialSpans(raw)) {
+    const start = pos + strip(raw.slice(cursor, span.start)).length;
+    pos = start + strip(raw.slice(span.start, span.end)).length;
+    spans.push({ start, end: pos });
+    cursor = span.end;
+  }
+  return applyCredentialSpans(normalized, mergeSpanList(spans), token);
+}
+
 /**
  * 面向本地全文检索索引（search-fts.db）的仅凭据脱敏：
  * - 移除 Bidi 控制符与 \u0000/\u0001/\u0002 控制符；
- * - 将全部明文凭据（sk-、ghp_/github_pat_、AIza、PEM 私钥块）与 conversation:// URI 替换为 [secret]；
+ * - 先按统一凭据规则整段识别，再保留索引专用的密钥与 conversation:// URI 规则，替换为 [secret]；
  * - 显式保留个人路径，供本地检索匹配（对外诊断导出时仍使用 redactSensitiveText）；
  * - 出错时整段换成替换词，不把没处理过的原文写进索引。
  */
@@ -1525,18 +1625,28 @@ export function redactIndexSecrets(text, replacement = '[secret]') {
     const raw = typeof text === 'string' ? text : String(text);
     if (!raw) return '';
 
-    let out = raw
-      .replace(new RegExp(BIDI_CONTROL_RE.source, BIDI_CONTROL_RE.flags), '')
-      .replace(/[\u0000\u0001\u0002]/g, '');
-
-    out = out.replace(new RegExp(PEM_BLOCK_RE.source, PEM_BLOCK_RE.flags), token);
+    let input = raw;
+    // 工具参数或错误对象有时整段以 JSON 文本传入，转义后的口令需在字段边界内识别。
+    if (/^\s*[\[{]/.test(raw)) {
+      let obj;
+      try { obj = JSON.parse(raw); } catch { /* 普通日志仍按文本处理 */ }
+      if (obj) {
+        const checked = redactCredentialsDeep(obj);
+        if (checked.failed) return token;
+        if (checked.count) input = JSON.stringify(checked.value).replace(/\[已脱敏:[^\]]+\]/g, () => token);
+      }
+    }
+    let out = indexCredentialText(input, token);
+    // 替换值按字面量写入，不解释 $& 等替换模板，避免把命中的凭据重新插回。
+    const replace = () => token;
+    out = out.replace(new RegExp(PEM_BLOCK_RE.source, PEM_BLOCK_RE.flags), replace);
     for (const spec of SECRET_PATTERNS) {
-      out = out.replace(new RegExp(spec.re.source, spec.re.flags), token);
+      out = out.replace(new RegExp(spec.re.source, spec.re.flags), replace);
     }
     for (const extraRe of INDEX_EXTRA_SECRET_PATTERNS) {
-      out = out.replace(new RegExp(extraRe.source, extraRe.flags), token);
+      out = out.replace(new RegExp(extraRe.source, extraRe.flags), replace);
     }
-    out = out.replace(new RegExp(CONVERSATION_URI_RE.source, CONVERSATION_URI_RE.flags), token);
+    out = out.replace(new RegExp(CONVERSATION_URI_RE.source, CONVERSATION_URI_RE.flags), replace);
     return out;
   } catch {
     return token;
