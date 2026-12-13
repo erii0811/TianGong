@@ -3534,7 +3534,7 @@ export async function triggerSemanticEvolveSession({
     };
 
     if (automatic) {
-      const gate = recheck({ runId });
+      const gate = recheck({ runId, checkScope: round.checkScope });
       if (!gate?.ok) {
         failure = gate?.reason || 'auto_paused';
         return { ok: false, skipped: true, runId, code: 'AUTO_PAUSED', reason: failure,

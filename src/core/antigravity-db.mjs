@@ -39,6 +39,7 @@ import {
 import {
   HOT_RETENTION_DAYS,
   buildCycleKey,
+  quotaSampleFraction,
   queryActiveQuotaFromStore,
   queryQuotaHistoryFromStore,
   readByokStateFromStore,
@@ -2112,11 +2113,8 @@ export function resolveSwarmTargetConversationId(parentConversationId, memberNam
 function formatQuotaCycleEntry(item, freshnessMinutes, now) {
   const checkpoints = Array.isArray(item.checkpoints) ? item.checkpoints : [];
   const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
-  const rawFraction = lastCp?.fraction ?? item.fraction;
-  if (typeof rawFraction !== 'number' || !Number.isFinite(rawFraction) || rawFraction < 0 || rawFraction > 1.0001) {
-    return null;
-  }
-  const fraction = Math.max(0, Math.min(1, rawFraction));
+  const fraction = quotaSampleFraction(item);
+  if (fraction === null) return null;
   const lastAt = Number(item.lastAt || lastCp?.atMs || 0);
   const resetTimeMs = Number(item.resetTimeMs || 0);
   const ageMinutes = lastAt > 0 ? (now - lastAt) / 60000 : Infinity;
@@ -2530,7 +2528,7 @@ export function readQuotaCycleDetail({
       freshnessMinutes,
       now
     });
-    if (fromStore.available) return fromStore;
+    if (fromStore.available || fromStore.invalid) return fromStore;
   }
 
   const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });

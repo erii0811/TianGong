@@ -329,7 +329,20 @@ export function getRepoPolicyPath(workspaceRoot) {
 export function getPrivatePolicyPath(workspaceRoot, { dataDir } = {}) {
   const hash = safeWorkspaceHash(workspaceRoot);
   if (!hash) return '';
+  return privatePolicyPathByHash(hash, dataDir);
+}
+
+function privatePolicyPathByHash(hash, dataDir) {
+  if (typeof hash !== 'string' || !/^[a-f0-9]{16}$/.test(hash)) throw new Error('无效项目标识');
   return join(getPluginDataDir(dataDir), 'projects', hash, 'policy.json');
+}
+
+// 自动任务只持有账本里的项目标识，不能据此猜测或访问项目目录。区分未配置和读取失败。
+export function readPrivatePolicyByHash(hash, { dataDir } = {}) {
+  const filePath = privatePolicyPathByHash(hash, dataDir);
+  const { value } = readPrivateRecord(filePath, dataDir);
+  if (value?.overrides !== undefined && !isPlainObject(value.overrides)) throw new Error('私有项目策略格式有误');
+  return privateOverlay(value, filePath);
 }
 
 /**

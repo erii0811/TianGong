@@ -5,8 +5,8 @@
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getAntigravityRoot, getDefaultQuotaSamplesPath, readQuotaSamples } from './antigravity-db.mjs';
-import { getQuotaHotDbPath } from './quota-store.mjs';
-import { loadPrivatePolicyOverlay } from './project-policy.mjs';
+import { getQuotaHotDbPath, queryActiveQuotaFromStore } from './quota-store.mjs';
+import { allowsAutomaticEvolution } from './evolution-scheduler-scope.mjs';
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getSettingsPath, sanitizeSettings } from './settings.mjs';
 import { readManagedRecord, resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -40,7 +40,8 @@ function idleGate({ appDataDir }) {
     const { total, running, unknown } = db.prepare(
       "SELECT COUNT(*) AS total, COUNT(CASE WHEN killed=0 AND " +
       "(status='CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle=1) THEN 1 END) AS running, " +
-      "COUNT(CASE WHEN killed=1 OR (killed=0 AND not_fully_idle=0 AND status='CASCADE_RUN_STATUS_IDLE') " +
+      "COUNT(CASE WHEN killed=1 OR (killed=0 AND not_fully_idle=0 AND " +
+      "status IN ('CASCADE_RUN_STATUS_IDLE','CASCADE_RUN_STATUS_ARCHIVED')) " +
       'THEN NULL ELSE 1 END) AS unknown FROM conversation_summaries'
     ).get();
     if (running) return 'host_busy';
@@ -52,19 +53,33 @@ function idleGate({ appDataDir }) {
   }
 }
 
+// 旧版迁移会把缺失的余额填成 1，还会把布尔、字符串和越界值转成合法数字。
+// 无检查点的孤立摘要只能由原样本同一时刻、同一桶和重置窗口佐证。不能用旧文件替代热库。
+function verifiedScalars(opts, snapshot) {
+  const keys = ['fiveHour', 'weekly'].filter(k => !snapshot[k].checkpointCount);
+  if (!keys.length) return true;
+  const quotaSamplesPath = getDefaultQuotaSamplesPath(opts);
+  requirePlainPath(quotaSamplesPath);
+  const original = readQuotaSamples({ ...opts, quotaSamplesPath });
+  return keys.every(k => original[k]?.active && !original[k].checkpointCount &&
+    ['id', 'lastAt', 'resetTimeMs', 'fraction'].every(field => original[k][field] === snapshot[k][field]));
+}
+
 function quotaGate({ dataDir, appDataDir, quotaSamplesPath }, quota, now) {
   try {
-    const opts = { dataDir, appDataDir, quotaSamplesPath };
+    const opts = { dataDir, appDataDir, quotaSamplesPath, freshnessMinutes: quota.freshnessMinutes, now };
     const hot = !quotaSamplesPath && checkDatabasePaths(getQuotaHotDbPath(opts), { optional: true });
     if (!hot) requirePlainPath(quotaSamplesPath || getDefaultQuotaSamplesPath(opts));
-    const snapshot = readQuotaSamples({ ...opts, freshnessMinutes: quota.freshnessMinutes, now });
+    const snapshot = hot ? queryActiveQuotaFromStore({ ...opts, verifySamples: true }) : readQuotaSamples(opts);
     // 已建热库读失败，不能改用偶然留存的旧快照。BYOK 也不能替代可核实的 5h 与周配额。
+    if (!snapshot?.available) return 'quota_unknown';
     const { fiveHour, weekly } = snapshot;
-    if (!snapshot.available || (hot && snapshot.engine !== 'sqlite') ||
-        ![fiveHour, weekly].every(b => b?.fresh === true && b.active === true &&
+    if (![fiveHour, weekly].every(b => b?.fresh === true && b.active === true &&
           b.poolKey === 'gemini' && Number.isFinite(b.remainingPct) && b.remainingPct >= 0 && b.remainingPct <= 100 &&
-          b.lastAt > 0 && b.lastAt <= now && b.resetTimeMs > now) ||
-        fiveHour.accountEmail !== weekly.accountEmail) return 'quota_unknown';
+          b.lastAt > 0 && b.lastAt <= now && Number.isSafeInteger(b.resetTimeMs) && b.resetTimeMs > now) ||
+        fiveHour.window !== '5h' || weekly.window !== 'weekly' || fiveHour.accountEmail !== weekly.accountEmail ||
+        fiveHour.id.slice(0, -'::gemini-5h'.length) !== weekly.id.slice(0, -'::gemini-weekly'.length) ||
+        hot && !verifiedScalars(opts, snapshot)) return 'quota_unknown';
     if (fiveHour.remainingPct <= Math.max(quota.singleSession5hWindDownPct, quota.swarm5hSoftFreezePct) ||
         weekly.remainingPct <= Math.max(quota.weeklyWindDownPct, quota.weeklySoftFreezePct)) return 'low_quota';
     return '';
@@ -91,8 +106,7 @@ export function schedulerWorkspace(hash, dataDir) {
         workspaceHash(workspaceRoot) !== hash || workspaceHash(resolveTiangongHomeForData(dataDir), { requireExists: false }) === hash) {
       return null;
     }
-    const overrides = loadPrivatePolicyOverlay(workspaceRoot, { dataDir })?.overrides;
-    if (overrides?.['evolution.enabled'] === false || overrides?.['evolution.autoEvolveEnabled'] === false) return null;
+    if (!allowsAutomaticEvolution(hash, dataDir)) return null;
     return { workspaceRoot, workspaceName: meta.name, workspaceHash: hash };
   } catch {
     return null;

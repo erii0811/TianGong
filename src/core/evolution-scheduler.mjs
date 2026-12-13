@@ -9,6 +9,7 @@ import { scanGlobalEvolution, scanWorkspaceEvolution } from './evolution-scan.mj
 import { failEvolutionRun } from './evolution-reports.mjs';
 import { calibrateEvolutionPolicy, readEvolutionPolicyInTx } from './evolution-policy.mjs';
 import { automaticGate, schedulerSettings, schedulerWorkspace } from './evolution-scheduler-gates.mjs';
+import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { recordScheduleStatus } from './evolution-scheduler-dashboard.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
@@ -115,18 +116,20 @@ function weeklyGlobal(ctx) {
 
 function evidenceFor(ctx, target) {
   const { kind } = target;
+  const scope = automaticScope(ctx.dataDir);
+  const options = { dataDir: ctx.dataDir, now: ctx.now, scope, automatic: true };
   if (kind === 'review') {
     if (!ctx.reviewMemories) return null;
-    const reviewed = ctx.reviewMemories({ dataDir: ctx.dataDir, now: ctx.now, policy: ctx.policy });
+    const reviewed = ctx.reviewMemories({ ...options, policy: ctx.policy });
     if (!reviewed?.ok || !reviewed.topics.length || !reviewDue(ctx, reviewed.topics)) return null;
-    return { review: new Set(reviewed.topics.map(reviewKey)) };
+    return { scope, review: new Set(reviewed.topics.map(reviewKey)) };
   }
-  const options = { dataDir: ctx.dataDir, appDataDir: ctx.appDataDir, sinceDays: 7, now: ctx.now, issueTicket: false };
-  const scan = kind === 'global' ? scanGlobalEvolution(options) :
-    scanWorkspaceEvolution({ ...options, workspaceRoot: target.workspaceRoot });
+  const params = { ...options, appDataDir: ctx.appDataDir, sinceDays: 7, issueTicket: false };
+  const scan = kind === 'global' ? scanGlobalEvolution(params) :
+    scanWorkspaceEvolution({ ...params, workspaceRoot: target.workspaceRoot });
   const threshold = kind === 'semantic' ? ctx.policy.projectSignals : weeklyGlobal(ctx) ? 1 : ctx.policy.globalSignals;
   if (scan.workspaceHash !== (target.workspaceHash || '') || scan.totals.presentedSignals < threshold) return null;
-  return { threshold, signals: new Map(scan.clusters.map(c => [c.key, new Set(c.signalIds)])) };
+  return { scope, threshold, signals: new Map(scan.clusters.map(c => [c.key, new Set(c.signalIds)])) };
 }
 
 function choose(ctx) {
@@ -176,7 +179,7 @@ function eligibleGrants(grants, evidence) {
   return ids.size >= evidence.threshold;
 }
 
-function recheck(ctx, target, lease, runId) {
+function recheck(ctx, target, lease, runId, checkScope) {
   if (!valid(runId) || runId <= lease.afterId) return denied('reservation_expired');
   if (!valid(ctx.now)) return denied('invalid_clock');
   if (target.kind === 'semantic' &&
@@ -191,7 +194,8 @@ function recheck(ctx, target, lease, runId) {
     const before = version();
     const evidence = evidenceFor(ctx, target);
     if (!evidence) return denied('evidence_changed');
-    return commitGate(ctx, target, lease, runId, evidence, () => before === version());
+    return commitGate(ctx, target, lease, runId, evidence, () =>
+      before === version() && evidence.scope.check() && (!checkScope || checkScope()));
   } finally {
     watcher?.close();
   }
@@ -199,7 +203,6 @@ function recheck(ctx, target, lease, runId) {
 
 function commitGate(ctx, target, lease, runId, evidence, unchanged) {
   return write(ctx, db => {
-    if (!unchanged()) return denied('evidence_changed');
     const held = JSON.parse(meta(db, LEASE) || 'null');
     const now = ctx.clock();
     if (!valid(now) || now < ctx.now) return denied('invalid_clock');
@@ -217,6 +220,7 @@ function commitGate(ctx, target, lease, runId, evidence, unchanged) {
     catch { return denied('settings_unknown'); }
     const reason = availability(db, settings, runId) || automaticGate(ctx, settings, now);
     if (reason) return denied(reason);
+    if (!unchanged()) return denied('evidence_changed');
     store(db, keyOf(target), String(now));
     return { ok: true, nextEligibleMs: now + DAY };
   });
@@ -229,7 +233,7 @@ async function launchSelected(ctx, target, lease) {
     if (gate) return denied('reservation_expired');
     runId = args?.runId;
     try {
-      gate = recheck({ ...ctx, now: ctx.clock() }, target, lease, runId);
+      gate = recheck({ ...ctx, now: ctx.clock() }, target, lease, runId, args?.checkScope);
     } catch {
       gate = denied('schedule_failed');
     }

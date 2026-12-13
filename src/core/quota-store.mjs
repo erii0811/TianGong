@@ -23,7 +23,6 @@ import {
 import {
   CALIBRATION_VERSION,
   analyzeQuotaCycle,
-  clampFraction,
   extractAccountEmailFromId,
   extractBucketIdFromRecord,
   getQuotaPoolKey,
@@ -404,15 +403,20 @@ export function safeQuotaPayload(value) {
   return safe.value;
 }
 
+// 两种存储共用同一份样本语义。有检查点时以末点为准，末点缺值不能回退到旧的摘要。
+export function quotaSampleFraction(record) {
+  const points = record?.checkpoints;
+  if (points != null && !Array.isArray(points)) return null;
+  const value = points?.length ? points.at(-1)?.fraction : record?.fraction;
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
 function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
   checkQuotaIdentifiers(record?.id, record?.bucketRecordId, record?.cycleKey, record?.bucketId, record?.accountEmail);
   const checkpoints = Array.isArray(record?.checkpoints) ? record.checkpoints : [];
   const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
-  const fraction = clampFraction(
-    lastCp && Number.isFinite(Number(lastCp.fraction))
-      ? Number(lastCp.fraction)
-      : (toFiniteOrNull(record?.fraction) ?? 1)
-  );
+  // 旧库 fraction 为 NOT NULL。用域外值表示无法核实，原始 JSON 和检查点不动。
+  const fraction = quotaSampleFraction(record) ?? -1;
   const bucketRecordId = String(record?.id || record?.bucketRecordId || '').trim();
   const bucketId = extractBucketIdFromRecord({ id: bucketRecordId, bucketId: record?.bucketId });
   const accountEmail = (typeof record?.accountEmail === 'string' && record.accountEmail.trim())
@@ -560,7 +564,8 @@ function bindAndUpsertCycle(stmtCycle, stmtDetail, params) {
 
 export function dbRowToCycleEntry(row, { freshnessMinutes = 10, now = Date.now(), checkpoints = null } = {}) {
   if (!row || typeof row !== 'object') return null;
-  const fraction = clampFraction(Number(row.fraction));
+  const fraction = quotaSampleFraction(row);
+  if (fraction === null) return null;
   const lastAt = Number(row.last_at || 0);
   const resetTimeMs = Number(row.reset_time_ms || 0);
   const cycleStartMs = Number(row.cycle_start_ms || 0);
@@ -637,7 +642,7 @@ function dbRowToSamplerRecord(row, checkpointsJson) {
     cycleStartMs: Number(row.cycle_start_ms || 0),
     lastAt: Number(row.last_at || 0),
     resetTimeMs: Number(row.reset_time_ms || 0),
-    fraction: clampFraction(Number(row.fraction)),
+    fraction: quotaSampleFraction(row),
     checkpoints,
     ...(Number(row.has_remote_gap) === 1 ? { hasRemoteGap: true } : {}),
     ...(Number(row.remote_gap_locked) === 1 ? { remoteGapLocked: true } : {}),
@@ -1216,9 +1221,11 @@ export function runQuotaSamplerTransaction(
 }
 
 /**
- * Hook 热路径只读查询：仅走 idx_qc_active 查 active = 1 行，零明细表与冷库触碰（< 1ms）
+ * Hook 热路径只读摘要。自动提炼额外核对同一快照的检查点，防止旧版钳制后的摘要冒充真实余额。
  */
-export function queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinutes = 10, now = Date.now() } = {}) {
+export function queryActiveQuotaFromStore({
+  dataDir, appDataDir, freshnessMinutes = 10, now = Date.now(), verifySamples = false
+} = {}) {
   const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
   if (!existsSync(hotPath)) return null;
   let db = null;
@@ -1226,14 +1233,20 @@ export function queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinute
     db = openReadOnlyDb(hotPath);
     if (!db) return null;
     const rows = db.prepare(`
-      SELECT * FROM quota_cycles
-      WHERE active = 1
-      ORDER BY last_at DESC
+      SELECT c.* ${verifySamples ? ', d.checkpoints_json' : ''} FROM quota_cycles c
+      ${verifySamples ? 'LEFT JOIN quota_cycle_details d ON d.cycle_key = c.cycle_key' : ''}
+      WHERE c.active = 1
+      ORDER BY c.last_at DESC
     `).all();
 
     const pickBySuffix = (suffix) => {
       for (const r of rows) {
         if (String(r.bucket_record_id || '').endsWith(suffix)) {
+          if (verifySamples && (r.checkpoint_count !== 0 || r.checkpoints_json != null)) {
+            const checkpoints = parseCheckpointsJson(r.checkpoints_json);
+            if (!checkpoints.length || checkpoints.length !== r.checkpoint_count ||
+                quotaSampleFraction({ checkpoints }) !== r.fraction) return null;
+          }
           return dbRowToCycleEntry(r, { freshnessMinutes, now });
         }
       }
@@ -1492,7 +1505,7 @@ export function readQuotaCycleDetailFromStore(
       if (!row) return null;
       const checkpoints = parseCheckpointsJson(row.checkpoints_json);
       const cycle = dbRowToCycleEntry(row, { freshnessMinutes, now, checkpoints });
-      return { available: true, cycleKey: key, cycle, checkpoints };
+      return { available: Boolean(cycle), cycleKey: key, cycle, checkpoints, ...(!cycle && { invalid: true }) };
     } catch {
       return null;
     } finally {

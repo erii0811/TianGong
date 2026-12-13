@@ -8,6 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
 import { MAX_EVOLVE_RUN_DIRS } from './evolution-contract.mjs';
 import { normalizeEvolutionPolicy, readEvolutionPolicy } from './evolution-policy.mjs';
+import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { scanGlobalEvolution, scanWorkspaceEvolution } from './evolution-scan.mjs';
 import { openEvolutionDb } from './evolution-store.mjs';
 import { getEvolveRunsRoot, unsafeRoundArgument } from './evolve-workspace.mjs';
@@ -117,6 +118,7 @@ function scanTopic(cluster, evidence, scan, kind, policy) {
 function prepareRound(opts, kind, policy) {
   const { dataDir, now, decision: original } = opts;
   if (kind === 'reconsider') {
+    if (opts.automatic) throw new Error();
     const { decision, topic, report } = original || {};
     if (!original?.ok || decision?.canReconsider !== true || decision.verdict !== 'discarded' ||
         !topic?.topicKey || topic.topicKey !== decision.topicKey || !topic.snapshot ||
@@ -132,7 +134,7 @@ function prepareRound(opts, kind, policy) {
     };
   }
   if (kind === 'review') {
-    const result = reviewMemories({ dataDir, now, policy });
+    const result = reviewMemories({ dataDir, now, policy, automatic: opts.automatic, scope: opts.scope });
     if (!result.ok) throw new Error();
     return {
       topics: result.topics,
@@ -161,13 +163,15 @@ export function exportEvolveRound({ kind = 'semantic', now = Date.now(), ...opts
   try {
     const exportedAt = Math.trunc(Number(now) || Date.now());
     const policy = opts.policy ? normalizeEvolutionPolicy(opts.policy) : readEvolutionPolicy(opts);
-    const { topics, scan, evidenceByCluster } = prepareRound({ ...opts, now: exportedAt }, kind, policy);
+    const scope = opts.automatic ? automaticScope(opts.dataDir) : null;
+    const { topics, scan, evidenceByCluster } = prepareRound({ ...opts, scope, now: exportedAt }, kind, policy);
     const { workspaceHash } = scan;
     const summary = topics.map(({ snapshot, ...topic }) => ({ ...topic, basis: snapshot.basis }));
     const { workspaceRoot, review, ...description } = scan;
     const scanDoc = safe({ ok: true, kind, policy: kind === 'reconsider' ? topics[0].snapshot.policy || policy : policy,
       exportedAt, ...privateEvidence(description), workspaceRoot, review, topics: summary });
     const evidenceDoc = privateEvidence({ exportedAt, kind, clusters: evidenceByCluster });
+    if (scope && !scope.check()) throw new Error();
     const root = getEvolveRunsRoot(opts);
     const { runDir, write } = newDirectory(root, exportedAt, workspaceHash);
     const evidenceFile = write('evidence.json', evidenceDoc);
@@ -175,7 +179,7 @@ export function exportEvolveRound({ kind = 'semantic', now = Date.now(), ...opts
     const skippedLinks = pruneOldRuns(root, runDir, opts.dataDir);
     return {
       ok: true, kind, runDir, workspaceHash, clusters: topics.length, topics, scanFile, evidenceFile, skippedLinks,
-      review: scanDoc.review
+      review: scanDoc.review, ...(scope ? { checkScope: scope.check } : {})
     };
   } catch {
     return { ok: false, runDir: '', clusters: 0, topics: [], error: '无法安全导出本轮证据，请检查主题许可、路径和演进库。' };

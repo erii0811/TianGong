@@ -5,6 +5,7 @@
 import { learnGuardPatterns, normalizeGuardPatterns } from './command-guard.mjs';
 import { MAX_MEMORY_BODY_CHARS, MAX_MEMORY_TITLE_CHARS } from './evolution-contract.mjs';
 import { readEvolutionPolicyInTx } from './evolution-policy.mjs';
+import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { openEvolutionDb, readEvolveDeliveryConversationsInTx, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { guardCalibration } from './guard-calibration.mjs';
 import { evaluateMemoryHealth, readMemoryHealthWindow } from './memory-health.mjs';
@@ -28,7 +29,7 @@ const appliedAt = e => validId(e.detail.actionMs) ? Math.min(e.ts, e.detail.acti
 const sameScope = (a, b) => a.scope === b.scope && a.workspaceHash === b.workspaceHash;
 const applicable = (e, memory) => memory.scope === 'global' || e.workspaceHash === memory.workspaceHash;
 
-function projections(db, now, policy) {
+function projections(db, now, policy, scope) {
   const excluded = readEvolveDeliveryConversationsInTx(db);
   const source = db.prepare(`SELECT payload_json FROM friction_signals
     WHERE id=? AND ts=? AND workspace_hash=? AND conversation_id=? AND signal_type='cmd_fail'`);
@@ -45,7 +46,7 @@ function projections(db, now, policy) {
     const window = readMemoryHealthWindow(db, memory, now);
     const events = [];
     for (const { detail_json, ...row } of eventRows.iterate(memory.id, window.contentMs, now)) {
-      if (excluded.has(row.conversationId)) continue;
+      if (excluded.has(row.conversationId) || scope && !scope.allows(row.workspaceHash)) continue;
       const e = { ...row, detail: json(detail_json) };
       if (window.isDismissed(e) || e.eventType === 'corrected' && window.undone.has(e.detail.revisionId)) continue;
       if (counter(e)) {
@@ -320,20 +321,25 @@ function reviewTopic(m, peers, duplicates, context, now) {
   };
 }
 
-export function reviewMemories({ dataDir, now = Date.now(), workspaceHash = '', policy } = {}) {
+export function reviewMemories({
+  dataDir, now = Date.now(), workspaceHash = '', policy,
+  automatic = false, scope = automatic ? automaticScope(dataDir) : null
+} = {}) {
   let db;
   try {
     if (workspaceHash && !project(workspaceHash) || !validId(now)) throw new Error();
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return { ok: true, topics: [], candidates: [], reviewed: 0 };
     db.exec('BEGIN');
-    const activeIds = db.prepare(`SELECT id,source_type FROM project_memories
+    const activeIds = db.prepare(`SELECT id,source_type,workspace_hash FROM project_memories
       WHERE status='active' AND created_ms <= ? AND scope IN ('global','project_private') ORDER BY id`).all(now);
-    const contexts = projections(db, now, policy ?? readEvolutionPolicyInTx(db));
+    const contexts = projections(db, now, policy ?? readEvolutionPolicyInTx(db), scope);
     const groups = new Map();
     const visible = [];
     const external = [];
     for (const row of activeIds) {
+      // 先滤项目再分同源组，避免停用项目凭合并、扩域、外部重复或全局反例进入导出。
+      if (scope && !scope.allows(row.workspace_hash)) continue;
       if (row.source_type === 'external') {
         if (externalEnabled(db, row.id, dataDir, now)) external.push(readMemorySnapshotInTx(db, row.id));
         continue;

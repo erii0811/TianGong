@@ -18,6 +18,7 @@ import {
   isNoiseErrorCategory
 } from './error-fingerprint.mjs';
 import { EVOLVE_SIGNAL_TYPES } from './evolution-contract.mjs';
+import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { annotateRecurrences, readScanMemories } from './evolution-attribution.mjs';
 import { correctionLabel, degradeReasonLabel } from './evolution-feedback.mjs';
 import { noiseEditSql } from './evolution-noise.mjs';
@@ -318,30 +319,37 @@ export function restrictBlueprintContext(inputs, wsHash, appDataDir) {
 
 // 同一批只核验一次会话角色。只取编号和已采集的父关系，不打开跨项目转录。
 // 用查询内的同名视图同时约束主行和 noiseEditSql 的关联行，不改原件及 processed。
-function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, untilId }, mode) {
+function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, untilId, scope }, mode) {
   const types = [...EVOLVE_SIGNAL_TYPES, 'cmd_fail_then_fix'];
   const ids = new Set(), parents = new Map(), unassigned = new Set();
   const local = mode === 'scan' ? '' : 'AND workspace_hash = ?';
   const since = mode === 'evidence' ? 'ts >= ?' : '(ts >= ? OR (workspace_hash = ? AND processed = 0))';
-  const rows = db.prepare(`SELECT DISTINCT conversation_id, workspace_hash = '' AS unassigned,
+  const disabled = new Set();
+  const rows = db.prepare(`SELECT DISTINCT conversation_id, workspace_hash,
       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.parentConversationId') END AS parent
-    FROM friction_signals WHERE conversation_id <> '' AND id <= ? AND ts <= ? ${local} AND ${since}
+    FROM friction_signals WHERE ${scope ? '' : "conversation_id <> '' AND"} id <= ? AND ts <= ? ${local} AND ${since}
       AND signal_type IN (${types.map(() => '?').join(',')})`);
   for (const row of rows.iterate(untilId, nowMs, ...(local ? [wsHash] : []), cutoffTs,
     ...(mode === 'evidence' ? [] : [wsHash]), ...types)) {
+    if (scope && !scope.allows(row.workspace_hash)) {
+      disabled.add(row.workspace_hash);
+      continue;
+    }
+    if (!row.conversation_id) continue;
     ids.add(row.conversation_id);
-    if (row.unassigned) unassigned.add(row.conversation_id);
+    if (!row.workspace_hash) unassigned.add(row.conversation_id);
     if (isSafeConversationId(row.parent)) parents.set(row.conversation_id, row.parent);
   }
   const { verdicts, unresolved } = readEvolveSignalScope([...ids], { dataDir, appDataDir, parents, unassigned });
   const excluded = [...ids].filter(cid => verdicts.get(cid) !== false);
-  if (!excluded.length && !unresolved.size) return { sql: '', args: [] };
+  if (!excluded.length && !unresolved.size && !disabled.size) return { sql: '', args: [] };
   return {
     sql: `WITH friction_signals AS NOT MATERIALIZED (
       SELECT * FROM main.friction_signals WHERE conversation_id NOT IN (SELECT value FROM json_each(?))
         AND (workspace_hash <> '' OR conversation_id NOT IN (SELECT value FROM json_each(?)))
+        AND workspace_hash NOT IN (SELECT value FROM json_each(?))
     ) `,
-    args: [JSON.stringify(excluded), JSON.stringify([...unresolved])]
+    args: [JSON.stringify(excluded), JSON.stringify([...unresolved]), JSON.stringify([...disabled])]
   };
 }
 
@@ -608,7 +616,7 @@ function annotateTopics(db, presented, attributed, memories, opts) {
   for (const c of presented) c.relatedMemories = topics.get(c.key).relatedMemories;
 }
 
-function loadCoverage(db, wsHash, memories) {
+function loadCoverage(db, wsHash, memories, scope) {
   const seen = new Set();
   const out = [];
   try {
@@ -619,16 +627,22 @@ function loadCoverage(db, wsHash, memories) {
     `).all(wsHash, MAX_COVERAGE_INBOX);
     // 其他项目仅提供全局待审标题。单独限量，避免被本项目较新的记录挤掉。
     const globalRows = db.prepare(`
-      SELECT title, target_kind, status FROM evolution_inbox
+      SELECT workspace_hash, title, target_kind, status FROM evolution_inbox
       WHERE workspace_hash <> ? AND status = 'pending' AND (
         target_kind IN ('memory_global', 'skill_draft', 'tiangong_calibration') OR
         (target_kind = 'memory_update' AND CASE WHEN json_valid(draft_payload_json) THEN
           json_extract(draft_payload_json, '$.memoryId') IN (SELECT id FROM project_memories WHERE scope = 'global')
         ELSE 0 END)
       )
-      ORDER BY created_ms DESC LIMIT ?
-    `).all(wsHash, MAX_COVERAGE_INBOX);
-    for (const r of [...inboxRows, ...globalRows]) {
+      ORDER BY created_ms DESC
+    `).iterate(wsHash);
+    let added = 0;
+    for (const row of globalRows) {
+      if (scope && !scope.allows(row.workspace_hash)) continue;
+      inboxRows.push(row);
+      if (++added >= MAX_COVERAGE_INBOX) break;
+    }
+    for (const r of inboxRows) {
       const title = redactCredentialText(r.title).trim();
       if (!title || seen.has(title)) continue;
       seen.add(title);
@@ -790,6 +804,7 @@ export function scanWorkspaceEvolution({
   sinceDays = 7,
   evidenceLimit = 0,
   issueTicket = true,
+  automatic = false, scope = automatic ? automaticScope(dataDir) : null,
   now = Date.now()
 } = {}) {
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
@@ -819,13 +834,14 @@ export function scanWorkspaceEvolution({
 
   let db = null;
   try {
+    if (scope && !scope.allows(wsHash)) return result;
     db = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
     if (!db) return redactCredentialsDeep(result).value;
     result.dbExists = true;
 
     db.exec('BEGIN');
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs };
+    const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs, scope };
     opts.view = scanSignalView(db, opts, 'scan');
     const selection = loadEvolveSelection(db, opts);
     const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
@@ -864,7 +880,7 @@ export function scanWorkspaceEvolution({
       const hint = topicHint(c);
       if (hint && !result.hints[c.category]) result.hints[c.category] = hint;
     }
-    result.coverage = loadCoverage(db, wsHash, memories);
+    result.coverage = loadCoverage(db, wsHash, memories, scope);
     db.exec('COMMIT');
     if (issueTicket) {
       const ticket = reviewTicket(wsHash, untilId, cutoffTs, nowMs, selection, expiredIds);
@@ -914,7 +930,8 @@ export function scanWorkspaceEvolution({
 // 全局提炼独立记账。项目已审不代表已跨项目审阅，已归因的反例则交给记忆复审。
 // 复用身份过滤、聚类与定点取证，绝不从项目根推断或读取其他仓库的内容。
 export function scanGlobalEvolution({
-  dataDir, appDataDir, sinceDays = 7, now = Date.now(), evidenceLimit = 0
+  dataDir, appDataDir, sinceDays = 7, now = Date.now(), evidenceLimit = 0,
+  automatic = false, scope = automatic ? automaticScope(dataDir) : null
 } = {}) {
   const nowMs = normalizeNowMs(now);
   const days = resolveSinceDays(sinceDays);
@@ -930,7 +947,7 @@ export function scanGlobalEvolution({
     db.exec('BEGIN');
     result.dbExists = true;
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const view = scanSignalView(db, { ...opts, untilId }, 'scan');
+    const view = scanSignalView(db, { ...opts, untilId, scope }, 'scan');
     const reviewed = new Set(db.prepare(`
       SELECT DISTINCT j.value AS id FROM evolve_decisions d
       JOIN evolve_runs r ON d.run_id = r.id, json_each(d.evidence_json, '$.topic.signalIds') j
@@ -970,7 +987,7 @@ export function scanGlobalEvolution({
     const { clusters } = groupEvolveInputs(rows, inputs);
     result.sessions = sessions.size;
     result.workspaceCount = workspaces.size;
-    result.coverage = loadCoverage(db, '', readScanMemories(db, opts));
+    result.coverage = loadCoverage(db, '', readScanMemories(db, opts), scope);
     db.exec('COMMIT');
     for (const cluster of clusters.slice(0, SCAN_MAX_CLUSTERS)) {
       const summary = renderCluster(cluster, new Map(), '');
