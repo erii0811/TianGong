@@ -33,12 +33,66 @@ const PEM_HEAD = '-----BEGIN RSA ' + 'PRIVATE KEY-----';
 const PEM_TAIL = '-----END RSA ' + 'PRIVATE KEY-----';
 const BASIC = 'c3ZjOlB6OCFrTG0yUWE=';
 const SPACED = V + ' ' + H;
+const A = 'A8xG92HkLw5';
+const B = 'q7BxN2zT9y';
+const C = 'Bp8Ua4vZq1s';
+const MIXED = 'Z6bY02m!Kx流云07';
+const WRAPPERS = [['shell', '$ ', ''], ['bash', 'bash -c "', '"'], ['sh', "sh -c '", "'"], ['info', '[INFO] ', '']];
 
 // =============================================================================
 // 凭据组：[名称, 文本, 不得残留的取值]
 // =============================================================================
 
 const CREDENTIAL_CORPUS = {
+  'r4-plan-w1a': [
+    ['smb_path', '/usr/bin/smbclient //server/share -U svc%' + C, C],
+    ['xml_extra', '<add value="' + C + '" enabled="true" key="DbPassword"/>', C],
+    ['bare_exec', 'exec mysql -uroot -p' + C, C],
+    ['scope_without_at', '密码：scope/tool123', 'scope/tool123'],
+    ['scope_control', '密码：' + C, C],
+    ['scope_at', '密码：@' + C, '@' + C],
+    ['scope_single', '密码：@abc123', '@abc123'],
+    ['scope_path', '密码：' + C + '/abc', C + '/abc'],
+    ['ghp_lower', 'token ' + GH.toLowerCase(), GH.toLowerCase()],
+    ['pg_embedded', '说明 db.example.invalid:5432:shop:svc:' + C + ' 后文', C],
+    ['pipe_head', 'echo hello | sqlcmd -U sa -P ' + C, C],
+    ['proc_quoted', 'sh -c "sqlcmd -P ' + C + '"', C]
+  ],
+  'r4-c1': [
+    ['mixed_cjk', JSON.stringify({ DB_PASSWORD: MIXED }), MIXED],
+    ['mixed_ascii', JSON.stringify({ DB_PASSWORD: MIXED.replace('流云', 'KK') }), MIXED.replace('流云', 'KK')]
+  ],
+  'r4-c2': [
+    ...[...WRAPPERS, ['bare', '', ''], ['cn', '命令：', '']].flatMap(([key, before, after]) => [
+      ['31_' + key, before + 'sudo --non-interactive mysql -uroot -p' + A + after, A],
+      ['31short_' + key, before + 'sudo -n mysql -uroot -p' + A + after, A],
+      ['32real_' + key, before + 'ssh mongo mysql -p' + A + after, A]
+    ]),
+    ...[['pad', A + '== ' + B], ['pad_no_space', A + '==' + B], ['original', A + ' ' + B]].flatMap(([key, v]) => [
+      ['33cli_' + key, 'sqlcmd -U sa -P "' + v + '"', v],
+      ['33assign_' + key, 'DB_PASS="' + v + '"', v],
+      ['33zh_' + key, '密码是 "' + v + '"', v],
+      ['34_' + key, '<add value="' + v + '" key="DbPassword"/>', v]
+    ]),
+    ...[['period', '.Abc'], ['dots', '.com'], ['original', '']].flatMap(([key, suffix]) => [
+      ['35_' + key, 'db.example.invalid:5432:shop:svc:' + A + ' ' + B + suffix, A + ' ' + B + suffix],
+      ['35s_' + key, 'db:5432:shop:svc:' + A + ' ' + B + suffix, A + ' ' + B + suffix]
+    ]),
+    ['header_real', 'curl -H "X-Debug: -u guest:example" --password ' + C + ' https://svc.invalid', C],
+    ['cross', 'curl -H "X-Debug: --password alias42 here" --password ' + C + ' https://svc.invalid', C],
+    ['normal_q', 'sqlcmd -Q "select 1 as [--password demo2026]" -P ' + C, C],
+    ['new_password', `DB_PASS="${C}'xyz"`, C + "'xyz"],
+    ['new_password_ctrl', `DB_PASS='${C}"xyz'`, C + '"xyz'],
+    ['new_backslash', 'DB_PASS="' + C + '\\xyz"', C + '\\xyz'],
+    ['new_password_reference', 'DB_PASS="' + C + 'xyz"', C + 'xyz'],
+    ...[['plain', C], ['bang', '!' + C], ['dash', '-' + C]].flatMap(([key, v]) => [
+      ['cli_' + key, "sqlcmd -P '" + v + "'", v],
+      ['assign_' + key, "DB_PASS='" + v + "'", v],
+      ['zh_' + key, '密码是 “' + v + '”', v],
+      ['pg_' + key, 'db.example.invalid:5432:shop:svc:' + v, v],
+      ['xml_' + key, '<add key="DbPassword" value="' + v + '"/>', v]
+    ])
+  ],
   'r3-plan-w1a': [
     ['mongo', 'mongo -u admin -p ' + V, V],
     ['pem_lower', PEM_HEAD.toLowerCase() + '\naxmd47yptnzb3cvy5o12\n' + PEM_TAIL.toLowerCase(), 'axmd47yptnzb3cvy5o12'],
@@ -281,6 +335,35 @@ const CREDENTIAL_CORPUS = {
 // =============================================================================
 
 const NORMAL_CORPUS = {
+  'r4-plan-w1a': [
+    ['query_flag', 'sqlcmd -Q "select 1 as [-P 2222]"'],
+    ['header_flag', 'curl -H "X-Debug: -u guest:example" https://svc.invalid'],
+    ['scope', '密码：@scope/tool123'],
+    ['scope_numeric', '密码：@abc123/xyz'],
+    ['scope_branch', '设计令牌与控件复用 ' + C]
+  ],
+  'r4-c1': [
+    ['password_note', '{"DB_PASSWORD":"请设置至少12位的密码"}'],
+    ['password_template', '{"DB_PASSWORD":"{{ 口令 }}"}']
+  ],
+  'r4-c2': [
+    ...[...WRAPPERS, ['bare', '', ''], ['cn', '命令：', '']].flatMap(([key, before, after]) => [
+      ['32_' + key, before + 'ssh mongo -p 2222' + after],
+      ['32safe_' + key, before + 'ssh server -p 2222' + after],
+      ['32d_' + key, before + 'docker run -h mongo -p 27017 mongo' + after]
+    ]),
+    ['32_ssh_cjk', 'ssh -i "密钥 文件" mongo -p 2222'],
+    ['32_ssh4i', 'ssh -4i test.pem mongo -p 2222'],
+    ['32_ssh4i_sep', 'ssh -4 -i test.pem mongo -p 2222'],
+    ['32_ssh4o', 'ssh -4o ConnectTimeout=25 mongo -p 2222'],
+    ['query_long', 'sqlcmd -Q "select 1 as [--password demo2026]"'],
+    ['query_long_control', 'sqlcmd -Q "select 1 as [--profile demo2026]"'],
+    ['header_long', 'curl -H "X-Debug: --password demo2026 here" https://svc.invalid'],
+    ['header_long_control', 'curl -H "X-Debug: --profile demo2026 here" https://svc.invalid'],
+    ['profile', 'sqlcmd -Q "select 1 as [--profile alias42]"'],
+    ['password', 'sqlcmd -Q "select 1 as [--password alias42]"'],
+    ['header', 'curl -H "X-Debug: --password alias42 here" https://svc.invalid']
+  ],
   'r3-plan-w1a': [
     ['bypass', 'bypass=' + H],
     ['compass', 'compass=' + H],
@@ -455,7 +538,7 @@ const NORMAL_CORPUS = {
 };
 
 function memorySaveRejected(text) {
-  const res = validateMemorySaveInput({ type: 'reference', title: '语料样本', body: `写法：${text}` });
+  const res = validateMemorySaveInput({ type: 'reference', title: '语料样本', body: text });
   return res.ok === false && res.code === 'SECRET_DETECTED';
 }
 
@@ -491,6 +574,19 @@ const requiredForms = [
 ];
 for (const [id, corpus, name, form] of requiredForms) {
   test('W1R3-' + id + ' 固定语料包含 ' + name, () => {
+    assert.ok(Object.values(corpus).flat().some(([key, text]) => key === name && form.test(text)));
+  });
+}
+
+for (const [id, corpus, name, form] of [
+  [12, CREDENTIAL_CORPUS, 'smb_path', /^\/usr\/bin\/smbclient .* -U \w+%\S+/],
+  [13, NORMAL_CORPUS, 'query_flag', /^sqlcmd -Q "[^"]*-P \d+[^"]*"$/],
+  [14, NORMAL_CORPUS, 'header_flag', /^curl -H "[^"]*-u \w+:\w+" /],
+  [15, CREDENTIAL_CORPUS, 'xml_extra', /<add value="[^"]+" \w+="\w+" key="DbPassword"/],
+  [16, CREDENTIAL_CORPUS, 'bare_exec', /^exec mysql -uroot -p\S+/],
+  [17, NORMAL_CORPUS, 'scope', /^密码：@[\w-]+\/\w+$/]
+]) {
+  test('W1R4-' + id + ' 固定语料包含 ' + name, () => {
     assert.ok(Object.values(corpus).flat().some(([key, text]) => key === name && form.test(text)));
   });
 }
@@ -581,6 +677,7 @@ test('回归语料·凭据组：每条都识别，脱敏后不含取值原文，
       if (red.count < 1 || red.text.includes(secret)) failures.push(`${group}/${name}：脱敏后残留取值`);
       if (JSON.stringify(deep.value).includes(secret)) failures.push(`${group}/${name}：深度脱敏后残留取值`);
       if (!memorySaveRejected(text)) failures.push(`${group}/${name}：memory_save 未拒收`);
+      if (!memorySaveRejected('写法：' + text)) failures.push(`${group}/${name}：带标签的保存未拒收`);
       if (validateMemoryPatch({ reason: '语料复核', body: text }).code !== 'SECRET_DETECTED') failures.push(`${group}/${name}：修订未拒收`);
     }
   }
@@ -596,7 +693,8 @@ test('回归语料·正常组：每条都不改写、不拒收（规则、深度
       if (found.length > 0) failures.push(`${group}/${name}：误报 ${found.map((f) => f.id).join(',')}`);
       if (redactCredentials(text).text !== text) failures.push(`${group}/${name}：被改写`);
       if (redactCredentialsDeep({ text }).value.text !== text) failures.push(`${group}/${name}：深度脱敏改写`);
-      if (memorySaveRejected(text)) failures.push(`${group}/${name}：memory_save 拒收`);
+      if (!validateMemorySaveInput({ type: 'reference', title: '语料样本', body: text }).ok) failures.push(`${group}/${name}：memory_save 拒收`);
+      if (memorySaveRejected('写法：' + text)) failures.push(`${group}/${name}：带标签的保存误拒收`);
       if (!validateMemoryPatch({ reason: '语料复核', body: text }).ok) failures.push(`${group}/${name}：修订拒收`);
     }
   }
@@ -710,6 +808,12 @@ test('W1R2-19 病态长输入逐条规则线性耗时：a= 与 a:// 重复 5 万
     xml_unclosed: '<add value="a > b" '.repeat(3000) + 'key="DbPassword"',
     xml_whitespace: '<add ' + ' '.repeat(50000) + 'value="x">',
     command_host: 'ssh -i key mongo -p 2222; '.repeat(2000),
+    command_combined: 'ssh -4i "密钥 文件" mongo -p 2222; '.repeat(1600),
+    command_log: '[INFO] sudo -n mysql -pAb12c; '.repeat(1700),
+    header_long_flags: 'curl -H "X-Info: --password demo2026" '.repeat(1400),
+    quoted_mixed: 'password="Ab12c\\xyz" '.repeat(2500),
+    quote_escape_run: 'DB_PASS="' + '\\'.repeat(50000) + '"',
+    pgpass_spaced: 'db:5432:shop:svc:Ab12c De34f.com\n'.repeat(1600),
     command_paths: 'echo /usr/bin/curl '.repeat(2600),
     pgpass_spaces: 'db:5432:d:u:' + ' '.repeat(50000),
     pgpass_many: 'db:5432:d:u:a '.repeat(3600),
