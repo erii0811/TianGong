@@ -2937,31 +2937,34 @@ export function createCdpBridge(options = {}) {
         }
 
         const now = Date.now();
-        const upsertRes = upsertProjectMemory(
-          {
-            scope: rawScope,
-            workspaceHash: wsHash,
-            stackTag: rawScope === 'stack' ? stackTag : '',
-            sourceType: 'native',
-            category: memoryType || (typeof params?.category === 'string' && params.category.trim() ? params.category.trim() : 'general'),
-            ...(memoryType ? { memoryType } : {}),
-            ...(why ? { why } : {}),
-            ...(howToApply ? { howToApply } : {}),
-            title,
-            guidance,
-            pathGlobs: Array.isArray(params?.pathGlobs) ? params.pathGlobs : [],
-            errorSignatures: Array.isArray(params?.errorSignatures) ? params.errorSignatures : [],
-            keywords: Array.isArray(params?.keywords) ? params.keywords : [],
-            codeAnchors: Array.isArray(params?.codeAnchors) ? params.codeAnchors : [],
-            status: rawStatus
-          },
-          { dataDir, skipIfLocked: true, now }
-        );
+        const upsertInput = {
+          scope: rawScope,
+          workspaceHash: wsHash,
+          stackTag: rawScope === 'stack' ? stackTag : '',
+          sourceType: 'native',
+          category: memoryType || (typeof params?.category === 'string' && params.category.trim() ? params.category.trim() : 'general'),
+          ...(memoryType ? { memoryType } : {}),
+          ...(why ? { why } : {}),
+          ...(howToApply ? { howToApply } : {}),
+          title,
+          guidance,
+          pathGlobs: Array.isArray(params?.pathGlobs) ? params.pathGlobs : [],
+          errorSignatures: Array.isArray(params?.errorSignatures) ? params.errorSignatures : [],
+          keywords: Array.isArray(params?.keywords) ? params.keywords : [],
+          codeAnchors: Array.isArray(params?.codeAnchors) ? params.codeAnchors : [],
+          status: rawStatus
+        };
+        // 仓库共享经验以仓库文件为内容层，其余记忆的同名合并与落盘同事务。
+        const upsertRes = rawScope === 'project_shared'
+          ? upsertProjectMemory(upsertInput, { dataDir, skipIfLocked: true, now })
+          : materializeMemoryFile(null, {
+            upsert: upsertInput, actor: 'panel', workspaceRoot: normalizedWsRoot || resolveObservedWorkspaceRootByHash(wsHash)
+          }, { dataDir, now });
         if (upsertRes?.skipped && upsertRes.reason === 'exclusive_lock') {
           throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可写入记忆库。', 'EXCLUSIVE_LOCK', 409);
         }
         if (!upsertRes?.id) {
-          throw createCodedError('写入项目记忆失败。', 'INTERNAL_ERROR', 500);
+          throw createCodedError(upsertRes?.message || '写入项目记忆失败。', upsertRes?.code || 'INTERNAL_ERROR', upsertRes?.code ? 409 : 500);
         }
 
         if (
@@ -2971,15 +2974,6 @@ export function createCdpBridge(options = {}) {
           safeComputeWorkspaceHash(normalizedWsRoot) === wsHash
         ) {
           recordWorkspaceMeta(wsHash, { workspaceRoot: normalizedWsRoot, dataDir, now });
-        }
-
-        // 面板新增或编辑的天工记忆同步写成记忆文件（仓库共享经验以仓库 .tiangong/memory.json 为内容层）
-        if (rawScope !== 'project_shared') {
-          materializeMemoryFile(upsertRes.id, {
-            workspaceRoot: normalizedWsRoot || resolveObservedWorkspaceRootByHash(wsHash),
-            actor: 'panel',
-            reason: upsertRes.created ? '面板新增记忆' : '面板编辑记忆'
-          }, { dataDir, now });
         }
 
         const alignedRebuildRoot =

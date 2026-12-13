@@ -80,11 +80,23 @@ interface RecentRevision {
   memoryType: string;
 }
 
+interface MemoryFileIssue {
+  memoryId: number;
+  code: string;
+  path: string;
+  hash: string;
+  detected: string;
+  backupPath: string;
+  backupFailed: boolean;
+  priorLoss: boolean;
+}
+
 interface ConsoleState {
   instantMemoryEnabled: boolean;
   recentSaved: RecentRevision[];
   recentAuto: RecentRevision[];
   externalHints: Array<{ sourceId: string; label: string; projects: number }>;
+  fileIssues: MemoryFileIssue[];
 }
 
 interface DetailRevision {
@@ -262,6 +274,39 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     row.append(switchLabel, sw, swHint);
     topBox.appendChild(row);
 
+    for (const issue of consoleState?.fileIssues || []) {
+      const banner = createEl('div', 'evo-mc-hint');
+      banner.setAttribute('role', 'note');
+      const linked = issue.code === 'FILE_LINKED';
+      const reason = linked ? '路径含自管链接或不可用，请改用普通目录和文件。'
+        : `文件不是 UTF-8（疑似编码为 ${issue.detected}），请另存为 UTF-8。`;
+      const backup = linked ? '' : issue.backupPath ? `原件备份在 ${issue.backupPath}。`
+        : issue.backupFailed ? '备份失败，原件已保留。' : '检测到疑似凭据，已保留原件，未复制明文。';
+      const warning = issue.priorLoss ? '此前可能按错误编码同步过，请核对原件。' : '';
+      banner.appendChild(createEl('span', '', `${issue.path} 已暂停同步与改写。${reason}${warning}${backup}`));
+      const resync = createButton(linked ? '重新同步' : '已另存为 UTF-8，重新同步', 'btn btn-sm btn-accent');
+      resync.addEventListener('click', () => {
+        void runMemoryAction(issue.memoryId, 'evolution.resyncMemoryFiles', {}, '已重新检查记忆文件，请核对待处理提示');
+      });
+      banner.appendChild(resync);
+      if (!linked && issue.memoryId && issue.backupPath) {
+        const discard = createButton('放弃文件里的修改', 'btn btn-sm btn-ghost');
+        discard.addEventListener('click', async () => {
+          const answer = await deps.dialog.ask({
+            title: '用库内版本覆盖文件？',
+            message: `将把记忆 #${issue.memoryId} 写回 ${issue.path}。文件里的修改只保留在备份 ${issue.backupPath}。`,
+            okLabel: '放弃文件里的修改',
+            danger: true
+          });
+          if (answer.ok && !disposed) await runMemoryAction(issue.memoryId, 'evolution.discardMemoryFileEdit', {
+            id: issue.memoryId, hash: issue.hash, confirm: true
+          }, '已用库内版本恢复记忆文件，原件备份已保留');
+        });
+        banner.appendChild(discard);
+      }
+      topBox.appendChild(banner);
+    }
+
     for (const hint of consoleState?.externalHints || []) {
       const banner = createEl('div', 'evo-mc-hint');
       banner.id = `evo-mc-external-hint-${hint.sourceId}`;
@@ -371,11 +416,12 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         instantMemoryEnabled: res?.instantMemoryEnabled !== false,
         recentSaved: Array.isArray(res?.recentSaved) ? res!.recentSaved as RecentRevision[] : [],
         recentAuto: Array.isArray(res?.recentAuto) ? res!.recentAuto as RecentRevision[] : [],
-        externalHints: Array.isArray(res?.externalHints) ? res!.externalHints : []
+        externalHints: Array.isArray(res?.externalHints) ? res!.externalHints : [],
+        fileIssues: Array.isArray(res?.fileIssues) ? res!.fileIssues : []
       };
     } catch {
       if (disposed || mySeq !== consoleSeq) return;
-      consoleState = { instantMemoryEnabled: true, recentSaved: [], recentAuto: [], externalHints: [] };
+      consoleState = { instantMemoryEnabled: true, recentSaved: [], recentAuto: [], externalHints: [], fileIssues: [] };
     }
     renderTop();
   }

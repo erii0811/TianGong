@@ -245,8 +245,8 @@ test('撤销修订时记忆已被删除：返回找不到，不把修订标成�
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const eacces = () => Object.assign(new Error('EACCES: simulated'), { code: 'EACCES' });
 
-function forgetWhileBusy(env, s, { readFails = false } = {}) {
-  const spy = spyFsPaths([s.filePath], { throwFor: (fn) => (fn === 'unlinkSync' ? busy() : (readFails && fn === 'readFileSync' ? eacces() : null)) });
+function forgetWhileBusy(env, s) {
+  const spy = spyFsPaths([s.filePath], { throwFor: (fn) => (fn === 'unlinkSync' ? busy() : null) });
   try {
     assert.equal(forgetMemory({ id: s.id, reason: '用户要求删除' }, env.ctx).ok, true);
   } finally {
@@ -283,9 +283,23 @@ test('W1R2-11 待删清单按原始字节比对：删除后被改过并以带 BO
   assert.equal(readFileSync(b.filePath, 'utf8'), big, '超出上限的用户文件不删');
   assert.equal(readPending(home).includes(basename(b.filePath)), false);
 
-  // 3. 删除时读不出原始字节（记入清单的哈希为空），之后被用户改过：算不出就不删，按手工新增入库
+  // 3. 删除前已读不出时，连库行一起保留。旧版删除后留下的空哈希清单仍须能安全重试。
   const c = saveMemory({ type: 'project', title: '删时读不出', body: '原正文丙', why: '测试原因', howToApply: '测试条件', workspaceRoot: env.ws }, env.ctx);
-  forgetWhileBusy(env, c, { readFails: true });
+  const beforeDelete = spyFsPaths([c.filePath], { throwFor: (fn) => (fn === 'readFileSync' ? eacces() : null) });
+  try {
+    assert.equal(forgetMemory({ id: c.id, reason: '用户要求删除' }, env.ctx).code, 'FILE_BUSY');
+  } finally {
+    beforeDelete.restore();
+  }
+  assert.equal(memoryByTitle(env, '删时读不出')?.id, c.id);
+  assert.ok(existsSync(c.filePath));
+  assert.equal(readPending(home).includes(basename(c.filePath)), false);
+  forgetWhileBusy(env, c);
+  const legacy = JSON.parse(readPending(home));
+  const entry = legacy.items.find((item) => item.memoryId === c.id);
+  assert.ok(entry.contentHash);
+  entry.contentHash = '';
+  writeFileSync(join(home, 'state', 'pending-memory-file-deletes.json'), JSON.stringify(legacy, null, 2));
   assert.match(readPending(home), /"contentHash": ""/, '记入清单时没有哈希');
   writeFileSync(c.filePath, readFileSync(c.filePath, 'utf8').replace('原正文丙', '用户改过的丙'), 'utf8');
   const rec3 = reconcileMemoryFiles(env.ctx);

@@ -1212,7 +1212,7 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
   }
 }
 
-function runWriteTransaction(dataDir, fn) {
+function runWriteTransaction(dataDir, fn, onRollback) {
   const db = openEvolutionDb({ dataDir });
   try {
     return runWithBusyRetry(() => {
@@ -1222,6 +1222,8 @@ function runWriteTransaction(dataDir, fn) {
         db.exec('COMMIT;');
         return res;
       } catch (err) {
+        // 文件写入后提交失败，仍持有写锁时先撤销文件操作（重试同样需要）。
+        try { onRollback?.(); } catch { /* 保留原始错误 */ }
         try { db.exec('ROLLBACK;'); } catch { /* noop */ }
         throw err;
       }
@@ -1849,89 +1851,91 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
       return { skipped: false, id: null, created: false, updated: false };
     }
 
-    const outcome = runWriteTransaction(dataDir, (db) => {
-      // 唯一键含 external_ref：天工记忆（external_ref 为空）只与天工记忆合并，外部记忆按来源文件区分
-      const existing = db.prepare(
-        'SELECT * FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ?'
-      ).get(n.workspaceHash, n.scope, n.title, n.externalRef);
-
-      if (!existing) {
-        const id = insertNormalizedMemoryInTx(db, n, nowMs);
-        return { id, created: true, updated: false };
-      }
-
-      const mergedAnchors = mergeCodeAnchorsUnique(safeParseJsonArray(existing.code_anchors_json), n.codeAnchors);
-      const prevEvidence = safeParseJsonObject(existing.source_evidence_json);
-      const mergedEvidence = { ...prevEvidence, ...n.evidence };
-
-      const nextGuidance = n.guidance ? n.guidance : String(existing.guidance || '');
-      const nextStackTag = n.stackTag || String(existing.stack_tag || '');
-      const nextSourceType = n.has.sourceType ? n.sourceType : String(existing.source_type || 'native');
-      const nextCategory = n.has.category ? n.category : String(existing.category || 'general');
-      const nextStatus = n.has.status ? n.status : String(existing.status || 'active');
-      const nextHitCount = n.hitCount.has
-        ? Math.max(Number(existing.hit_count || 0), n.hitCount.value)
-        : Number(existing.hit_count || 0);
-      const prevLastHit = existing.last_hit_ms !== null && existing.last_hit_ms !== undefined
-        ? Number(existing.last_hit_ms)
-        : null;
-      const nextLastHit = n.lastHitMs.has
-        ? (prevLastHit !== null ? Math.max(prevLastHit, n.lastHitMs.value) : n.lastHitMs.value)
-        : prevLastHit;
-      const pick = (has, next, prev) => (has ? next : prev);
-
-      db.prepare(`
-        UPDATE project_memories
-        SET stack_tag = ?, source_type = ?, category = ?, guidance = ?,
-            code_anchors_json = ?, source_evidence_json = ?, status = ?,
-            hit_count = ?, last_hit_ms = ?, updated_ms = ?,
-            memory_type = ?, description = ?, why = ?, how_to_apply = ?, hosts_json = ?,
-            file_path = ?, content_hash = ?, external_ref = ?, tier = ?, pinned = ?, health = ?,
-            confidence = ?, review_due_ms = ?, governance = ?, external_state = ?
-        WHERE id = ?
-      `).run(
-        nextStackTag,
-        nextSourceType,
-        nextCategory,
-        nextGuidance,
-        JSON.stringify(mergedAnchors),
-        JSON.stringify(mergedEvidence),
-        nextStatus,
-        nextHitCount,
-        nextLastHit,
-        nowMs,
-        pick(n.has.memoryType, n.memoryType, String(existing.memory_type || 'lesson')),
-        pick(n.has.description, n.description, String(existing.description || '')),
-        pick(n.has.why, n.why, String(existing.why || '')),
-        pick(n.has.howToApply, n.howToApply, String(existing.how_to_apply || '')),
-        pick(n.has.hosts, JSON.stringify(n.hosts), String(existing.hosts_json || '[]')),
-        pick(n.has.filePath, n.filePath, String(existing.file_path || '')),
-        pick(n.has.contentHash, n.contentHash, String(existing.content_hash || '')),
-        pick(n.has.externalRef, n.externalRef, String(existing.external_ref || '')),
-        pick(n.has.tier, n.tier, String(existing.tier || DEFAULT_MEMORY_TIER)),
-        pick(n.has.pinned, n.pinned, Number(existing.pinned || 0)),
-        pick(n.has.health, n.health, String(existing.health || 'observing')),
-        n.confidence.has ? n.confidence.value : Number(existing.confidence ?? 0.5),
-        n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : (existing.review_due_ms ?? null),
-        pick(n.has.governance, n.governance, String(existing.governance || 'approved')),
-        pick(n.has.externalState, n.externalState, String(existing.external_state || '')),
-        existing.id
-      );
-      if (memory.replaceTriggers === true) {
-        replaceTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
-      } else {
-        insertTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
-      }
-      // 标题或正文改了之后，原有触发器连同新的标题、正文再合并识别一次
-      dropContextualTriggerRows(db, { memoryId: Number(existing.id) });
-      refreshMemoryFtsInTx(db, Number(existing.id));
-      return { id: Number(existing.id), created: false, updated: true };
-    });
-
+    const outcome = runWriteTransaction(dataDir, (db) => upsertNormalizedMemoryInTx(db, n, memory.replaceTriggers, nowMs));
     return { skipped: false, ...outcome };
   } catch {
     return { skipped: false, id: null, created: false, updated: false };
   }
+}
+
+/** 与记忆文件、修订、提案一起提交时，调用方在同一事务内先按归一化后的唯一键核对文件。 */
+export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
+  // 唯一键含 external_ref：天工记忆（external_ref 为空）只与天工记忆合并，外部记忆按来源文件区分
+  const existing = db.prepare(
+    'SELECT * FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ?'
+  ).get(n.workspaceHash, n.scope, n.title, n.externalRef);
+
+  if (!existing) {
+    const id = insertNormalizedMemoryInTx(db, n, nowMs);
+    return { id, created: true, updated: false };
+  }
+
+  const mergedAnchors = mergeCodeAnchorsUnique(safeParseJsonArray(existing.code_anchors_json), n.codeAnchors);
+  const prevEvidence = safeParseJsonObject(existing.source_evidence_json);
+  const mergedEvidence = { ...prevEvidence, ...n.evidence };
+
+  const nextGuidance = n.guidance ? n.guidance : String(existing.guidance || '');
+  const nextStackTag = n.stackTag || String(existing.stack_tag || '');
+  const nextSourceType = n.has.sourceType ? n.sourceType : String(existing.source_type || 'native');
+  const nextCategory = n.has.category ? n.category : String(existing.category || 'general');
+  const nextStatus = n.has.status ? n.status : String(existing.status || 'active');
+  const nextHitCount = n.hitCount.has
+    ? Math.max(Number(existing.hit_count || 0), n.hitCount.value)
+    : Number(existing.hit_count || 0);
+  const prevLastHit = existing.last_hit_ms !== null && existing.last_hit_ms !== undefined
+    ? Number(existing.last_hit_ms)
+    : null;
+  const nextLastHit = n.lastHitMs.has
+    ? (prevLastHit !== null ? Math.max(prevLastHit, n.lastHitMs.value) : n.lastHitMs.value)
+    : prevLastHit;
+  const pick = (has, next, prev) => (has ? next : prev);
+
+  db.prepare(`
+    UPDATE project_memories
+    SET stack_tag = ?, source_type = ?, category = ?, guidance = ?,
+        code_anchors_json = ?, source_evidence_json = ?, status = ?,
+        hit_count = ?, last_hit_ms = ?, updated_ms = ?,
+        memory_type = ?, description = ?, why = ?, how_to_apply = ?, hosts_json = ?,
+        file_path = ?, content_hash = ?, external_ref = ?, tier = ?, pinned = ?, health = ?,
+        confidence = ?, review_due_ms = ?, governance = ?, external_state = ?
+    WHERE id = ?
+  `).run(
+    nextStackTag,
+    nextSourceType,
+    nextCategory,
+    nextGuidance,
+    JSON.stringify(mergedAnchors),
+    JSON.stringify(mergedEvidence),
+    nextStatus,
+    nextHitCount,
+    nextLastHit,
+    nowMs,
+    pick(n.has.memoryType, n.memoryType, String(existing.memory_type || 'lesson')),
+    pick(n.has.description, n.description, String(existing.description || '')),
+    pick(n.has.why, n.why, String(existing.why || '')),
+    pick(n.has.howToApply, n.howToApply, String(existing.how_to_apply || '')),
+    pick(n.has.hosts, JSON.stringify(n.hosts), String(existing.hosts_json || '[]')),
+    pick(n.has.filePath, n.filePath, String(existing.file_path || '')),
+    pick(n.has.contentHash, n.contentHash, String(existing.content_hash || '')),
+    pick(n.has.externalRef, n.externalRef, String(existing.external_ref || '')),
+    pick(n.has.tier, n.tier, String(existing.tier || DEFAULT_MEMORY_TIER)),
+    pick(n.has.pinned, n.pinned, Number(existing.pinned || 0)),
+    pick(n.has.health, n.health, String(existing.health || 'observing')),
+    n.confidence.has ? n.confidence.value : Number(existing.confidence ?? 0.5),
+    n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : (existing.review_due_ms ?? null),
+    pick(n.has.governance, n.governance, String(existing.governance || 'approved')),
+    pick(n.has.externalState, n.externalState, String(existing.external_state || '')),
+    existing.id
+  );
+  if (replaceTriggers === true) {
+    replaceTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
+  } else {
+    insertTriggersInTx(db, Number(existing.id), n.triggers, nowMs);
+  }
+  // 标题或正文改了之后，原有触发器连同新的标题、正文再合并识别一次
+  dropContextualTriggerRows(db, { memoryId: Number(existing.id) });
+  refreshMemoryFtsInTx(db, Number(existing.id));
+  return { id: Number(existing.id), created: false, updated: true };
 }
 
 /**
@@ -4052,11 +4056,11 @@ export function updateMemoryContent(memoryId, patch = {}, {
 /**
  * 在一个写事务内执行回调（遇 CLI 独占锁返回 { skipped: true }）；供记忆服务组合多步写入
  */
-export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true, now = Date.now(), onRollback } = {}) {
   if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
     return { skipped: true, reason: 'exclusive_lock' };
   }
-  return { skipped: false, value: runWriteTransaction(dataDir, fn) };
+  return { skipped: false, value: runWriteTransaction(dataDir, fn, onRollback) };
 }
 
 // =============================================================================

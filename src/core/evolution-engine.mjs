@@ -2866,8 +2866,10 @@ export function applyInboxProposalDecision({
       };
     }
 
-    const upsertRes = upsertProjectMemory(
-      {
+    const upsertRes = materializeMemoryFile(null, {
+      proposalId: proposal.id,
+      workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : '',
+      upsert: {
         workspaceHash: memWsHash,
         scope,
         stackTag: scope === 'stack' ? (vd.stackTag || '') : '',
@@ -2883,24 +2885,15 @@ export function applyInboxProposalDecision({
         sourceEvidence: { ...proposal.evidence, proposalId: proposal.id },
         governance: 'approved',
         status: 'active'
-      },
-      { dataDir: resolvedDataDir, skipIfLocked: false, now: nowMs }
-    );
+      }
+    }, { dataDir: resolvedDataDir, skipIfLocked: false, now: nowMs });
     if (!upsertRes || !upsertRes.id) {
-      return { ok: false, skipped: false, reason: 'upsert_failed', error: '写入项目记忆表失败' };
-    }
-
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
+      return { ok: false, skipped: false, reason: 'upsert_failed', error: upsertRes?.message || '写入项目记忆失败' };
     }
 
     if (scope === 'project_private' && memWsHash && normalizedWsRoot && normalizedWsHash === memWsHash) {
       recordWorkspaceMeta(memWsHash, { workspaceRoot: normalizedWsRoot, dataDir: resolvedDataDir, now: nowMs });
     }
-    materializeMemoryFile(upsertRes.id, {
-      proposalId: proposal.id,
-      workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : ''
-    }, { dataDir: resolvedDataDir, now: nowMs });
     const superseded = archiveSupersededMemories(vd.supersedes, upsertRes.id, { dataDir: resolvedDataDir, now: nowMs });
 
     const rebuildWsHash = scope === 'project_private'

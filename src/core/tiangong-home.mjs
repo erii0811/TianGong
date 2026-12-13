@@ -7,9 +7,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 
 export const TIANGONG_HOME_ENV = 'TIANGONG_HOME';
@@ -30,6 +30,7 @@ const MAX_WORKSPACE_JSON_BYTES = 16 * 1024;
 export const TIANGONG_CONFIG_UNREADABLE = 'CONFIG_UNREADABLE';
 const CONFIG_BACKUP_STATE_NAME = 'config-backup.json';
 const CONFIG_UNREADABLE_TEXT = Object.freeze({
+  linked: '是用户自管的链接或硬链接，请改用普通文件',
   not_file: '不是普通文件',
   read_error: '读取失败',
   too_large: '超过 256 KB',
@@ -104,6 +105,45 @@ export function getTiangongMemoryDir(opts) {
   return join(resolveTiangongHome(opts), 'memory');
 }
 
+/**
+ * 只在指定天工目录的真实边界内操作。逐层检查已存在的分量（包括悬空链接与 Windows 联接），
+ * 缺失的后缀允许新建。用户手工链接的文件由用户管理，原子替换会把链接拆成两份，故不接管。
+ */
+export function isManagedHomePath(home, path, { directory = false } = {}) {
+  try {
+    const root = resolve(home);
+    const rel = relative(root, resolve(path));
+    if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return false;
+    const parts = rel.split(sep);
+    let current = root;
+    let last = root;
+    for (let i = 0; i < parts.length; i += 1) {
+      current = join(current, parts[i]);
+      const st = lstatSync(current, { throwIfNoEntry: false });
+      if (!st) break;
+      if (st.isSymbolicLink()) return false;
+      if (directory || i < parts.length - 1) {
+        if (!st.isDirectory()) return false;
+      } else if (!st.isFile() || st.nlink > 1) {
+        return false;
+      }
+      last = current;
+    }
+    if (last === root) return true;
+    const actual = relative(realpathSync.native(root), realpathSync.native(last));
+    return Boolean(actual) && actual !== '..' && !actual.startsWith('..' + sep) && !isAbsolute(actual);
+  } catch {
+    return false;
+  }
+}
+
+function checkConfigTarget(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink() || (st?.isFile() && st.nlink > 1)) {
+    throw new Error('配置文件为用户自管的链接或硬链接，不能替换');
+  }
+}
+
 export function getGlobalMemoryDir(opts) {
   return join(getTiangongMemoryDir(opts), 'global');
 }
@@ -157,11 +197,12 @@ function mergeConfigDefaults(defaults, current) {
 function loadConfigFile(cfgPath) {
   let st;
   try {
-    st = statSync(cfgPath);
+    st = lstatSync(cfgPath);
   } catch (err) {
     if (err?.code === 'ENOENT') return { ok: true, exists: false, raw: null, hadBom: false };
     return { ok: false, reason: 'read_error', buf: null, detail: String(err?.code || 'ERROR') };
   }
+  if (st.isSymbolicLink() || (st.isFile() && st.nlink > 1)) return { ok: false, reason: 'linked', buf: null };
   if (!st.isFile()) return { ok: false, reason: 'not_file', buf: null };
   let buf;
   try {
@@ -285,7 +326,7 @@ export function updateTiangongConfig(patch, opts) {
       const next = mergeConfigDefaults(base, isPlainObject(patchObj) ? patchObj : {});
       if (next.dirVersion === undefined) next.dirVersion = TIANGONG_DIR_VERSION;
       const changed = !read.exists || JSON.stringify(next) !== JSON.stringify(base);
-      if (changed) atomicWriteFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`);
+      if (changed) atomicWriteFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`, { beforeReplace: checkConfigTarget });
       return { ok: true, config: mergeConfigDefaults(buildDefaultTiangongConfig(), next), changed };
     }, { timeoutMs: 3000, staleMs: 30000 });
   } catch (err) {
@@ -317,11 +358,14 @@ export function ensureTiangongHome(opts, { now = Date.now() } = {}) {
   try {
     if (!existsSync(home)) created = true;
     for (const dir of [home, getTiangongDbDir(home), getGlobalMemoryDir(home), getProjectsMemoryRoot(home)]) {
+      if (dir !== home && !isManagedHomePath(home, dir, { directory: true })) {
+        return { ok: false, home, created, error: '天工目录中有用户自管的链接或不可用的路径' };
+      }
       mkdirSync(dir, { recursive: true });
     }
     const cfgPath = getTiangongConfigPath(home);
     if (!existsSync(cfgPath)) {
-      atomicWriteFileSync(cfgPath, `${JSON.stringify(buildDefaultTiangongConfig(now), null, 2)}\n`);
+      atomicWriteFileSync(cfgPath, `${JSON.stringify(buildDefaultTiangongConfig(now), null, 2)}\n`, { beforeReplace: checkConfigTarget });
     }
     return { ok: true, home, created };
   } catch (err) {
@@ -377,9 +421,10 @@ export function findProjectMemoryDir(workspaceHash, opts) {
   const root = getProjectsMemoryRoot(opts);
   const cacheKey = `${root}\u0000${wsHash}`;
   const cached = projectDirCache.get(cacheKey);
-  if (cached && existsSync(cached)) return cached;
+  const home = resolveTiangongHome(opts);
+  if (cached && existsSync(cached) && isManagedHomePath(home, cached, { directory: true })) return cached;
   projectDirCache.delete(cacheKey);
-  if (!existsSync(root)) return '';
+  if (!existsSync(root) || !isManagedHomePath(home, root, { directory: true })) return '';
   const suffix = `-${wsHash.slice(0, PROJECT_DIR_HASH_CHARS)}`.toLowerCase();
   let fallback = '';
   try {
@@ -388,6 +433,7 @@ export function findProjectMemoryDir(workspaceHash, opts) {
       const lower = entry.name.toLowerCase();
       if (!lower.endsWith(suffix)) continue;
       const full = join(root, entry.name);
+      if (!isManagedHomePath(home, full, { directory: true })) continue;
       const storedHash = readWorkspaceJsonHash(full);
       if (storedHash && storedHash.toLowerCase() === wsHash.toLowerCase()) {
         setProjectDirCache(cacheKey, full);
@@ -411,11 +457,13 @@ export function resolveProjectMemoryDir(workspaceHash, { workspaceRoot = '', nam
   if (!wsHash) return '';
   const opts = { tiangongHome };
   const existing = findProjectMemoryDir(wsHash, opts);
-  if (existing) return existing;
+  const home = resolveTiangongHome(opts);
+  if (existing) return !create || isManagedHomePath(home, join(existing, 'workspace.json')) ? existing : '';
   const rawName = String(name || '').trim() ||
     (workspaceRoot ? basename(String(workspaceRoot).replace(/[\\/]+$/, '')) : '');
   const dirName = `${sanitizeProjectDirName(rawName)}-${wsHash.slice(0, PROJECT_DIR_HASH_CHARS)}`;
   const full = join(getProjectsMemoryRoot(opts), dirName);
+  if (!isManagedHomePath(home, join(full, 'workspace.json'))) return '';
   if (create) {
     try {
       mkdirSync(full, { recursive: true });
@@ -433,7 +481,7 @@ export function resolveProjectMemoryDir(workspaceHash, { workspaceRoot = '', nam
 export function listProjectMemoryDirs(opts) {
   const root = getProjectsMemoryRoot(opts);
   try {
-    if (!existsSync(root)) return [];
+    if (!existsSync(root) || !isManagedHomePath(resolveTiangongHome(opts), root, { directory: true })) return [];
     return readdirSync(root, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(root, entry.name));

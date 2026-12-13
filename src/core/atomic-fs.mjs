@@ -236,9 +236,10 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
 }
 
 /**
- * 以 UTF-8（无 BOM）或原始二进制原子写入文件，避免并发读写截断与 Windows rename 锁冲突
+ * 以 UTF-8（无 BOM）或原始二进制原子写入文件，避免并发读写截断与 Windows rename 锁冲突。
+ * beforeReplace 在临时文件写好后、每次改名前调用，供用户文件核对原版本。抛错即停止，不替换目标。
  */
-export function atomicWriteFileSync(targetPath, content, { maxRetries = 6 } = {}) {
+export function atomicWriteFileSync(targetPath, content, { maxRetries = 6, beforeReplace } = {}) {
   mkdirSync(dirname(targetPath), { recursive: true });
   const suffix = `${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
   const tmpPath = `${targetPath}.${suffix}.tmp`;
@@ -251,6 +252,7 @@ export function atomicWriteFileSync(targetPath, content, { maxRetries = 6 } = {}
       writeFileSync(tmpPath, content, 'utf8');
     }
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      beforeReplace?.(targetPath);
       try {
         renameSync(tmpPath, targetPath);
         return;

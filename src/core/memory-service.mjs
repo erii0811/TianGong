@@ -7,7 +7,7 @@
  * - 全链路 Fail-Open：任何异常返回结构化错误，不抛到宿主
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -26,6 +26,7 @@ import {
   listMemoryFileHistory,
   listProjectMemories,
   markRevisionRolledBackInTx,
+  normalizeMemoryWrite,
   openEvolutionDb,
   restoreSnapshotExtrasInTx,
   readMemoryIndex,
@@ -36,12 +37,14 @@ import {
   recordMemoryEvents,
   recordWorkspaceMeta,
   searchMemories,
+  upsertNormalizedMemoryInTx,
   withEvolutionWriteTransaction
 } from './evolution-store.mjs';
 import {
   computeMemoryContentHash,
   deleteMemoryFile,
   hashMemoryFileBytes,
+  isInsideMemoryDir,
   MEMORY_INDEX_FILENAME,
   readMemoryFile,
   redactMemoryTextFields,
@@ -50,6 +53,9 @@ import {
   writeMemoryIndexFile
 } from './memory-files.mjs';
 import {
+  backupMemoryEdit, clearMemoryFileIssue, fileGuardError, listMemoryFileIssues, noteMemoryFileIssue, requireVerifiedBackup
+} from './memory-file-guard.mjs';
+import {
   routeMemorySaveInput,
   validateMemoryPatch,
   validateMemorySaveInput
@@ -57,6 +63,7 @@ import {
 import {
   getGlobalMemoryDir,
   getProjectsMemoryRoot,
+  isManagedHomePath,
   listProjectMemoryDirs,
   resolveTiangongHomeForData
 } from './tiangong-home.mjs';
@@ -206,10 +213,80 @@ function snapshotToFileMemory(snap) {
   };
 }
 
+// SQLite 的 BEGIN IMMEDIATE 串行化跨进程写入。文件到提交前才改名，提交失败只撤销本次写入。
+function withMemoryTransaction(fn, options) {
+  const undo = [];
+  try {
+    return withEvolutionWriteTransaction((db) => {
+      const staged = [];
+      const defer = (write, rollback) => staged.push({ write, rollback });
+      const result = fn(db, defer);
+      for (const step of staged) {
+        step.write();
+        undo.push(step.rollback);
+      }
+      return result;
+    }, {
+      ...options,
+      onRollback() {
+        while (undo.length) undo.pop()();
+      }
+    });
+  } catch (err) {
+    if (err?.memoryFileGuard || ['FILE_LINKED', 'CONFLICT'].includes(err?.code)) {
+      return { value: fail(err.code, err.message) };
+    }
+    if (isUniqueTitleError(err)) return { value: fail('CONFLICT', UNIQUE_TITLE_FALLBACK_MESSAGE) };
+    return { value: fail('FILE_BUSY', '记忆写入未完成，请检查文件占用和目录权限后重试') };
+  }
+}
+
+// 任何会替换、移除旧记忆文件的入口都在写事务内先核对原始字节。失败抛错回滚整个事务
+// （同名写、取代多条旧记忆时，前面可能已有待提交的改动）。
+function guardMemoryEditInTx(db, id, home, now, { discardHash, mustBeMissing = false } = {}) {
+  const snap = readMemorySnapshotInTx(db, id);
+  if (!snap?.filePath || snap.sourceType !== 'native' || snap.scope === 'project_shared') return null;
+  const path = snap.filePath;
+  if (!isInsideMemoryDir(path, home)) {
+    noteMemoryFileIssue(home, path, snap, null, now);
+    throw fileGuardError('FILE_LINKED', '记忆路径含自管链接或不可用，原文件未改写。请改用普通目录与文件');
+  }
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) {
+    if (discardHash) throw fileGuardError('CONFLICT', '文件已变化，请重新同步');
+    return null;
+  }
+  if (mustBeMissing) throw fileGuardError('CONFLICT', '文件已重新出现，取消删除');
+  const parsed = readMemoryFile(path, { includeBytes: true });
+  if (!parsed) throw fileGuardError('FILE_BUSY', '记忆文件无法读取、为空或过大，未改写，请检查后重试');
+  if (discardHash) {
+    requireVerifiedBackup(home, snap, parsed, discardHash);
+    return parsed;
+  }
+  if (parsed.encodingBlocked) {
+    const issue = noteMemoryFileIssue(home, path, snap, parsed, now);
+    const note = issue.backupPath ? '原件备份在 ' + issue.backupPath : '未生成安全备份，已保留原件';
+    throw fileGuardError('ENCODING_BLOCKED', `文件不是 UTF-8（疑似 ${issue.detected}），请把 ${path} 另存为 UTF-8 后重新同步。${note}`);
+  }
+  clearMemoryFileIssue(home, path);
+  if (parsed.contentHash !== snap.contentHash) {
+    backupMemoryEdit(home, parsed, now);
+    const status = applyFileEditInTx(db, snap, parsed, now, '记忆文件被手工修改（天工改写前补记）');
+    if (status === 'conflict' || status === 'skipped') {
+      throw fileGuardError('CONFLICT', '手改记忆的标题重复或缺少标题、正文。已备份，未覆盖原件，请先在文件中修正');
+    }
+  }
+  return parsed;
+}
+
+function reservedMemoryPath(db, id, path) {
+  return Boolean(db.prepare("SELECT id FROM project_memories WHERE id <> ? AND file_path = ? COLLATE NOCASE LIMIT 1").get(id, path));
+}
+
 /**
  * 事务内：把记忆行写成文件并回写 file_path / content_hash；返回写后快照。仓库共享经验与外部记忆不落天工目录
  */
-function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '', createdMs = 0 } = {}) {
+function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '', createdMs = 0, original, defer } = {}) {
   const snap = readMemorySnapshotInTx(db, memoryId);
   if (!snap) throw new Error(`记忆 #${memoryId} 不存在`);
   if (snap.scope === 'project_shared' || snap.status === 'archived') return snap;
@@ -220,8 +297,8 @@ function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '',
     workspaceHash: snap.workspaceHash,
     createdMs: createdMs || Number(row?.created_ms || 0),
     updatedMs: Number(row?.updated_ms || 0)
-  }, { tiangongHome, workspaceRoot });
-  if (!res.ok) throw new Error(`写入记忆文件失败：${res.error || res.reason}`);
+  }, { tiangongHome, workspaceRoot, original, defer, isReserved: (path) => reservedMemoryPath(db, memoryId, path) });
+  if (!res.ok) throw fileGuardError(res.reason === 'CONFLICT' ? 'CONFLICT' : 'FILE_BUSY', '写入记忆文件失败，请检查目录、链接与文件占用后重试');
   db.prepare('UPDATE project_memories SET file_path = ?, content_hash = ? WHERE id = ?')
     .run(res.filePath, res.contentHash, memoryId);
   return readMemorySnapshotInTx(db, memoryId);
@@ -247,7 +324,7 @@ export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}
     const rows = listProjectMemories({ dataDir: ctx.dataDir, status: 'active', sourceType: 'native' })
       .filter((m) => (m.scope === 'global' || m.scope === 'stack') && m.filePath);
     rows.sort(sortForIndex);
-    return writeMemoryIndexFile(getGlobalMemoryDir({ tiangongHome }), rows, { heading: '全局记忆索引' });
+    return writeMemoryIndexFile(getGlobalMemoryDir({ tiangongHome }), rows, { heading: '全局记忆索引', tiangongHome });
   }
   if (scope === 'project_private' && workspaceHash) {
     const rows = listProjectMemories({ dataDir: ctx.dataDir, workspaceHash, scope: 'project_private', status: 'active', sourceType: 'native' })
@@ -257,7 +334,7 @@ export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}
     rows.sort(sortForIndex);
     const meta = readWorkspaceMeta(workspaceHash, { dataDir: ctx.dataDir });
     const heading = meta?.name ? `${meta.name} 项目记忆索引` : '项目记忆索引';
-    return writeMemoryIndexFile(dir, rows, { heading });
+    return writeMemoryIndexFile(dir, rows, { heading, tiangongHome });
   }
   return { ok: false, reason: 'unsupported_scope' };
 }
@@ -376,26 +453,27 @@ export function saveMemory(input = {}, ctx = {}) {
     // 项目记忆：当场生效
     const wsHash = ws.wsHash;
     recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
-    const filesToDelete = [];
-    let createdFile = '';
-    const outcome = withEvolutionWriteTransaction((db) => {
+    const outcome = withMemoryTransaction((db, defer) => {
+      const filesToDelete = [];
       const existing = db.prepare(
         "SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = 'project_private' AND title = ? AND source_type = 'native'"
       ).get(wsHash, value.title);
       let memoryId;
       let action;
       let before = null;
+      let original;
       const reviewDueMs = computeMemoryReviewDueMs(value.type, nowMs);
       if (existing) {
         memoryId = Number(existing.id);
         action = 'update';
+        original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
         const applied = applyMemoryPatchInTx(db, memoryId, {
           body: value.body,
           why: value.why,
           howToApply: value.howToApply,
-          description: value.description,
+          ...(input.description !== undefined ? { description: value.description } : {}),
           memoryType: value.type,
-          hosts: value.hosts,
+          ...(input.hosts !== undefined ? { hosts: value.hosts } : {}),
           status: 'active',
           ...(reviewDueMs ? { reviewDueMs } : {}),
           // 同名修订只替换入参里出现的触发器类别，保留精确指纹与原有证据
@@ -426,8 +504,7 @@ export function saveMemory(input = {}, ctx = {}) {
           }
         }, { now: nowMs });
       }
-      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: ws.normRoot });
-      if (action === 'create') createdFile = after.filePath;
+      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: ws.normRoot, original, defer });
       const revisionId = insertMemoryRevisionInTx(db, {
         memoryId,
         action,
@@ -452,6 +529,7 @@ export function saveMemory(input = {}, ctx = {}) {
         if (oldId === memoryId) continue;
         const old = readMemorySnapshotInTx(db, oldId);
         if (!old || old.scope !== 'project_private' || old.workspaceHash !== wsHash || old.status === 'archived') continue;
+        const prior = guardMemoryEditInTx(db, oldId, tiangongHome, nowMs);
         const applied = applyMemoryPatchInTx(db, oldId, { status: 'archived', filePath: '', contentHash: '' }, { now: nowMs });
         insertMemoryRevisionInTx(db, {
           memoryId: oldId,
@@ -471,15 +549,16 @@ export function saveMemory(input = {}, ctx = {}) {
           channel: 'memory_save',
           detail: { supersededBy: memoryId }
         }, { now: nowMs });
-        if (old.filePath) filesToDelete.push(old.filePath);
+        if (old.filePath && prior) filesToDelete.push({ memoryId: oldId, path: old.filePath, contentHash: prior.contentHash });
         superseded.push(oldId);
       }
-      return { memoryId, action, revisionId, filePath: after.filePath, superseded };
+      return { memoryId, action, revisionId, filePath: after.filePath, superseded, filesToDelete };
     }, { dataDir: ctx.dataDir, now: nowMs });
 
     if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
     const res = outcome.value;
-    for (const p of filesToDelete) removeMemoryFileOrQueue(p, { tiangongHome, now: nowMs });
+    if (res.ok === false) return res;
+    for (const p of res.filesToDelete) removeMemoryFileOrQueue(p.path, { memoryId: p.memoryId, contentHash: p.contentHash, tiangongHome, now: nowMs });
     refreshAfterWrite({ scope: 'project_private', workspaceHash: wsHash }, ctx);
     return {
       ok: true,
@@ -566,7 +645,7 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
   let scope = '';
   let wsHash = '';
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
-  const outcome = withEvolutionWriteTransaction((db) => {
+  const outcome = withMemoryTransaction((db, defer) => {
     // 改了唯一键里的字段（标题等）时先查重：撞上另一条记忆就整体不写（含撤销修订的「已撤销」标记），返回可读的冲突
     if (['title', 'scope', 'workspaceHash', 'externalRef'].some((k) => effectivePatch?.[k] !== undefined)) {
       const owner = findMemoryUniqueKeyOwnerInTx(db, {
@@ -578,6 +657,7 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
       });
       if (owner) return { ok: false, code: 'CONFLICT', owner };
     }
+    const original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
     if (rollbackOf) {
       // 先确认记忆还在再标记：返回失败时事务照常提交，标记不能先于「找不到」落库
       if (!readMemorySnapshotInTx(db, memoryId)) return { ok: false, code: 'NOT_FOUND' };
@@ -588,7 +668,7 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
     scope = applied.after.scope;
     wsHash = applied.after.workspaceHash;
     const meta = wsHash ? readWorkspaceMeta(wsHash, { dataDir: ctx.dataDir }) : null;
-    const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '' });
+    const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
     const revisionId = insertMemoryRevisionInTx(db, {
       memoryId,
       action: 'update',
@@ -607,13 +687,13 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
       channel: source || 'memory_update',
       detail: { revisionId, reason }
     }, { now: nowMs });
-    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after };
+    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash };
   }, { dataDir: ctx.dataDir, now: nowMs });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
-  if (!res.ok) return res.owner ? titleConflictFailure(res.owner) : fail(res.code || 'UPDATE_FAILED', '修订失败');
-  if (res.before?.filePath && (!res.after?.filePath || resolve(res.before.filePath) !== resolve(res.after.filePath))) {
-    removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs });
+  if (!res.ok) return res.owner ? titleConflictFailure(res.owner) : fail(res.code || 'UPDATE_FAILED', res.message || '修订失败');
+  if (res.contentHash && res.before?.filePath && (!res.after?.filePath || resolve(res.before.filePath) !== resolve(res.after.filePath))) {
+    removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs, contentHash: res.contentHash });
   }
   refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
   return { ok: true, revisionId: res.revisionId, filePath: res.filePath };
@@ -625,7 +705,8 @@ export function applyMemoryPatch(memoryId, patch, { reason = '', actor = 'model'
 export function applyMemoryForget(memoryId, { reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
-  const outcome = withEvolutionWriteTransaction((db) => {
+  const outcome = withMemoryTransaction((db) => {
+    const original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs, { mustBeMissing: actor === 'file' && source === 'reconcile' });
     const before = readMemorySnapshotInTx(db, memoryId);
     if (!before) return { ok: false, code: 'NOT_FOUND' };
     if (rollbackOf && !markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
@@ -648,13 +729,13 @@ export function applyMemoryForget(memoryId, { reason = '', actor = 'model', sour
       channel: source || 'memory_forget',
       detail: { revisionId, reason }
     }, { now: nowMs });
-    return { ok: true, revisionId, before };
+    return { ok: true, revisionId, before, contentHash: original?.contentHash };
   }, { dataDir: ctx.dataDir, now: nowMs });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
-  if (!res.ok) return fail(res.code || 'FORGET_FAILED', '删除失败');
+  if (!res.ok) return fail(res.code || 'FORGET_FAILED', res.message || '删除失败');
   // 文件被占用删不掉时记入待删清单，由对账重试；对账也不会把它当成手工新增的记忆复活
-  if (res.before.filePath) removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs });
+  if (res.before.filePath && res.contentHash) removeMemoryFileOrQueue(res.before.filePath, { memoryId, tiangongHome, now: nowMs, contentHash: res.contentHash });
   refreshAfterWrite({ scope: res.before.scope, workspaceHash: res.before.workspaceHash }, ctx);
   return { ok: true, revisionId: res.revisionId, before: res.before };
 }
@@ -698,11 +779,10 @@ function writePendingDeletes(tiangongHome, items) {
  * 删除记忆文件；删不掉（被编辑器或杀毒软件占用等）时记入待删清单（连同当时原始字节的哈希），返回 { ok, queued }。
  * 哈希按原始字节算：文件带 BOM、超出解析上限时同样记得下；读不出时记空串，重试时按「对不上」处理（不删）
  */
-export function removeMemoryFileOrQueue(filePath, { memoryId = 0, tiangongHome, now = Date.now() } = {}) {
-  const res = deleteMemoryFile(filePath, { tiangongHome });
+export function removeMemoryFileOrQueue(filePath, { memoryId = 0, tiangongHome, now = Date.now(), contentHash = '' } = {}) {
+  const res = deleteMemoryFile(filePath, { tiangongHome, expectedHash: contentHash });
   if (res.ok || res.reason !== 'delete_failed') return { ok: res.ok, queued: false };
   try {
-    const contentHash = hashMemoryFileBytes(filePath);
     withFileLockSync(`${pendingDeletesPath(tiangongHome)}.lock`, () => {
       const items = readPendingDeletes(tiangongHome).filter((x) => pathKey(x.path) !== pathKey(filePath));
       items.push({ path: filePath, memoryId: Math.trunc(Number(memoryId)) || 0, contentHash, at: nowOf(now) });
@@ -731,7 +811,7 @@ export function retryPendingMemoryFileDeletes(ctx = {}, { referencedKeys = new S
       if (items.length === 0) return;
       const keep = [];
       for (const item of items) {
-        if (referencedKeys.has(pathKey(item.path))) {
+        if (referencedKeys.has(pathKey(item.path)) || !isInsideMemoryDir(item.path, tiangongHome)) {
           out.released += 1;
           continue;
         }
@@ -743,7 +823,7 @@ export function retryPendingMemoryFileDeletes(ctx = {}, { referencedKeys = new S
           }
         }
         out.retried += 1;
-        const res = deleteMemoryFile(item.path, { tiangongHome });
+        const res = deleteMemoryFile(item.path, { tiangongHome, expectedHash: item.contentHash || '' });
         if (res.ok) {
           if (res.deleted) out.deleted += 1;
         } else if (res.reason === 'delete_failed') {
@@ -981,46 +1061,87 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
 // =============================================================================
 
 /**
- * 把已入库的记忆写成记忆文件并补修订、账本（审批通过、产品迁移共用；仓库共享经验与外部记忆不落天工目录）
+ * 把已入库的记忆写成记忆文件并补修订、账本。审批与面板新增还要在同一事务里合并同名记忆，
+ * 避免手改或编码冲突时已经改了库、批准了提案，却未能改写内容层。
  */
-export function materializeMemoryFile(memoryId, { proposalId = 0, workspaceRoot = '', actor = 'approval', reason = '' } = {}, ctx = {}) {
+export function materializeMemoryFile(id, {
+  proposalId = 0, workspaceRoot = '', actor = 'approval', reason = '', upsert
+} = {}, ctx = {}) {
   try {
     const nowMs = nowOf(ctx.now);
     const tiangongHome = homeOf(ctx);
     let scope = '';
     let wsHash = '';
-    const outcome = withEvolutionWriteTransaction((db) => {
+    const outcome = withMemoryTransaction((db, defer) => {
+      const input = upsert ? normalizeMemoryWrite(upsert) : null;
+      if (upsert && !input) return fail('INVALID_PARAMS', '记忆内容不合法');
+      let memoryId = input ? findMemoryUniqueKeyOwnerInTx(db, input)?.id : id;
+      const original = memoryId ? guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs) : null;
+      const before = memoryId ? readMemorySnapshotInTx(db, memoryId) : null;
+      if (input) {
+        if (before && before.title !== input.title) {
+          throw fileGuardError('CONFLICT', '这条记忆已手工改名，请先同步，再决定是否创建新记忆');
+        }
+        memoryId = upsertNormalizedMemoryInTx(db, input, upsert.replaceTriggers, nowMs).id;
+        if (proposalId) {
+          const marked = db.prepare("UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ?").run(nowMs, proposalId);
+          if (!marked.changes) throw fileGuardError('CONFLICT', '提案已不存在，本次修改未生效');
+        }
+      }
       const snap = readMemorySnapshotInTx(db, memoryId);
       if (!snap) return { ok: false };
       scope = snap.scope;
       wsHash = snap.workspaceHash;
       const prevRevision = db.prepare('SELECT COUNT(*) AS c FROM memory_revisions WHERE memory_id = ?').get(memoryId);
-      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot });
+      const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot, original, defer });
+      const isUpdate = input ? Boolean(before) : Number(prevRevision?.c || 0) > 0;
       insertMemoryRevisionInTx(db, {
         memoryId,
-        action: Number(prevRevision?.c || 0) > 0 ? 'update' : 'create',
+        action: isUpdate ? 'update' : 'create',
         actor,
-        reason: reason || (proposalId ? `收件箱提案 #${proposalId} 已批准` : '审批通过'),
-        before: Number(prevRevision?.c || 0) > 0 ? snap : null,
+        reason: reason || (actor === 'panel' ? (isUpdate ? '面板编辑记忆' : '面板新增记忆') : proposalId ? `收件箱提案 #${proposalId} 已批准` : '审批通过'),
+        before: isUpdate ? before : null,
         after,
         evidence: proposalId ? { proposalId } : {},
         now: nowMs
       });
       insertMemoryEventInTx(db, {
         memoryId,
-        eventType: 'created',
+        eventType: isUpdate ? 'updated' : 'created',
         workspaceHash: wsHash,
         channel: actor,
         detail: proposalId ? { proposalId } : {}
       }, { now: nowMs });
-      return { ok: true, filePath: after.filePath };
-    }, { dataDir: ctx.dataDir, now: nowMs });
-    if (outcome.skipped || !outcome.value?.ok) return { ok: false };
+      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate };
+    }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false });
+    if (outcome.skipped) return { ...outcome, ok: false };
+    if (!outcome.value?.ok) return outcome.value;
     refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
-    return { ok: true, filePath: outcome.value.filePath };
+    return outcome.value;
   } catch {
     return { ok: false };
   }
+}
+
+/** 面板明确放弃不可解码的手改。只用库内路径，核对面板显示的版本及原始备份。 */
+export function discardMemoryFileEdit(id, hash, ctx = {}) {
+  if (!Number.isInteger(id) || id <= 0 || !/^[0-9a-f]{16}$/.test(hash)) return fail('INVALID_PARAMS', '缺少记忆编号或原文件版本');
+  const tiangongHome = homeOf(ctx);
+  const now = nowOf(ctx.now);
+  const outcome = withMemoryTransaction((db, defer) => {
+    const original = guardMemoryEditInTx(db, id, tiangongHome, now, { discardHash: hash });
+    if (!original) return fail('CONFLICT', '记忆已不存在或不允许改写');
+    const snap = readMemorySnapshotInTx(db, id);
+    if (snap.status === 'archived') return fail('CONFLICT', '记忆已归档，请在文件中手工恢复');
+    const after = persistMemoryFileInTx(db, id, { tiangongHome, original, defer });
+    return { ok: true, after };
+  }, { dataDir: ctx.dataDir, now });
+  if (outcome.skipped) return fail('LOCKED', '记忆库正忙，请稍后重试');
+  if (!outcome.value.ok) return outcome.value;
+  const { after } = outcome.value;
+  clearMemoryFileIssue(tiangongHome, after.filePath, hash);
+  refreshAfterWrite(after, ctx);
+  return { ok: true, memoryId: id };
 }
 
 /**
@@ -1048,16 +1169,31 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     } else if (!rev.after) {
       const snap = rev.before;
       const meta = snap.workspaceHash ? readWorkspaceMeta(snap.workspaceHash, { dataDir: ctx.dataDir }) : null;
-      const outcome = withEvolutionWriteTransaction((db) => {
+      const outcome = withMemoryTransaction((db, defer) => {
         if (readMemorySnapshotInTx(db, snap.id)) return { ok: false, code: 'CONFLICT' };
         // 按作用域与标题查重：同名记忆已占了唯一键时整体不写（不标记已撤销），返回是哪条记忆占用、怎么处理
         const owner = findMemoryUniqueKeyOwnerInTx(db, { workspaceHash: snap.workspaceHash, scope: snap.scope, title: snap.title, externalRef: '' });
         if (owner) return { ok: false, code: 'CONFLICT', owner };
         if (!markRevisionRolledBackInTx(db, rev.id, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
+        // 原路径已被改写、被另一行占用或改成链接时，改用新文件名。待删清单里的原版本可以原地恢复。
+        let original = null;
+        let filePath = '';
+        if (snap.status !== 'archived' && snap.filePath && isInsideMemoryDir(snap.filePath, tiangongHome) &&
+            !reservedMemoryPath(db, snap.id, snap.filePath)) {
+          if (!lstatSync(snap.filePath, { throwIfNoEntry: false })) filePath = snap.filePath;
+          else {
+            const file = readMemoryFile(snap.filePath, { includeBytes: true });
+            if (file && !file.encodingBlocked && file.contentHash === snap.contentHash) {
+              original = file;
+              filePath = snap.filePath;
+            }
+          }
+        }
         // 按原编号恢复，快照里的创建时间、治理方式、命中、健康、置信度、来源证据等原样写回
         // （旧版本的快照没有这些字段时：治理方式按经审批入库处理，其余取默认值）
         insertMemoryRowInTx(db, {
           scope: snap.scope,
+          filePath,
           workspaceHash: snap.workspaceHash,
           stackTag: snap.stackTag,
           sourceType: 'native',
@@ -1086,21 +1222,21 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         restoreSnapshotExtrasInTx(db, snap);
         const after = snap.status === 'archived'
           ? readMemorySnapshotInTx(db, snap.id)
-          : persistMemoryFileInTx(db, snap.id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '' });
+          : persistMemoryFileInTx(db, snap.id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
         const revisionIdNew = insertMemoryRevisionInTx(db, {
           memoryId: snap.id, action: 'restore', actor, reason, before: null, after, evidence: { rollbackOf: rev.id }, now: nowMs
         });
         insertMemoryEventInTx(db, {
           memoryId: snap.id, eventType: 'restored', workspaceHash: snap.workspaceHash, channel: 'rollback', detail: { rollbackOf: rev.id }
         }, { now: nowMs });
-        return { ok: true, revisionId: revisionIdNew };
+        return { ok: true, revisionId: revisionIdNew, relocatedFrom: snap.filePath && after.filePath !== snap.filePath ? snap.filePath : '' };
       }, { dataDir: ctx.dataDir, now: nowMs });
       if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
       res = outcome.value.ok
         ? outcome.value
         : (outcome.value.owner
             ? titleConflictFailure(outcome.value.owner, { restoringId: snap.id })
-            : fail(outcome.value.code || 'RESTORE_FAILED', outcome.value.code === 'CONFLICT' ? `编号 #${snap.id} 已被一条在用的记忆占用，无法按原编号恢复` : '恢复失败'));
+            : fail(outcome.value.code || 'RESTORE_FAILED', outcome.value.message || (outcome.value.code === 'CONFLICT' ? `编号 #${snap.id} 已被一条在用的记忆占用，无法按原编号恢复` : '恢复失败')));
       if (res.ok) refreshAfterWrite({ scope: snap.scope, workspaceHash: snap.workspaceHash }, ctx);
     } else {
       const b = rev.before;
@@ -1122,7 +1258,8 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     }
     // 「已撤销」标记与恢复写入在同一个事务里：中途失败不会留下「已恢复却没标记」的修订，也挡住重复撤销
     if (!res.ok) return res.code === 'ALREADY_ROLLED_BACK' ? fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`) : res;
-    return { ok: true, memoryId: rev.memoryId, revisionId: res.revisionId || null };
+    return { ok: true, memoryId: rev.memoryId, revisionId: res.revisionId || null,
+      ...(res.relocatedFrom ? { relocatedFrom: res.relocatedFrom } : {}) };
   } catch (err) {
     if (isUniqueTitleError(err)) return fail('CONFLICT', UNIQUE_TITLE_FALLBACK_MESSAGE);
     return fail('INTERNAL_ERROR', `撤销修订失败：${String(err?.message || err)}`);
@@ -1217,7 +1354,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
     if (ws?.normRoot) recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
     const importer = String(mem.sourceEvidence?.importer || '');
     const label = IMPORTER_LABELS[importer] || '外部';
-    const outcome = withEvolutionWriteTransaction((db) => {
+    const outcome = withMemoryTransaction((db, defer) => {
       const taken = (title) => Boolean(db.prepare(
         "SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = '' AND id <> ?"
       ).get(wsHash, scope, title, id));
@@ -1247,7 +1384,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
         }
       }, { now: nowMs });
       if (!applied) return { ok: false, code: 'NOT_FOUND' };
-      const after = persistMemoryFileInTx(db, id, { tiangongHome, workspaceRoot: ws?.normRoot || '' });
+      const after = persistMemoryFileInTx(db, id, { tiangongHome, workspaceRoot: ws?.normRoot || '', defer });
       const revisionId = insertMemoryRevisionInTx(db, {
         memoryId: id,
         action: 'convert',
@@ -1312,7 +1449,7 @@ function listMemoryMdFiles(dir) {
  * 手工新增 -> 建索引行；按文件头编号匹配的改名 -> 更新路径。返回统计
  */
 export function reconcileMemoryFiles(ctx = {}) {
-  const stats = { scanned: 0, updated: 0, removed: 0, added: 0, relinked: 0, archivedDetached: 0, skipped: 0, retriedDeletes: 0, purgedLeftovers: 0, titleConflicts: 0 };
+  const stats = { scanned: 0, updated: 0, removed: 0, added: 0, relinked: 0, archivedDetached: 0, skipped: 0, retriedDeletes: 0, purgedLeftovers: 0, titleConflicts: 0, encodingBlocked: 0 };
   try {
     const tiangongHome = homeOf(ctx);
     const memRoot = dirname(getGlobalMemoryDir({ tiangongHome }));
@@ -1320,6 +1457,17 @@ export function reconcileMemoryFiles(ctx = {}) {
     const nowMs = nowOf(ctx.now);
     // 手工写进记忆文件的凭据先清洗：对账按清洗后的内容回写索引
     stats.redactedFiles = redactMemoryFileSecrets(ctx).files;
+    const issues = listMemoryFileIssues(tiangongHome);
+    const readForSync = (path, memory) => {
+      const parsed = readMemoryFile(path, { includeBytes: true });
+      if (parsed?.encodingBlocked) {
+        stats.encodingBlocked += 1;
+        try { noteMemoryFileIssue(tiangongHome, path, memory, parsed, nowMs); } catch { /* 不因此覆盖原文件 */ }
+        return null;
+      }
+      if (parsed && issues.length) clearMemoryFileIssue(tiangongHome, path);
+      return parsed;
+    };
     const rows = listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
       .filter((m) => m.filePath && m.scope !== 'project_shared');
     const referenced = new Map(rows.map((m) => [pathKey(m.filePath), m]));
@@ -1332,15 +1480,16 @@ export function reconcileMemoryFiles(ctx = {}) {
     const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
     const unreferenced = [];
     for (const dir of dirs) {
+      if (!isManagedHomePath(tiangongHome, dir, { directory: true })) continue;
       for (const file of listMemoryMdFiles(dir)) {
         stats.scanned += 1;
-        if (!referenced.has(pathKey(file))) unreferenced.push(file);
+        if (!referenced.has(pathKey(file)) && isInsideMemoryDir(file, tiangongHome)) unreferenced.push(file);
       }
     }
     const unrefById = new Map();
     const parsedUnref = new Map();
     for (const file of unreferenced) {
-      const parsed = readMemoryFile(file);
+      const parsed = readForSync(file, null);
       if (!parsed) continue;
       parsedUnref.set(file, parsed);
       if (parsed.id) unrefById.set(parsed.id, file);
@@ -1349,21 +1498,32 @@ export function reconcileMemoryFiles(ctx = {}) {
     const touch = (scope, wsHash) => touched.set(`${scope}\u0000${wsHash}`, { scope, workspaceHash: wsHash });
 
     for (const m of rows) {
+      if (!isInsideMemoryDir(m.filePath, tiangongHome)) {
+        try { noteMemoryFileIssue(tiangongHome, m.filePath, m, null, nowMs); } catch { /* 仍保留原件 */ }
+        stats.skipped += 1;
+        continue;
+      }
       if (m.status === 'archived') {
         // 经其他路径（裁剪、清理提案）归档的记忆：文件移出内容层，原文留在修订历史
         const res = applyMemoryPatch(m.id, { status: 'archived' }, { reason: '记忆已归档，文件移出记忆目录', actor: 'system', source: 'reconcile' }, ctx);
         if (res.ok) stats.archivedDetached += 1;
         continue;
       }
-      const fileExists = existsSync(m.filePath);
-      if (!fileExists) {
+      if (!lstatSync(m.filePath, { throwIfNoEntry: false })) {
         const relinkFile = unrefById.get(m.id);
         if (relinkFile) {
           const parsed = parsedUnref.get(relinkFile);
-          withEvolutionWriteTransaction((db) => {
-            db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ?').run(relinkFile, m.id);
+          const linked = withEvolutionWriteTransaction((db) => {
+            if (!isInsideMemoryDir(relinkFile, tiangongHome) || reservedMemoryPath(db, m.id, relinkFile) ||
+                hashMemoryFileBytes(relinkFile) !== parsed?.contentHash || existsSync(m.filePath)) return false;
+            return db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ? AND file_path = ? AND content_hash = ?')
+              .run(relinkFile, m.id, m.filePath, m.contentHash).changes > 0;
           }, { dataDir: ctx.dataDir, now: nowMs });
           parsedUnref.delete(relinkFile);
+          if (!linked.value) {
+            stats.skipped += 1;
+            continue;
+          }
           stats.relinked += 1;
           if (parsed && parsed.contentHash !== m.contentHash) {
             const edit = applyFileEdit(m, parsed, ctx);
@@ -1377,11 +1537,12 @@ export function reconcileMemoryFiles(ctx = {}) {
           stats.skipped += 1;
           continue;
         }
-        applyMemoryForget(m.id, { reason: '记忆文件已被手工删除', actor: 'file', source: 'reconcile' }, ctx);
-        stats.removed += 1;
+        const removed = applyMemoryForget(m.id, { reason: '记忆文件已被手工删除', actor: 'file', source: 'reconcile' }, ctx);
+        if (removed.ok) stats.removed += 1;
+        else stats.skipped += 1;
         continue;
       }
-      const parsed = readMemoryFile(m.filePath);
+      const parsed = readForSync(m.filePath, m);
       if (!parsed) {
         stats.skipped += 1;
         continue;
@@ -1402,7 +1563,7 @@ export function reconcileMemoryFiles(ctx = {}) {
       }
       // 按修订历史认出是天工写过、该编号已不再使用的版本（待删清单写不进时）：补删，不当成手工新增的记忆以新编号复活
       if (isLeftoverMemoryFile(file, parsed, fileHistory.get(parsed.id))) {
-        const purged = removeMemoryFileOrQueue(file, { memoryId: parsed.id || 0, tiangongHome, now: nowMs });
+        const purged = removeMemoryFileOrQueue(file, { memoryId: parsed.id || 0, tiangongHome, now: nowMs, contentHash: parsed.contentHash });
         if (purged.ok) stats.purgedLeftovers += 1;
         else stats.skipped += 1;
         continue;
@@ -1418,6 +1579,8 @@ export function reconcileMemoryFiles(ctx = {}) {
       }
       const memoryType = MEMORY_TYPES.includes(parsed.memoryType) ? parsed.memoryType : 'lesson';
       const outcome = withEvolutionWriteTransaction((db) => {
+        if (!isInsideMemoryDir(file, tiangongHome) || reservedMemoryPath(db, 0, file) ||
+            hashMemoryFileBytes(file) !== parsed.contentHash) return { ok: false };
         const dup = db.prepare("SELECT id FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ''")
           .get(owner.workspaceHash, owner.scope, parsed.title);
         if (dup) return { ok: false };
@@ -1432,7 +1595,7 @@ export function reconcileMemoryFiles(ctx = {}) {
           description: parsed.description,
           why: parsed.why,
           howToApply: parsed.howToApply,
-          hosts: parsed.hosts,
+          hosts: parsed.hosts.map((name) => redactCredentials(name).text),
           filePath: file,
           contentHash: parsed.contentHash,
           ...(computeMemoryReviewDueMs(memoryType, nowMs) ? { reviewDueMs: computeMemoryReviewDueMs(memoryType, nowMs) } : {}),
@@ -1452,6 +1615,11 @@ export function reconcileMemoryFiles(ctx = {}) {
       }
     }
     for (const t of touched.values()) refreshAfterWrite(t, ctx);
+    for (const issue of issues) {
+      if (isInsideMemoryDir(issue.path, tiangongHome) && !lstatSync(issue.path, { throwIfNoEntry: false })) {
+        clearMemoryFileIssue(tiangongHome, issue.path, issue.hash);
+      }
+    }
     return { ok: true, ...stats };
   } catch (err) {
     return { ok: false, ...stats, error: String(err?.message || err) };
@@ -1491,6 +1659,20 @@ function sameHosts(a, b) {
  * - 手工改的标题与同一作用域里另一条记忆重名：这一条本轮不回写（conflict），不抛错打断整轮对账；文件保留，改名后下轮再对账
  */
 function applyFileEdit(m, parsed, ctx) {
+  const nowMs = nowOf(ctx.now);
+  const outcome = withEvolutionWriteTransaction((db) => {
+    const current = readMemorySnapshotInTx(db, m.id);
+    // 文件或库行在枚举之后发生了变化，本轮跳过，不能把旧读数当作新的手改写回。
+    if (!current || pathKey(current.filePath) !== pathKey(parsed.filePath) ||
+        current.contentHash !== m.contentHash || !isInsideMemoryDir(parsed.filePath, homeOf(ctx)) ||
+        hashMemoryFileBytes(parsed.filePath) !== parsed.contentHash) return 'skipped';
+    return applyFileEditInTx(db, current, parsed, nowMs, '记忆文件被手工修改');
+  }, { dataDir: ctx.dataDir, now: nowMs });
+  if (outcome.value === 'updated') refreshAfterWrite({ scope: m.scope, workspaceHash: m.workspaceHash }, ctx);
+  return outcome.value || 'skipped';
+}
+
+function applyFileEditInTx(db, before, parsed, nowMs, reason) {
   if (!parsed.title || !parsed.body) return 'skipped';
   const patch = {
     title: parsed.title,
@@ -1499,30 +1681,23 @@ function applyFileEdit(m, parsed, ctx) {
     howToApply: parsed.howToApply,
     description: parsed.description,
     ...(MEMORY_TYPES.includes(parsed.memoryType) ? { memoryType: parsed.memoryType } : {}),
-    hosts: parsed.hosts,
+    hosts: parsed.hosts.map((name) => redactCredentials(name).text),
     contentHash: parsed.contentHash
   };
-  const nowMs = nowOf(ctx.now);
-  const outcome = withEvolutionWriteTransaction((db) => {
-    if (findMemoryUniqueKeyOwnerInTx(db, { memoryId: m.id, title: patch.title })) return { ok: false, status: 'conflict' };
-    const before = readMemorySnapshotInTx(db, m.id);
-    if (!before) return { ok: false, status: 'skipped' };
-    const unchanged = ['title', 'body', 'why', 'howToApply', 'description'].every((k) => String(before[k] ?? '') === redactCredentials(String(patch[k] ?? '')).text.trim())
-      && (patch.memoryType === undefined || before.memoryType === patch.memoryType)
-      && sameHosts(before.hosts, patch.hosts);
-    if (unchanged) {
-      db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ?').run(patch.contentHash, m.id);
-      return { ok: true, status: 'hash_only' };
-    }
-    const applied = applyMemoryPatchInTx(db, m.id, withReviewDue(db, m.id, patch, nowMs), { now: nowMs });
-    if (!applied) return { ok: false, status: 'skipped' };
-    insertMemoryRevisionInTx(db, {
-      memoryId: m.id, action: 'update', actor: 'file', reason: '记忆文件被手工修改', before: applied.before, after: applied.after, evidence: {}, now: nowMs
-    });
-    return { ok: true, status: 'updated' };
-  }, { dataDir: ctx.dataDir, now: nowMs });
-  if (outcome.value?.status === 'updated') refreshAfterWrite({ scope: m.scope, workspaceHash: m.workspaceHash }, ctx);
-  return outcome.value?.status || 'skipped';
+  if (findMemoryUniqueKeyOwnerInTx(db, { memoryId: before.id, title: patch.title })) return 'conflict';
+  const unchanged = ['title', 'body', 'why', 'howToApply', 'description'].every((k) => String(before[k] ?? '') === redactCredentials(String(patch[k] ?? '')).text.trim())
+    && (patch.memoryType === undefined || before.memoryType === patch.memoryType)
+    && sameHosts(before.hosts, patch.hosts);
+  if (unchanged) {
+    db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ?').run(patch.contentHash, before.id);
+    return 'hash_only';
+  }
+  const applied = applyMemoryPatchInTx(db, before.id, withReviewDue(db, before.id, patch, nowMs), { now: nowMs });
+  if (!applied) return 'skipped';
+  insertMemoryRevisionInTx(db, {
+    memoryId: before.id, action: 'update', actor: 'file', reason, before: applied.before, after: applied.after, evidence: {}, now: nowMs
+  });
+  return 'updated';
 }
 
 
@@ -1543,6 +1718,7 @@ export function redactMemoryFileSecrets(ctx = {}) {
     );
     const hashUpdates = [];
     for (const dir of dirs) {
+      if (!isManagedHomePath(tiangongHome, dir, { directory: true })) continue;
       let names = [];
       try {
         names = readdirSync(dir).filter((n) => /\.(?:md|json)$/i.test(n));
@@ -1551,9 +1727,14 @@ export function redactMemoryFileSecrets(ctx = {}) {
       }
       for (const name of names) {
         const file = join(dir, name);
+        if (!isInsideMemoryDir(file, tiangongHome)) continue;
         let before = '';
         try {
           before = readFileSync(file, 'utf8');
+          if (before.includes('\0')) {
+            if (findCredentials(before).length) out.failed += 1;
+            continue;
+          }
         } catch {
           continue;
         }
@@ -1569,7 +1750,7 @@ export function redactMemoryFileSecrets(ctx = {}) {
         const row = rowsByPath.get(pathKey(file));
         if (row && row.contentHash === computeMemoryContentHash(before)) {
           try {
-            hashUpdates.push({ id: row.id, hash: computeMemoryContentHash(readFileSync(file, 'utf8')) });
+            hashUpdates.push({ id: row.id, before: row.contentHash, hash: computeMemoryContentHash(readFileSync(file, 'utf8')) });
           } catch {
             // 读不到新内容时保留原哈希，由对账处理
           }
@@ -1578,8 +1759,8 @@ export function redactMemoryFileSecrets(ctx = {}) {
     }
     if (hashUpdates.length > 0) {
       withEvolutionWriteTransaction((db) => {
-        const stmt = db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ?');
-        for (const u of hashUpdates) stmt.run(u.hash, u.id);
+        const stmt = db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ? AND content_hash = ?');
+        for (const u of hashUpdates) stmt.run(u.hash, u.id, u.before);
       }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowOf(ctx.now) });
     }
   } catch {

@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { createInboxProposal, listProjectMemories, recordWorkspaceMeta, upsertProjectMemory, updateMemoryContent } from '../src/core/evolution-store.mjs';
-import { saveMemory, updateMemory } from '../src/core/memory-service.mjs';
+import { reconcileMemoryFiles, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
+import { saveSettings } from '../src/core/settings.mjs';
 import { setMigrationSection, setRepoMigrationStatus } from '../src/core/migration-status.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from '../src/core/workspace-key.mjs';
@@ -36,6 +37,7 @@ async function withBridge(fn) {
   const wsHash = workspaceHash(wsNorm);
   recordWorkspaceMeta(wsHash, { workspaceRoot: wsNorm, dataDir });
   const supervisor = createServerSupervisor({ dataDir });
+  saveSettings({ modules: { devServers: { autoEnableCdp: false } } }, { dataDir });
   const bridge = createCdpBridge({
     dataDir,
     appDataDir: join(base, 'antigravity'),
@@ -50,6 +52,53 @@ async function withBridge(fn) {
     await supervisor.stopAll();
   }
 }
+
+test('记忆台：非 UTF-8 的待处理提示，放弃手改以当前版本与备份为准', async () => {
+  await withBridge(async ({ dataDir, ws, bridge }) => {
+    const saved = saveMemory({ type: 'project', title: '同步测试', body: '原正文', why: '防止误写', howToApply: '测试时', workspaceRoot: ws }, { dataDir });
+    const raw = Buffer.from('2320b2e2cad40a0ab2e2cad4', 'hex');
+    writeFileSync(saved.filePath, raw);
+    reconcileMemoryFiles({ dataDir });
+    const issues = async () => (await bridge.dispatchRpc('evolution.getConsoleState', {})).fileIssues;
+    const [item] = await issues();
+    assert.equal(item.memoryId, saved.id);
+    assert.deepEqual(readFileSync(item.backupPath), raw);
+    const params = { id: saved.id, hash: item.hash };
+    const discard = (confirm) => bridge.dispatchRpc('evolution.discardMemoryFileEdit', { ...params, confirm });
+    assert.equal((await discard(false)).requiresConfirmation, true);
+    writeFileSync(saved.filePath, Buffer.concat([raw, Buffer.from('!')]));
+    await assert.rejects(() => discard(true), (e) => e.code === 'CONFLICT');
+    writeFileSync(saved.filePath, raw);
+    writeFileSync(item.backupPath, '副本被改动');
+    await assert.rejects(() => discard(true), (e) => e.code === 'CONFLICT');
+    assert.deepEqual(readFileSync(saved.filePath), raw);
+    writeFileSync(item.backupPath, raw);
+    assert.equal((await discard(true)).ok, true);
+    assert.ok(readFileSync(saved.filePath, 'utf8').includes('原正文'));
+    assert.deepEqual(readFileSync(item.backupPath), raw);
+    assert.deepEqual(await issues(), []);
+    writeFileSync(saved.filePath, raw);
+    await bridge.dispatchRpc('evolution.resyncMemoryFiles', {});
+    assert.equal((await issues()).length, 1);
+    writeFileSync(saved.filePath, '---\nname: 已改为 UTF-8\n---\n\n恢复同步');
+    await bridge.dispatchRpc('evolution.resyncMemoryFiles', {});
+    assert.deepEqual(await issues(), []);
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] })[0].guidance, '恢复同步');
+  });
+});
+
+test('记忆台：面板新增遇到同名记忆的非 UTF-8 手改，保留库和磁盘两份内容', async () => {
+  await withBridge(async ({ dataDir, ws, bridge }) => {
+    const saved = saveMemory({ type: 'project', title: '面板同名', body: '原正文', why: '防止误写', howToApply: '测试时', workspaceRoot: ws }, { dataDir });
+    const raw = Buffer.from('2320b2e2cad40a0ab2e2cad4', 'hex');
+    writeFileSync(saved.filePath, raw);
+    await assert.rejects(() => bridge.dispatchRpc('evolution.upsertMemory', {
+      scope: 'project_private', title: '面板同名', guidance: '面板新增', workspaceRoot: ws
+    }), (e) => e.code === 'ENCODING_BLOCKED');
+    assert.equal(listProjectMemories({ dataDir, ids: [saved.id] })[0].guidance, '原正文');
+    assert.deepEqual(readFileSync(saved.filePath), raw);
+  });
+});
 
 test('记忆台：最近记下与撤销、详情（文件、修订、事件）、编辑写文件并记修订、置顶与软档位、删除后撤销恢复', async () => {
   await withBridge(async ({ dataDir, ws, wsHash, bridge }) => {
@@ -163,6 +212,28 @@ test('迁移与导入、审查清单 RPC：迁移状态含数据归位与仓库�
     assert.equal(cl.itemCount, 3);
     assert.deepEqual(cl.sections.map((s) => s.heading), ['并发与锁', '界面']);
     assert.ok(existsSync(cl.path));
+  });
+});
+
+test('审查清单面板按 GBK、UTF-16 原编码展示，截断时不切开多字节字符', async () => {
+  await withBridge(async ({ ws, bridge }) => {
+    const dir = join(ws, '.tiangong');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'review-checklist.md');
+    const content = '## 审查清单\r\n- 中文测试\r\n';
+    for (const buf of [
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(content, 'utf16le')]),
+      Buffer.from('232320c9f3b2e9c7e5b5a50d0a2d20d6d0cec4b2e2cad40d0a', 'hex'),
+      Buffer.from(content + '- ' + '测'.repeat(90000))
+    ]) {
+      writeFileSync(path, buf);
+      const out = await bridge.dispatchRpc('review.getChecklist', { workspaceRoot: ws });
+      assert.equal(out.sections[0]?.heading, '审查清单');
+      assert.ok(JSON.stringify(out.sections).includes('中文测试'));
+      assert.ok(!JSON.stringify(out.sections).includes('\uFFFD'));
+      assert.equal(out.truncated, buf.length > 256 * 1024);
+      assert.deepEqual(readFileSync(path), buf);
+    }
   });
 });
 

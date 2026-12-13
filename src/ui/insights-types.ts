@@ -1149,6 +1149,8 @@ export type EvolutionRpcMethod =
   | 'evolution.runSemanticEvolveNow'
   | 'evolution.syncMemoriesNow'
   | 'evolution.getConsoleState'
+  | 'evolution.resyncMemoryFiles'
+  | 'evolution.discardMemoryFileEdit'
   | 'evolution.getMemoryDetail'
   | 'evolution.editMemory'
   | 'evolution.deleteMemory'

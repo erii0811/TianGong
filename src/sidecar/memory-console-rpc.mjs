@@ -6,7 +6,8 @@
  * - 会改宿主目录的操作（立即生成技能、接入或撤销常驻规则、收归技能）要求 confirm: true，否则返回 requiresConfirmation
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { decodeTextFile, describeEncoding } from '../core/text-file-encoding.mjs';
 import { applyMemoryChangeDirect } from '../core/evolution-engine.mjs';
 import {
   listMemoryEvents,
@@ -15,6 +16,7 @@ import {
   listRecentMemoryRevisions
 } from '../core/evolution-store.mjs';
 import { readMemoryFile } from '../core/memory-files.mjs';
+import { listMemoryFileIssues } from '../core/memory-file-guard.mjs';
 import { validateMemoryPatch } from '../core/memory-routing.mjs';
 import { acknowledgeRepoMigration, readMigrationStatus } from '../core/migration-status.mjs';
 import { reconcileRepoMigrationRecords, resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
@@ -31,7 +33,9 @@ import {
 import {
   applyMemoryPatch,
   convertExternalMemory,
+  discardMemoryFileEdit,
   markMemoryDuplicate,
+  reconcileMemoryFiles,
   rollbackMemoryRevision
 } from '../core/memory-service.mjs';
 import { addProjectClaudeMdReference, listProjectClaudeMdHints } from '../core/project-rule-hints.mjs';
@@ -72,6 +76,8 @@ export const MEMORY_CONSOLE_RPC_METHODS = Object.freeze([
   'rules.disconnect',
   'rules.cancelPending',
   'evolution.getConsoleState',
+  'evolution.resyncMemoryFiles',
+  'evolution.discardMemoryFileEdit',
   'evolution.getMemoryDetail',
   'evolution.editMemory',
   'evolution.deleteMemory',
@@ -430,15 +436,29 @@ export function createMemoryConsoleRpc(ctx) {
           instantMemoryEnabled: settings?.modules?.quotaGuard?.evolution?.instantMemoryEnabled !== false,
           recentSaved,
           recentAuto,
+          fileIssues: listMemoryFileIssues(resolveTiangongHomeForData(dataDir)),
           externalHints
         };
+      }
+      case 'evolution.resyncMemoryFiles': {
+        const result = reconcileMemoryFiles({ dataDir });
+        if (!result.ok) throw createCodedError('同步未完成，请检查记忆文件和目录权限', 'SYNC_FAILED', 409);
+        broadcastEvolutionUpdated({ action: 'memoryChanged' });
+        return result;
+      }
+      case 'evolution.discardMemoryFileEdit': {
+        if (params?.confirm !== true) return { ok: false, requiresConfirmation: true };
+        const result = discardMemoryFileEdit(Number(params?.id), String(params?.hash || ''), { dataDir });
+        if (!result.ok) throw createCodedError(result.message, result.code, 409);
+        broadcastEvolutionUpdated({ action: 'memoryChanged', memoryId: result.memoryId });
+        return result;
       }
       case 'evolution.getMemoryDetail': {
         const mem = enrichMemory(loadMemory(params?.id));
         let file = null;
         if (mem.sourceType !== 'external' && mem.filePath) {
           const parsed = readMemoryFile(mem.filePath);
-          file = parsed
+          file = parsed?.encodingBlocked ? { exists: true, path: mem.filePath, encodingBlocked: true } : parsed
             ? { exists: true, path: mem.filePath, body: parsed.body, why: parsed.why, howToApply: parsed.howToApply }
             : { exists: false, path: mem.filePath };
         }
@@ -600,10 +620,15 @@ export function createMemoryConsoleRpc(ctx) {
         let text = '';
         let truncated = false;
         try {
-          const st = statSync(resolved.path);
           const buf = readFileSync(resolved.path);
-          truncated = st.size > MAX_CHECKLIST_BYTES;
-          text = buf.subarray(0, MAX_CHECKLIST_BYTES).toString('utf8').replace(/^\uFEFF/, '');
+          const decoded = decodeTextFile(buf);
+          if (!decoded.ok) throw new Error('清单使用' + describeEncoding(decoded) + '，请另存为 UTF-8');
+          // 先按原编码完整解码。面板按 UTF-8 输出预算截断，丢弃末尾不完整的字符。
+          const utf8 = Buffer.from(decoded.text);
+          truncated = utf8.length > MAX_CHECKLIST_BYTES;
+          text = truncated
+            ? new TextDecoder('utf-8', { fatal: true }).decode(utf8.subarray(0, MAX_CHECKLIST_BYTES), { stream: true })
+            : decoded.text;
         } catch (err) {
           throw createCodedError(`读取审查清单失败：${String(err?.message || err)}`, 'READ_FAILED', 500);
         }

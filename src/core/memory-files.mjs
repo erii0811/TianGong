@@ -7,14 +7,16 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { redactCredentials } from './privacy-redact.mjs';
 import {
   getGlobalMemoryDir,
   getTiangongMemoryDir,
-  resolveProjectMemoryDir
+  isManagedHomePath,
+  resolveProjectMemoryDir,
+  resolveTiangongHome
 } from './tiangong-home.mjs';
 
 export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
@@ -263,6 +265,7 @@ export function slugifyMemoryTitle(title) {
 export function resolveMemoryFileDir({ scope, workspaceHash = '', workspaceRoot = '', name = '', tiangongHome, create = false } = {}) {
   if (scope === 'global' || scope === 'stack') {
     const dir = getGlobalMemoryDir({ tiangongHome });
+    if (!isManagedHomePath(resolveTiangongHome({ tiangongHome }), dir, { directory: true })) return '';
     if (create) mkdirSync(dir, { recursive: true });
     return dir;
   }
@@ -280,7 +283,8 @@ export function isInsideMemoryDir(filePath, tiangongHome) {
     const root = resolve(getTiangongMemoryDir({ tiangongHome }));
     const target = resolve(String(filePath || ''));
     const rel = relative(root, target);
-    return Boolean(rel) && !rel.startsWith('..') && !rel.includes(`..${sep}`) && !resolve(rel).startsWith('..');
+    return Boolean(rel) && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep) &&
+      isManagedHomePath(dirname(root), target);
   } catch {
     return false;
   }
@@ -309,18 +313,32 @@ export function redactMemoryTextFields(mem = {}, { keepChars = 0, fields = MEMOR
  */
 export function readMemoryFileForModel(filePath, opts = {}) {
   const file = readMemoryFile(filePath);
-  return file ? redactMemoryTextFields(file, opts) : null;
+  return file && !file.encodingBlocked ? redactMemoryTextFields(file, opts) : null;
+}
+
+function assertCurrentVersion(target, tiangongHome, expected) {
+  if (!isInsideMemoryDir(target, tiangongHome)) {
+    throw Object.assign(new Error('记忆路径含自管链接或不可用，已保留原件'), { code: 'FILE_LINKED' });
+  }
+  const st = lstatSync(target, { throwIfNoEntry: false });
+  if (!st && !expected) return;
+  if (!st || !expected || hashMemoryFileBytes(target) !== expected) {
+    throw Object.assign(new Error('记忆文件在核对后发生了变化，请稍后重试'), { code: 'CONFLICT' });
+  }
 }
 
 /**
- * 写入（或改写）一条记忆文件：已有 filePath 且在记忆目录内时原地改写，否则按「编号-标题片段.md」新建
+ * 写入（或改写）一条记忆文件：改写只允许核对过原始字节的路径，新建时避开已有文件和在用路径。
+ * 在数据库事务中传入 defer：行、修订、事件都写完后才替换文件，提交失败时只恢复未被再次修改的版本。
  * 返回 { ok, filePath, contentHash, dir }
  */
-export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspaceName = '' } = {}) {
+export function writeMemoryFile(mem, {
+  tiangongHome, workspaceRoot = '', workspaceName = '', original = null, isReserved, defer
+} = {}) {
   try {
     const scope = String(mem?.scope || '');
     let target = String(mem?.filePath || '').trim();
-    if (target && !isInsideMemoryDir(target, tiangongHome)) target = '';
+    if (target && !isInsideMemoryDir(target, tiangongHome)) return { ok: false, reason: 'FILE_LINKED' };
     let dir = target ? dirname(target) : '';
     if (!target) {
       dir = resolveMemoryFileDir({
@@ -333,13 +351,31 @@ export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspa
       });
       if (!dir) return { ok: false, reason: 'no_memory_dir' };
       const idPart = Number.isInteger(Number(mem?.id)) && Number(mem.id) > 0 ? `${Math.trunc(Number(mem.id))}-` : '';
-      target = join(dir, `${idPart}${slugifyMemoryTitle(mem?.title)}.md`);
+      const stem = `${idPart}${slugifyMemoryTitle(redactCredentials(String(mem?.title || '')).text)}`;
+      target = join(dir, `${stem}.md`);
+      for (let i = 1; lstatSync(target, { throwIfNoEntry: false }) || isReserved?.(target); i += 1) {
+        if (i > 1000) return { ok: false, reason: 'CONFLICT' };
+        target = join(dir, `${stem}-restored${i === 1 ? '' : '-' + i}.md`);
+      }
     }
     mkdirSync(dir, { recursive: true });
     // 写文件前统一脱敏（入库已脱敏；这里兜住旧库原文、手工或外部来源带进来的凭据）
     const text = serializeMemoryFile(redactMemoryTextFields(mem));
-    atomicWriteFileSync(target, text);
-    return { ok: true, filePath: target, contentHash: computeMemoryContentHash(text), dir };
+    const contentHash = computeMemoryContentHash(text);
+    const beforeReplace = () => assertCurrentVersion(target, tiangongHome, original?.contentHash);
+    const write = () => {
+      beforeReplace();
+      atomicWriteFileSync(target, text, { beforeReplace });
+    };
+    if (defer) {
+      defer(write, () => {
+        const check = () => assertCurrentVersion(target, tiangongHome, contentHash);
+        check();
+        if (original) atomicWriteFileSync(target, original.bytes, { beforeReplace: check });
+        else unlinkSync(target);
+      });
+    } else write();
+    return { ok: true, filePath: target, contentHash, dir };
   } catch (err) {
     return { ok: false, reason: 'write_failed', error: String(err?.message || err) };
   }
@@ -350,15 +386,24 @@ export function writeMemoryFile(mem, { tiangongHome, workspaceRoot = '', workspa
  * 同步，不会被静默跳过、之后被天工改写这条记忆时覆盖掉），hadBom 为 true；内容哈希按原始字节算（与 hashMemoryFileBytes 一致，
  * UTF-8 无 BOM 的文件与此前相同），带 BOM 的文件与天工写过的版本对不上
  */
-export function readMemoryFile(filePath) {
+export function readMemoryFile(filePath, { includeBytes = false } = {}) {
   try {
-    const st = statSync(filePath);
+    const st = lstatSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) return null;
     const buf = readFileSync(filePath);
+    if (buf.length === 0 || buf.length > MAX_MEMORY_FILE_BYTES) return null;
     const hadBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    const text = buf.subarray(hadBom ? 3 : 0).toString('utf8');
     const contentHash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
-    return { ...parseMemoryFile(text), contentHash, filePath, ...(hadBom ? { hadBom: true } : {}) };
+    const info = { contentHash, filePath, ...(hadBom ? { hadBom: true } : {}), ...(includeBytes ? { bytes: buf } : {}) };
+    // 不允许零字节（无 BOM 的 UTF-16 也可能是合法的 UTF-8 字节序列）。
+    if (buf.includes(0)) return { ...info, encodingBlocked: true };
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      return { ...info, encodingBlocked: true };
+    }
+    return { ...parseMemoryFile(text), ...info };
   } catch {
     return null;
   }
@@ -367,13 +412,16 @@ export function readMemoryFile(filePath) {
 /**
  * 删除记忆文件（仅限天工记忆目录内；不存在视为成功）
  */
-export function deleteMemoryFile(filePath, { tiangongHome } = {}) {
+export function deleteMemoryFile(filePath, { tiangongHome, expectedHash } = {}) {
   const target = String(filePath || '').trim();
   if (!target) return { ok: true, deleted: false };
   if (!isInsideMemoryDir(target, tiangongHome)) return { ok: false, reason: 'outside_memory_dir' };
   if (basename(target).toUpperCase() === MEMORY_INDEX_FILENAME.toUpperCase()) return { ok: false, reason: 'index_file' };
   try {
     if (!existsSync(target)) return { ok: true, deleted: false };
+    if (expectedHash !== undefined && (!expectedHash || hashMemoryFileBytes(target) !== expectedHash)) {
+      return { ok: false, reason: 'modified' };
+    }
     unlinkSync(target);
     return { ok: true, deleted: true };
   } catch (err) {
@@ -401,7 +449,7 @@ export function renderMemoryIndex(entries, { heading = '记忆索引' } = {}) {
     lines.push('（暂无记忆）');
   }
   for (const e of list) {
-    const rel = basename(String(e.filePath));
+    const rel = redactCredentials(basename(String(e.filePath))).text;
     const title = truncateChars(redactCredentials(String(e.title ?? '')).text, INDEX_LINE_TITLE_CHARS);
     const how = truncateChars(redactCredentials(String(e.howToApply || e.description || '')).text, INDEX_LINE_HOW_CHARS);
     const typeTag = String(e.memoryType || 'lesson');
@@ -413,14 +461,17 @@ export function renderMemoryIndex(entries, { heading = '记忆索引' } = {}) {
 /**
  * 原子改写目录索引（目录级文件锁保护并发写）
  */
-export function writeMemoryIndexFile(dir, entries, { heading } = {}) {
+export function writeMemoryIndexFile(dir, entries, { heading, tiangongHome } = {}) {
   try {
     if (!dir) return { ok: false, reason: 'no_dir' };
-    mkdirSync(dir, { recursive: true });
     const target = join(dir, MEMORY_INDEX_FILENAME);
-    const text = renderMemoryIndex(entries, { heading });
+    if (!isInsideMemoryDir(target, tiangongHome)) return { ok: false, reason: 'outside_memory_dir' };
+    mkdirSync(dir, { recursive: true });
+    const text = renderMemoryIndex(entries, { heading: heading && redactCredentials(heading).text });
     withFileLockSync(`${target}.lock`, () => {
-      atomicWriteFileSync(target, text);
+      atomicWriteFileSync(target, text, { beforeReplace: () => {
+        if (!isInsideMemoryDir(target, tiangongHome)) throw new Error('索引路径已变更');
+      } });
     }, { timeoutMs: 3000, staleMs: 30000 });
     return { ok: true, filePath: target };
   } catch (err) {
