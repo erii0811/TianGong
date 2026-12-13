@@ -1993,6 +1993,65 @@ function ensureHeldTable(db) {
   CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
 }
 
+// 蓝图归属只证明验证发生在哪个仓库。对话须从独立摘要核实，不能借事件哈希、
+// 调用方的工作区映射或旧版 verifiedWorkspaceHash 给对话背书。
+function verifyBlueprintConversation(ctx, cid, workspace, payload) {
+  const valid = isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid;
+  if (valid && !ctx.blueprintScopes.has(cid)) {
+    ctx.blueprintScopes.set(cid, resolveSummaryWorkspace(cid, ctx).workspaceHash);
+  }
+  const verified = Boolean(valid && workspace && ctx.blueprintScopes.get(cid) === workspace);
+  if (!verified) {
+    delete payload.contextSummary;
+    delete payload.isChild;
+    delete payload.parentConversationId;
+    delete payload.verifiedWorkspaceHash;
+    delete payload.blueprintConversationVerified;
+  } else {
+    payload.verifiedWorkspaceHash = workspace;
+    payload.blueprintConversationVerified = true;
+  }
+  return verified;
+}
+
+/** 只查蓝图降级记录。迟到的摘要可以补认证，换项目、变为项目外或失去依据则撤回上下文。
+ * 更新限于派生字段，保留事件、原编号和审阅状态。旧版没有独立认证，不沿用其标记。
+ */
+function recheckBlueprintContexts(ctx, { dataDir, appDataDir, skipIfLocked, now }) {
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  if (!db) return;
+  let rows;
+  try {
+    rows = db.prepare(`SELECT id,conversation_id,workspace_hash,payload_json FROM friction_signals
+      WHERE signal_type='degrade_event'
+        AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.source')='blueprint' END`).all();
+  } finally { db.close(); }
+  if (!rows.length) return;
+  prefetchSummaries(ctx.summaryById, rows.map(row => row.conversation_id), appDataDir);
+  const changes = [];
+  for (const row of rows) {
+    const old = JSON.parse(row.payload_json);
+    const next = { ...old };
+    verifyBlueprintConversation(ctx, row.conversation_id, row.workspace_hash, next);
+    const patch = {};
+    for (const k of Object.keys(old)) {
+      if (!Object.hasOwn(next, k)) patch[k] = null;
+    }
+    for (const k of ['verifiedWorkspaceHash', 'blueprintConversationVerified']) {
+      if (Object.hasOwn(next, k) && next[k] !== old[k]) patch[k] = next[k];
+    }
+    if (Object.keys(patch).length) changes.push([JSON.stringify(patch), row.id, row.conversation_id, row.workspace_hash, row.payload_json]);
+  }
+  if (!changes.length) return;
+  return withEvolutionWriteTransaction(writer => {
+    const update = writer.prepare(`UPDATE friction_signals SET payload_json=json_patch(payload_json,?)
+      WHERE id=? AND conversation_id=? AND workspace_hash=? AND payload_json=?`);
+    for (const args of changes) {
+      if (update.run(...args).changes !== 1) throw new Error('蓝图会话归属已变，等待下轮复核');
+    }
+  }, { dataDir, skipIfLocked, now });
+}
+
 /**
  * 早期采集器可能把临时工具目录当成会话工作区。仅复核有自动采集特征的语义证据。
  * 没有原始转录定位的 W1 记录遇摘要不可用时保留原归属，手工来源、蓝图和外部桥接不移动。
@@ -2416,6 +2475,7 @@ export function collectFrictionSignalsOnce({
     const evolveCtx = {
       ...workspaceCtx,
       state,
+      blueprintScopes: new Map(),
       memo: new Map(),
       evolveProjectId: evolveProject.ok ? evolveProject.projectId : '',
       evolveProjectUnknown: !evolveProject.ok,
@@ -2556,8 +2616,10 @@ export function collectFrictionSignalsOnce({
     }
     const hadDeferred = state.deferredEvents.length > 0;
     try {
-      const historical = recheckHistoricalRoutes(evolveCtx, { dataDir, appDataDir, skipIfLocked, now: nowMs });
-      if (historical?.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
+      const review = { dataDir, appDataDir, skipIfLocked, now: nowMs };
+      if (recheckBlueprintContexts(evolveCtx, review)?.skipped || recheckHistoricalRoutes(evolveCtx, review)?.skipped) {
+        return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
+      }
     } catch {
       return { ...baseResult, ok: false, reason: 'route_recheck_failed', mergedPending };
     }
@@ -2650,6 +2712,8 @@ export function collectFrictionSignalsOnce({
     if (collectedSignals.length > 0) {
       for (const sig of collectedSignals) {
         const cid = sig.conversationId;
+        if (sig.signalType === 'degrade_event' && sig.payload?.source === 'blueprint' &&
+          !verifyBlueprintConversation(evolveCtx, cid, sig.workspaceHash, sig.payload)) continue;
         if (!sig.payload || !isSafeConversationId(cid)) continue;
         if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback' || sig.signalType === 'degrade_event') {
           sig.payload.verifiedWorkspaceHash = sig.workspaceHash;
