@@ -28,6 +28,7 @@ import { requestSidecar } from '../core/sidecar-client.mjs';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { assertSafeServerInput, inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { MEMORY_TYPES } from '../core/evolution-contract.mjs';
+import { memoryReviewHint } from '../core/memory-delivery-format.mjs';
 import {
   forgetMemory,
   getMemories,
@@ -398,7 +399,7 @@ export function formatMemoryGetResult(res) {
   res = redactCredentialsDeep(res).value;
   const blocks = [];
   for (const m of res.items || []) {
-    const head = `#${m.id} [${m.memoryType}] ${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.hosts?.length ? `，宿主：${m.hosts.join('、')}` : ''}${m.sourceType === 'external' ? '，外部导入只读' : ''}${m.status !== 'active' ? `，状态：${m.status}` : ''}）`;
+    const head = `#${m.id} [${m.memoryType}] ${memoryReviewHint(m)}${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.hosts?.length ? `，宿主：${m.hosts.join('、')}` : ''}${m.sourceType === 'external' ? '，外部导入只读' : ''}${m.status !== 'active' ? `，状态：${m.status}` : ''}）`;
     const lines = [head];
     if (m.description) lines.push(`摘要：${m.description}`);
     lines.push(m.body);
@@ -417,11 +418,13 @@ export function formatMemoryGetResult(res) {
  * 格式化 memory_search 结果
  */
 export function formatMemorySearchResult(res, query) {
+  res = redactCredentialsDeep(res).value;
+  query = redactCredentialText(query);
   const items = res.items || [];
   if (items.length === 0) return `未检索到与「${query}」相关的记忆`;
   const lines = [`检索到 ${items.length} 条记忆${res.degradedLike ? '（短关键词按子串匹配）' : ''}，用 memory_get 取全文：`];
   for (const m of items) {
-    lines.push(`- #${m.id} [${m.memoryType}] ${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.sourceType === 'external' ? '，外部' : ''}）— ${m.snippet || m.howToApply || ''}`);
+    lines.push(`- #${m.id} [${m.memoryType}] ${memoryReviewHint(m)}${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.sourceType === 'external' ? '，外部' : ''}）— ${m.snippet || m.howToApply || ''}`);
   }
   return lines.join('\n');
 }

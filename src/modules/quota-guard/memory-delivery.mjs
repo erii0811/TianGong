@@ -165,6 +165,9 @@ function normalizeHookEntry(raw) {
     commands,
     behaviors,
     keywords,
+    health: raw.health === 'outdated' ? 'outdated' : '',
+    rankScore: Number.isFinite(raw.rankScore) ? raw.rankScore : 0,
+    lastUsedMs: Number.isFinite(raw.lastUsedMs) ? raw.lastUsedMs : undefined,
     lastHitMs: Number.isFinite(Number(raw.lastHitMs)) ? Number(raw.lastHitMs) : 0,
     updatedMs: Number.isFinite(Number(raw.updatedMs)) ? Number(raw.updatedMs) : 0
   };
@@ -829,7 +832,10 @@ function scoreKeywordMatches(payload, candidates, overBudget, bump) {
     const spans = findContextualTriggerCredentials(context, entry.keywords);
     const keywords = entry.keywords.filter((_, i) => !spans[i].length);
     const safeScore = keywords.length === entry.keywords.length ? score : scoreKeywordHit({ keywords }, lowered, { lowered: true });
-    if (safeScore > 0) bump(entry, safeScore, { kind: 'keyword', value: keywords[0] });
+    if (safeScore > 0) {
+      const hit = keywords.find(k => k.trim() && lowered.includes(k.trim().toLowerCase()));
+      if (hit) bump(entry, safeScore, { kind: 'keyword', value: hit });
+    }
   }
   return true;
 }
@@ -869,9 +875,9 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
           for (const entry of candidates) {
             if (overBudget()) return null;
             const categoryHit = usableCategory && entry.errorCategories.includes(usableCategory);
-            const fingerprintHit = entry.errorHashes.some((h) => err.fingerprints.has(h));
+            const fingerprintHit = entry.errorHashes.find((h) => err.fingerprints.has(h));
             if (categoryHit) bump(entry, 100 + (fingerprintHit ? 20 : 0), { kind: 'error_category', value: usableCategory });
-            else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: '' });
+            else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: fingerprintHit });
           }
         }
         if (candidates.some((e) => e.pathGlobs.length > 0) && !scorePathMatches(turnEntries, scope, candidates, overBudget, bump)) return null;

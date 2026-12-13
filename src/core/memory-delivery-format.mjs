@@ -6,6 +6,7 @@
 
 import {
   COMMAND_WRITING_ERROR_CATEGORIES,
+  compareMemoryDeliveryPriority,
   DELIVERY_HOST_ID,
   INJECTION_WRAPPER_TOKENS,
   SESSION_START_CONDITION_CHARS,
@@ -19,8 +20,6 @@ import {
   SUBSESSION_TOKEN_TARGET
 } from './evolution-contract.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
-
-const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
 
 /**
  * Shell 类经验的分类名（如 powershell_quoting、bash_heredoc）：产品迁移据此为旧经验标注宿主，补注据此识别命令写法经验
@@ -103,20 +102,15 @@ export function hostAllows(entry, host = DELIVERY_HOST_ID) {
 }
 
 /**
- * 开局索引排序：置顶在前；再按类型 feedback -> user -> lesson -> project -> reference；同类型内最近用到、更新时间、编号倒序
+ * 与生成索引时共用置顶、类型、健康排序分和实际使用时间的判断。
  */
 export function compareForSessionStart(a, b) {
-  if (Boolean(a?.pinned) !== Boolean(b?.pinned)) return a?.pinned ? -1 : 1;
-  const ta = TYPE_ORDER[a?.memoryType] ?? 9;
-  const tb = TYPE_ORDER[b?.memoryType] ?? 9;
-  if (ta !== tb) return ta - tb;
-  const la = Number(a?.lastHitMs || 0);
-  const lb = Number(b?.lastHitMs || 0);
-  if (la !== lb) return lb - la;
-  const ua = Number(a?.updatedMs || 0);
-  const ub = Number(b?.updatedMs || 0);
-  if (ua !== ub) return ub - ua;
-  return Number(b?.id || 0) - Number(a?.id || 0);
+  return compareMemoryDeliveryPriority(a, b);
+}
+
+// 单独渲染，避免标题截断时丢掉核实提示，也不把提示回写到记忆正文。
+export function memoryReviewHint(entry) {
+  return entry?.health === 'outdated' ? '【待核实】' : '';
 }
 
 /**
@@ -141,7 +135,7 @@ export function applicabilityOf(entry, { redact = false } = {}) {
 export function formatIndexLine(entry, { titleChars = Infinity, conditionChars = Infinity, filePath = '' } = {}) {
   const title = truncateChars(redactForDelivery(entry?.title || ''), titleChars);
   const cond = truncateChars(applicabilityOf(entry, { redact: true }), conditionChars);
-  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${title}`;
+  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${memoryReviewHint(entry)}${title}`;
   const line = cond ? `${head} — ${cond}` : head;
   return filePath ? `${line}（文件：${redactForDelivery(String(filePath).replace(/\\/g, '/'))}）` : line;
 }
@@ -344,9 +338,9 @@ const TRIGGER_LABELS = Object.freeze({
  */
 export function renderReminderBlock(entry, full = {}, { trigger = null, maxChars = DEFAULT_REMINDER_MAX_CHARS } = {}) {
   const triggerText = trigger?.kind
-    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.value ? ` ${truncateChars(redactForDelivery(trigger.value), 60)}` : ''}`
+    ? `，${TRIGGER_LABELS[trigger.kind] || '命中'}${trigger.kind !== 'fingerprint' && trigger.value ? ` ${truncateChars(redactForDelivery(trigger.value), 60)}` : ''}`
     : '';
-  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${oneLine(redactForDelivery(entry?.title))}（${entry?.scope === 'project_private' || entry?.scope === 'project_shared' ? '项目' : '全局'}记忆${triggerText}）`;
+  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${memoryReviewHint(entry)}${oneLine(redactForDelivery(entry?.title))}（${entry?.scope === 'project_private' || entry?.scope === 'project_shared' ? '项目' : '全局'}记忆${triggerText}）`;
   const budget = Math.max(120, Number(maxChars) || DEFAULT_REMINDER_MAX_CHARS);
   const body = redactForDelivery(full.body ?? entry?.bodyFull ?? entry?.guidance ?? '').trim();
   const why = oneLine(redactForDelivery(full.why ?? ''));
@@ -394,13 +388,73 @@ function tokenizeCommand(command) {
     .filter(Boolean);
 }
 
+// 自动学到的参数约束只对实际命令生效。逐个参数向前读，不跨语句、示例字符串或注释借用特征。
+function matchQuotedArgument(pattern, input) {
+  const text = String(input ?? '');
+  const position = pattern.length - 1;
+  if (!position) return false;
+  const executable = pattern[0].replace(/\.exe$/, '');
+  let at = 0;
+  let matches = true;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/[;|&(){}\r\n]/.test(ch)) {
+      at = 0;
+      matches = true;
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '#') {
+      const end = text.indexOf('\n', i);
+      if (end < 0) return false;
+      i = end;
+      continue;
+    }
+    const start = i;
+    let quote = '';
+    let escaped = false;
+    while (i < text.length) {
+      const c = text[i];
+      if (!quote && /[\s;|&(){}]/.test(c)) break;
+      if ((c === '\\' || c === '`') && (text[i + 1] === '"' || text[i + 1] === "'")) {
+        if (c === '\\' && quote) escaped = true;
+        i += 2;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        if (!quote) quote = c;
+        else if (quote === c) quote = '';
+      }
+      i++;
+    }
+    if (!matches) continue;
+    const quoted = ch === '"' || ch === "'";
+    if (at === position) {
+      // 失败日志可能截断了末尾引号，已经出现的转义仍然是可核实证据。
+      if (quoted && (pattern[at] === ':escaped_quote' ? escaped : !quote && text[i - 1] === ch)) return true;
+      matches = false;
+      continue;
+    }
+    let word = text.slice(start, i).toLowerCase();
+    if (quoted && !quote) word = word.slice(1, -1);
+    if (!at) word = word.split(/[\\/]/).at(-1).replace(/\.exe$/, '');
+    const p = at === 0 ? executable : pattern[at];
+    at++;
+    matches = p === '*' || (p.endsWith('*') ? word.startsWith(p.slice(0, -1)) : word === p);
+  }
+  return false;
+}
+
 /**
  * 命令模式匹配：按空白切词后要求模式词序连续出现在命令里（大小写不敏感）；模式词为 * 时匹配任意一个词，
- * 以 * 结尾时按前缀匹配。不支持正则，避免回溯爆炸
+ * 以 * 结尾时按前缀匹配。末词 :quoted 匹配完整引号参数，:escaped_quote 还要求反斜杠转义引号。
  */
 export function matchCommandPattern(pattern, command) {
   const patTokens = tokenizeCommand(pattern);
   if (patTokens.length === 0) return false;
+  if ([':quoted', ':escaped_quote'].includes(patTokens.at(-1))) return matchQuotedArgument(patTokens, command);
   const cmdTokens = tokenizeCommand(command);
   if (cmdTokens.length < patTokens.length) return false;
   const tokenMatches = (p, c) => {

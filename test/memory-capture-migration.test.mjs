@@ -381,9 +381,14 @@ test('MCP 即时记忆工具：memory_save 成功文本以「记忆已保存」�
     assert.equal(secret.isError, true);
     assert.equal(secret.content[0].text.includes(FAKE_GH), false);
 
+    const db = openEvolutionDb({ dataDir });
+    try { db.prepare("UPDATE project_memories SET health='outdated' WHERE id=?").run(id); }
+    finally { db.close(); }
     const got = await session.client.callTool({ name: 'memory_get', arguments: { ids: [id] } });
+    assert.match(got.content[0].text, /待核实/);
     assert.match(got.content[0].text, /为什么：用户多次纠正/);
     const found = await session.client.callTool({ name: 'memory_search', arguments: { query: '先回答', workspaceRoot: ws } });
+    assert.match(found.content[0].text, /待核实/);
     assert.match(found.content[0].text, new RegExp(`#${id} \\[feedback\\]`));
     const upd = await session.client.callTool({ name: 'memory_update', arguments: { id, body: '用户提问时必须先回答', reason: '措辞更准确' } });
     assert.match(upd.content[0].text, /^记忆已修订/);

@@ -605,13 +605,17 @@ test('情境提醒·报错类别: 上一步命令失败按类别命中注入全�
   assert.equal(injectedText(again).includes('#25 '), false, '同会话同一条只提醒一次');
   const sig = env.signals().find((s) => s.target === 'context_reminder' && s.payload.ids[0] === 25);
   assert.deepEqual(sig.payload.trigger, { kind: 'error_category', value: 'pwsh_parser_error' });
+  const fingerprint = computeErrorFingerprint(`Command exited with code 1.\n\nCommand output:\n${errText}`);
+  assert.equal(text.includes(fingerprint), false, '指纹只记账，不进提示');
+  const exact = env.signals().find((s) => s.target === 'context_reminder' && s.payload.ids[0] === 27);
+  assert.deepEqual(exact.payload.trigger, { kind: 'fingerprint', value: fingerprint });
 });
 
 test('情境提醒·关键词与路径: 任意一轮用户消息都可按关键词提醒；当前轮编辑的路径按 glob 提醒；超预算时跳过且不记账', () => {
   const env = createFixture();
   const now = Date.parse('2026-12-12T06:00:00Z');
   env.writeIndex([
-    memoryEntry(51, { tier: 'T2', title: '发版同步版本号', keywords: ['发版', '版本号'] }),
+    memoryEntry(51, { tier: 'T2', title: '发版同步版本号', keywords: ['未触发', '发版', '版本号'] }),
     memoryEntry(52, { tier: 'T2', title: '核心模块导出契约', pathGlobs: ['src/core/*.mjs'] }),
     memoryEntry(53, { tier: 'T2', title: '单关键词记忆', keywords: ['extract-release-notes'] })
   ]);
@@ -619,6 +623,8 @@ test('情境提醒·关键词与路径: 任意一轮用户消息都可按关键�
   dispatchHookEvent('PreInvocation', { ...base, invocationNum: 0, initialNumSteps: 1, lastUserInput: '先看看代码' }, env.opts(now));
   const later = dispatchHookEvent('PreInvocation', { ...base, invocationNum: 0, initialNumSteps: 30, lastUserInput: '准备发版，记得同步版本号' }, env.opts(now + 60_000));
   assert.match(injectedText(later), /#51 \[lesson\] 发版同步版本号（项目记忆，命中关键词/);
+  assert.deepEqual(env.signals().find(s => s.target === 'context_reminder').payload.trigger,
+    { kind: 'keyword', value: '发版' }, '只按实际触发的关键词记录误送证据');
   const single = dispatchHookEvent('PreInvocation', { ...base, invocationNum: 0, initialNumSteps: 40, lastUserInput: '跑一下 extract-release-notes' }, env.opts(now + 120_000));
   assert.match(injectedText(single), /#53 /, '单个关键词至少 4 个字符时命中即提醒');
 
