@@ -420,8 +420,16 @@ function looksLikePathValue(value) {
 function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong = false, quoted = false } = {}) {
   const value = String(rawValue || '').trim();
   if (value.length < minLength || value.length > 512) return false;
-  if (/\s/.test(value) || CJK_CHAR_RE.test(value)) return false;
+  if (CJK_CHAR_RE.test(value)) return false;
   if (isReferenceOrPlaceholder(value)) return false;
+  if (/\s/.test(value)) {
+    // 只在边界已知的字面量中接受空白。保留普通说明、变量、比较和调用表达式；
+    // 不能按 ;、|、&& 切成若干段分别遮蔽，否则较短的末段会残留。
+    if (!quoted || /[\r\n]|[=!<>]=(?=.)|(?:^|\s)(?:process\.env\.|\$[\w{])/.test(value)) return false;
+    const pieces = value.split(/\s+/);
+    const passwordWithNumber = kind === 'password' && pieces.length === 2 && /\d{3,}/.test(value);
+    if (!passwordWithNumber && !pieces.some((part) => /[a-z]/i.test(part) && /[\d!@#$%^*+~]/.test(part))) return false;
+  }
   // 括号：不带引号的取值含括号是函数调用或表达式（代码）；带引号的字面量里括号可以是口令的一部分（"Db6(pass)Kk"），
   // 但以括号开头（正则分组、元组）、函数调用形状（getPassword()）与正则量词（(a+)+$）仍按代码处理
   if (/[()]/.test(value) && (!quoted || /^\(/.test(value) || /^[A-Za-z_$][\w$.]*\(.*\)$/.test(value) || /\)[+*?{]|\(\?/.test(value))) return false;
@@ -518,7 +526,7 @@ function statementEnd(text, from, { pipe = true, limit = text.length } = {}) {
       continue;
     }
     if (c === '&' && text[i + 1] === '&') return i;
-    if (c === '"' || c === "'") {
+    if (c === '"' || c === "'" || c === '`') {
       const close = findClosingQuote(text, i + 1, c, Math.min(QUOTE_SCAN_MAX, limit - i - 1));
       if (close >= 0) {
         i = close + 1;
@@ -605,38 +613,118 @@ function isWordChar(c) {
   return c !== undefined && c.charCodeAt(0) < 0x80 && !/\s/.test(c) && !COMMAND_HEAD_CHARS.has(c);
 }
 
+// 须单独取下一词的选项。--user=x、-uroot 等已自带值；--non-interactive 等开关不占下一词。
+const SUDO_VALUE_OPTION = /^(?:-[CDghpRTrUut]|--(?:user|group|host|prompt|chdir|chroot|role|type|close-from|command-timeout|other-user))$/;
+const SSH_VALUE_OPTION = /^-[BbcDEeFIiJLlmOopQRSWw]$/;
+const CONTAINER_VALUE_OPTION = /^(?:-[cefhlmnpuvwH]|--(?:config|context|host|kubeconfig|namespace|cluster|user|container|env|env-file|workdir|name|hostname|network|entrypoint|publish|volume|mount|label|platform|restart|add-host|runtime|userns|memory|project-name|file))$/;
+
+function skipCommandOptions(words, from, takesValue) {
+  let i = from;
+  while (words[i]?.startsWith('-')) {
+    const option = words[i++];
+    if (option === '--') break;
+    if (takesValue.test(option)) i += 1;
+  }
+  return i;
+}
+
+function commandWords(segment) {
+  return (segment.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((word) => word.replace(/^["']|["']$/g, ''));
+}
+
+// 只在子命令位置启用 login，容器名或主机名恰好叫 login 不算。
+function isLoginCommand(text, from) {
+  const prefix = text.slice(from, from + COMMAND_SCAN_MAX);
+  if (!/^\s*["']?(?:login\b|-)/i.test(prefix)) return false;
+  const words = commandWords(prefix);
+  return /^login$/i.test(words[skipCommandOptions(words, 0, CONTAINER_VALUE_OPTION)]);
+}
+
+// 跳过可执行文件名的收尾引号，否则其后的第一对参数引号会被错配。
+function commandArgsStart(text, end) {
+  return /["'`]/.test(text[end]) ? end + 1 : end;
+}
+
+// 查询、请求头等已成对引用的参数内出现 -P、-p、-u 等文本，不是新选项。
+function* commandFlags(segment, pattern) {
+  let cursor = 0;
+  let flag;
+  while ((flag = pattern.exec(segment)) !== null) {
+    while (cursor < flag.index) {
+      const ch = segment[cursor++];
+      if (ch === '"' || ch === "'" || ch === '`') {
+        const close = findClosingQuote(segment, cursor, ch, QUOTE_SCAN_MAX);
+        if (close >= 0) cursor = close + 1;
+      } else if (ch === '\\' && /["']/.test(segment[cursor])) {
+        const close = findEscapedQuoteClose(segment, cursor + 1, segment[cursor]);
+        cursor = close >= 0 ? close + 2 : cursor + 1;
+      }
+    }
+    if (cursor <= flag.index) yield flag;
+  }
+}
+
 /**
  * 命令名是否处在命令位置：语句开头（含管道、&&、;、括号、引号之后），或跟在 sudo、exec、容器名、主机名这类前缀词之后。
  * 以下不算：命令名是长选项的取值（docker run --name mongo、--entrypoint mysql、--name=mongo），
  * 或同一个词里前面还有路径与赋值以外的内容（@mysql/xdevapi）。回看有上限，保持线性耗时
  */
-function isCommandPosition(text, start) {
+function isCommandPosition(text, start, end) {
   // 同一个词里命令名前面只允许路径前缀（C:\Tools\sqlcmd.exe、/usr/bin/mysql、.\sqlcmd）或赋值（CMD=sqlcmd）
   const floor = Math.max(0, start - COMMAND_SCAN_MAX);
   let i = start;
   while (i > floor && isWordChar(text[i - 1])) i -= 1;
   if (i > 0 && isWordChar(text[i - 1])) return false;
+  // 可执行文件路径中的空格不表示新参数，例如 tool --binary "C:/Program Files/curl.exe"。
+  if (/[\\/]/.test(text[start - 1]) && /["']/.test(text[end])) {
+    const quotedPath = /["'](?:[A-Za-z]:)?[.\\/][^"'\r\n]*[\\/]$/.exec(text.slice(floor, start));
+    if (quotedPath) i = floor + quotedPath.index + 1;
+  }
   const prefix = text.slice(i, start);
   if (prefix) {
-    if (/^-/.test(prefix) || /^\/[A-Za-z]+[:=]$/.test(prefix)) return false;
+    if (/^-/.test(prefix) || /^\/[A-Za-z]+[:=]$/.test(prefix) || prefix.includes('://')) return false;
     if (!/[\\/=:]$/.test(prefix)) return false;
   }
   // 前一个词：引号开头的命令（bash -c "mysql …"、"CommandLine":"sqlcmd …"）再往前看一个词
   let j = i;
-  if (j > 0 && (text[j - 1] === '"' || text[j - 1] === "'")) j -= 1;
-  else if (j > 0 && COMMAND_HEAD_CHARS.has(text[j - 1])) return true;
+  const quoted = text[j - 1] === '"' || text[j - 1] === "'";
+  if (quoted) j -= 1;
   const wsFloor = Math.max(0, j - COMMAND_SCAN_MAX);
   while (j > wsFloor && (text[j - 1] === ' ' || text[j - 1] === '\t')) j -= 1;
-  if (j === 0 || COMMAND_HEAD_CHARS.has(text[j - 1]) || /\s/.test(text[j - 1])) return true;
-  let k = j;
-  const tokenFloor = Math.max(0, j - COMMAND_SCAN_MAX);
-  while (k > tokenFloor && isWordChar(text[k - 1])) k -= 1;
-  return !/^--[A-Za-z]/.test(text.slice(k, j));
+  if (j === 0 || /\s/.test(text[j - 1])) return true;
+  const before = text.slice(wsFloor, j);
+  if (/["'][A-Za-z_]\w*=[^"'\r\n]*$/.test(before) && /["']/.test(text[end])) return false;
+  const words = commandWords(before.split(/[\r\n;|&({：\u3400-\u9fff]|:(?=\s|$)/).pop());
+  // 逐层略过包装命令及其固定的位置参数。若候选本身是选项的值、主机或容器，
+  // 消费后位置会超过前缀词数；ssh host mysql、docker exec db mysql 则刚好到达命令位置。
+  let pos = 0;
+  while (pos < words.length) {
+    const word = words[pos++];
+    const cmd = word.split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+    if (/^[A-Za-z_]\w*=/.test(word) || cmd === 'exec' || cmd === 'command' || word === '--') continue;
+    if (cmd === 'sudo') {
+      pos = skipCommandOptions(words, pos, SUDO_VALUE_OPTION);
+    } else if (cmd === 'env') {
+      pos = skipCommandOptions(words, pos, /^(?:-u|--unset|-C|--chdir)$/);
+    } else if (cmd === 'ssh') {
+      pos = skipCommandOptions(words, pos, SSH_VALUE_OPTION) + 1;
+    } else if (/^(?:docker|docker-compose|podman|nerdctl|kubectl|oc)$/.test(cmd)) {
+      pos = skipCommandOptions(words, pos, CONTAINER_VALUE_OPTION);
+      if (words[pos] === 'compose' || words[pos] === 'container') pos = skipCommandOptions(words, pos + 1, CONTAINER_VALUE_OPTION);
+      if (!/^(?:exec|run)$/.test(words[pos])) return false;
+      pos = skipCommandOptions(words, pos + 1, CONTAINER_VALUE_OPTION) + 1;
+    } else {
+      // 保留日志前缀、自然语言、bash -c 等语境，排除只在传普通参数的命令。
+      if (/^(?:echo|printf|git|scp|sftp|psql|mkdir|tar|cat|ls|which|where|whereis)$/.test(cmd)) return quoted && /\s/.test(text[end]);
+      return !/^(?:--[A-Za-z]|-[hHuvlion]$)/.test(words.at(-1));
+    }
+  }
+  return pos === words.length;
 }
 
 /**
  * 按命令限定的短参数口令：只在命令名匹配且处在命令位置时启用，避免误伤 ssh -p 22、mkdir -p、scp -P 22、
- * docker run --name mongo -p 27017 mongo；attached 为 true 时同时识别紧贴写法（mysql -pXXX）；sub 为必须出现的子命令（docker login）；
+ * docker run --name mongo -p 27017 mongo；attached 为 true 时同时识别紧贴写法（mysql -pXXX）；login 表示需要登录子命令；
  * weakSeparated 为 true 时分写的取值按口令强度判断（mysql -p 后面分写的通常是库名）
  */
 const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
@@ -646,7 +734,7 @@ const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
   { re: /(?<![\w.-])sshpass(?![\w.-])/gi, flag: 'p', attached: true },
   { re: /(?<![\w.-])(?:psexec|psexec64|paexec)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false },
   { re: /(?<![\w.-])(?:mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false },
-  { re: /(?<![\w.-])(?:docker|podman|nerdctl|buildah|skopeo|oras|az|oc|cf)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false, sub: /(?<![\w-])login(?![\w-])/i }
+  { re: /(?<![\w.-])(?:docker|podman|nerdctl|buildah|skopeo|oras|az|oc|cf)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false, login: true }
 ]);
 
 // 中文标签取值的引号（ASCII 引号、反引号、中文引号与直角引号）与对应的收尾引号
@@ -925,12 +1013,16 @@ export const CREDENTIAL_RULES = Object.freeze([
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
       // openssl 的 -pass / -passin / -passout pass:X
-      const opensslRe = /(?<![\w-])-pass(?:in|out)?[ \t]+["']?pass:/gi;
+      const opensslRe = /(?<![\w-])-pass(?:in|out)?[ \t]+(?=(?:\\?["'])?pass:)/gi;
       while ((m = opensslRe.exec(text)) !== null) {
-        const arg = readArgValue(text, m.index + m[0].length);
-        if (!arg || !looksLikeSecretValue(arg.value.replace(/["']$/, ''), { kind: 'password', minLength: 3, strong: true })) continue;
-        const value = arg.value.replace(/["']$/, '');
-        out.push({ start: arg.start, end: arg.start + value.length });
+        // "pass:口令" 和 pass:"口令" 的引号位置不同。
+        const wrapped = text[opensslRe.lastIndex].toLowerCase() !== 'p';
+        const arg = readArgValue(text, opensslRe.lastIndex + (wrapped ? 0 : 5));
+        if (!arg) continue;
+        const value = arg.value.slice(wrapped ? 5 : 0);
+        if (!looksLikeSecretValue(value, { kind: 'password', minLength: 3, strong: true, quoted: arg.quoted })) continue;
+        const start = arg.start + (wrapped ? 5 : 0);
+        out.push({ start, end: start + value.length });
       }
       return out;
     }
@@ -945,16 +1037,15 @@ export const CREDENTIAL_RULES = Object.freeze([
         let m;
         while ((m = re.exec(text)) !== null) {
           // 命令名作为参数取值出现（docker run --name mongo -p 27017 mongo）时不启用
-          if (!isCommandPosition(text, m.index)) continue;
-          const from = m.index + m[0].length;
+          const from = commandArgsStart(text, re.lastIndex);
+          if (spec.login && !isLoginCommand(text, from)) continue;
+          if (!isCommandPosition(text, m.index, re.lastIndex)) continue;
           const to = statementEnd(text, from);
           const segment = text.slice(from, to);
           // 同一语句里后面再出现的命令名，其参数段是本段的后缀：一次扫完，保持线性耗时
           re.lastIndex = Math.max(re.lastIndex, to);
-          if (spec.sub && !spec.sub.test(segment)) continue;
           const flagRe = new RegExp(`(?<![\\w-])-${spec.flag}(${spec.attached ? '(?=[^\\s-])|' : ''}[ \\t]+(?=[^\\s-]))`, 'g');
-          let f;
-          while ((f = flagRe.exec(segment)) !== null) {
+          for (const f of commandFlags(segment, flagRe)) {
             const arg = readArgValue(segment, f.index + f[0].length);
             if (!arg) continue;
             const separated = f[1].length > 0;
@@ -965,25 +1056,32 @@ export const CREDENTIAL_RULES = Object.freeze([
           re.lastIndex = Math.max(re.lastIndex, to);
         }
       }
-      // curl / wget 的 -u 用户:口令、--user 用户:口令（只脱敏冒号后的口令）；smbclient 的 -U 用户%口令
-      const userRe = /(?<![\w.\\/-])(?:curl|curl\.exe|smbclient|rpcclient)(?![\w.-])/gi;
+      // curl 的 -u 用户:口令、--user 用户:口令（只脱敏冒号后的口令）；smbclient 的 -U 用户%口令
+      const userRe = /(?<![\w.-])(?:curl|smbclient|rpcclient)(?:\.exe)?(?![\w.\\/:-])/gi;
       let m;
       while ((m = userRe.exec(text)) !== null) {
-        if (!isCommandPosition(text, m.index)) continue;
-        const from = m.index + m[0].length;
+        if (!isCommandPosition(text, m.index, userRe.lastIndex)) continue;
+        const from = commandArgsStart(text, userRe.lastIndex);
         const to = statementEnd(text, from);
         const segment = text.slice(from, to);
-        const isSmb = /^(?:smbclient|rpcclient)$/i.test(m[0]);
+        const isSmb = /^(?:smbclient|rpcclient)/i.test(m[0]);
         const optRe = isSmb ? /(?<![\w-])(?:-U|--user)(?:[ \t]+|=)(?=\S)/g : /(?<![\w-])(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?(?=[^\s-])/g;
-        let f;
-        while ((f = optRe.exec(segment)) !== null) {
-          const arg = readArgValue(segment, f.index + f[0].length);
+        for (const f of commandFlags(segment, optRe)) {
+          const arg = readArgValue(segment, f.index + f[0].length, { raw: true });
           if (!arg) continue;
           const sepIdx = arg.value.indexOf(isSmb ? '%' : ':');
           if (sepIdx <= 0) continue;
-          const pwd = arg.value.slice(sepIdx + 1);
+          let pwd = arg.value.slice(sepIdx + 1);
+          if (!arg.quoted) pwd = pwd.replace(/[,:\]}]+$/, '');
+          let start = from + arg.start + sepIdx + 1;
+          // -u svc:"口令" 仅在口令部分有引号，用户名与冒号应原样保留。
+          if (!pwd && !arg.quoted) {
+            const inner = readArgValue(segment, arg.end);
+            if (!inner?.quoted) continue;
+            pwd = inner.value;
+            start = from + inner.start;
+          }
           if (pwd.length < 3 || isReferenceOrPlaceholder(pwd) || /^\$/.test(pwd)) continue;
-          const start = from + arg.start + sepIdx + 1;
           out.push({ start, end: start + pwd.length });
         }
         userRe.lastIndex = Math.max(userRe.lastIndex, to);
@@ -1102,15 +1200,43 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
-      // XML 配置的属性对：<add key="DbPassword" value="X" />、<property name="db.password" value="X"/>（键名与赋值规则同一套判断）
-      if (!/value[ \t]*=/i.test(text)) return out;
-      const re = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,256})\3/gi;
+      // 每次只处理一个开始标签。按属性顺序读取完整引号对，避免把其他属性内的 key=、value= 或 > 当作边界。
+      if (!/value\s*=/i.test(text)) return out;
+      // 日志还会只摘出一对属性。没有标签边界时保留原有的同一行、相邻且键在前的片段识别。
+      if (!text.includes('<')) {
+        const pair = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,256})\3/gi;
+        for (const m of text.matchAll(pair)) {
+          const kind = credentialKeyKind(m[2]);
+          if (!kind || !looksLikeSecretValue(m[4], { kind, quoted: true })) continue;
+          const end = m.index + m[0].length - m[3].length;
+          out.push({ start: end - m[4].length, end });
+        }
+        return out;
+      }
+      const re = /<[A-Za-z_:][\w:.-]*(?=\s)[^<]*/g;
+      const attr = /\s+([\w:.-]+)(?:\s*=\s*(\\?["']))?/y;
       let m;
       while ((m = re.exec(text)) !== null) {
-        const kind = credentialKeyKind(m[2]);
-        if (!kind || !looksLikeSecretValue(m[4], { kind, quoted: true })) continue;
-        const start = m.index + m[0].length - m[3].length - m[4].length;
-        out.push({ start, end: start + m[4].length });
+        const tag = m[0];
+        attr.lastIndex = tag.search(/\s/);
+        let kind = '';
+        let a;
+        const values = [];
+        while ((a = attr.exec(tag)) !== null) {
+          if (!a[2]) continue; // HTML 表单也可有不带值的属性
+          const start = attr.lastIndex;
+          const end = tag.indexOf(a[2], start);
+          if (end < 0) break;
+          attr.lastIndex = end + a[2].length;
+          if (/^(?:key|name)$/i.test(a[1]) && end - start <= 80) kind ||= credentialKeyKind(tag.slice(start, end));
+          if (/^value$/i.test(a[1]) && end - start <= ARG_QUOTE_MAX) values.push({ start, end });
+        }
+        if (!kind) continue;
+        for (const { start, end } of values) {
+          if (looksLikeSecretValue(tag.slice(start, end), { kind, quoted: true })) {
+            out.push({ start: m.index + start, end: m.index + end });
+          }
+        }
       }
       return out;
     }
@@ -1122,20 +1248,30 @@ export const CREDENTIAL_RULES = Object.freeze([
       const out = [];
       // .pgpass 五字段，字段内的 \: 与 \\ 各算一个字符。单标签主机容易与冒号分隔的缓存键混淆，
       // 要求独占一行（允许中文标签前缀）且库名、用户名不纯为编号。带点主机及 localhost 仍允许嵌入文本。
-      const re = /(?<![\w.:/@\\#-])(\*|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(\d{1,5}|\*):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,256})(?=$|[\s'"`])/g;
+      const re = /(?<![\w.:/@\\#-])(\*|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(\d{1,5}|\*):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,128}):/g;
       let m;
       while ((m = re.exec(text)) !== null) {
-        const [, host, port, db, user, value] = m;
+        const [, host, port, db, user] = m;
         if (port !== '*' && !(Number(port) >= 1 && Number(port) <= 65535)) continue;
-        if (host !== '*' && host !== 'localhost' && !host.includes('.')) {
-          if (/^\d+$/.test(db) || /^\d+$/.test(user)) continue;
-          const before = text.slice(Math.max(0, m.index - 128), m.index);
-          const after = text.slice(re.lastIndex, re.lastIndex + 128);
-          if (!/(?:^|[\r\n：])[ \t]*$/.test(before) || !/^[ \t]*(?:[\r\n]|$)/.test(after)) continue;
+        const single = host !== '*' && host !== 'localhost' && !host.includes('.');
+        if (single && (/^\d+$/.test(db) || /^\d+$/.test(user))) continue;
+        const start = re.lastIndex;
+        // 独占行的第五字段允许空白，直到行尾；未转义的冒号仍表示多了一列。
+        // 不读完每一个候选之后的全部文本，以免同一长行上反复扫描。
+        let i = m.index;
+        while (i && (text[i - 1] === ' ' || text[i - 1] === '\t')) i -= 1;
+        const standalone = !i || /[\r\n：]/.test(text[i - 1]);
+        const tail = text.slice(start, start + ARG_QUOTE_MAX + 1);
+        const line = standalone && /^((?:\\[:\\ \t]|[^\r\n:\\]){1,512})(?=[\r\n]|$)/.exec(tail);
+        // 五字段已经给出边界，按去空白后的整体判断强度，替换仍使用原始行的完整区间。
+        if (line && looksLikeSecretValue(line[1].replace(/[ \t]/g, ''), { kind: 'password', quoted: true })) {
+          out.push({ start, end: start + line[1].length });
+          re.lastIndex = start + line[1].length;
+          continue;
         }
-        if (!looksLikeSecretValue(value, { kind: 'password' })) continue;
-        const start = m.index + m[0].length - value.length;
-        out.push({ start, end: start + value.length });
+        if (single) continue;
+        const value = /^((?:\\[:\\]|[^\s:'"`\\]){1,256})(?=$|[\s'"`])/.exec(tail)?.[1];
+        if (value && looksLikeSecretValue(value, { kind: 'password' })) out.push({ start, end: start + value.length });
       }
       return out;
     }
@@ -1153,8 +1289,8 @@ export const CREDENTIAL_RULES = Object.freeze([
       };
       let m;
       while ((m = re.exec(text)) !== null) {
-        if (!isCommandPosition(text, m.index)) continue;
-        const from = m.index + m[0].length;
+        if (!isCommandPosition(text, m.index, re.lastIndex)) continue;
+        const from = commandArgsStart(text, re.lastIndex);
         const to = statementEnd(text, from);
         re.lastIndex = Math.max(re.lastIndex, to);
         const tokens = tokenizeArgs(text, from, to);

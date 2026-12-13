@@ -1,9 +1,9 @@
 /**
- * 天工（TianGong）凭据识别固定回归语料（W1 第 3 轮验收按本语料判定验收线⑦的「写法」部分）
+ * 天工（TianGong）凭据识别固定回归语料（W1 验收线⑦的「写法」部分）
  * - 凭据组：逐条识别、脱敏后不含取值原文，MCP memory_save 校验拒收；正常组：逐条不改写、不拒收（规则、深度脱敏、memory_save 校验）
  * - 按来源分组：方案 W1a 点名的写法；第 1 轮 W1R1-01 的写法与子代理补报；第 2 轮 W1R2-05、06、07、18 的验收样本
  *   （t06、t18 各组、t01 的 variant 组、t02 / t05 / t17 的同类样本）；正常写法（点名的普通命令与计数字段、W1R1-23、W1R2-16 的误报样本、
- *   t12 的补充样本、新规则的防误报样本）
+ *   t12 的补充样本、新规则的防误报样本）；第 3 轮 W1R3-31～63 新写法与方案缺样
  * - 另含：脱敏片段位置（只替换取值本体）、语句切分与命令位置、病态长输入逐条规则线性耗时
  * - 全部凭据样本为合成值（不对应任何真实账号）；前缀类令牌按片段拼接，避免源码里出现完整的令牌形状
  */
@@ -31,12 +31,36 @@ const LTAI = 'LTAI' + '5tA1b2C3d4E5f6G7';
 const B64 = 'Ab12Cd34'.repeat(8) + '==';
 const PEM_HEAD = '-----BEGIN RSA ' + 'PRIVATE KEY-----';
 const PEM_TAIL = '-----END RSA ' + 'PRIVATE KEY-----';
+const BASIC = 'c3ZjOlB6OCFrTG0yUWE=';
+const SPACED = V + ' ' + H;
 
 // =============================================================================
 // 凭据组：[名称, 文本, 不得残留的取值]
 // =============================================================================
 
 const CREDENTIAL_CORPUS = {
+  'r3-plan-w1a': [
+    ['mongo', 'mongo -u admin -p ' + V, V],
+    ['pem_lower', PEM_HEAD.toLowerCase() + '\naxmd47yptnzb3cvy5o12\n' + PEM_TAIL.toLowerCase(), 'axmd47yptnzb3cvy5o12'],
+    ['double_ampersand', 'sqlcmd -i "a&&b.sql" -U sa -P ' + V, V],
+    ['after_and', 'echo hello && sqlcmd -P ' + V, V],
+    ['after_paren', '(sqlcmd -P ' + V + ')', V],
+    ['pgpass_cn', '连接说明：db:5432:shop:svc:' + V, V],
+    ['basic_positive', 'Authorization: Basic ' + BASIC, BASIC]
+  ],
+  'r3-c2': [
+    ['sudo_long_switch', 'sudo --non-interactive mysql -uroot -p' + H, H],
+    ['sudo_short_switch', 'sudo -n mysql -uroot -p' + H, H],
+    ['ssh_remote', 'ssh mongo mysql -p' + H, H],
+    ['password_space_quoted', 'sqlcmd -U sa -P "' + SPACED + '"', SPACED],
+    ['password_space_assignment', 'DB_PASS="' + SPACED + '"', SPACED],
+    ['password_space_zh', '密码是 "' + SPACED + '"', SPACED],
+    ['xml_swapped', '<add value="' + H + '" key="DbPassword" />', H],
+    ['xml_newline', '<add key="DbPassword"\n value="' + H + '" />', H],
+    ['pgpass_space', 'db.example.invalid:5432:shop:svc:' + SPACED, SPACED],
+    ['pgpass_single_host_space', 'db:5432:shop:svc:' + SPACED, SPACED],
+    ['curl_path', '/usr/bin/curl -u bob:' + H + ' https://svc.invalid', H]
+  ],
   // 第 2 轮横向复查：长说明、同一口令里的 @ 与 /、.pgpass 的单标签主机和转义字段
   'r2-sweep-a': [
     ['zh_desc_6', `密码现已经改成为 ${V}`, V],
@@ -74,7 +98,7 @@ const CREDENTIAL_CORPUS = {
     ['valkey_a', `valkey-cli -h 10.0.0.5 -a ${D} KEYS "*"`, D],
     ['sshpass_p', `sshpass -p '${V}' ssh root@host`, V],
     ['psexec_p', `psexec \\\\srv -u admin -p ${H} cmd`, H],
-    ['mongo_p', `mongosh "mongodb://10.0.0.5" -u admin -p ${H}`, H],
+    ['mongosh_p', `mongosh "mongodb://10.0.0.5" -u admin -p ${H}`, H],
     ['docker_login_p', `docker login -u bob -p ${V} registry.example.invalid`, V],
     ['podman_login_p', `podman login -u bob -p ${H} quay.example.invalid`, H],
     ['az_login_p', `az login -u bob@example.invalid -p ${H}`, H],
@@ -257,6 +281,44 @@ const CREDENTIAL_CORPUS = {
 // =============================================================================
 
 const NORMAL_CORPUS = {
+  'r3-plan-w1a': [
+    ['bypass', 'bypass=' + H],
+    ['compass', 'compass=' + H],
+    ['public_key_token', 'Culture=neutral, PublicKeyToken=adb9793829ddae60'],
+    ['color', "pass: '#009E73'"],
+    ['algorithm', '现场令牌 HMAC-SHA256 签名密钥提供器'],
+    ['member_value', 'Password = TestAppFactory.TestAdminPassword'],
+    ['camel_value', 'password = userPassword'],
+    ['separated_value', "SitesPasscode: 'sites:passcode'"],
+    ['ternary', "const verdictClass = energy.passed ? 'badge--pass' : 'badge--fail';"],
+    ['operators', 'const auditPass = violations === 0 && !hasStall;'],
+    ['report_pass_colon', 'Step 1 PASS: https://example.invalid/page loaded'],
+    ['choose_key', '请选择密钥 fde-keypair 要绑定的主机'],
+    ['without', 'cmd --without-password shop'],
+    ['disable', 'cmd --disable-password shop'],
+    ['ignore', 'cmd --ignore-password shop'],
+    ['ask', 'ansible-playbook --ask-pass site.yml'],
+    ['prompt', 'cmd --prompt-password shop'],
+    ['attempt_count', '密码输入次数为 12345678'],
+    ['key_numeric', '密钥为 20480000'],
+    ['alt_key_numeric', '秘钥为 20480000'],
+    ['relative_path', '密码：config/deploy'],
+    ['pgpass_numeric_db', 'cache:123:42:user:profileData1'],
+    ['basic_dotted', 'basic configuration.setup.guide'],
+    ['docker_name_port_mapping', 'docker run --name mongo -p 27017:27017 mongo']
+  ],
+  'r3-c2': [
+    ['sudo_user', 'sudo --user mongo ssh server -p 2222'],
+    ['docker_short_name', 'docker run -h mongo -p 27017 mongo'],
+    ['ssh_host', 'ssh mongo -p 2222'],
+    ['password_space_code', 'DB_PASS="getPassword(1, 2)"'],
+    ['password_space_placeholder', '密码是 "<enter password>"'],
+    ['password_space_prose', 'password="enter a password"'],
+    ['xml_other_node', '<add key="DbPassword"/>\n<add value="' + H + '"/>'],
+    ['xml_reversed_normal', '<add value="' + H + '" key="LogLevel"/>'],
+    ['pgpass_space_fragment', '说明 db:5432:db:svc:' + SPACED],
+    ['curl_option_value', 'tool --binary /usr/bin/curl -u id:demo']
+  ],
   'r2-sweep-a': [
     ['zh_password_meta', '密码的最小长度已经由管理员改为 12345678'],
     ['zh_note_meta', '密码（有效期）：20261231'],
@@ -397,6 +459,42 @@ function memorySaveRejected(text) {
   return res.ok === false && res.code === 'SECRET_DETECTED';
 }
 
+// 方案逐项核对样本内容与分组，防止同名样本换成另一种写法后总数仍通过。
+const requiredForms = [
+  [37, CREDENTIAL_CORPUS, 'mongo', /^mongo\s+.*-p\s+\S+/],
+  [38, NORMAL_CORPUS, 'bypass', /^bypass=\S+/],
+  [39, NORMAL_CORPUS, 'compass', /^compass=\S+/],
+  [40, NORMAL_CORPUS, 'public_key_token', /PublicKeyToken=\w*[a-f]\w*/],
+  [41, NORMAL_CORPUS, 'color', /pass: '#[\da-f]{6}'/i],
+  [42, NORMAL_CORPUS, 'algorithm', /令牌 HMAC-SHA256/],
+  [43, NORMAL_CORPUS, 'member_value', /Password = \w+\.\w+$/],
+  [44, NORMAL_CORPUS, 'camel_value', /password = [a-z]+[A-Z][a-z]+$/],
+  [45, NORMAL_CORPUS, 'separated_value', /Passcode: '[a-z]+:[a-z]+'/],
+  [46, NORMAL_CORPUS, 'ternary', /\? '[^']+-pass' : /],
+  [47, NORMAL_CORPUS, 'operators', /auditPass = .*=== .*&&/],
+  [48, NORMAL_CORPUS, 'report_pass_colon', /\bPASS: \S+/],
+  [49, NORMAL_CORPUS, 'choose_key', /请选择密钥 \S+/],
+  [50, CREDENTIAL_CORPUS, 'pem_lower', /-----begin rsa private key-----\n[a-z0-9]+/],
+  [51, CREDENTIAL_CORPUS, 'double_ampersand', /"[^"]+&&[^"]+" .*?-P \S+/],
+  [52, CREDENTIAL_CORPUS, 'after_and', /&& sqlcmd -P \S+/],
+  [53, CREDENTIAL_CORPUS, 'after_paren', /\(sqlcmd -P \S+\)/],
+  [54, NORMAL_CORPUS, 'without', /--without-password \S+/],
+  [55, NORMAL_CORPUS, 'disable', /--disable-password \S+/],
+  [56, NORMAL_CORPUS, 'ignore', /--ignore-password \S+/],
+  [57, NORMAL_CORPUS, 'prompt', /--prompt-password \S+/],
+  [58, NORMAL_CORPUS, 'attempt_count', /密码输入次数为 \d+/],
+  [59, NORMAL_CORPUS, 'alt_key_numeric', /秘钥为 \d+/],
+  [60, CREDENTIAL_CORPUS, 'pgpass_cn', /：\w+:\d+:\w+:\w+:\S+/],
+  [61, NORMAL_CORPUS, 'pgpass_numeric_db', /^\w+:\d+:\d+:[a-z]+:\S+/],
+  [62, CREDENTIAL_CORPUS, 'basic_positive', /Authorization: Basic [A-Za-z0-9+/=]{16,}/],
+  [63, NORMAL_CORPUS, 'basic_dotted', /\bbasic [a-z]+\.[a-z]+\.[a-z]+/i]
+];
+for (const [id, corpus, name, form] of requiredForms) {
+  test('W1R3-' + id + ' 固定语料包含 ' + name, () => {
+    assert.ok(Object.values(corpus).flat().some(([key, text]) => key === name && form.test(text)));
+  });
+}
+
 test('SA-13 全文索引按固定语料逐条脱敏，保留路径和正常命令，继续去掉控制符与会话地址', () => {
   const failures = [];
   for (const [name, text, secret] of Object.values(CREDENTIAL_CORPUS).flat()) {
@@ -483,6 +581,7 @@ test('回归语料·凭据组：每条都识别，脱敏后不含取值原文，
       if (red.count < 1 || red.text.includes(secret)) failures.push(`${group}/${name}：脱敏后残留取值`);
       if (JSON.stringify(deep.value).includes(secret)) failures.push(`${group}/${name}：深度脱敏后残留取值`);
       if (!memorySaveRejected(text)) failures.push(`${group}/${name}：memory_save 未拒收`);
+      if (validateMemoryPatch({ reason: '语料复核', body: text }).code !== 'SECRET_DETECTED') failures.push(`${group}/${name}：修订未拒收`);
     }
   }
   assert.deepEqual(failures, []);
@@ -498,6 +597,7 @@ test('回归语料·正常组：每条都不改写、不拒收（规则、深度
       if (redactCredentials(text).text !== text) failures.push(`${group}/${name}：被改写`);
       if (redactCredentialsDeep({ text }).value.text !== text) failures.push(`${group}/${name}：深度脱敏改写`);
       if (memorySaveRejected(text)) failures.push(`${group}/${name}：memory_save 拒收`);
+      if (!validateMemoryPatch({ reason: '语料复核', body: text }).ok) failures.push(`${group}/${name}：修订拒收`);
     }
   }
   assert.deepEqual(failures, []);
@@ -607,6 +707,12 @@ test('W1R2-19 病态长输入逐条规则线性耗时：a= 与 a:// 重复 5 万
     net_use_repeat: 'net use \\\\s\\x '.repeat(3500),
     dotnet_args: 'dotnet user-secrets set ' + 'a '.repeat(25000),
     xml_pairs: 'key="password" value="Ab12cd34" '.repeat(1500),
+    xml_unclosed: '<add value="a > b" '.repeat(3000) + 'key="DbPassword"',
+    xml_whitespace: '<add ' + ' '.repeat(50000) + 'value="x">',
+    command_host: 'ssh -i key mongo -p 2222; '.repeat(2000),
+    command_paths: 'echo /usr/bin/curl '.repeat(2600),
+    pgpass_spaces: 'db:5432:d:u:' + ' '.repeat(50000),
+    pgpass_many: 'db:5432:d:u:a '.repeat(3600),
     pgpass_dots: 'a.'.repeat(25000) + ':5432:d:u:Secret123',
     pgpass_escapes: 'db:5432:' + '\\:'.repeat(25000) + ':u:Secret123',
     pgpass_slashes: 'db:5432:' + '\\'.repeat(50000),
