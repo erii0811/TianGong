@@ -68,6 +68,8 @@ export function detectCorrections(text, context = {}) {
   if (probe.length > 150 && /(?:补充|新增|收紧|补入|修改|完善).{0,35}(?:规则|条款|约束|AGENTS\.md)/i.test(probe)) return [];
   // 引文与举例不参与识别。用分句保留用户在其余正文里给出的独立反馈。
   const clauses = probe.replace(/@\[[^\]]*\]|「[^」]*」|“[^”]*”|\x60[^\x60]*\x60/g, ' ')
+    // 只去掉被否定的动作。后半句仍可能要求修改，且「不要写死」本身就是约束。
+    .replace(/(?:并未|未曾|没有|没)(?:再|被|使用|采用)?(?:硬编码|写死)|(?:不必|不用|无需|不需要|不要|别)(?:再|执行|进行)?(?:回滚|撤回|回退|撤销|改回去)/g, ' ')
     .split(/[。；;！？!?\n]|[，,](?=比如|例如|举例)/).map((s) => s.trim())
     .filter((s) => s && !NOT_FEEDBACK.some((re) => re.test(s)));
   const result = CORRECTION_CATEGORIES.filter(({ id, re }) => clauses.some((s) => {
@@ -123,6 +125,7 @@ export function classifyDegradeReason(text) {
 // 状态必须是本轮结论；不能把文档中的枚举、否定和示例当作报告。
 const STATUS = /\b(?:PARTIAL|BLOCKED)\b/;
 const REPORT = [
+  /(?:缺少?|没有|未配(?:置)?|无法连接)(?:可用的?|真实的?)?(?:测试库|测试数据库|数据库|真机|实体设备).{0,28}(?:只|仅)(?:能|可)(?:做|进行|查看|检查|核对|验证)?(?:代码|静态|单测|单元测试|编译)/,
   // 中英文子会话都可能只回报阻碍项而不使用状态码。
   /\breported\b.{0,60}\b(?:blockers?|blocked|context truncation|access denied|missing permissions?)\b/i,
   /(?:回报|报告|汇报).{0,14}(?:阻塞|阻碍|无法继续)|(?:受阻|阻塞|无法继续)[，,：: ]{1,4}(?:等待|需要|请你)/,
@@ -164,7 +167,11 @@ export function classifyDegradeText(text, context = {}) {
       if (!explicit && META.test(sentence)) continue;
       if (raw.startsWith('>') && isExample) continue;
       const needsConsent = manual && /(?:停在|卡在|停留在).{0,20}(?:开通|条款|授权|许可|认证)(?:确认)?页/.test(s);
-      if (!needsConsent && !STATUS.test(s) && !REPORT.some((re) => re.test(s))) continue;
+      // 历史状态和否认使用替身只在当前短语内排除，保留同句另一个尚未解决的问题。
+      const claim = s
+        .replace(/(?:先前|之前|此前|原先|原本|上次).{0,24}?(?:BLOCKED|PARTIAL|受阻|阻塞).{0,22}?已(?:经)?(?:解决|修复|排除)/g, ' ')
+        .replace(/(?:未曾?|没有|没|不曾|并非)(?:使用|采用|改用|通过|用)了?(?:内存替身|内存\s{0,3}mock|模拟数据|桩数据)/gi, ' ');
+      if (!needsConsent && !STATUS.test(claim) && !REPORT.some((re) => re.test(claim))) continue;
       if (NEGATIVE.test(s)) continue;
       // 以本轮状态或降级声明开始的段落为主。没有说明原因时，不从无关章节猜测。
       const section = text.slice(start, offset + 500);

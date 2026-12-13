@@ -65,6 +65,25 @@ test('排除状态示例、引用、否定、计划、模型降档与已解除�
   assert.equal(classifyDegradeText('没有 BLOCKED 项。\n但未走真实入口，仅执行了离线检查。'), 'missing_entry');
 });
 
+test('肯定未写死、否决回退不算纠正，同一追问的其他纠正仍保留', () => {
+  assert.deepEqual(detectCorrections('确认过了，界面没有写死配色。'), []);
+  assert.deepEqual(detectCorrections('本轮无需回滚，照常继续。'), []);
+  assert.deepEqual(detectCorrections('本轮不用回滚，但是路径仍然写死了。'), ['hardcoded']);
+  assert.ok(detectCorrections('不要把阈值写死。').includes('hardcoded'));
+  assert.ok(detectCorrections('参数没有写死，但是端口又硬编码了。').includes('hardcoded'));
+});
+
+test('区分收尾时已经解决的阻碍、否认替代测试和正在受限的验证', () => {
+  assert.equal(classifyDegradeText('先前为 BLOCKED，目前已经解决。'), '');
+  assert.equal(classifyDegradeText('本次未使用模拟数据进行校验，全部通过硬件联测。'), '');
+  assert.equal(classifyDegradeText('这次没有采用模拟数据进行测试，已经完成了真机测试。'), '');
+  assert.equal(classifyDegradeText('未用模拟数据测试，但是缺少测试库，本轮只能检查代码。'), 'missing_database');
+  assert.equal(classifyDegradeText('没有测试数据库，本轮只能检查代码，无法完成联调。'), 'missing_database');
+  assert.equal(classifyDegradeText('已有测试库，只能检查代码风格的说法不成立。'), '');
+  assert.equal(classifyDegradeText('之前 BLOCKED，现已解决。但仍未走真实入口。'), 'missing_entry');
+  assert.equal(classifyDegradeText('之前 BLOCKED，目前已解决，但还有一项未走真实入口。'), 'missing_entry');
+});
+
 test('兼容九类纠正、长内容和空值，单标签入口与多标签第一项一致', () => {
   assert.equal(CORRECTION_CATEGORIES.length, 9);
   assert.equal(DEGRADE_REASONS.length, 7);
