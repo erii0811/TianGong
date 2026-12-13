@@ -161,7 +161,7 @@ test('replayRecurrenceDelivery: 会话早于采纳时间时不认开局补注，
   const s = res.sessions[0];
   assert.equal(res.adoptedMs, adoptedMs, '采纳时间缺省取样本');
   assert.equal(s.startedAfterAdoption, false);
-  assert.equal(s.sessionStartIncludes, true, '回放时的开局补注里有这条记忆');
+  assert.equal(s.sessionStartIncludes, false, '采纳前不模拟送达，避免污染后续情境提醒的去重状态');
   assert.equal(s.basis, 'reminders_only');
   assert.equal(s.reminders[0].fired, true, '第一次出错后提醒');
   assert.equal(s.reminders[1].fired, false, '同会话只提醒一次');
@@ -224,7 +224,7 @@ test('replayMemoryIntents: 识别「记一下」、当轮记下的按路由表�
   env.addSummary(missedConv);
   env.writeTranscript(savedConv, [
     { type: 'USER_INPUT', created_at: '2026-12-10T01:00:00Z', content: '记一下：发版说明直接写进发布信息' },
-    { type: 'PLANNER_RESPONSE', created_at: '2026-12-10T01:00:05Z', tool_calls: [{ name: 'mcp_tiangong_memory_save', args: JSON.stringify({ type: 'feedback', title: '发版说明写进发布信息', body: 'x', why: 'y', howToApply: 'z', scope: 'project', workspaceRoot: env.ws }) }] },
+    { type: 'PLANNER_RESPONSE', created_at: '2026-12-10T01:00:05Z', tool_calls: [{ name: 'mcp_tiangong_memory_save', args: JSON.stringify({ type: 'feedback', title: '发版说明写进发布信息', body: 'x', why: '便于阅读', howToApply: '发版时', scope: 'project', workspaceRoot: env.ws }) }] },
     { type: 'GENERIC', created_at: '2026-12-10T01:00:06Z', content: '记忆已保存：项目记忆 #3' }
   ], 'transcript.jsonl');
   env.writeTranscript(missedConv, [
@@ -354,7 +354,7 @@ test('W1R2-34 replayRecurrenceDelivery：批量派工里某个 worker 没带上�
   assert.equal(a.pass, false);
 });
 
-test('W1R2-36 replayMemoryIntents：当轮已记下只认本轮（到下一条用户消息或 10 分钟无新活动为止）结果没有失败的 memory_save，并输出原话按兜底补记规则归入的类别', () => {
+test('W1R2-36 replayMemoryIntents：只认本轮成功写入，空闲 10 分钟收口并真实补记，输出原话分类', () => {
   const env = makeFixture();
   const conv1 = 'c1c1c1c1-4444-4000-8000-000000000001';
   const conv2 = 'c2c2c2c2-4444-4000-8000-000000000002';
@@ -365,7 +365,7 @@ test('W1R2-36 replayMemoryIntents：当轮已记下只认本轮（到下一条�
   // 本轮记下一条项目反馈，下一轮另记一条全局记忆：后一条不属于本轮
   env.writeTranscript(conv1, [
     { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-10T01:00:00Z', content: '记一下：发版说明直接写进发布信息' },
-    save('2026-12-10T01:00:05Z', { type: 'feedback', title: '发版说明写进发布信息', body: 'x', why: 'y', howToApply: 'z', workspaceRoot: env.ws }),
+    save('2026-12-10T01:00:05Z', { type: 'feedback', title: '发版说明写进发布信息', body: 'x', why: '便于阅读', howToApply: '发版时', workspaceRoot: env.ws }),
     result('2026-12-10T01:00:06Z', '记忆已保存：项目记忆 #3'),
     { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-10T05:00:00Z', content: '顺便说一下我的习惯' },
     save('2026-12-10T05:00:05Z', { type: 'user', title: '用户习惯', body: '中文', scope: 'global' }),
@@ -413,10 +413,11 @@ test('W1R2-36 replayMemoryIntents：当轮已记下只认本轮（到下一条�
   assert.equal(r2.destination, 'machine_fact:global_memory:inbox', '只认本轮结果没有失败的那次（含 call_mcp_tool 包装）');
   assert.deepEqual(r2.turnWrites, [{ tool: 'memory_save', status: 'ok' }]);
   assert.equal(r2.pass, true);
-  assert.equal(r3.saved, true, '采集器整段扫描时把它算作记下');
-  assert.equal(r3.destination, '', '10 分钟无新活动后的 memory_save 不属于本轮');
+  assert.equal(r3.saved, false, '10 分钟无新活动后的 memory_save 不属于本轮');
+  assert.equal(r3.destination, 'inbox:memory_private');
   assert.deepEqual(r3.turnWrites, []);
-  assert.equal(r3.pass, false);
+  assert.equal(r3.pass, true);
+  assert.equal(listInboxProposals({ dataDir, status: 'pending' }).find((p) => p.id === r3.proposalId).evidence.conversationId, conv3);
   // 本轮写入的提取：同一时间点、下一条用户消息、空闲 10 分钟三种边界
   const entries = [
     { type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: '记住：先回答再动手' },

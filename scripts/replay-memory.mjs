@@ -128,14 +128,14 @@ async function runRecurrence(flags) {
   for (const s of result.sessions) {
     let basis;
     if (s.kind === 'main') {
-      const reminderText = `报错提醒 ${s.reminders.filter((r) => r.fired).length}/${s.reminders.length} 次命中（定位 ${s.reminders.filter((r) => r.located).length} 次，同会话只提醒一次）`;
+      const reminderText = `复发前覆盖 ${s.coveredRecurrences}/${s.recurrences} 次，报错提醒 ${s.reminders.filter((r) => r.fired).length}/${s.reminders.length} 次命中（定位 ${s.reminders.filter((r) => r.located).length} 次，同会话只提醒一次）`;
       basis = s.startedAfterAdoption
         ? `会话开始晚于采纳；开局补注${s.sessionStartIncludes ? '含' : '不含'} #${memoryId}；${reminderText}`
         : `会话开始早于采纳或时间未知，只按出错前的情境提醒判定；${reminderText}`;
     } else {
       const own = s.ownDispatchBeforeRecurrence
         ? `早于首次复发，派给它的那份改写${s.ownDispatchIncluding ? '含' : '不含'} #${memoryId}`
-        : (s.ownDispatchFound ? '晚于首次复发' : (s.ownDispatchUndelivered > 0 ? '有派工但没带上任何记忆' : '未找到'));
+        : (s.ownDispatchFound ? '未能证明采纳早于派工且派工早于首次复发' : (s.ownDispatchUndelivered > 0 ? '有派工但没带上任何记忆' : '未找到'));
       basis = `父会话采纳后 swarm(add) ${s.parentSwarmAddsIncluding}/${s.parentSwarmAdds} 次派出的 worker 全部带上 #${memoryId}（共派出 ${s.parentDispatchedWorkers} 个）；本 worker 派工${own}`;
     }
     lines.push(`| ${s.conversationId.slice(0, 8)} | ${s.kind === 'main' ? '主会话' : 'worker'} | ${s.recurrences} | ${basis} | ${s.pass ? '是' : '否'} |`);
@@ -162,7 +162,7 @@ async function runIntents(flags) {
     '# 验收④ 回放：近 14 天「记一下」',
     '',
     `- 逐条通过 ${result.passed} / ${result.total}${result.allPassed ? '（全部通过）' : '（未全部通过）'}`,
-    '- 当轮记下的只认本轮（到下一条用户消息或 10 分钟无新活动为止）结果没有失败的 memory_save；「原话类别」是原话按兜底补记规则归入的 §2.5 类别，与实际去向不一致的标「待人工对照」',
+    '- 只认本轮（到下一条用户消息或 10 分钟无新活动为止）参数与成功回执可核对的天工 memory_save / memory_update，回执未知时兜底入库并留待核验；「原话类别」是原话按兜底补记规则归入的 §2.5 类别，与实际去向不一致的标「待人工对照」',
     '',
     '| 会话 | 时间 | 识别 | 当轮记下 | 入库 | 去向 | 原话类别 | 通过 |',
     '| --- | --- | --- | --- | --- | --- | --- | --- |'
@@ -170,7 +170,7 @@ async function runIntents(flags) {
   const inboxText = { created: '新建', merged: '合并', rejected: '拒收' };
   for (const r of result.results) {
     const category = r.quoteRoute ? `${r.quoteRoute}（${r.quoteRouteLabel}）${r.saved && !r.routeMatchesQuote ? '，待人工对照' : ''}` : '—';
-    lines.push(`| ${r.conversationId.slice(0, 8)} | ${r.at} | ${r.detected ? '是' : '否'} | ${r.saved ? '是' : '否'} | ${inboxText[r.inbox] || '—'} | ${r.destination || '—'} | ${category} | ${r.pass ? '是' : '否'} |`);
+    lines.push(`| ${r.conversationId.slice(0, 8)} | ${r.at} | ${r.detected ? '是' : '否'} | ${r.saved ? '是' : '否'} | ${inboxText[r.inbox] || '—'} | ${r.destination || '—'}${r.review ? '（待核验，' + r.review + '）' : ''} | ${category} | ${r.pass ? '是' : '否'} |`);
   }
   writeOutputs(outDir, 'w1b-replay-intents', result, `${lines.join('\n')}\n`);
   return result;

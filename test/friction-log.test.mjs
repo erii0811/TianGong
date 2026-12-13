@@ -1245,7 +1245,7 @@ for (const [first, label] of [
   });
 }
 
-test('W1R2-15 复查上限：摘要一直查不到时，最多约半小时、6 轮后按「不是提炼会话」定论并补采，暂存的门禁事件照常计入；工作区明确不在天工目录的顶层会话不等', () => {
+test('W1R2-15 / W1R3-16 复查上限：半小时、6 轮后补采到待判区，不丢命令和门禁；工作区明确不在天工目录的顶层会话不等', () => {
   const dataDir = makeTempDir('tg-fc-limit-data-');
   const appDataDir = makeTempDir('tg-fc-limit-app-');
   const wsRoot = makeTempDir('tg-fc-limit-ws-');
@@ -1270,14 +1270,25 @@ test('W1R2-15 复查上限：摘要一直查不到时，最多约半小时、6 �
   const mid = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
   assert.equal(mid.sessions[ghost].evolveChecked, false);
   assert.equal(mid.sessions[ghost].evolvePending.reason, 'summary_gap');
-  // 达到 6 轮且满半小时：定论为不是提炼会话，失败命令与门禁事件补采（内容没丢）
+  // 达到 6 轮且满半小时：失败命令与门禁事件均已补采到待判区，尚不进入正式统计。
   last = collectFrictionSignalsOnce({ dataDir, appDataDir, now: t0 + 31 * 60_000, windowMs: 7 * 24 * 3600_000 });
-  assert.equal(last.signalsByType.cmd_fail, 1, '超过上限后补采失败命令');
-  assert.equal(last.signalsByType.gate_intercept, 1, '暂存的门禁事件照常计入');
+  assert.equal(last.heldSignals, 2);
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    const signals = db.prepare('SELECT signal_json FROM evolve_pending_signals WHERE conversation_id = ?').all(ghost);
+    assert.deepEqual(signals.map((s) => JSON.parse(s.signal_json).signalType).sort(), ['cmd_fail', 'gate_intercept']);
+  } finally {
+    db.close();
+  }
   const done = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
-  assert.equal(done.sessions[ghost].evolveChecked, true);
+  assert.equal(done.sessions[ghost].evolveChecked, false);
   assert.equal(done.sessions[ghost].evolveExcluded, false);
   assert.equal((done.deferredEvents || []).length, 0);
+  writeSummaryRows(appDataDir, [{ id: normal, workspace: wsRoot }, { id: ghost, workspace: wsRoot }]);
+  const confirmed = collectFrictionSignalsOnce({ dataDir, appDataDir, now: t0 + 36 * 60_000, windowMs: 7 * 24 * 3600_000 });
+  assert.equal(confirmed.signalsByType.cmd_fail, 1);
+  assert.equal(confirmed.signalsByType.gate_intercept, 1);
+  assert.equal(confirmed.heldSignals, 0);
 });
 
 test('W1R2-15 同类：只在事件日志里出现、会话摘要里还没有的会话，门禁事件暂存到能判定；「天工演进」编号读不到时同样暂存，配置恢复后按项目丢弃', () => {

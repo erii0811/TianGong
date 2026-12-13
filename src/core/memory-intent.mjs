@@ -82,7 +82,34 @@ export function quoteForEvidence(text, maxChars = MAX_QUOTE_CHARS) {
  * 判断工具调用是否为天工即时记忆写入（memory_save / memory_update；含急加载工具名与 call_mcp_tool 内层工具名）
  */
 export function isMemoryWriteToolName(name) {
-  return /(?:^|[_.-])memory_(?:save|update)$/i.test(String(name || '').trim());
+  return /^(?:(?:mcp[_.-]{1,2})?tiangong(?:[_.-]{1,2}tiangong)?[_.-]{1,2})?memory_(?:save|update)$/i.test(String(name || '').trim());
+}
+
+/** 包装调用须明确来自天工，不能凭另一家服务的同名工具认定已记下。 */
+export function isTiangongServer(name) {
+  return /^tiangong(?:[_.-]{1,2}tiangong)?$/i.test(String(name || '').trim());
+}
+
+/** 只去除开头的宿主时间行，绝不搜索正文里的成功字样。 */
+export function memoryWriteReceipt(tool, content) {
+  const text = String(content || '').trimStart().replace(/^(?:(?:Created At|Completed At):[^\r\n]*\r?\n[ \t\r\n]*)+/i, '');
+  const update = /memory_update$/i.test(tool);
+  if (/^记忆未(?:保存|修订)/.test(text)) return { status: 'failed' };
+  if (!(update ? /^记忆已修订(?:[：:\s]|$)/ : /^记忆已保存(?:为待批提案|[：:\s]|$)/).test(text)) return { status: 'unknown' };
+  const receipt = { status: 'ok' };
+  const body = text.slice(5).replace(/^[：:\s]+/, '');
+  const direct = /^项目记忆\s*#(\d+)(?:\s+已修订)?(?:[（(\s]|$)/.exec(body);
+  if (direct) return { ...receipt, id: Number(direct[1]), scope: 'project_private', governance: 'immediate' };
+  const scopes = { 全局记忆: 'global', 技术栈记忆: 'stack', 仓库共享经验: 'project_shared' };
+  if (update) {
+    const m = /^(全局记忆|技术栈记忆|仓库共享经验)的修订已提交为提案\s*#(\d+)(?:[，,\s]|$)/.exec(body);
+    if (m) return { ...receipt, proposalId: Number(m[2]), scope: scopes[m[1]], governance: 'inbox' };
+  } else {
+    const m = /^为待批提案\s*#(\d+)(?:（(全局记忆|仓库共享经验)[，,])?/.exec(body);
+    if (m) return { ...receipt, proposalId: Number(m[1]), scope: scopes[m[2]], governance: 'inbox' };
+    if (body.startsWith('已进收件箱')) return { ...receipt, governance: 'inbox' };
+  }
+  return receipt;
 }
 
 /**
@@ -243,11 +270,11 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
     route = 'cross_project_preference';
     memoryType = practice ? 'feedback' : 'user';
   }
-  let rationale = '用户明确要求记下，但本轮没有调用 memory_save；请核对内容后批准或修改';
+  let rationale = '用户明确要求记下，但本轮未确认记忆写入成功；请核对内容后批准或修改';
   if (routePending) {
-    rationale = `用户明确要求记下，本轮没有调用 memory_save；相关内容写进了其他工作区（${candidates.map((c) => c.workspaceRoot).join('、')}），去向待定：可能属于那个项目，也可能是跨项目或本机内容。暂按全局记忆提出，${onlyCandidateHash ? '提案已挂在该工作区上，属于该项目时审批改为项目记忆即可' : '请审批时确认归属'}`;
+    rationale = `用户明确要求记下，本轮未确认记忆写入成功；相关内容写进了其他工作区（${candidates.map((c) => c.workspaceRoot).join('、')}），去向待定：可能属于那个项目，也可能是跨项目或本机内容。暂按全局记忆提出，${onlyCandidateHash ? '提案已挂在该工作区上，属于该项目时审批改为项目记忆即可' : '请审批时确认归属'}`;
   } else if (global && workspaceHash) {
-    rationale = '用户明确要求记下，本轮没有调用 memory_save；相关内容写在了工作区之外，按跨项目或本机内容提为全局记忆（需要时可改为项目记忆）';
+    rationale = '用户明确要求记下，本轮未确认记忆写入成功；相关内容写在了工作区之外，按跨项目或本机内容提为全局记忆（需要时可改为项目记忆）';
   }
   // 路由依据真实路径判断，只在输出边界处理证据和去重标识。
   if (findCredentials(conversationId).length) {
@@ -292,7 +319,7 @@ export function buildCorrectionProposal({ conversationId = '', workspaceHash = '
     targetKind: workspaceHash ? 'memory_private' : 'memory_global',
     workspaceHash,
     title: `用户纠正：${label}`,
-    rationale: `用户在会话中纠正了做法（${label}），本轮没有调用 memory_save；请把它写成一条做法反馈后批准`,
+    rationale: `用户在会话中纠正了做法（${label}），本轮未确认记忆写入成功；请把它写成一条做法反馈后批准`,
     evidence: {
       source: 'correction_fallback',
       category,

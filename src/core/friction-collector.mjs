@@ -3,7 +3,7 @@
  * - 增量扫描近 24h 活跃、最多 20 个 Antigravity 会话的 transcript.jsonl 尾部（不整文件读取超大文件）
  * - 增量读取 ${PLUGIN_DATA}/events.jsonl（支持滚动压缩检测）提取 gate_intercept / escape_hatch
  * - 同步消化 pending-signals.jsonl 归并后的 memory_hit（回写 hit_count / last_hit_ms）与 user_correction（#memory-stale）
- * - 兜底补记（§5.2）：识别用户消息里的显式记忆意图与纠正，同一轮模型没调 memory_save 时生成待审提案（附脱敏原话与本轮写入的文件）
+ * - 兜底补记（§5.2）：识别用户消息里的显式记忆意图与纠正，本轮未确认成功写入时生成待审提案（附脱敏原话与本轮写入的文件）
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
  */
 
@@ -44,7 +44,9 @@ import {
   insertFrictionSignals,
   listConversationsMissingWorkspace,
   listRecordedWorkspaceMetas,
-  mergePendingSignalsFile
+  mergePendingSignalsFile,
+  openEvolutionDb,
+  withEvolutionWriteTransaction
 } from './evolution-store.mjs';
 import { readEvolveProjectId } from './evolve-workspace.mjs';
 import {
@@ -65,6 +67,8 @@ import {
   detectCorrections,
   detectMemoryIntent,
   isMemoryWriteToolName,
+  isTiangongServer,
+  memoryWriteReceipt,
   quoteForEvidence
 } from './memory-intent.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
@@ -94,19 +98,19 @@ const INTENT_FINALIZE_IDLE_MS = 10 * 60 * 1000;
 const MAX_INTENT_WRITES = 12;
 const MAX_CONTEXT_SUMMARY_CHARS = 300;
 // 「是不是提炼会话」判不了时的复查上限：本轮不扫描、不推进游标、不缓存结论，下一轮再查；
-// 连续判不了达到次数且距第一次达到时长后按「不是提炼会话」定论（照常采集，游标没推进过，不丢内容）：
+// 连续同因判不了达到次数且距第一次达到时长后补采到独立待判区，继续复查，未确认不参与聚类和提案：
 // - summary_gap：会话摘要里查不到这个会话或会话库读不到（W0 实测子代理首轮时会话库里还没有它的记录；会话库被 AG 写锁占住）。
 //   最多等约半小时（Sidecar 每 5 分钟采集一次，约 6 轮）
 // - project_empty：摘要行在、所属项目为空、又看不出工作区（「天工演进」项目里的会话工作区就是天工目录）。
-//   行已经写出，所属项目只可能晚几秒，复查一次（至少隔 1 分钟）即定论
+//   复查一次（至少隔 1 分钟）仍不明确则转入待判区
 // - config_unreadable：「天工演进」项目编号读不到（config.json 读不出），不设上限，修好配置之前一直等
 export const EVOLVE_PENDING_LIMITS = Object.freeze({
   summary_gap: Object.freeze({ checks: 6, ms: 30 * 60 * 1000 }),
   project_empty: Object.freeze({ checks: 2, ms: 60 * 1000 })
 });
-// 判不了归属的门禁与逃生口事件先暂存在采集状态里，等会话能判定再计入（与会话复查同一上限，超限后照常计入）；
-// 暂存条数上限防止异常时无限增长，超出时最早的一批按当时的判断直接计入
+// 暂存队列按 uid 保序去重，超过上限的部分与超时补采一样进入独立待判区。
 const MAX_DEFERRED_EVENT_SIGNALS = 200;
+const PENDING_REVIEW_BATCH = 500;
 
 const COMMAND_TOOLS = new Set([
   'run_command',
@@ -276,7 +280,7 @@ function parseMemoryGetIds(args) {
 /**
  * 从单条 PLANNER_RESPONSE 中提取有序工具调用意图（命令与文件编辑；memory_get 附带记忆编号供送达记账回填会话）
  */
-export function extractToolCallsFromEntry(entry) {
+export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
   if (!entry || typeof entry !== 'object') return [];
   if (String(entry.type || '').toUpperCase() !== 'PLANNER_RESPONSE') return [];
   if (!Array.isArray(entry.tool_calls)) return [];
@@ -286,6 +290,20 @@ export function extractToolCallsFromEntry(entry) {
     if (!tc || typeof tc !== 'object') continue;
     const rawName = String(tc.name || '').trim();
     if (!rawName) continue;
+    // 有调用编号时按编号配对，只保存不可逆摘要。入参仅在回放的内存中使用。
+    const callKey = toolCallKey(tc.id ?? tc.tool_call_id ?? tc.toolCallId);
+    const addCall = (call) => {
+      if (callKey) call.callKey = callKey;
+      calls.push(call);
+    };
+    const memoryWrite = (toolName, params) => {
+      const id = Number(params.id);
+      addCall({
+        kind: 'memory_save', toolName, command: '', program: '', cwd, editPaths: [],
+        ...(/memory_update$/i.test(toolName) && Number.isSafeInteger(id) && id > 0 ? { updateId: id } : {}),
+        ...(traceWrites ? { args: params } : {})
+      });
+    };
     const lower = rawName.toLowerCase();
     const args = parseToolArgs(tc.args ?? tc.arguments ?? tc.input);
     const cwd = unwrapText(args.cwd ?? args.Cwd);
@@ -294,7 +312,7 @@ export function extractToolCallsFromEntry(entry) {
       const cmd = unwrapText(
         args.CommandLine ?? args.commandLine ?? args.command ?? args.Command ?? args.cmd ?? args.script
       );
-      calls.push({
+      addCall({
         kind: cmd ? 'command' : 'other',
         toolName: rawName,
         command: cmd,
@@ -314,7 +332,7 @@ export function extractToolCallsFromEntry(entry) {
         if (c) cmds.push(c);
       }
       const joined = cmds.join(' && ');
-      calls.push({
+      addCall({
         kind: joined ? 'command' : 'other',
         toolName: rawName,
         command: joined,
@@ -336,7 +354,7 @@ export function extractToolCallsFromEntry(entry) {
         args.file_path
       );
       const resolved = p ? resolveFilePathWithCwd(p, cwd) : '';
-      calls.push({
+      addCall({
         kind: 'edit',
         toolName: rawName,
         command: '',
@@ -368,7 +386,7 @@ export function extractToolCallsFromEntry(entry) {
         }
       }
       const verifyCmd = unwrapText(args.verify);
-      calls.push({
+      addCall({
         kind: verifyCmd ? 'command' : 'edit',
         toolName: rawName,
         command: verifyCmd,
@@ -380,25 +398,26 @@ export function extractToolCallsFromEntry(entry) {
       continue;
     }
 
-    if (isMemoryWriteToolName(rawName)) {
-      calls.push({ kind: 'memory_save', toolName: rawName, command: '', program: '', cwd, editPaths: [] });
+    const server = tc.serverName ?? tc.server_name ?? tc.ServerName ?? tc.server;
+    if (isMemoryWriteToolName(rawName) && (!server || isTiangongServer(server))) {
+      memoryWrite(rawName, args);
       continue;
     }
 
     if (MEMORY_GET_TOOL_RE.test(rawName)) {
-      calls.push({ kind: 'other', toolName: rawName, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(args) });
+      addCall({ kind: 'other', toolName: rawName, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(args) });
       continue;
     }
 
     if (lower === 'call_mcp_tool') {
       const innerTool = unwrapText(args.ToolName ?? args.toolName);
       const innerArgs = parseToolArgs(args.Arguments ?? args.arguments);
-      if (isMemoryWriteToolName(innerTool)) {
-        calls.push({ kind: 'memory_save', toolName: innerTool, command: '', program: '', cwd, editPaths: [] });
+      if (isTiangongServer(args.ServerName ?? args.serverName ?? args.server_name) && isMemoryWriteToolName(innerTool)) {
+        memoryWrite(innerTool, innerArgs);
         continue;
       }
       if (MEMORY_GET_TOOL_RE.test(innerTool)) {
-        calls.push({ kind: 'other', toolName: innerTool, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(innerArgs) });
+        addCall({ kind: 'other', toolName: innerTool, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(innerArgs) });
         continue;
       }
       const innerCwd = unwrapText(innerArgs.cwd ?? innerArgs.Cwd) || cwd;
@@ -411,7 +430,7 @@ export function extractToolCallsFromEntry(entry) {
           }
         }
         const verifyCmd = unwrapText(innerArgs.verify);
-        calls.push({
+        addCall({
           kind: verifyCmd ? 'command' : 'edit',
           toolName: innerTool,
           command: verifyCmd,
@@ -428,7 +447,7 @@ export function extractToolCallsFromEntry(entry) {
           if (c) cmds.push(c);
         }
         const joined = cmds.join(' && ');
-        calls.push({
+        addCall({
           kind: joined ? 'command' : 'other',
           toolName: innerTool,
           command: joined,
@@ -440,7 +459,7 @@ export function extractToolCallsFromEntry(entry) {
       }
     }
 
-    calls.push({
+    addCall({
       kind: 'other',
       toolName: rawName,
       command: '',
@@ -451,6 +470,10 @@ export function extractToolCallsFromEntry(entry) {
   }
 
   return calls;
+}
+
+function toolCallKey(id) {
+  return id == null || id === '' ? '' : createHash('sha256').update(String(id)).digest('hex');
 }
 
 function stripLeadingCommandPrefix(rawCmd) {
@@ -686,13 +709,13 @@ function summarizeAssistantContent(content) {
 }
 
 /**
- * 收口一轮带记忆意图或纠正的用户消息：输出 memory_intent / user_feedback 线索（saved 标记本轮是否已调 memory_save）
+ * 收口一轮带记忆意图或纠正的用户消息：saved 仅表示本轮天工写入得到对应成功回执
  */
 function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash }) {
   const open = sessionState.openIntent;
   sessionState.openIntent = null;
   if (!open) return;
-  const saved = open.memorySaveOk || (open.memorySaveCalls > 0 && !open.memorySaveFailed);
+  const saved = open.memorySaveOk === true;
   const common = {
     quote: open.quote,
     saved,
@@ -739,7 +762,9 @@ export function extractTranscriptFrictionSignals(
     conversationId = '',
     workspaceHash = '',
     now = Date.now(),
-    repeatThreshold = DEFAULT_REPEAT_EDIT_THRESHOLD
+    repeatThreshold = DEFAULT_REPEAT_EDIT_THRESHOLD,
+    // 回放专用。入参仅留在内存，不进入线索、待审提案和跨轮状态。
+    writeTrace = null
   } = {}
 ) {
   const signals = [];
@@ -748,6 +773,7 @@ export function extractTranscriptFrictionSignals(
   const fallbackTs = normalizeNowMs(now);
   const emittedSet = new Set(sessionState.emittedRepeats || []);
   const pendingQueue = Array.isArray(sessionState.pendingToolCalls) ? sessionState.pendingToolCalls : [];
+  const pendingTrace = writeTrace ? new WeakMap() : null;
   const failedList = Array.isArray(sessionState.recentFailedCmds) ? sessionState.recentFailedCmds : [];
 
   const recordFileEdit = (rawFilePath, entryTs, toolName) => {
@@ -791,11 +817,15 @@ export function extractTranscriptFrictionSignals(
     if (!entry || typeof entry !== 'object') continue;
     const typeUpper = String(entry.type || '').toUpperCase();
     const entryTs = parseEntryTimestampMs(entry, fallbackTs);
+    if (sessionState.openIntent && entryTs - sessionState.openIntent.lastActivityTs >= INTENT_FINALIZE_IDLE_MS) {
+      finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
+    }
 
     if (typeUpper === 'USER_INPUT') {
       const source = String(entry.source || '').toUpperCase();
       if (source && source !== 'USER_EXPLICIT') continue;
       finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
+      pendingQueue.length = 0;
       sessionState.userTurns = (Number(sessionState.userTurns) || 0) + 1;
       const text = cleanUserInputText(entry.content);
       if (!text) continue;
@@ -821,7 +851,9 @@ export function extractTranscriptFrictionSignals(
     if (typeUpper === 'PLANNER_RESPONSE') {
       const summary = summarizeAssistantContent(entry.content);
       if (summary) sessionState.lastAssistantSummary = summary;
-      const calls = extractToolCallsFromEntry(entry);
+      const calls = extractToolCallsFromEntry(entry, { traceWrites: Boolean(writeTrace) });
+      // 新一批调用产生后，上一批没有回执的调用保持未确认，不占用新一批回执的位置。
+      if (calls.length) pendingQueue.length = 0;
       const open = sessionState.openIntent;
       if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
@@ -839,7 +871,14 @@ export function extractTranscriptFrictionSignals(
         }
         if (call.kind === 'memory_save') {
           if (open) open.memorySaveCalls += 1;
-          pendingQueue.push({ kind: 'memory_save', toolName: redactCredentialText(call.toolName), command: '', program: '', ts: entryTs });
+          const pending = { kind: 'memory_save', toolName: redactCredentialText(call.toolName), command: '', program: '', ts: entryTs, callKey: call.callKey, updateId: call.updateId };
+          pendingQueue.push(pending);
+          if (open && writeTrace) {
+            const item = { tool: /memory_update$/i.test(call.toolName) ? 'memory_update' : 'memory_save', args: call.args, ts: entryTs, status: 'unknown' };
+            if (!writeTrace.has(open.ts)) writeTrace.set(open.ts, []);
+            writeTrace.get(open.ts).push(item);
+            pendingTrace.set(pending, item);
+          }
           if (pendingQueue.length > MAX_PENDING_TOOL_CALLS) pendingQueue.shift();
           continue;
         }
@@ -868,6 +907,7 @@ export function extractTranscriptFrictionSignals(
         }
         pendingQueue.push({
           kind: call.kind,
+          callKey: call.callKey,
           toolName: redactCredentialText(call.toolName),
           command: safeCommand,
           program,
@@ -882,14 +922,20 @@ export function extractTranscriptFrictionSignals(
     }
 
     if (typeUpper === 'GENERIC' && typeof entry.content === 'string') {
-      let matchedCall = pendingQueue.length > 0 ? pendingQueue.shift() : null;
+      const key = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
+      const idx = key ? pendingQueue.findIndex((c) => c.callKey === key) : 0;
+      let matchedCall = idx >= 0 && pendingQueue.length ? pendingQueue.splice(idx, 1)[0] : null;
+      if (sessionState.openIntent) sessionState.openIntent.lastActivityTs = entryTs;
 
       if (matchedCall?.kind === 'memory_save') {
         const open = sessionState.openIntent;
-        if (open) {
-          open.lastActivityTs = entryTs;
-          if (entry.content.includes('记忆已保存') || entry.content.includes('记忆已修订')) open.memorySaveOk = true;
-          else if (entry.content.includes('记忆未保存') || entry.content.includes('记忆未修订')) open.memorySaveFailed = true;
+        if (open && isMemoryWriteToolName(matchedCall.toolName)) {
+          const receipt = memoryWriteReceipt(matchedCall.toolName, entry.content);
+          if (matchedCall.updateId && receipt.id && matchedCall.updateId !== receipt.id) receipt.status = 'unknown';
+          const item = pendingTrace?.get(matchedCall);
+          if (item) Object.assign(item, { status: receipt.status, receipt });
+          if (receipt.status === 'ok') open.memorySaveOk = true;
+          else if (receipt.status === 'failed') open.memorySaveFailed = true;
         }
         continue;
       }
@@ -1377,7 +1423,7 @@ export function collectEventsSignals({ dataDir, state, convWorkspaceMap = null, 
 
 function readCollectorState(statePath) {
   const empty = {
-    version: 1,
+    version: 2,
     updatedAt: 0,
     eventsOffset: 0,
     eventsHeadId: '',
@@ -1395,7 +1441,10 @@ function readCollectorState(statePath) {
     if (parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
       for (const [cid, s] of Object.entries(parsed.sessions)) {
         if (!cid) continue;
-        sessions[safeSignalIdentifier(cid)] = sanitizeSessionState(s, cid);
+        const session = sanitizeSessionState(s, cid);
+        // v1 未区分超时和已核实的否定结论，首次重读时只保留已排除的结论，游标不回退。
+        if (parsed.version !== 2 && !session.evolveExcluded) session.evolveChecked = false;
+        sessions[safeSignalIdentifier(cid)] = session;
       }
     }
     const wsBackfillTried = {};
@@ -1409,7 +1458,6 @@ function readCollectorState(statePath) {
     const deferredEvents = Array.isArray(parsed.deferredEvents)
       ? parsed.deferredEvents
         .filter((s) => s && typeof s === 'object' && !Array.isArray(s) && typeof s.uid === 'string' && typeof s.signalType === 'string')
-        .slice(-MAX_DEFERRED_EVENT_SIGNALS)
         .map((s) => redactCredentialsDeepSafe(s))
       : [];
     const evolvePendingOutside = {};
@@ -1420,7 +1468,7 @@ function readCollectorState(statePath) {
       }
     }
     return {
-      version: 1,
+      version: 2,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Math.trunc(Number(parsed.updatedAt)) : 0,
       eventsOffset: Number.isFinite(Number(parsed.eventsOffset)) && Number(parsed.eventsOffset) >= 0
         ? Math.trunc(Number(parsed.eventsOffset))
@@ -1726,7 +1774,7 @@ function evolveVerdictOf(convId, ctx, depth = 0, { useCache = true } = {}) {
  * 按原因取 EVOLVE_PENDING_LIMITS，连续判不了达到次数且距第一次达到时长即到上限；config_unreadable 没有上限
  */
 function notePendingEvolveCheck(pending, reason, nowMs) {
-  const next = pending && typeof pending === 'object'
+  const next = pending?.reason === reason
     ? { firstMs: Number(pending.firstMs) || nowMs, checks: (Number(pending.checks) || 0) + 1, reason }
     : { firstMs: nowMs, checks: 1, reason };
   const limit = Object.prototype.hasOwnProperty.call(EVOLVE_PENDING_LIMITS, reason) ? EVOLVE_PENDING_LIMITS[reason] : null;
@@ -1753,14 +1801,55 @@ function resolveOutsideEvolveVerdict(cid, ctx, nowMs) {
     ctx.outsideNoted.add(cid);
     const noted = notePendingEvolveCheck(book[cid], verdict.reason, nowMs);
     ctx.dirty = true;
-    if (noted.expired) {
-      delete book[cid];
-      ctx.outsideExpired.add(cid);
-      return false;
-    }
+    if (noted.expired) ctx.expired.add(cid);
     book[cid] = noted.pending;
   }
-  return ctx.outsideExpired.has(cid) ? false : null;
+  return null;
+}
+
+/**
+ * 超时或队列溢出不表示会话属于普通项目。按 uid 独立暂存，正式统计、聚类、提案均看不到。
+ * 每轮只读一批，尚无结论的轮转到队尾。即使原会话已离开活跃窗口、采集状态文件丢失也继续查。
+ */
+function readHeldSignals(dataDir) {
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  if (!db) return [];
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evolve_pending_signals'").get()) return [];
+    return db.prepare(`SELECT uid, conversation_id, signal_json FROM evolve_pending_signals
+      ORDER BY checked_ms, rowid LIMIT ?`).all(PENDING_REVIEW_BATCH);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 正式写入失败时不执行本事务、不推进水位。落盘中断后重读按 uid 幂等。
+ * 待判区只在实际出现待判数据时建立，不给正常采集增加写事务。
+ */
+function updateHeldSignals({ held, reviewed, nowMs, dataDir, skipIfLocked }) {
+  if (!held.length && !reviewed.size) return { skipped: false, value: 0 };
+  const safe = held.map((sig) => {
+    const uid = sig.uid || computeSignalUid({ ...sig, target: (sig.ids || []).join(',') });
+    const clean = redactCredentialsDeepSafe({ ...sig, uid });
+    if (!clean.uid || !clean.conversationId || !clean.signalType) throw new Error('待判线索清洗失败');
+    return { uid: clean.uid, cid: clean.conversationId, json: JSON.stringify(clean) };
+  });
+  return withEvolutionWriteTransaction((db) => {
+    db.exec(`CREATE TABLE IF NOT EXISTS evolve_pending_signals (
+      uid TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, signal_json TEXT NOT NULL, checked_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
+    const add = db.prepare('INSERT OR IGNORE INTO evolve_pending_signals VALUES (?, ?, ?, ?)');
+    for (const item of safe) add.run(item.uid, item.cid, item.json, nowMs);
+    const remove = db.prepare('DELETE FROM evolve_pending_signals WHERE uid = ?');
+    const retry = db.prepare('UPDATE evolve_pending_signals SET checked_ms = ? WHERE uid = ?');
+    for (const [uid, settled] of reviewed) {
+      if (settled) remove.run(uid);
+      else retry.run(nowMs, uid);
+    }
+    return db.prepare('SELECT COUNT(*) AS n FROM evolve_pending_signals').get().n;
+  }, { dataDir, skipIfLocked, now: nowMs });
 }
 
 function findGitRoot(startPath) {
@@ -1864,7 +1953,7 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
 }
 
 /**
- * 兜底补记（§5.2）：本轮没调 memory_save 的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案。
+ * 兜底补记（§5.2）：本轮未确认成功写入的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案。
  * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录：记忆意图按本轮写入落在工作区内外决定去向（§2.5）；
  * 天工登记的工作区作为已知工作区传给提案构造（只读一次，读不到按空列表）：写进另一个已知工作区时去向待定、
  * 与本工作区哈希相同的已知工作区（worktree 会话写进主仓库）算工作区内
@@ -2011,58 +2100,55 @@ export function collectFrictionSignalsOnce({
       brainDir: join(getAntigravityRoot(appDataDir), 'brain'),
       tiangongHomeKey,
       outsideNoted: new Set(),
-      outsideExpired: new Set(),
+      expired: new Set(),
       dirty: false
     };
     // 窗口里批量查过的会话摘要之外（事件日志里的会话、子代理的父会话）按需再查；事件涉及的会话在处理事件前一次查完
     const collectedSignals = [];
+    const held = [];
+    const active = new Set(convIds);
     let scannedSessions = 0;
 
     for (const item of sessions) {
       const prev = state.sessions[item.convId] || createEmptySessionState(item.convId);
       const wsHash = convWorkspaceMap.get(item.convId) || prev.workspaceHash || '';
 
-      if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
-        // 无新内容但存在空闲超时的记忆意图时收口，避免会话停在最后一轮时漏掉兜底补记
-        if (prev.openIntent && nowMs - Number(prev.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
-          const pendingSignals = [];
-          finalizeOpenIntent(prev, pendingSignals, { conversationId: item.convId, workspaceHash: wsHash || prev.workspaceHash || '' });
-          collectedSignals.push(...pendingSignals);
+      if (!prev.evolveChecked) {
+        const verdict = evolveVerdictOf(item.convId, evolveCtx);
+        if (verdict.value === null) {
+          const noted = notePendingEvolveCheck(prev.evolvePending, verdict.reason, nowMs);
+          prev.evolvePending = noted.pending;
+          prev.lastSeenMs = nowMs;
           state.sessions[item.convId] = prev;
+          stateDirty = true;
+          if (!noted.expired) continue;
+          evolveCtx.expired.add(item.convId);
+        } else {
+          prev.evolveExcluded = verdict.value;
+          prev.evolveChecked = true;
+          prev.evolvePending = null;
+          state.sessions[item.convId] = prev;
+          stateDirty = true;
+        }
+      }
+      if (prev.evolveExcluded) {
+        // 确认提炼后清掉超时补采积累的未完成意图和调用，不能由闲置收口补出提案。
+        if (prev.openIntent || prev.offset !== item.size || prev.lastMtimeMs !== item.mtimeMs) {
+          state.sessions[item.convId] = {
+            ...createEmptySessionState(item.convId), evolveChecked: true, evolveExcluded: true,
+            offset: item.size, lastMtimeMs: item.mtimeMs, lastSeenMs: nowMs
+          };
           stateDirty = true;
         }
         continue;
       }
 
-      if (!prev.evolveChecked) {
-        const verdict = evolveVerdictOf(item.convId, evolveCtx);
-        if (verdict.value === null) {
-          // 判不了是不是提炼会话（会话摘要里暂时查不到、会话库读不到、所属项目为空，或「天工演进」项目编号读不到）：
-          // 本轮不扫描、不推进游标、不缓存结论，下一轮再查；超过复查上限后按「不是提炼会话」定论
-          const noted = notePendingEvolveCheck(prev.evolvePending, verdict.reason, nowMs);
-          if (!noted.expired) {
-            prev.evolvePending = noted.pending;
-            // 只记最近看到的时间（采集状态按它过期清理），不动游标与修改时间，下一轮照常复查
-            prev.lastSeenMs = nowMs;
-            state.sessions[item.convId] = prev;
-            stateDirty = true;
-            continue;
-          }
-          prev.evolveExcluded = false;
-        } else {
-          prev.evolveExcluded = verdict.value;
+      const output = prev.evolveChecked ? collectedSignals : held;
+      if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
+        if (prev.openIntent && nowMs - Number(prev.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
+          finalizeOpenIntent(prev, output, { conversationId: item.convId, workspaceHash: wsHash });
+          stateDirty = true;
         }
-        prev.evolveChecked = true;
-        prev.evolvePending = null;
-        stateDirty = true;
-      }
-      if (prev.evolveExcluded) {
-        // 提炼会话自身产生的尝试不计入项目摩擦，仅推进游标
-        prev.offset = item.size;
-        prev.lastMtimeMs = item.mtimeMs;
-        prev.lastSeenMs = nowMs;
-        state.sessions[item.convId] = prev;
-        stateDirty = true;
         continue;
       }
 
@@ -2083,7 +2169,7 @@ export function collectFrictionSignalsOnce({
           workspaceHash: wsHash,
           now: nowMs
         });
-        collectedSignals.push(...extracted);
+        output.push(...extracted);
       }
 
       state.sessions[item.convId] = prev;
@@ -2096,36 +2182,48 @@ export function collectFrictionSignalsOnce({
       now: nowMs
     });
     if (eventsRes.changed) stateDirty = true;
-    // 门禁与逃生口事件：会话判定为提炼会话的不计入；判不了归属的（会话摘要暂时查不到、所属项目为空、编号读不到）
-    // 先暂存在采集状态里（事件游标已推进，直接丢弃会永久丢失用户会话里的事件），等能判定再计入或丢弃；
-    // 会话在窗口里的跟随窗口里的复查进度，窗口外的单独计复查次数，超过上限后照常计入
-    const pendingEvents = [...state.deferredEvents, ...eventsRes.signals];
+    // 先按 uid 合并滚动后重读的事件，保留第一次看到的顺序与内容，再限制状态文件中的队列长度。
+    const pendingEvents = new Map();
+    for (const sig of [...state.deferredEvents, ...eventsRes.signals]) {
+      if (sig.uid && !pendingEvents.has(sig.uid)) pendingEvents.set(sig.uid, sig);
+    }
     const hadDeferred = state.deferredEvents.length > 0;
-    prefetchSummaries(evolveCtx, pendingEvents.map((sig) => sig?.conversationId), appDataDir);
+    const waiting = readHeldSignals(dataDir);
+    const reviewed = new Map();
+    const ids = [...pendingEvents.values()].map((sig) => sig.conversationId).concat(waiting.map((row) => row.conversation_id));
+    prefetchSummaries(evolveCtx, ids, appDataDir);
+    const verdictFor = (cid) => {
+      if (!cid) return false;
+      if (active.has(cid)) {
+        const session = state.sessions[cid];
+        return session?.evolveChecked ? session.evolveExcluded : null;
+      }
+      return resolveOutsideEvolveVerdict(cid, evolveCtx, nowMs);
+    };
+    for (const row of waiting) {
+      const cid = row.conversation_id;
+      const excluded = verdictFor(cid);
+      reviewed.set(row.uid, excluded !== null);
+      pendingEvents.delete(row.uid);
+      if (excluded !== false) continue;
+      const sig = redactCredentialsDeepSafe(JSON.parse(row.signal_json));
+      if (sig.uid !== row.uid || sig.conversationId !== cid) throw new Error('待判线索标识不一致');
+      sig.workspaceHash ||= convWorkspaceMap.get(cid) || '';
+      collectedSignals.push(sig);
+    }
     const stillDeferred = [];
-    for (const sig of pendingEvents) {
-      const cid = String(sig?.conversationId || '').trim();
-      if (!cid) {
+    for (const sig of pendingEvents.values()) {
+      const cid = String(sig.conversationId || '').trim();
+      const excluded = verdictFor(cid);
+      if (excluded === false) {
+        sig.workspaceHash ||= convWorkspaceMap.get(cid) || '';
         collectedSignals.push(sig);
-        continue;
+      } else if (excluded === null) {
+        if (evolveCtx.expired.has(cid) || stillDeferred.length >= MAX_DEFERRED_EVENT_SIGNALS) held.push(sig);
+        else stillDeferred.push(sig);
       }
-      const known = state.sessions[cid];
-      let isEvolve;
-      if (known?.evolveChecked) {
-        isEvolve = known.evolveExcluded === true;
-      } else if (known?.evolvePending) {
-        // 窗口里正在复查的会话：事件跟着会话一起等
-        isEvolve = null;
-      } else {
-        isEvolve = resolveOutsideEvolveVerdict(cid, evolveCtx, nowMs);
-      }
-      if (isEvolve === null) stillDeferred.push(sig);
-      else if (isEvolve !== true) collectedSignals.push(sig);
     }
     if (evolveCtx.dirty) stateDirty = true;
-    // 暂存超出上限时最早的一批按「不是提炼会话」计入（不丢用户会话里的事件）
-    const overflow = stillDeferred.length > MAX_DEFERRED_EVENT_SIGNALS ? stillDeferred.splice(0, stillDeferred.length - MAX_DEFERRED_EVENT_SIGNALS) : [];
-    collectedSignals.push(...overflow);
     const nextDeferred = stillDeferred.map((sig) => redactCredentialsDeepSafe(sig)).filter((sig) => sig && typeof sig.uid === 'string');
     if (hadDeferred || nextDeferred.length > 0) stateDirty = true;
     // 暂存的会话已不在采集状态里也不再出现时，复查记录随之清理
@@ -2234,6 +2332,8 @@ export function collectFrictionSignalsOnce({
     }
     if (backfill.changed) stateDirty = true;
 
+    const heldResult = updateHeldSignals({ held, reviewed, dataDir, nowMs, skipIfLocked });
+    if (heldResult.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
     if (stateDirty) {
       state.updatedAt = nowMs;
       state.sessions = pruneCollectorSessions(state.sessions, nowMs);
@@ -2253,6 +2353,7 @@ export function collectFrictionSignalsOnce({
       deliveryBackfill,
       backfilledWorkspaceSignals: backfill.updated,
       deferredEvents: nextDeferred.length,
+      heldSignals: heldResult.value,
       evolvePendingSessions: Object.values(state.sessions).filter((s) => s?.evolvePending).length + Object.keys(state.evolvePendingOutside).length
     };
   } catch {

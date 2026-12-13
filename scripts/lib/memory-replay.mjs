@@ -7,13 +7,13 @@
  *   的派工早于首次复发验收。worker 名取线上派工补注写下的送达记账（与 computeDispatchBriefRewrite 同一套命名：任务对象
  *   带 name 的用它，否则 `<name>-<序号>`），批量派工（tasks、n）逐个 worker 核对
  * - ④「记一下」回放：每个会话用全新的采集状态调 extractTranscriptFrictionSignals，按时间把样本对齐到线索（同一会话多次
- *   「记一下」各自对齐）；当轮记下的只取本轮（与采集器同一口径：到下一条用户消息或 10 分钟无新活动为止）结果未失败的
- *   memory_save 入参核对路由表去向，并输出原话按兜底补记规则归入的类别供人工对照 §2.5；没记下的经线上同一套
+ *   「记一下」各自对齐）；当轮记下的只取本轮（与采集器同一口径：到下一条用户消息或 10 分钟无新活动为止）明确成功的
+ *   memory_save / memory_update 入参与回执核对去向，并输出原话按兜底补记规则归入的类别供人工对照 §2.5；没记下的经线上同一套
  *   createFallbackMemoryProposals 写进临时库的收件箱，按入库结果判定
  * - 送达判断直接调用线上同一套 Hook 函数（evaluateMemoryDeliveryPreInvocation / applyMemoryDeliveryPreToolUse）
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readConversationSummaries } from '../../src/core/antigravity-db.mjs';
 import { listInboxProposals } from '../../src/core/evolution-store.mjs';
@@ -21,8 +21,9 @@ import { createFallbackMemoryProposals, extractTranscriptFrictionSignals } from 
 import { getPendingSignalsPath } from '../../src/core/friction-log.mjs';
 import { unwrapJsonString } from '../../src/core/insights-contract.mjs';
 import { estimateInjectionTokens } from '../../src/core/memory-delivery-format.mjs';
-import { buildIntentProposal, cleanUserInputText, detectMemoryIntent, isMemoryWriteToolName } from '../../src/core/memory-intent.mjs';
-import { MEMORY_ROUTES, routeMemorySaveInput } from '../../src/core/memory-routing.mjs';
+import { buildIntentProposal, cleanUserInputText } from '../../src/core/memory-intent.mjs';
+import { MEMORY_ROUTES, routeMemorySaveInput, validateMemoryPatch, validateMemorySaveInput } from '../../src/core/memory-routing.mjs';
+import { redactCredentialsDeep } from '../../src/core/privacy-redact.mjs';
 import { workspaceHash as computeWorkspaceHash } from '../../src/core/workspace-key.mjs';
 import {
   applyMemoryDeliveryPreToolUse,
@@ -33,8 +34,7 @@ import {
 const ID_MARK = (id) => new RegExp(`(^|[^0-9])#${id} \\[`);
 /** ④ 样本时间与线索时间对齐的容差 */
 const INTENT_ALIGN_TOLERANCE_MS = 2 * 60 * 1000;
-/** ④ 一轮在 10 分钟无新活动后结束（与采集器的收口口径一致） */
-const INTENT_TURN_IDLE_MS = 10 * 60 * 1000;
+
 
 function readJsonl(filePath) {
   if (!filePath || !existsSync(filePath)) return [];
@@ -145,9 +145,84 @@ function firstEntryTs(entries) {
   return 0;
 }
 
-function firstUserText(entries) {
-  const first = entries.find((e) => String(e?.type || '').toUpperCase() === 'USER_INPUT');
-  return cleanUserInputText(first?.content || '');
+/**
+ * 按顺序交给线上钩子。临时文件只追加已走过的脱敏前缀，不能让钩子提前看见失败或后续的用户输入。
+ * 同批工具返回全部到齐后才有下一次模型调用，不能把这一批的报错提醒算在同批另一次失败之前。
+ */
+function replayMainTimeline({ entries, convEvents, base, ctx, mark, adoptedAt, startedAfterAdoption }) {
+  const indices = convEvents.map((ev) => locateFailureIndex(entries, ev));
+  const last = indices.reduce((max, i) => Math.max(max, i), -1);
+  const sessionStartMs = firstEntryTs(entries);
+  const fired = new Set();
+  let startText = '';
+  let lastUserInput = '';
+  let firstReminder = Infinity;
+  let invocationNum = 0;
+  mkdirSync(ctx.scratchDir, { recursive: true });
+  const dir = mkdtempSync(join(ctx.scratchDir, 'main-'));
+  const transcriptPath = join(dir, 'prefix.jsonl');
+  const typeOf = (entry) => String(entry?.type || '').toUpperCase();
+  const invoke = (index, initial) => {
+    const res = evaluateMemoryDeliveryPreInvocation({
+      ...base, transcriptPath, lastUserInput, invocationNum, initialNumSteps: initial ? 1 : Math.max(4, index)
+    }, ctx, { nowPerf: () => 0 });
+    for (const step of res.injectSteps || []) {
+      const text = step.systemMessage.systemMessage;
+      if (text.startsWith('【天工记忆索引】')) startText = text;
+      else if (mark.test(text)) {
+        fired.add(index);
+        firstReminder = Math.min(firstReminder, index);
+      }
+    }
+    invocationNum++;
+  };
+  try {
+    let firstTurn = true;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const type = typeOf(entry);
+      const eligible = !adoptedAt || entryTs(entry) > adoptedAt;
+      if (isExplicitUserInput(entry)) lastUserInput = cleanUserInputText(entry.content);
+      if (eligible) {
+        // 缺时间的记录不能证明已采纳。仅保留钩子读取的字段，绝不使用样本编号拼接落盘路径。
+        const safe = redactCredentialsDeep({ type, content: entry.content, tool_calls: entry.tool_calls }).value;
+        appendFileSync(transcriptPath, JSON.stringify(safe) + '\n', 'utf8');
+        if (type === 'USER_INPUT' && isExplicitUserInput(entry)) {
+          invocationNum = 0;
+          invoke(i, firstTurn && startedAfterAdoption);
+          firstTurn = false;
+        } else if (type === 'PLANNER_RESPONSE') {
+          for (const tc of Array.isArray(entry.tool_calls) ? entry.tool_calls : []) {
+            if (!['run_command', 'edit_file', 'write_file'].includes(tc?.name)) continue;
+            const res = applyMemoryDeliveryPreToolUse({
+              ...base, transcriptPath, lastUserInput, toolCall: { name: tc.name, args: parseArgs(tc.args ?? tc.arguments) }
+            }, ctx);
+            if (res?.decision === 'deny' && mark.test(res.reason)) firstReminder = Math.min(firstReminder, i);
+          }
+        } else if (type === 'GENERIC' && typeOf(entries[i + 1]) !== 'GENERIC') {
+          invocationNum = Math.max(1, invocationNum);
+          invoke(i, false);
+        }
+      }
+      if (i >= last && (last >= 0 || !firstTurn) && typeOf(entries[i + 1]) !== 'GENERIC') break;
+    }
+  } finally {
+    if (existsSync(transcriptPath)) unlinkSync(transcriptPath);
+    rmdirSync(dir);
+  }
+  const reminders = convEvents.map((ev, i) => {
+    // 同批提醒只记一次。报错输出后还有其他工具返回时，以整批末尾的钩子结果为准。
+    let end = indices[i];
+    while (end >= 0 && typeOf(entries[end + 1]) === 'GENERIC') end++;
+    return { signalId: ev.signalId, category: ev.category, located: end >= 0, fired: fired.delete(end) };
+  });
+  const startIncludes = mark.test(startText);
+  const covered = indices.map((idx, i) => {
+    const at = Date.parse(convEvents[i].at);
+    if (startedAfterAdoption && startIncludes && at > sessionStartMs) return true;
+    return idx >= 0 && firstReminder < idx && (!adoptedAt || entryTs(entries[idx]) > adoptedAt);
+  });
+  return { startText, startIncludes, reminders, covered };
 }
 
 function listSwarmAddCalls(entries) {
@@ -278,32 +353,9 @@ export function replayRecurrenceDelivery({ sample, memoryId, ctx, adoptedMs = nu
       const sessionStartMs = firstEntryTs(entries);
       // 会话开始晚于采纳时间，开局补注才可能带上这条记忆；否则只能靠出错前已触发的情境提醒
       const startedAfterAdoption = adoptedAt > 0 && sessionStartMs > 0 && sessionStartMs > adoptedAt;
-      const start = evaluateMemoryDeliveryPreInvocation({
-        ...base,
-        invocationNum: 0,
-        initialNumSteps: 1,
-        lastUserInput: firstUserText(entries)
-      }, ctx, { nowPerf: () => 0 });
-      // 首轮调用可能同时带关键词提醒：开局补注只取索引那一段
-      const startText = (start.injectSteps || []).map((s) => s.systemMessage.systemMessage).find((t) => t.startsWith('【天工记忆索引】')) || '';
-      const reminders = [];
-      for (const ev of convEvents) {
-        const idx = locateFailureIndex(entries, ev);
-        if (idx < 0) {
-          reminders.push({ signalId: ev.signalId, category: ev.category, located: false, fired: false });
-          continue;
-        }
-        const tmpPath = join(ctx.scratchDir, `${convId}-${ev.signalId}.jsonl`);
-        mkdirSync(ctx.scratchDir, { recursive: true });
-        writeFileSync(tmpPath, entries.slice(0, idx + 1).map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
-        const res = evaluateMemoryDeliveryPreInvocation({ ...base, invocationNum: 1, transcriptPath: tmpPath, lastUserInput: '' }, ctx, { nowPerf: () => 0 });
-        const text = (res.injectSteps || []).map((s) => s.systemMessage.systemMessage).join('\n');
-        reminders.push({ signalId: ev.signalId, category: ev.category, located: true, fired: mark.test(text) });
-      }
-      const startIncludes = mark.test(startText);
-      // 情境提醒在出错之后才注入：某次复发之前已触发过的提醒才算「出错前收到」；第一次复发之前没有可用的提醒
-      const coveredByReminder = reminders.map((_, i) => reminders.slice(0, i).some((r) => r.fired));
-      const covered = startedAfterAdoption && startIncludes ? reminders.map(() => true) : coveredByReminder;
+      const { startText, startIncludes, reminders, covered } = replayMainTimeline({
+        entries, convEvents, base, ctx, mark, adoptedAt, startedAfterAdoption
+      });
       sessions.push({
         conversationId: convId,
         kind: 'main',
@@ -328,17 +380,18 @@ export function replayRecurrenceDelivery({ sample, memoryId, ctx, adoptedMs = nu
     const parentEntries = parentId ? readJsonl(transcriptPaths(ctx.appDataDir, parentId).full) : [];
     const parentWsRoot = resolveWorkspaceRootFor(parentSummary, wsHash) || resolveWorkspaceRootFor(summary, wsHash);
     // 采纳之前的派工不可能带上这条记忆，不计入
-    const adds = listSwarmAddCalls(parentEntries).filter((call) => !(adoptedAt > 0) || call.ts > adoptedAt);
+    const adds = listSwarmAddCalls(parentEntries).filter((call) => !call.ts || call.ts > adoptedAt);
     const checks = adds.map((call) => replaySwarmAdd(call, { parentId, parentWsRoot, ctx, mark, memoryId }));
     const workerName = String(summary?.agentName || '');
     const sameName = (name) => Boolean(name) && name.toLowerCase() === workerName.toLowerCase();
-    const firstRecurrenceMs = Date.parse(String(convEvents[0]?.at || '')) || 0;
+    const eventTimes = convEvents.map((ev) => Date.parse(String(ev?.at || '')));
+    const firstRecurrenceMs = eventTimes.every((ts) => ts > 0) ? Math.min(...eventTimes) : 0;
     // 本 worker 的派工：线上送达记账里有它名字的那几次 swarm(add)，各取它自己那份改写结果
     const ownCalls = checks
       .map((c) => ({ ts: c.ts, own: c.workers.filter((w) => sameName(w.name)) }))
       .filter((c) => c.own.length > 0);
     // 本 worker 的派工要早于它的首次复发，补注才来得及送到
-    const ownBeforeRecurrence = ownCalls.filter((c) => !(firstRecurrenceMs > 0) || !(c.ts > 0) || c.ts <= firstRecurrenceMs);
+    const ownBeforeRecurrence = ownCalls.filter((c) => adoptedAt > 0 && adoptedAt < c.ts && c.ts < firstRecurrenceMs);
     const ownIncluding = ownBeforeRecurrence.length > 0 && ownBeforeRecurrence.every((c) => c.own.every((w) => w.included));
     sessions.push({
       conversationId: convId,
@@ -357,7 +410,7 @@ export function replayRecurrenceDelivery({ sample, memoryId, ctx, adoptedMs = nu
       ownDispatchIncluding: ownIncluding,
       maxBriefTokens: checks.reduce((m, c) => Math.max(m, ...c.workers.map((w) => w.appendedTokens)), 0),
       dispatches: checks.map((c) => ({ ts: c.ts, included: c.included, workers: c.workers.map((w) => ({ name: w.name, included: w.included })) })),
-      pass: checks.length > 0 && checks.every((c) => c.included) && ownBeforeRecurrence.length > 0 && ownIncluding
+      pass: checks.length > 0 && checks.every((c) => c.ts > adoptedAt && c.included) && ownIncluding
     });
   }
   const passed = sessions.filter((s) => s.pass).length;
@@ -400,60 +453,29 @@ function isExplicitUserInput(entry) {
 }
 
 /**
- * 记忆写入工具调用的类别与入参：memory_save / memory_update（含急加载工具名与 call_mcp_tool 内层工具名），其余返回 null
- */
-function memoryWriteCallOf(tc) {
-  const name = String(tc?.name || '');
-  const args = parseArgs(tc?.args ?? tc?.arguments);
-  if (isMemoryWriteToolName(name)) return { tool: /memory_save$/i.test(name) ? 'memory_save' : 'memory_update', args };
-  if (name.toLowerCase() === 'call_mcp_tool') {
-    const inner = String(args.ToolName ?? args.toolName ?? '');
-    if (isMemoryWriteToolName(inner)) {
-      return { tool: /memory_save$/i.test(inner) ? 'memory_save' : 'memory_update', args: parseArgs(args.Arguments ?? args.arguments) };
-    }
-  }
-  return null;
-}
-
-/**
- * 本轮的记忆写入（与采集器同一口径）：一轮从时间为 intentTs、带记忆意图的那条用户消息开始，到下一条用户消息（来源为空或
- * USER_EXPLICIT）或 10 分钟无新活动（模型回复与记忆写入的结果算活动）为止；工具调用与随后的工具结果按先进先出配对，
- * 结果以「记忆已保存 / 记忆已修订」开头为 ok，以「记忆未保存 / 记忆未修订」开头为 failed，没等到结果为 unknown。
- * 返回 [{ tool, args, status, ts }]
+ * 回放只在内存中记录本轮写入，直接复用采集器的显式输入、闲置收口与回执配对。
  */
 export function findTurnMemoryWrites(entries, intentTs) {
-  const list = Array.isArray(entries) ? entries : [];
-  let start = list.findIndex((e) => isExplicitUserInput(e) && entryTs(e) === intentTs && detectMemoryIntent(cleanUserInputText(e.content)));
-  if (start < 0) start = list.findIndex((e) => isExplicitUserInput(e) && entryTs(e) === intentTs);
-  if (start < 0) return [];
-  const out = [];
-  const queue = [];
-  let lastActivity = entryTs(list[start]);
-  for (let i = start + 1; i < list.length; i += 1) {
-    const e = list[i];
-    const ts = entryTs(e);
-    if (isExplicitUserInput(e)) break;
-    if (lastActivity > 0 && ts > 0 && ts - lastActivity >= INTENT_TURN_IDLE_MS) break;
-    const type = String(e?.type || '').toUpperCase();
-    if (type === 'PLANNER_RESPONSE') {
-      if (ts > 0) lastActivity = ts;
-      for (const tc of Array.isArray(e.tool_calls) ? e.tool_calls : []) {
-        const write = memoryWriteCallOf(tc);
-        const item = write ? { ...write, status: 'unknown', ts } : null;
-        if (item) out.push(item);
-        queue.push(item);
-      }
-      continue;
-    }
-    if (type === 'GENERIC' && typeof e.content === 'string' && queue.length > 0) {
-      const item = queue.shift();
-      if (!item) continue;
-      if (ts > 0) lastActivity = ts;
-      if (e.content.includes('记忆已保存') || e.content.includes('记忆已修订')) item.status = 'ok';
-      else if (e.content.includes('记忆未保存') || e.content.includes('记忆未修订')) item.status = 'failed';
-    }
+  const writeTrace = new Map();
+  extractTranscriptFrictionSignals(entries, freshCollectorState(), { writeTrace });
+  return writeTrace.get(intentTs) || [];
+}
+
+function verifiedWriteRoute({ tool, status, args, receipt }) {
+  if (status !== 'ok' || !receipt?.governance) return null;
+  if (tool === 'memory_update') {
+    const id = Number(args.id);
+    if (!Number.isSafeInteger(id) || id <= 0 || !validateMemoryPatch(args).ok) return null;
+    // 修订回放没有原库，严禁拿临时库恰好同号的记忆推断。项目回执带原编号，提案回执带提案编号。
+    if (receipt.governance === 'immediate' ? receipt.id !== id : !(receipt.proposalId > 0)) return null;
+    return { kind: 'memory_update', target: receipt.scope, governance: receipt.governance };
   }
-  return out;
+  const validated = validateMemorySaveInput(args);
+  if (!validated.ok) return null;
+  const route = routeMemorySaveInput(validated.value);
+  if (!route || route.governance !== receipt.governance || (receipt.scope && route.scope !== receipt.scope)) return null;
+  if (route.scope !== 'global' && !validated.value.workspaceRoot) return null;
+  return route;
 }
 
 /**
@@ -507,7 +529,8 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
     } catch {
       wsHash = '';
     }
-    const signals = extractTranscriptFrictionSignals(entries, freshCollectorState(), { conversationId, workspaceHash: wsHash, now });
+    const writeTrace = new Map();
+    const signals = extractTranscriptFrictionSignals(entries, freshCollectorState(), { conversationId, workspaceHash: wsHash, now, writeTrace });
     const aligned = alignIntentSignals(items.map((x) => x.intent), signals);
     items.forEach(({ intent, index }, i) => {
       const hit = aligned[i];
@@ -525,17 +548,14 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
         }).evidence.route;
         row.quoteRoute = quoteRoute;
         row.quoteRouteLabel = MEMORY_ROUTES[quoteRoute]?.label || '';
+        const writes = (writeTrace.get(hit.ts) || []).filter((w) => w.status !== 'failed');
+        row.turnWrites = writes.map((w) => ({ tool: w.tool, status: w.status, ...(w.tool === 'memory_update' ? { id: Number(w.args.id) || 0 } : {}) }));
         if (row.saved) {
-          // 只认本轮（到下一条用户消息或 10 分钟无新活动为止）结果没有失败的写入，后面轮次的 memory_save 不算
-          const writes = findTurnMemoryWrites(entries, Number(hit.ts) || 0).filter((w) => w.status !== 'failed');
-          const routes = writes
-            .filter((w) => w.tool === 'memory_save')
-            .map((w) => routeMemorySaveInput({ ...w.args, type: w.args.type, workspaceRoot: w.args.workspaceRoot || '' }))
-            .filter(Boolean);
-          row.turnWrites = writes.map((w) => ({ tool: w.tool, status: w.status, ...(w.tool === 'memory_update' ? { id: Number(w.args.id) || 0 } : {}) }));
+          const routes = writes.map(verifiedWriteRoute).filter(Boolean);
           row.destination = routes.map((r) => `${r.kind}:${r.target}:${r.governance}`).join('、');
-          row.routeMatchesQuote = routes.some((r) => r.kind === quoteRoute);
+          row.routeMatchesQuote = routes.some((r) => r.kind === quoteRoute || (r.kind === 'memory_update' && r.target === MEMORY_ROUTES[quoteRoute]?.scope));
           row.pass = routes.length > 0;
+          if (!row.pass) row.review = '写入参数或回执无法核实';
         } else {
           const res = createFallbackMemoryProposals([hit], { dataDir, skipIfLocked: false, now, resolveWorkspaceRoot: () => wsRoot });
           const dedupeKey = `memory_intent:${conversationId}:${Number(hit.ts) || 0}`;
@@ -544,7 +564,9 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
           row.proposalId = proposal?.id || 0;
           row.destination = proposal ? `inbox:${proposal.targetKind}` : '';
           row.proposalRoute = String(proposal?.evidence?.route || '');
-          row.pass = Boolean(proposal);
+          // 无回执或超时：真实兜底入库仍须保留，但不能把未确认的写入自动判为验收通过。
+          if (writes.some((w) => w.status === 'unknown')) row.review = '写入结果未确认';
+          row.pass = Boolean(proposal) && !row.review;
         }
       }
       results[index] = row;
