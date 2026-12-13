@@ -10,18 +10,19 @@
  * - 只读、零第三方依赖、全链路 Fail-Open：读不到规则时按「没有常驻内容」处理，宁可重复送达也不漏送
  */
 
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applicabilityOf } from './memory-delivery-format.mjs';
 import { listResidentRuleSources } from './prefix-fingerprint.mjs';
+import { MAX_HOST_RULE_BYTES, RESIDENT_RULE_TITLE, TIANGONG_RULES_REL, readRuleFile, residentPathKey } from './rule-file.mjs';
+import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 
-const REFERENCE_RE = /@\[[^\]\r\n]*\]\(([^)\r\n]+)\)/g;
+export { residentPathKey };
 const MAX_REFERENCE_DEPTH = 2;
 const MAX_REFERENCED_FILES = 24;
 const MAX_REFERENCED_FILE_BYTES = 512 * 1024;
-// 被引用文件合计最多读 2 MB：引用很多大文件时（最坏 24 × 512 KB）也把开局补注与派工补注的耗时压在常数级；
+// 被引用文件合计最多读 2 MB。天工自己的常驻文件沿用接入端 1 MB 上限，其他引用单份最多 512 KB。
 // 超出部分按「没有常驻内容」处理（宁可重复送达也不漏送）
 export const MAX_REFERENCED_TOTAL_BYTES = 2 * 1024 * 1024;
 const MIN_BODY_SIGNATURE_CHARS = 12;
@@ -29,20 +30,12 @@ const BODY_SIGNATURE_CHARS = 60;
 const MIN_TITLE_SIGNATURE_CHARS = 6;
 const MIN_CONDITION_SIGNATURE_CHARS = 8;
 const CONDITION_SIGNATURE_CHARS = 20;
-const IS_WIN32 = process.platform === 'win32';
 
 /**
  * 归一化正文用于包含判断：转小写，去掉空白、标点与符号（Markdown 标记与排版差异不影响判定）
  */
 export function normalizeResidentText(text) {
   return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
-}
-
-export function residentPathKey(p) {
-  const raw = String(p || '').trim();
-  if (!raw) return '';
-  const abs = resolve(raw).replace(/\\/g, '/');
-  return IS_WIN32 ? abs.toLowerCase() : abs;
 }
 
 /**
@@ -60,6 +53,7 @@ export function resolveRuleReference(rawTarget, baseDir) {
   } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(target)) {
     return '';
   }
+  if (/^[\\/]{2}/.test(target)) return '';
   if (target === '~') target = homedir();
   else if (/^~[\\/]/.test(target)) target = join(homedir(), target.slice(2));
   try {
@@ -69,27 +63,41 @@ export function resolveRuleReference(rawTarget, baseDir) {
   }
 }
 
-function readBoundedText(filePath, maxBytes = MAX_REFERENCED_FILE_BYTES) {
-  let fd = null;
-  try {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile()) return null;
-    fd = openSync(filePath, 'r');
-    const st = fstatSync(fd);
-    const len = Math.min(Number(st.size || 0), MAX_REFERENCED_FILE_BYTES, Math.max(0, maxBytes));
-    const buf = Buffer.allocUnsafe(len);
-    let offset = 0;
-    while (offset < len) {
-      const n = readSync(fd, buf, offset, len - offset, offset);
-      if (n <= 0) break;
-      offset += n;
+/**
+ * 单向扫描每行，路径内的圆括号按层次配对。共用同一条解析路径决定接入、撤销与引用展开。
+ * 旧版生成的单边括号路径仅在整行完全指向已知常驻文件时识别，避免误删用户注释或后面的引用。
+ */
+export function* iterateRuleReferences(lines, baseDir, globalPath) {
+  const abs = resolve(globalPath).replace(/\\/g, '/');
+  const home = resolve(homedir()).replace(/\\/g, '/');
+  const prefix = '@[' + RESIDENT_RULE_TITLE + '](';
+  const legacy = prefix + abs + ')';
+  const legacyHome = abs.startsWith(home + '/') ? prefix + '~' + abs.slice(home.length) + ')' : '';
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!lines[index].includes('@[')) continue;
+    const line = lines[index].trim();
+    if (line === legacy || line === legacyHome) {
+      yield { path: globalPath, whole: true, index };
+      continue;
     }
-    return buf.subarray(0, offset).toString('utf8');
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* noop */ }
+    let pos = 0;
+    while (pos < line.length) {
+      const start = line.indexOf('@[', pos);
+      if (start < 0) break;
+      const close = line.indexOf(']', start + 2);
+      if (close < 0) break;
+      pos = close + 1;
+      if (line[pos] !== '(') continue;
+      const from = ++pos;
+      let depth = 1;
+      while (pos < line.length && depth > 0) {
+        const ch = line[pos++];
+        if (ch === '(') depth += 1;
+        else if (ch === ')') depth -= 1;
+      }
+      if (depth !== 0) break;
+      const path = resolveRuleReference(line.slice(from, pos - 1), baseDir);
+      if (path) yield { path, whole: start === 0 && pos === line.length, index };
     }
   }
 }
@@ -98,31 +106,37 @@ function readBoundedText(filePath, maxBytes = MAX_REFERENCED_FILE_BYTES) {
  * 汇总常驻规则正文（含引用展开），返回 { paths: Set<规范路径>, normalized: 归一化正文, fileCount, referencedBytes }
  * 被引用文件合计最多读 MAX_REFERENCED_TOTAL_BYTES（maxReferencedBytes 可覆盖，供单测）
  */
-export function collectResidentCorpus({ appDataDir, configRoot, workspaceRoots = [], maxReferencedBytes = MAX_REFERENCED_TOTAL_BYTES } = {}) {
+export function collectResidentCorpus(opts = {}) {
+  const { maxReferencedBytes = MAX_REFERENCED_TOTAL_BYTES } = opts;
   const paths = new Set();
   const texts = [];
   let referencedBytes = 0;
   try {
-    const { files } = listResidentRuleSources({ appDataDir, configRoot, workspaceRoots });
+    const { files } = listResidentRuleSources(opts);
+    const globalPath = join(resolveTiangongHomeForData(opts), TIANGONG_RULES_REL);
+    const globalKey = residentPathKey(globalPath);
     const queue = files.map((f) => ({ path: f.path, text: f.text, depth: 0 }));
-    let referenced = 0;
+    const seen = new Set(files.map((f) => residentPathKey(f.path)));
+    let attempted = 0;
     while (queue.length > 0) {
       const item = queue.shift();
       const key = residentPathKey(item.path);
       if (!key || paths.has(key)) continue;
       paths.add(key);
       texts.push(item.text);
-      if (item.depth >= MAX_REFERENCE_DEPTH) continue;
-      for (const m of item.text.matchAll(REFERENCE_RE)) {
-        if (referenced >= MAX_REFERENCED_FILES || referencedBytes >= maxReferencedBytes) break;
-        const target = resolveRuleReference(m[1], dirname(item.path));
+      if (item.depth >= MAX_REFERENCE_DEPTH || !item.text.includes('@[')) continue;
+      const lines = item.text.split(/\r\n?|\n/);
+      for (const { path: target } of iterateRuleReferences(lines, dirname(item.path), globalPath)) {
+        if (attempted >= MAX_REFERENCED_FILES || referencedBytes >= maxReferencedBytes) break;
         const targetKey = residentPathKey(target);
-        if (!targetKey || paths.has(targetKey)) continue;
-        const text = readBoundedText(target, maxReferencedBytes - referencedBytes);
-        if (text === null) continue;
-        referenced += 1;
-        referencedBytes += Buffer.byteLength(text, 'utf8');
-        queue.push({ path: target, text, depth: item.depth + 1 });
+        if (!targetKey || seen.has(targetKey)) continue;
+        seen.add(targetKey);
+        attempted += 1;
+        const limit = targetKey === globalKey ? MAX_HOST_RULE_BYTES : MAX_REFERENCED_FILE_BYTES;
+        const file = readRuleFile(target, Math.min(limit, maxReferencedBytes - referencedBytes));
+        referencedBytes += file.buf?.length || 0;
+        if (!file.exists || file.text === null) continue;
+        queue.push({ path: target, text: file.text, depth: item.depth + 1 });
       }
     }
   } catch {

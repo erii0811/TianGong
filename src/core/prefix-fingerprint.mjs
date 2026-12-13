@@ -4,7 +4,7 @@
  * 职责：
  * 1. 扫描本机三类前缀配置源（全局 configRoot、已启用插件、工作区规则与用户技能）
  *    - 仅提取 SKILL.md YAML frontmatter（name/description），正文编辑不触发前缀指纹变动
- *    - 单文件读取上限 512KB，符号链接与无权限文件静默跳过，展示路径统一脱敏
+ *    - 单文件读取上限 512KB（宿主用户级规则与接入端一致为 1MB），仅解析允许接入的规则链接，展示路径统一脱敏
  * 2. 将指纹快照与最近 7 天（上限 500 条）变更时间线原子持久化至 ${PLUGIN_DATA}/prefix-fingerprints.json
  *    - 首次冷扫描建立基线，不误报全量 added 变更
  * 3. 提供时间窗口变更检索（支持按 workspaceRoot 隔离无关工作区）与 11 类缓存重建精确归因
@@ -39,6 +39,8 @@ import {
 import { estimateColdStartCostUsd } from './models.mjs';
 import { getPluginDataDir } from './settings.mjs';
 import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
+import { AGENTS_RULE_REL, MAX_PROJECT_RULE_BYTES, projectRuleTarget, readRuleFile, resolveRuleFileTarget } from './rule-file.mjs';
+import { decodeTextFile } from './text-file-encoding.mjs';
 
 export const MAX_PREFIX_FILE_BYTES = 512 * 1024;
 const DAY_MS = 24 * 3600 * 1000;
@@ -193,6 +195,22 @@ function safeReadBoundedFile(filePath) {
   }
 }
 
+// 只有允许接入的两类规则可沿文件链接读取。登记和展开仍以宿主看到的逻辑路径为准，
+// 不把链接终点（可能在其他用户目录）写进快照，也不把相对引用改成相对链接终点。
+function readConnectedRule(filePath, opts, workspace = '') {
+  try {
+    const target = workspace ? null : resolveRuleFileTarget(filePath, opts);
+    if (target?.blocked) return null;
+    const actual = workspace ? projectRuleTarget(workspace, opts) : target.path;
+    if (!actual) return null;
+    const file = readRuleFile(actual, workspace ? MAX_PROJECT_RULE_BYTES : undefined);
+    if (!file.exists || file.text === null) return null;
+    return { text: file.text, buffer: file.buf, mtimeMs: file.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
 function safeParseJsonBuffer(buf) {
   if (!buf || buf.length === 0) return null;
   try {
@@ -301,7 +319,7 @@ function buildPrefixFileRecord(absPath, displayPath, kind, readRes, { skillFront
     };
   }
 
-  const text = readRes.buffer.toString('utf8').replace(/^\uFEFF/, '');
+  const text = readRes.text ?? readRes.buffer.toString('utf8').replace(/^\uFEFF/, '');
   return {
     path: normPath,
     displayPath,
@@ -422,7 +440,7 @@ function collectWorkspacePluginsFromDir(pluginsDir, displayPrefix, pushRecord) {
   }
 }
 
-function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
+function collectWorkspacePrefixFiles(wsRoot, pushRecord, opts, rulesOnly = false) {
   const normWs = resolveLocalWorkspacePath(wsRoot);
   if (!normWs) return;
   try {
@@ -440,8 +458,19 @@ function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
     }
   }
 
-  collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '<workspace>/.agents/rules', pushRecord);
   collectMarkdownRulesFromDir(join(normWs, 'rules'), '<workspace>/rules', pushRecord);
+  try {
+    const agents = lstatSync(join(normWs, '.agents'), { throwIfNoEntry: false });
+    if (!agents?.isDirectory() || agents.isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  const projectPath = join(normWs, AGENTS_RULE_REL);
+  const projectRule = readConnectedRule(projectPath, opts, normWs);
+  if (projectRule) pushRecord(projectPath, '<workspace>/.agents/AGENTS.md', 'rule', projectRule);
+
+  collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '<workspace>/.agents/rules', pushRecord);
+  if (rulesOnly) return;
   collectSkillsFromDir(join(normWs, '.agents', 'skills'), '<workspace>/.agents/skills', pushRecord);
   collectWorkspacePluginsFromDir(join(normWs, '.agents', 'plugins'), '<workspace>/.agents/plugins', pushRecord);
 }
@@ -578,7 +607,8 @@ export function discoverLocalToolSources({ appDataDir, configRoot, workspaceRoot
  * AG 用户级规则、已启用插件的 rules/*.md（含天工常驻规则）、工作区 AGENTS.md / GEMINI.md / .agents/AGENTS.md /
  * .agents/rules/*.md / rules/*.md。返回 { configRoot, files: [{ path, text }] }，引用展开由调用方完成
  */
-export function listResidentRuleSources({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
+export function listResidentRuleSources(opts = {}) {
+  const { appDataDir, configRoot, workspaceRoots = [] } = opts;
   const files = [];
   const seen = new Set();
   let resolvedRoot = '';
@@ -589,11 +619,13 @@ export function listResidentRuleSources({ appDataDir, configRoot, workspaceRoots
       if (kind !== 'rule' || !readRes) return;
       const key = IS_WIN32 ? resolve(absPath).toLowerCase() : resolve(absPath);
       if (seen.has(key)) return;
+      const text = readRes.text ?? decodeTextFile(readRes.buffer).text;
+      if (typeof text !== 'string') return;
       seen.add(key);
-      files.push({ path: resolve(absPath), text: readRes.buffer.toString('utf8') });
+      files.push({ path: resolve(absPath), text });
     };
     const globalAgentsPath = join(root, 'AGENTS.md');
-    pushRule(globalAgentsPath, '', 'rule', safeReadBoundedFile(globalAgentsPath));
+    pushRule(globalAgentsPath, '', 'rule', readConnectedRule(globalAgentsPath, opts));
     const { configPlugins, disabledPluginsSet } = readPluginConfigState(root);
     const pluginsRoot = join(root, 'plugins');
     for (const entry of safeListDirEntries(pluginsRoot)) {
@@ -606,12 +638,7 @@ export function listResidentRuleSources({ appDataDir, configRoot, workspaceRoots
     for (const rawWs of Array.isArray(workspaceRoots) ? workspaceRoots : []) {
       const normWs = resolveLocalWorkspacePath(rawWs);
       if (!normWs) continue;
-      for (const rel of ['AGENTS.md', 'GEMINI.md', join('.agents', 'AGENTS.md')]) {
-        const docPath = join(normWs, rel);
-        pushRule(docPath, '', 'rule', safeReadBoundedFile(docPath));
-      }
-      collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '', pushRule);
-      collectMarkdownRulesFromDir(join(normWs, 'rules'), '', pushRule);
+      collectWorkspacePrefixFiles(normWs, pushRule, opts, true);
     }
   } catch {
     // Fail-Open：读不到规则时按「没有常驻内容」处理
@@ -619,7 +646,8 @@ export function listResidentRuleSources({ appDataDir, configRoot, workspaceRoots
   return { configRoot: resolvedRoot, files };
 }
 
-function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
+function scanPrefixFilesInternal(opts = {}) {
+  const { appDataDir, configRoot, workspaceRoots = [] } = opts;
   const { configRoot: resolvedConfigRoot, includeUserAgentsSkills } = resolveScanRoots({
     appDataDir,
     configRoot
@@ -644,7 +672,7 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
 
   // 2. 全局 AGENTS.md 与全局 mcp_config.json / skills
   const globalAgentsPath = join(resolvedConfigRoot, 'AGENTS.md');
-  const globalAgentsRes = safeReadBoundedFile(globalAgentsPath);
+  const globalAgentsRes = readConnectedRule(globalAgentsPath, opts);
   if (globalAgentsRes) {
     pushRecord(globalAgentsPath, '~/.gemini/config/AGENTS.md', 'rule', globalAgentsRes);
   }
@@ -717,7 +745,7 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
     if (seenWs.has(wsKey)) continue;
     seenWs.add(wsKey);
     normalizedWorkspaces.push(fingerprintPath(normWs));
-    collectWorkspacePrefixFiles(normWs, pushRecord);
+    collectWorkspacePrefixFiles(normWs, pushRecord, opts);
   }
 
   return {
@@ -729,12 +757,13 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
 /**
  * 估算本机规则、技能目录、插件与 MCP 前缀构成及逐文件指纹
  */
-export function estimateLocalPrefixBreakdown({ appDataDir, configRoot, workspaceRoot } = {}) {
+export function estimateLocalPrefixBreakdown(opts = {}) {
   try {
+    const { workspaceRoot } = opts;
     const roots = typeof workspaceRoot === 'string' && workspaceRoot.trim()
       ? [workspaceRoot]
       : [];
-    return scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots: roots }).breakdown;
+    return scanPrefixFilesInternal({ ...opts, workspaceRoots: roots }).breakdown;
   } catch {
     return {
       totalTokens: 0,
@@ -842,7 +871,8 @@ function inspectPluginHooksMetadata(pluginDir) {
 /**
  * 按已启用插件维度聚合本机静态「上下文税」与潜在冲突体检报告（纯只读、零外部执行、Fail-Open）
  */
-export function buildPluginContextTaxReport({ appDataDir, configRoot, workspaceRoot } = {}) {
+export function buildPluginContextTaxReport(opts = {}) {
+  const { appDataDir, configRoot, workspaceRoot } = opts;
   const emptyReport = {
     generatedAt: Date.now(),
     plugins: [],
@@ -881,7 +911,7 @@ export function buildPluginContextTaxReport({ appDataDir, configRoot, workspaceR
       if (rec) globalRecords.push(rec);
     };
     const globalAgentsPath = join(resolvedConfigRoot, 'AGENTS.md');
-    const globalAgentsRes = safeReadBoundedFile(globalAgentsPath);
+    const globalAgentsRes = readConnectedRule(globalAgentsPath, opts);
     if (globalAgentsRes) {
       pushGlobal(globalAgentsPath, '~/.gemini/config/AGENTS.md', 'rule', globalAgentsRes);
     }
@@ -1317,6 +1347,7 @@ function isPathCoveredByWorkspaces(filePath, scannedWorkspaces) {
  */
 export function scanPrefixFingerprintsOnce({
   dataDir,
+  tiangongHome,
   appDataDir,
   configRoot,
   workspaceRoots,
@@ -1338,12 +1369,14 @@ export function scanPrefixFingerprintsOnce({
   let scanResult;
   try {
     scanResult = scanPrefixFilesInternal({
+      dataDir,
+      tiangongHome,
       appDataDir,
       configRoot,
       workspaceRoots: effectiveWorkspaceRoots
     });
   } catch {
-    const emptyBreakdown = estimateLocalPrefixBreakdown({ appDataDir, configRoot });
+    const emptyBreakdown = estimateLocalPrefixBreakdown({ appDataDir, configRoot, dataDir, tiangongHome });
     return {
       ok: false,
       changed: false,
@@ -1502,7 +1535,7 @@ export function scanPrefixFingerprintsOnce({
  */
 export function findHistoricalPrefixBreakdown(
   targetTsMs,
-  { dataDir, appDataDir, configRoot, workspaceRoot } = {}
+  { dataDir, appDataDir, configRoot, workspaceRoot, tiangongHome } = {}
 ) {
   try {
     const targetNum = Number(targetTsMs);
@@ -1542,7 +1575,7 @@ export function findHistoricalPrefixBreakdown(
   }
 
   return {
-    breakdown: estimateLocalPrefixBreakdown({ appDataDir, configRoot, workspaceRoot }),
+    breakdown: estimateLocalPrefixBreakdown({ dataDir, appDataDir, configRoot, workspaceRoot, tiangongHome }),
     source: 'current'
   };
 }

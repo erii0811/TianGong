@@ -202,6 +202,37 @@ function isFullwidthPunctuation(cp) {
   return (cp >= 0x3000 && cp <= 0x303f) || (cp >= 0xff01 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffef);
 }
 
+// 通用词、助词、技术文档常用字的音节集合。仅用于判断短标题双解时是否应拒写。
+// 不能只数谚文或看有无收音，例如 GBK「技能目录」「个人环境笔记」也能解出形似韩文的短串。
+const KOREAN_DOCUMENT_SYLLABLES = new Set(
+  '가간갈감값강개거건검게결경계고공관광교구국권규그근글금기긴나내너네년녕노는늘능니다단답대데도동된드들디때' +
+  '라래램량러레려력련로록료류를리림마만말메면명모목무문미민바반받발배백버법베변별보복본부분불블비' +
+  '사상색생서석선설성세소수술스시식신실심안않알야어언업에엔여역연영예오외요용우운움원웹위유은을음응의이인일임입' +
+  '자작장저전절점접정제젝조종주준줄중증지진질차참책처청체초최출측치칙침코크타태터테토통트파판패포표품프피필하한할함합항해행허현형호화확환후'
+);
+
+function looksLikeKorean(buf) {
+  const kr = decodeStrict(buf, 'euc-kr');
+  if (!kr || CONTROL_CHAR_RE.test(kr)) return false;
+  let syllables = 0;
+  let others = 0;
+  let common = 0;
+  for (const ch of kr) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80 || isFullwidthPunctuation(cp)) continue;
+    if (cp < 0xac00 || cp > 0xd7a3) {
+      others += 1;
+      continue;
+    }
+    syllables += 1;
+    if (KOREAN_DOCUMENT_SYLLABLES.has(ch)) common += 1;
+  }
+  if (syllables < 4 || syllables < others * 8) return false;
+  if (syllables >= 12 || (syllables >= 6 && /[가-힣]\s+[가-힣]/.test(kr))) return true;
+  // 短标题没有空格也可能是韩文。四五个音节须全部常用，六个起至少三分之二。
+  return syllables < 6 ? common === syllables : common * 3 >= syllables * 2;
+}
+
 /** GBK 严格往返成功后再核对双字节：Big5 低尾字节、西欧重音字母接 ASCII 等会集中落在 GB2312 区外。 */
 function gbkAmbiguity(buf, text) {
   let count = 0;
@@ -230,20 +261,8 @@ function gbkAmbiguity(buf, text) {
     if (glued) return 'latin1';
     if (count <= 3 ? outside * 2 >= count : outside >= 2 && outside * 4 >= count) return 'big5_or_sjis';
   }
-  // EUC-KR 的韩文音节恰落在 GB2312 一级汉字区前半。短中文也可能全在这里，需结合分词空格判断。
-  if (korean && han >= 6) {
-    const kr = decodeStrict(buf, 'euc-kr');
-    if (!kr || CONTROL_CHAR_RE.test(kr)) return '';
-    let syllables = 0;
-    let others = 0;
-    for (const ch of kr) {
-      const cp = ch.codePointAt(0);
-      if (cp < 0x80 || isFullwidthPunctuation(cp)) continue;
-      if (cp >= 0xac00 && cp <= 0xd7a3) syllables += 1;
-      else others += 1;
-    }
-    if (syllables >= 2 && syllables >= others * 8 && (han >= 12 || /[가-힣]\s+[가-힣]/.test(kr))) return 'korean';
-  }
+  // EUC-KR 韩文音节恰落在 GB2312 一级汉字区前半。
+  if (korean && han >= 4 && looksLikeKorean(buf)) return 'korean';
   return '';
 }
 

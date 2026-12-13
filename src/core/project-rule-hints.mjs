@@ -7,45 +7,24 @@
  * - 零第三方运行时依赖，全链路 Fail-Open
  */
 
-import { lstatSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, relative, isAbsolute } from 'node:path';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { appendGitInfoExclude, isGitTracked } from './repo-tiangong.mjs';
-import { findResidentRuleReferences, readRuleFile, resolveRuleFileTarget } from './resident-rule-link.mjs';
+import { findResidentRuleReferences } from './resident-rule-link.mjs';
+import { AGENTS_RULE_REL, MAX_PROJECT_RULE_BYTES, PROJECT_CLAUDE_MD, projectRuleTarget, readRuleFile } from './rule-file.mjs';
 import { collectResidentCorpus, residentPathKey } from './resident-rules.mjs';
 import { describeEncoding, encodeAppendedLine } from './text-file-encoding.mjs';
-import { normalizeWorkspaceRoot, realpathWithNearestAncestor } from './workspace-key.mjs';
+import { normalizeWorkspaceRoot } from './workspace-key.mjs';
 
-export const PROJECT_CLAUDE_MD = 'CLAUDE.md';
-export const AGENTS_RULE_REL = '.agents/AGENTS.md';
+export { AGENTS_RULE_REL, PROJECT_CLAUDE_MD };
 export const CLAUDE_MD_REFERENCE_LINE = '@[项目规则](../CLAUDE.md)';
-
-const MAX_RULE_FILE_BYTES = 512 * 1024;
 
 function safeNorm(root) {
   try {
     return normalizeWorkspaceRoot(root, { collapseWorktree: true, requireExists: true });
   } catch {
     return '';
-  }
-}
-
-// 面板只确认了本仓库的规则。共享文件必须仍是仓库内的 Markdown，不能指向引用源、Git 内部文件或天工数据。
-function projectRuleTarget(root, opts) {
-  const file = join(root, AGENTS_RULE_REL);
-  try {
-    if (lstatSync(dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) return null;
-    const target = resolveRuleFileTarget(file, opts);
-    if (target.blocked) return null;
-    const actual = realpathWithNearestAncestor(target.path);
-    const rel = relative(realpathSync(root), actual);
-    if (!rel || isAbsolute(rel) || /^(?:\.\.|\.git|\.tiangong)(?:[\\/]|$)/i.test(rel) || !/\.md$/i.test(rel)) return null;
-    if (residentPathKey(actual) === residentPathKey(realpathSync(join(root, PROJECT_CLAUDE_MD)))) return null;
-    const st = lstatSync(actual, { throwIfNoEntry: false });
-    if (st && (st.nlink > 1 || st.isSymbolicLink())) return null;
-    return actual;
-  } catch {
-    return null;
   }
 }
 
@@ -69,13 +48,13 @@ export function inspectProjectClaudeMd(workspaceRoot, opts = {}) {
   if (!hasClaudeMd) return { workspaceRoot: root, hasClaudeMd: false, referenced: false, agentsRulePath: join(root, '.agents', 'AGENTS.md') };
   const agentsRulePath = join(root, AGENTS_RULE_REL);
   const target = projectRuleTarget(root, opts);
-  // 常驻语料可能没有读到链接或 UTF-16 规则，补查实际文件，避免重复追加。
+  // 引用数量或累计字节可能已达上限，补查实际文件，避免重复追加。
   const corpus = collectResidentCorpus({ ...opts, workspaceRoots: [root] });
   return {
     workspaceRoot: root,
     hasClaudeMd: true,
     referenced: corpus.paths.has(residentPathKey(claudeMd)) ||
-      Boolean(target && hasProjectReference(readRuleFile(target, MAX_RULE_FILE_BYTES).text, agentsRulePath, root)),
+      Boolean(target && hasProjectReference(readRuleFile(target, MAX_PROJECT_RULE_BYTES).text, agentsRulePath, root)),
     agentsRulePath
   };
 }
@@ -113,7 +92,7 @@ export function addProjectClaudeMdReference(workspaceRoot, opts = {}) {
   try {
     const result = withFileLockSync(`${actual}.lock`, () => {
       if (projectRuleTarget(info.workspaceRoot, opts) !== actual) return blocked;
-      const file = readRuleFile(actual, MAX_RULE_FILE_BYTES);
+      const file = readRuleFile(actual, MAX_PROJECT_RULE_BYTES);
       if (file.text === null && !file.decoded) return { ok: false, code: 'UNSUPPORTED_FILE', message: '.agents/AGENTS.md 无法读取、不是普通文件或超过 512KB' };
       if (hasProjectReference(file.text, target, info.workspaceRoot)) {
         return { ok: true, path: target, created: false, excluded: [], alreadyReferenced: true };
@@ -121,6 +100,9 @@ export function addProjectClaudeMdReference(workspaceRoot, opts = {}) {
       const { appended } = encodeAppendedLine(file.decoded, CLAUDE_MD_REFERENCE_LINE);
       if (file.text === null || !appended) {
         return { ok: false, code: 'RULES_ENCODING_UNSUPPORTED', message: `.agents/AGENTS.md 使用${describeEncoding(file.decoded)}，无法安全追加引用。请另存为 UTF-8 或手工加入 ${CLAUDE_MD_REFERENCE_LINE}` };
+      }
+      if ((file.buf?.length || 0) + appended.length > MAX_PROJECT_RULE_BYTES) {
+        return { ok: false, code: 'UNSUPPORTED_FILE', message: '追加引用后 .agents/AGENTS.md 将超过 512 KB，请精简后重试' };
       }
       created = !file.exists;
       atomicWriteFileSync(actual, created ? appended : Buffer.concat([file.buf, appended]));

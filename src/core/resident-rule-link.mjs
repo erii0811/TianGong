@@ -11,22 +11,23 @@
  *   零第三方运行时依赖，全链路 Fail-Open
  */
 
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { requireCredentialFree } from './checked-json.mjs';
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { resolveHostConfigRoot } from './prefix-fingerprint.mjs';
-import { resolveRuleReference, residentPathKey } from './resident-rules.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
+import { iterateRuleReferences } from './resident-rules.mjs';
+import {
+  MAX_HOST_RULE_BYTES, RESIDENT_RULE_TITLE, TIANGONG_RULES_REL, readRuleFile, residentPathKey, resolveRuleFileTarget
+} from './rule-file.mjs';
 import { decodeTextFile, describeEncoding, encodeAppendedLine, encodeText, splitLinesWithByteRanges } from './text-file-encoding.mjs';
-import { assertManagedFile, readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
+import { assertManagedFile, readManagedRecord, resolveTiangongHomeForData as homeOf, unsafeMemoryPath } from './tiangong-home.mjs';
 
-export const TIANGONG_RULES_REL = 'rules/global.md';
-export const RESIDENT_RULE_TITLE = '天工常驻规则';
-const REFERENCE_RE = /@\[[^\]\r\n]*\]\(([^)\r\n]+)\)/g;
-const MAX_RULE_FILE_BYTES = 1024 * 1024;
-const MAX_LINK_HOPS = 32;
+export { RESIDENT_RULE_TITLE, TIANGONG_RULES_REL, readRuleFile, resolveRuleFileTarget };
 const STATE_VERSION = 1;
 
 const DEFAULT_GLOBAL_RULES = [
@@ -41,12 +42,8 @@ function nowOf(now) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : Date.now();
 }
 
-function homeOf(opts = {}) {
-  return opts.tiangongHome ? resolve(opts.tiangongHome) : resolveTiangongHomeForData(opts.dataDir);
-}
-
 export function getTiangongRulesPath(opts) {
-  return join(homeOf(opts), ...TIANGONG_RULES_REL.split('/'));
+  return join(homeOf(opts), TIANGONG_RULES_REL);
 }
 
 export function getHostUserRulesPath({ appDataDir, configRoot } = {}) {
@@ -82,112 +79,15 @@ function writeState(state, opts) {
   }
 }
 
-/**
- * 读取宿主规则文件：按原编码严格解码（UTF-8 含 BOM、UTF-16 LE / BE、GBK）。
- * 返回 { exists, buf, decoded, text }；不是普通文件或超过 1MB 时 text 为 null；编码无法识别时 decoded.ok 为 false、text 为 null
- */
-export function readRuleFile(filePath, maxBytes = MAX_RULE_FILE_BYTES) {
-  try {
-    const st = statSync(filePath, { throwIfNoEntry: false });
-    if (!st) return { exists: false, buf: null, decoded: null, text: '' };
-    if (!st.isFile() || st.size > maxBytes) return { exists: true, buf: null, decoded: null, text: null };
-    const buf = readFileSync(filePath);
-    const decoded = decodeTextFile(buf);
-    return { exists: true, buf, decoded, text: decoded.ok ? decoded.text : null };
-  } catch {
-    return { exists: true, buf: null, decoded: null, text: null };
-  }
-}
-
-function pathInsideOrEqual(base, target) {
-  const b = residentPathKey(base);
-  const t = residentPathKey(target);
-  return Boolean(b) && (t === b || t.startsWith(`${b.replace(/\/$/, '')}/`));
-}
-
-// 网络共享与设备命名空间（\\服务器\共享、\\?\、\\.\）以及 POSIX 的设备与内核伪文件系统
-function isNetworkOrDevicePath(p) {
-  const s = String(p || '');
-  if (/^[\\/]{2}/.test(s)) return true;
-  return process.platform !== 'win32' && /^\/(?:dev|proc|sys)(?:\/|$)/.test(s);
-}
-
-function realpathOrResolve(p) {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-}
-
-/**
- * 规则文件的实际读写位置（先 lstat，不跟随链接）：
- * - 不是符号链接：就是规则文件本身（不存在时接入在原处创建）
- * - 是符号链接（含链接链、悬空链接）：逐级读链接解析到最终目标，读写与撤销都作用在最终目标上，绝不把链接替换成普通文件；
- *   最终目标不存在时在目标处创建。以下情况拒绝并提示手工处理：目标所在目录不存在（不替用户建目录）；目标落在天工目录里
- *   （常驻规则会引用它自己）；链接指向网络共享或设备路径（不跟随访问，网络断开时会长时间卡住）；链接成环或层数过多；读不到链接
- * 返回 { path, link: { target, dangling } | null, blocked: { reason, target } | null }
- */
-export function resolveRuleFileTarget(filePath, opts = {}) {
-  const start = resolve(filePath);
-  let cur = start;
-  for (let hops = 0; ; hops += 1) {
-    let st;
-    try {
-      st = lstatSync(cur);
-    } catch (err) {
-      const missing = err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
-      // 规则文件本身读不到时交给 readRuleFile 按原有口径处理（不存在即创建、读失败即拒绝）
-      if (cur === start) return { path: start, link: null, blocked: null };
-      if (!missing) return { path: cur, link: { target: cur, dangling: true }, blocked: { reason: 'unreadable', target: cur } };
-      return checkLinkTarget(cur, true, opts);
-    }
-    if (!st.isSymbolicLink()) {
-      const result = cur === start ? { path: start, link: null, blocked: null } : checkLinkTarget(cur, false, opts);
-      if (!result.blocked && st.isFile() && st.nlink > 1) result.blocked = { reason: 'hardlink', target: cur };
-      return result;
-    }
-    if (hops >= MAX_LINK_HOPS) return { path: cur, link: { target: cur, dangling: false }, blocked: { reason: 'loop', target: cur } };
-    let next;
-    try {
-      next = String(readlinkSync(cur));
-    } catch {
-      return { path: cur, link: { target: cur, dangling: false }, blocked: { reason: 'unreadable', target: cur } };
-    }
-    const resolved = resolve(dirname(cur), next);
-    if (isNetworkOrDevicePath(next) || isNetworkOrDevicePath(resolved)) {
-      return { path: resolved, link: { target: next, dangling: false }, blocked: { reason: 'out_of_range', target: next } };
-    }
-    cur = resolved;
-  }
-}
-
-function checkLinkTarget(target, dangling, opts) {
-  const link = { target, dangling };
-  let realDir = '';
-  try {
-    realDir = realpathSync(dirname(target));
-    if (!statSync(realDir).isDirectory()) throw new Error('not a directory');
-  } catch {
-    return { path: target, link, blocked: { reason: 'dir_missing', target } };
-  }
-  const realTarget = join(realDir, basename(target));
-  if (isNetworkOrDevicePath(realTarget)) return { path: target, link, blocked: { reason: 'out_of_range', target } };
-  const home = homeOf(opts);
-  if (pathInsideOrEqual(home, realTarget) || pathInsideOrEqual(realpathOrResolve(home), realTarget) || pathInsideOrEqual(home, target)) {
-    return { path: target, link, blocked: { reason: 'inside_tiangong_home', target } };
-  }
-  return { path: target, link, blocked: null };
-}
-
 // 悬空链接的目标确定不存在（目标目录不存在，或要新建的目标落在天工目录里）：撤销时视为未接入
 function danglingWithoutTarget(target) {
   return Boolean(target.link?.dangling) && (target.blocked?.reason === 'dir_missing' || target.blocked?.reason === 'inside_tiangong_home');
 }
 
 function linkBlockedResult(target, verb) {
-  const t = target.blocked?.target || target.path;
+  const t = redactCredentialText(target.blocked?.target || target.path);
   const messages = {
+    unsafe_path: '规则路径含不安全的目录联接或疑似凭据，无法自动处理，请检查路径并手工接入。',
     hardlink: '宿主用户级规则有多个硬链接，自动改写会切断链接。请手工在规则文件中加入或删除引用行。',
     dir_missing: `宿主用户级规则文件是指向 ${t} 的符号链接，目标所在的目录不存在；天工不替换这个链接，也不替你创建目录，未${verb}。请先建好该目录或改正链接后重试，也可以手工在目标文件末尾加入引用行`,
     inside_tiangong_home: `宿主用户级规则文件是指向 ${t} 的符号链接，目标在天工目录里（接入后天工常驻规则会引用它自己），未${verb}；请把链接改指向你自己的规则文件`,
@@ -219,6 +119,8 @@ function unreadableResult(file, verb) {
 export function buildReferenceTarget(globalPath) {
   const abs = resolve(globalPath).replace(/\\/g, '/');
   const home = resolve(homedir()).replace(/\\/g, '/');
+  // file URL 自带路径转义，另编码括号以免宿主在第一个右括号处截断。
+  if (/[()]/.test(abs)) return pathToFileURL(globalPath).href.replace(/\(/g, '%28').replace(/\)/g, '%29');
   const lowerAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
   const lowerHome = process.platform === 'win32' ? home.toLowerCase() : home;
   if (lowerAbs.startsWith(`${lowerHome}/`)) return `~${abs.slice(home.length)}`;
@@ -243,13 +145,11 @@ function findReferencesInLines(lines, { rulesFilePath, globalPath }) {
   const baseDir = dirname(rulesFilePath);
   const whole = [];
   let inline = false;
-  lines.forEach((line, idx) => {
-    for (const m of String(line).matchAll(REFERENCE_RE)) {
-      if (residentPathKey(resolveRuleReference(m[1], baseDir)) !== target) continue;
-      if (String(line).trim() === m[0]) whole.push(idx);
-      else inline = true;
-    }
-  });
+  for (const ref of iterateRuleReferences(lines, baseDir, globalPath)) {
+    if (residentPathKey(ref.path) !== target) continue;
+    if (ref.whole) whole.push(ref.index);
+    else inline = true;
+  }
   return { referenced: whole.length > 0 || inline, lines: whole, inlineOnly: whole.length === 0 && inline };
 }
 
@@ -273,24 +173,49 @@ export function getResidentRuleStatus(opts = {}) {
   }
   return {
     host: 'antigravity',
-    rulesFilePath,
+    rulesFilePath: redactCredentialText(rulesFilePath),
     rulesFileExists: file.exists,
     rulesFileReadable: file.text !== null,
     rulesFileEncoding: file.decoded ? describeEncoding(file.decoded) : (file.exists ? '' : 'UTF-8'),
     encodingSupported: !file.decoded || file.decoded.ok,
-    rulesFileLink: target.link ? { target: target.link.target, dangling: target.link.dangling } : null,
-    writeTarget: target.path,
+    rulesFileLink: target.link ? { target: redactCredentialText(target.link.target), dangling: target.link.dangling } : null,
+    writeTarget: redactCredentialText(target.path),
     linkBlocked: target.blocked ? { reason: target.blocked.reason, message: linkBlockedResult(target, '接入').message } : null,
-    globalPath,
+    globalPath: redactCredentialText(globalPath),
     globalExists: existsSync(globalPath),
     globalBytes,
-    referenceLine: buildReferenceLine(globalPath),
+    referenceLine: unsafeMemoryPath(globalPath) ? '' : buildReferenceLine(globalPath),
     connected: refs.referenced,
     inlineOnly: refs.inlineOnly,
     referenceCount: refs.lines.length,
     pending: state.pending,
     lastAction: state.lastAction
   };
+}
+
+// 排队前与写锁内都检查完整结果，确保追加后仍可用相同的编码、容量和路径规则读取、撤销。
+function planReference(file, rulesFilePath, globalPath) {
+  const paths = { rulesFilePath, globalPath };
+  if (findResidentRuleReferences(file.text, paths).referenced) return { referenced: true };
+  const line = buildReferenceLine(globalPath);
+  const { eol, addedLeadingEol, appended } = encodeAppendedLine(file.decoded, line);
+  if (!appended) {
+    return { error: {
+      ok: false, code: 'RULES_ENCODING_UNSUPPORTED',
+      message: `引用行里有 ${describeEncoding(file.decoded)} 表示不了的字符，天工不改写这个文件；请手工在末尾加入引用行`
+    } };
+  }
+  if ((file.buf?.length || 0) + appended.length > MAX_HOST_RULE_BYTES) {
+    return { error: { ok: false, code: 'RULES_UNREADABLE', message: '追加引用后宿主规则超过 1 MB，无法自动撤销，请精简后重试' } };
+  }
+  const bytes = file.buf ? Buffer.concat([file.buf, appended]) : appended;
+  const decoded = decodeTextFile(bytes);
+  if (!decoded.ok || decoded.encoding !== (file.decoded?.encoding || 'utf8') ||
+    decoded.text !== file.text + (addedLeadingEol ? eol : '') + line + eol ||
+    findResidentRuleReferences(line, paths).lines.length !== 1) {
+    return { error: { ok: false, code: 'RULES_ENCODING_UNSUPPORTED', message: '无法按原编码完整读回规则引用，请手工接入' } };
+  }
+  return { bytes, decoded, eol, addedLeadingEol };
 }
 
 function ensureGlobalRulesFile(globalPath) {
@@ -330,34 +255,17 @@ function applyConnect(opts, nowMs) {
     const file = readRuleFile(writePath);
     if (file.text === null) return unreadableResult(file, '写入');
     requireCredentialFree(file.text);
-    const refs = findResidentRuleReferences(file.text, { rulesFilePath, globalPath });
-    if (refs.referenced) {
-      const createdGlobal = ensureGlobalRulesFile(globalPath);
+    const plan = planReference(file, rulesFilePath, globalPath);
+    if (plan.error) return plan.error;
+    const createdGlobal = ensureGlobalRulesFile(globalPath);
+    if (plan.referenced) {
       return { ok: true, changed: false, alreadyConnected: true, createdGlobal, rulesFilePath, globalPath, ...linkInfo };
     }
-    const line = buildReferenceLine(globalPath);
-    if (!file.exists) {
-      const createdGlobal = ensureGlobalRulesFile(globalPath);
-      replaceRuleBytes(opts, writePath, null, line + '\n');
-      const state = readState(opts);
-      state.connectInfo = { rulesFilePath, writeTarget: writePath, addedLeadingEol: false, eol: '\n', encoding: 'utf8', at: nowMs };
-      if (!writeState(state, opts)) throw new Error('引用已追加，接入状态未能保存，请检查');
-      return { ok: true, changed: true, createdRulesFile: true, createdGlobal, rulesFilePath, globalPath, encoding: 'UTF-8', ...linkInfo };
-    }
-    const { eol, addedLeadingEol, appended } = encodeAppendedLine(file.decoded, line);
-    if (!appended) {
-      return {
-        ok: false,
-        code: 'RULES_ENCODING_UNSUPPORTED',
-        message: `引用行里有 ${describeEncoding(file.decoded)} 表示不了的字符，天工不改写这个文件；请手工在末尾加入引用行`
-      };
-    }
-    const createdGlobal = ensureGlobalRulesFile(globalPath);
-    replaceRuleBytes(opts, writePath, file.buf, Buffer.concat([file.buf, appended]));
+    replaceRuleBytes(opts, writePath, file.buf, plan.bytes);
     const state = readState(opts);
-    state.connectInfo = { rulesFilePath, writeTarget: writePath, addedLeadingEol, eol, encoding: file.decoded.encoding, at: nowMs };
+    state.connectInfo = { rulesFilePath, writeTarget: writePath, addedLeadingEol: plan.addedLeadingEol, eol: plan.eol, encoding: plan.decoded.encoding, at: nowMs };
     if (!writeState(state, opts)) throw new Error('引用已追加，接入状态未能保存，请检查');
-    return { ok: true, changed: true, createdRulesFile: false, createdGlobal, rulesFilePath, globalPath, encoding: describeEncoding(file.decoded), ...linkInfo };
+    return { ok: true, changed: true, createdRulesFile: !file.exists, createdGlobal, rulesFilePath, globalPath, encoding: describeEncoding(plan.decoded), ...linkInfo };
   }, { timeoutMs: 5000, staleMs: 60 * 1000 });
 }
 
@@ -396,7 +304,8 @@ function applyDisconnect(opts) {
     const state = readState(opts);
     const info = state.connectInfo;
     const removedLast = drop.has(lines.length - 1);
-    if (info?.addedLeadingEol && removedLast && info.rulesFilePath && residentPathKey(info.rulesFilePath) === residentPathKey(rulesFilePath)) {
+    if (info?.addedLeadingEol && removedLast && residentPathKey(info.rulesFilePath) === residentPathKey(rulesFilePath)
+      && residentPathKey(info.writeTarget || info.rulesFilePath) === residentPathKey(writePath)) {
       const eolBytes = encodeText(['\r', '\r\n'].includes(info.eol) ? info.eol : '\n', file.decoded.encoding);
       if (eolBytes && next.length - file.decoded.bom.length >= eolBytes.length && next.subarray(next.length - eolBytes.length).equals(eolBytes)) {
         next = next.subarray(0, next.length - eolBytes.length);
@@ -434,9 +343,9 @@ function precheckRuleFile(opts, action) {
     return linkBlockedResult(target, action === 'disconnect' ? '修改' : '写入');
   }
   const file = readRuleFile(target.path);
-  if (!file.exists) return null;
   if (file.text === null) return unreadableResult(file, '写入');
   if (unsafeMemoryPath(file.text)) return { ok: false, code: 'RULES_UNSAFE', message: '规则含疑似凭据，已保留原件，请手工检查' };
+  if (action === 'connect') return planReference(file, getHostUserRulesPath(opts), getTiangongRulesPath(opts)).error || null;
   return null;
 }
 
@@ -471,8 +380,12 @@ function applyNow(action, opts, nowMs, cache) {
   try {
     result = action === 'connect' ? applyConnect(opts, nowMs) : applyDisconnect(opts);
   } catch (err) {
-    result = { ok: false, code: 'WRITE_FAILED', message: `写入宿主规则失败：${String(err?.message || err)}` };
+    result = { ok: false, code: 'WRITE_FAILED', message: redactCredentialText(`写入宿主规则失败：${String(err?.message || err)}`) };
   }
+  return finishAction(action, opts, nowMs, result, cache);
+}
+
+function finishAction(action, opts, nowMs, result, cache) {
   const state = readState(opts);
   state.pending = null;
   state.lastAction = { action, at: nowMs, ok: result.ok !== false, changed: Boolean(result.changed), ...(result.code ? { code: result.code } : {}) };
@@ -492,6 +405,9 @@ export function processPendingResidentRuleChange(opts = {}) {
   const cache = cacheStateOf(opts, nowMs);
   if (!cache.cold) return { ok: true, processed: false, waiting: true, cache };
   const blocked = precheckRuleFile(opts, state.pending.action);
+  if (blocked?.code === 'RULES_ENCODING_UNSUPPORTED') {
+    return { processed: true, ...finishAction(state.pending.action, opts, nowMs, blocked, cache) };
+  }
   if (blocked) return { ok: false, processed: false, result: blocked };
   const res = applyNow(state.pending.action, opts, nowMs, cache);
   return { ok: res.ok, processed: true, ...res };
