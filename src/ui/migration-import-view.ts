@@ -125,6 +125,7 @@ const REPO_SKIP_LABELS: Record<string, string> = {
   symlink: '是符号链接，没有移动',
   target_link: '迁移目标是链接，已保留原文件，请检查目标后重试',
   target_ignored: '迁移目标被 Git 忽略，已保留原文件。请检查忽略规则，解除后天工会自动重试',
+  target_visible: '原文件被 Git 忽略，但已有目标可见。已保留两份文件，请核对目标是否需要提交',
   outside_repo: '实际位置在仓库之外，没有移动',
   not_file: '不是普通文件，没有移动',
   error: '移动失败（文件被占用或没有权限），稍后自动重试'

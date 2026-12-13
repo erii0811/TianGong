@@ -219,8 +219,19 @@ function inspectGitPaths(root, relPaths) {
     }
     return { isRepo: false, ignored: new Set(), tracked: new Set() };
   }
-  const tracked = new Set(git(root, ['ls-files', '-z', '--', ...relPaths]).split('\0').filter(Boolean));
-  return { isRepo: true, ignored: gitIgnoredPaths(root, relPaths), tracked };
+  // Windows 文件系统可用另一种大小写读到同一文件，Git 索引却保留原始拼写。
+  // 先用字面路径取候选，再映射回本次操作的名字。已跟踪项不能被忽略规则重新分类。
+  const spec = process.platform === 'win32' ? ':(icase,literal)' : ':(literal)';
+  const indexed = git(root, ['ls-files', '-z', '--', ...relPaths.map(rel => spec + rel)]);
+  const names = new Map();
+  for (const name of indexed.split('\0').filter(Boolean)) {
+    const key = pathKeyOf(name);
+    if (names.has(key)) throw new Error('Git 索引存在同名或未合并项，保留原件');
+    names.set(key, name);
+  }
+  const tracked = new Set(relPaths.filter(rel => names.has(pathKeyOf(rel))));
+  const ignored = gitIgnoredPaths(root, relPaths.filter(rel => !tracked.has(rel)));
+  return { isRepo: true, ignored, tracked };
 }
 
 function isInsideGitWorkTree(root) {
@@ -530,6 +541,11 @@ function moveLegacyFilesLocked(absRoot) {
             skipped.push({ from: legacyRel, to: targetRel, reason: 'target_ignored' });
             continue;
           }
+          // 目标若已经可见，不能为了继承源文件的忽略规则而把用户已有的目标隐藏。
+          if (wasIgnored && (dest || gitInfo.tracked.has(targetRel)) && !gitInfo.ignored.has(targetRel)) {
+            skipped.push({ from: legacyRel, to: targetRel, reason: 'target_visible' });
+            continue;
+          }
           prepared.push({ c, legacyRel, targetRel, target, wasIgnored, original, duplicate: Boolean(dest) });
         } catch (err) {
           skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
@@ -802,7 +818,7 @@ function cachedExcludePath(root, savedPath) {
  * 路径未知、有反向规则或 Git 核验失败时限频，已知排除文件的短暂写入错误允许立即重试
  */
 function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true } = {}) {
-  const paths = (Array.isArray(entry?.paths) ? entry.paths : []).map((x) => String(x || '')).filter(isPendingRel);
+  let paths = (Array.isArray(entry?.paths) ? entry.paths : []).map((x) => String(x || '')).filter(isPendingRel);
   const root = String(entry?.root || '');
   const hash = String(entry?.hash || '');
   if (paths.length === 0 || !root) {
@@ -816,6 +832,33 @@ function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true 
   if (!known && !allowGit) return { done: false };
   if ((!known || entry.code === 'EXCLUDE_INEFFECTIVE') && nowMs - Number(entry?.lastTryAt || 0) < EXCLUDE_GIT_RETRY_MS) {
     return { done: false };
+  }
+  // 未移动的源文件可能已被跟踪，或用户在等待期间自行创建了目标。旧待办只能沿用
+  // 仍然成立的排除意图，不能直接隐藏新文件。已移走的旧版记录仍按原约定补写。
+  if (checkRepoDirBoundary(root)) return { done: false };
+  const present = listLegacyCandidates(root).filter(c => paths.includes(REPO_REL[c.key]));
+  if (present.length) {
+    const rels = present.map(c => `${LEGACY_DIRNAME}/${c.legacy}`);
+    const info = inspectGitPaths(root, rels.concat(paths));
+    if (!info.isRepo) return { done: false };
+    const recheck = present.flatMap((c, i) => {
+      const target = REPO_REL[c.key];
+      return !info.ignored.has(rels[i]) || info.tracked.has(target) || lstatSync(join(root, target), { throwIfNoEntry: false })
+        ? [target] : [];
+    });
+    if (recheck.length) {
+      paths = paths.filter(p => !recheck.includes(p));
+      if (hash) reconcileRepoMigrationRecord(hash, { settledExcludes: recheck, now: nowMs }, tiangongHome);
+      updateFollowUps(tiangongHome, doc => {
+        const cur = doc.pendingExcludes[key];
+        if (!isPlainObjectValue(cur)) return;
+        cur.paths = cur.paths.filter(p => !recheck.includes(p));
+        if (!cur.paths.length) delete doc.pendingExcludes[key];
+        delete doc.repos[key];
+        delete doc.retryAt[key];
+      });
+      if (!paths.length) return { done: true };
+    }
   }
   const ex = appendGitInfoExclude(root, paths, DEFAULT_EXCLUDE_COMMENT, { excludePath: known, isRepo: true });
   if (!ex.ok) {
@@ -980,7 +1023,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
     if (result.ok) {
       // 迁移后（含仍有冲突或跳过项的 partial）记下新的检查戳：内容没变就不再重跑；因出错跳过的文件 10 分钟后重试
       const after = probeLegacyDir(absRoot);
-      const errorSkips = (result.skipped || []).some((s) => ['error', 'target_link', 'target_ignored'].includes(s?.reason));
+      const errorSkips = (result.skipped || []).some((s) => ['error', 'target_link', 'target_ignored', 'target_visible'].includes(s?.reason));
       updateFollowUps(opts.tiangongHome, (doc) => {
         if (after.hasCandidate) doc.repos[key] = after.stamp;
         else delete doc.repos[key];
