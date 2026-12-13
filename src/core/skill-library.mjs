@@ -686,7 +686,7 @@ function withManifestLock(opts, fn) {
   return withFileLockSync(lock, () => {
     const record = manifestRecord(opts);
     const { manifest, dropped } = readSkillManifestReport(record);
-    return fn({ manifest, dropped, save: () => record.write({ ...manifest, version: MANIFEST_VERSION }) });
+    return fn({ manifest, dropped, check: record.check, save: () => record.write({ ...manifest, version: MANIFEST_VERSION }) });
   }, { timeoutMs: 5000, staleMs: 60 * 1000 });
 }
 
@@ -1477,6 +1477,45 @@ export function installSkillFromDraft(input = {}, opts = {}) {
       return fail('LINKED_SKILL_DIR', '技能库或同名技能包含链接或不可读，已保留草案，请手工合并');
     }
     const original = existsSync(dir) ? checkedFiles(dir) : {};
+    // 收件箱批准时，库内正文、生成清单及 SQLite 审批必须共同成功。
+    // 锁外不改动清单，生成和手动收归不会看到一半的新版本。
+    if (typeof opts.approve === 'function') {
+      return withManifestLock(ctx, ({ manifest, check }) => {
+        const current = existsSync(dir) ? checkedFiles(dir) : {};
+        if (!sameHashes(current, original) || (opts.createOnly && Object.keys(current).length)) {
+          return fail('CONFLICT', '已有同名技能或内容发生变化，请核对原件后手工合并');
+        }
+        assertManagedFile(home, filePath);
+        const before = existsSync(filePath) ? readFileSync(filePath) : null;
+        if ((before ? sha256(before) : undefined) !== original[SKILL_FILENAME]) {
+          return fail('CONFLICT', '技能原件已变化');
+        }
+        const unchanged = before && canonicalSkillText(decodeUtf8Text(before)) === canonicalSkillText(text);
+        if (before && !unchanged) {
+          backup = backupDir(dir, home, `skills/library/${name}`, nowMs, original);
+          replaced = true;
+        }
+        const index = getSkillManifestPath(ctx);
+        const prev = isPlainObject(manifest.library[name]) ? manifest.library[name] : {};
+        manifest.library[name] = {
+          ...prev, origin: input.origin || 'draft', proposalId: input.proposalId,
+          ...(input.workspaceHash ? { workspaceHash: input.workspaceHash } : {}),
+          createdAt: Number(prev.createdAt || nowMs), updatedAt: nowMs
+        };
+        const bytes = Buffer.from(JSON.stringify({ ...manifest, version: MANIFEST_VERSION }, null, 2) + '\n');
+        if (bytes.length > MAX_MANIFEST_BYTES) return fail('TOO_LARGE', '技能清单过大，未批准');
+        parseCheckedJson(bytes.toString('utf8'));
+        assertManagedFile(home, index);
+        const priorIndex = existsSync(index) ? readFileSync(index) : null;
+        check();
+        const result = opts.approve(write => {
+          if (!unchanged) write(home, filePath, before, text);
+          write(home, index, priorIndex, bytes);
+        });
+        if (!result.ok) return result;
+        return { ok: true, name, dir, filePath, replaced, ...(backup ? { backup } : {}) };
+      });
+    }
     if (existsSync(filePath)) {
       const prev = readTextFileBounded(filePath);
       if (prev !== null && canonicalSkillText(prev) === canonicalSkillText(text)) {
@@ -1668,4 +1707,3 @@ export function getSkillLibraryStatus(opts = {}) {
     configError
   };
 }
-

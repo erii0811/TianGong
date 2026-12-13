@@ -51,7 +51,7 @@ export function check(ok, reason, message) {
   if (!ok) throw new PatchError(reason, message);
 }
 
-function checkText(text) {
+export function checkRepositoryText(text) {
   try {
     requireCredentialFree(text);
     if (UNSAFE_TEXT.test(text) || text.includes(REDACTED_MARK_PREFIX) || PRIVATE_PATH.test(text) ||
@@ -60,6 +60,7 @@ function checkText(text) {
     throw new PatchError('unsafe_content', '规则含疑似凭据、个人路径或不可安全展示的文本，已保留原件。');
   }
 }
+const checkText = checkRepositoryText;
 
 export function validateRulePatchDraft(draft) {
   try {

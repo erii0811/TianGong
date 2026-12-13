@@ -7,12 +7,11 @@
 
 import { createHash } from 'node:crypto';
 import { parseLosslessJson } from './checked-json.mjs';
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  atomicWriteFileSync,
   readFileSyncWithRetry,
   sleepSyncMs,
   withFileLockSync
@@ -59,8 +58,7 @@ import {
   readMemoryIndex,
   readWorkspaceMeta,
   rebuildMemoryIndex,
-  recordWorkspaceMeta,
-  upsertProjectMemory
+  recordWorkspaceMeta
 } from './evolution-store.mjs';
 import {
   extractToolCallsFromEntry,
@@ -79,6 +77,8 @@ import { checkReviewDuplicateInTx, checkReviewExpansionInTx, checkReviewPromotio
 import { approveSettingCalibration, validateSettingCalibration } from './evolution-calibration.mjs';
 import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
 import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
+import { checkRepositoryText } from './rule-patch-files.mjs';
+import { approveFiles, publishChecked } from './inbox-file-approval.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
 import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
@@ -2196,7 +2196,29 @@ function rejectUnsafeDocument(doc) {
   return null;
 }
 
-function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
+function unsafeRepositoryContent(value) {
+  try {
+    const visit = v => {
+      if (typeof v === 'string') checkRepositoryText(v);
+      else if (v && typeof v === 'object') {
+        for (const [k, part] of Object.entries(v)) {
+          checkRepositoryText(k);
+          visit(part);
+        }
+      }
+    };
+    visit(value);
+    return null;
+  } catch {
+    return { ok: false, reason: 'unsafe_content', error: '共享内容含个人路径、凭据或不安全文本，请先清理。' };
+  }
+}
+
+function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approval }) {
+  if (!remove) {
+    const unsafe = unsafeRepositoryContent(entry);
+    if (unsafe) return unsafe;
+  }
   ensureRepoTiangongMigrated(workspaceRoot);
   const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, REPO_REL.memory, {
     requireFileExists: false
@@ -2243,8 +2265,11 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
       const normTitle = entry.title.trim();
       const matchTitle = String(entry.matchTitle || normTitle).trim();
       const idx = doc.entries.findIndex((e) => String(e.title || '').trim() === matchTitle);
+      if (idx >= 0 && approval?.proposal.evidence.source === 'evolve_report') {
+        return { ok: false, reason: 'duplicate_title', error: '共享文件已有同名记忆，已保留原件。' };
+      }
       if (remove) {
-        if (idx < 0) return { ok: true, filePath: targetPath, removed: false, snapshot: { existedBefore, prevBuf } };
+        if (idx < 0) return { ok: true, filePath: targetPath, removed: false };
         doc.entries.splice(idx, 1);
       } else if (idx >= 0) {
         const prev = doc.entries[idx];
@@ -2268,8 +2293,13 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false }) {
 
       const refused = rejectUnsafeDocument(doc);
       if (refused) return refused;
-      atomicWriteFileSync(targetPath, `${JSON.stringify(doc, null, 2)}\n`);
-      return { ok: true, filePath: targetPath, snapshot: { existedBefore, prevBuf } };
+      const bytes = Buffer.from(JSON.stringify(doc, null, 2) + '\n');
+      if (approval) {
+        const result = approveFiles(approval, write => write(workspaceRoot, targetPath, prevBuf, bytes));
+        return { ...result, filePath: targetPath };
+      }
+      publishChecked(workspaceRoot, targetPath, prevBuf, bytes);
+      return { ok: true, filePath: targetPath, snapshot: { workspaceRoot, existedBefore, prevBuf, bytes } };
     });
   } catch (err) {
     return { ok: false, reason: 'write_failed', error: String(err?.message || '写入共享记忆镜像失败') };
@@ -2280,27 +2310,16 @@ function rollbackSharedMemoryMirror(targetPath, snapshot) {
   if (!targetPath || !snapshot) return;
   try {
     withFileLockSync(`${targetPath}.lock`, () => {
-      if (snapshot.existedBefore && Buffer.isBuffer(snapshot.prevBuf)) {
-        atomicWriteFileSync(targetPath, snapshot.prevBuf);
-      } else if (!snapshot.existedBefore && existsSync(targetPath)) {
-        unlinkSync(targetPath);
-      }
+      publishChecked(snapshot.workspaceRoot, targetPath, snapshot.bytes, snapshot.prevBuf);
     });
   } catch {
     // Fail-Open：回滚失败不抛未捕获异常
   }
 }
 
-function markProposalApproved(proposalId, resolvedDataDir, nowMs) {
-  const decRes = decideInboxProposal(proposalId, 'approved', {
-    dataDir: resolvedDataDir,
-    skipIfLocked: false,
-    now: nowMs
-  });
-  return Boolean(decRes && decRes.updated > 0);
-}
-
-function writeHygieneCustomRule({ workspaceRoot, rule }) {
+function writeHygieneCustomRule({ workspaceRoot, rule, approval }) {
+  const unsafe = unsafeRepositoryContent(rule);
+  if (unsafe) return unsafe;
   ensureRepoTiangongMigrated(workspaceRoot);
   const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, REPO_REL.hygiene, {
     requireFileExists: false
@@ -2313,8 +2332,10 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
   try {
     return withFileLockSync(`${targetPath}.lock`, () => {
       let doc = { customRules: [] };
+      let original = null;
       if (existsSync(targetPath)) {
         const rawBuf = readFileSyncWithRetry(targetPath, { encoding: null });
+        original = rawBuf;
         if (!rawBuf || rawBuf.length === 0) {
           return { ok: false, reason: 'invalid_json', error: '.tiangong/hygiene.json 为空或损坏，拒绝写入' };
         }
@@ -2351,6 +2372,9 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
       };
       const existingIdx = doc.customRules.findIndex((r) => isPlainObject(r) && r.pattern === rule.pattern);
       if (existingIdx >= 0) {
+        if (approval.proposal.evidence.source === 'evolve_report') {
+          return { ok: false, reason: 'duplicate_rule', error: '已有相同匹配规则，已保留原有配置及文件范围。' };
+        }
         const { files: _previousScope, ...previous } = doc.customRules[existingIdx];
         doc.customRules[existingIdx] = { ...previous, ...nextRule };
       } else {
@@ -2359,8 +2383,8 @@ function writeHygieneCustomRule({ workspaceRoot, rule }) {
 
       const refused = rejectUnsafeDocument(doc);
       if (refused) return refused;
-      atomicWriteFileSync(targetPath, `${JSON.stringify(doc, null, 2)}\n`);
-      return { ok: true, filePath: targetPath };
+      const saved = approveFiles(approval, write => write(workspaceRoot, targetPath, original, JSON.stringify(doc, null, 2) + '\n'));
+      return { ...saved, filePath: targetPath };
     });
   } catch (err) {
     return { ok: false, reason: 'write_failed', error: String(err?.message || '写入 .tiangong/hygiene.json 失败') };
@@ -2375,7 +2399,9 @@ function normalizeChecklistBulletText(rawLine) {
     .trim();
 }
 
-function writeChecklistItem({ workspaceRoot, heading, item }) {
+function writeChecklistItem({ workspaceRoot, heading, item, approval }) {
+  const unsafe = unsafeRepositoryContent([heading, item]);
+  if (unsafe) return unsafe;
   ensureRepoTiangongMigrated(workspaceRoot);
   const checklistTarget = resolveReviewChecklistPath(workspaceRoot, { forWrite: true });
   const pathCheck = resolveSafeWorkspaceTarget(workspaceRoot, checklistTarget.rel || REPO_REL.reviewChecklist, {
@@ -2393,7 +2419,8 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
 
   try {
     return withFileLockSync(`${targetPath}.lock`, () => {
-      const existingRaw = readFileSyncWithRetry(targetPath, { encoding: null }) ?? Buffer.alloc(0);
+      const before = readFileSyncWithRetry(targetPath, { encoding: null });
+      const existingRaw = before ?? Buffer.alloc(0);
       const decoded = decodeTextFile(existingRaw);
       if (!decoded.ok) {
         return { ok: false, reason: 'invalid_encoding', error: `审查清单使用${describeEncoding(decoded)}，请另存为 UTF-8 或手工添加条目` };
@@ -2405,7 +2432,7 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
 
       for (const line of lines) {
         if (/^\s*[-*]\s+/.test(line) && normalizeChecklistBulletText(line) === normBody) {
-          return { ok: true, filePath: targetPath, deduplicated: true };
+          return { ...approveFiles(approval, () => {}), filePath: targetPath, deduplicated: true };
         }
       }
 
@@ -2448,8 +2475,9 @@ function writeChecklistItem({ workspaceRoot, heading, item }) {
       if (!bytes) {
         return { ok: false, reason: 'invalid_encoding', error: `新增条目含 ${describeEncoding(decoded)} 无法表示的字符，未修改清单，请另存为 UTF-8 后重试` };
       }
-      atomicWriteFileSync(targetPath, Buffer.concat([existingRaw.subarray(0, offset), bytes, existingRaw.subarray(offset)]));
-      return { ok: true, filePath: targetPath, deduplicated: false };
+      const after = Buffer.concat([existingRaw.subarray(0, offset), bytes, existingRaw.subarray(offset)]);
+      const result = approveFiles(approval, write => write(workspaceRoot, targetPath, before, after));
+      return { ...result, filePath: targetPath, deduplicated: false };
     });
   } catch (err) {
     return { ok: false, reason: 'write_failed', error: String(err?.message || '写入审查清单失败') };
@@ -2883,6 +2911,7 @@ export function applyInboxProposalDecision({
     });
   }
 
+  const approval = { proposal, dataDir: resolvedDataDir, now: nowMs };
   if (effectiveKind === 'memory_shared') {
     const validation = validateProposalInput({
       ...proposal,
@@ -2918,60 +2947,13 @@ export function applyInboxProposalDecision({
       codeAnchors: vd.codeAnchors || []
     };
 
-    const fileRes = writeSharedMemoryMirror({ workspaceRoot, entry: mirrorEntry });
-    if (!fileRes.ok) {
-      return { ok: false, skipped: false, reason: fileRes.reason, error: fileRes.error };
-    }
-
-    const upsertRes = upsertProjectMemory(
-      {
-        workspaceHash: wsHashForShared,
-        scope: 'project_shared',
-        sourceType: 'native',
-        category: vd.category,
-        ...extras,
-        title: vd.title,
-        guidance: vd.guidance,
-        pathGlobs: vd.pathGlobs,
-        errorSignatures: vd.errorSignatures,
-        keywords: vd.keywords,
-        codeAnchors: vd.codeAnchors || [],
-        sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
-        governance: 'approved',
-        status: 'active'
-      },
-      { dataDir: resolvedDataDir, skipIfLocked: false, now: nowMs }
-    );
-    if (!upsertRes || !upsertRes.id) {
-      rollbackSharedMemoryMirror(fileRes.filePath, fileRes.snapshot);
-      return { ok: false, skipped: false, reason: 'upsert_failed', error: '同步写入 DB 共享记忆失败' };
-    }
-
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      rollbackSharedMemoryMirror(fileRes.filePath, fileRes.snapshot);
-      if (upsertRes.created) {
-        try {
-          const dbCleanup = openEvolutionDb({ dataDir: resolvedDataDir });
-          try {
-            runBusyRetry(() => {
-              dbCleanup.exec('BEGIN IMMEDIATE;');
-              try {
-                dbCleanup.prepare('DELETE FROM project_memories WHERE id = ?').run(upsertRes.id);
-                dbCleanup.exec('COMMIT;');
-              } catch (err) {
-                try { dbCleanup.exec('ROLLBACK;'); } catch { /* noop */ }
-                throw err;
-              }
-            });
-          } finally {
-            dbCleanup.close();
-          }
-        } catch {
-          // Fail-Open
-        }
-      }
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
-    }
+    const memory = {
+      ...mirrorEntry, ...extras, workspaceHash: wsHashForShared, scope: 'project_shared', sourceType: 'native',
+      sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
+      governance: 'approved', status: 'active'
+    };
+    const fileRes = writeSharedMemoryMirror({ workspaceRoot, entry: mirrorEntry, approval: { ...approval, memory } });
+    if (!fileRes.ok) return { ...fileRes, skipped: false };
 
     const rebuilt = rebuildAffectedWorkspaceIndexes({
       dataDir: resolvedDataDir,
@@ -2992,7 +2974,7 @@ export function applyInboxProposalDecision({
       decision: 'approved',
       targetKind: 'memory_shared',
       filePath: fileRes.filePath,
-      memoryId: upsertRes.id,
+      memoryId: fileRes.memoryId,
       rebuiltWorkspaces: rebuilt
     };
   }
@@ -3009,12 +2991,9 @@ export function applyInboxProposalDecision({
     if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) {
       return { ok: false, skipped: false, reason: 'missing_workspace_root', error: '写入卫生规则需要有效的 workspaceRoot' };
     }
-    const fileRes = writeHygieneCustomRule({ workspaceRoot, rule: validation.value.draftPayload });
+    const fileRes = writeHygieneCustomRule({ workspaceRoot, rule: validation.value.draftPayload, approval });
     if (!fileRes.ok) {
       return { ok: false, skipped: false, reason: fileRes.reason, error: fileRes.error };
-    }
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
     }
     return {
       ok: true,
@@ -3039,15 +3018,12 @@ export function applyInboxProposalDecision({
       return { ok: false, skipped: false, reason: 'missing_workspace_root', error: '写入自检清单需要有效的 workspaceRoot' };
     }
     const fileRes = writeChecklistItem({
-      workspaceRoot,
+      workspaceRoot, approval,
       heading: validation.value.draftPayload.heading,
       item: validation.value.draftPayload.item
     });
     if (!fileRes.ok) {
       return { ok: false, skipped: false, reason: fileRes.reason, error: fileRes.error };
-    }
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
     }
     return {
       ok: true,
@@ -3081,13 +3057,9 @@ export function applyInboxProposalDecision({
       origin: 'draft',
       proposalId: proposal.id,
       workspaceHash: derivedWsHash
-    }, { dataDir: resolvedDataDir, now: nowMs });
+    }, { dataDir: resolvedDataDir, now: nowMs, createOnly: fromReport, approve: publish => approveFiles(approval, publish) });
     if (!installed.ok) {
-      return { ok: false, skipped: false, reason: 'write_failed', error: installed.message || '写入技能库失败' };
-    }
-
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
+      return { ok: false, skipped: false, reason: installed.reason || 'write_failed', error: installed.error || installed.message || '写入技能库失败' };
     }
     return {
       ok: true,
@@ -3511,7 +3483,7 @@ export async function triggerSemanticEvolveSession({
           dataDir: resolvedDataDir,
           appDataDir,
           tiangongHome,
-          kind, decision, policy,
+          kind, decision, policy, automatic,
           workspaceRoot: absRoot,
           sinceDays,
           now: nowMs,

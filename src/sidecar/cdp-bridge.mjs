@@ -276,6 +276,7 @@ const POLICY_KEY_LABELS = Object.freeze({
   'sessionRelay.maxHops': '最大连续自动接力棒数',
   'sessionRelay.confirmRunningTimeoutSec': '接力确认超时（秒）',
   'evolution.enabled': '启用主动演进与跨端记忆',
+  'evolution.autoEvolveEnabled': '空闲且配额充足时自动提炼与复审',
   'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
   'evolution.instantMemoryEnabled': '启用即时记忆（memory_* 工具与兜底补记）',
   'evolution.memoryRecallEnabled': '启用记忆送达（开局补注与情境提醒）',
