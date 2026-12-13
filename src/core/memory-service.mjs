@@ -9,6 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import { rollbackTierChange } from './memory-tier-change.mjs';
+import { sharedEditVersion } from './repo-memory-key.mjs';
 import { approveReviewInTx, undoReviewInTx } from './memory-review-actions.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
@@ -838,6 +839,7 @@ function loadMemoryOrFail(id, ctx) {
 }
 
 function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
+  const sharedVersion = sharedEditVersion(mem);
   const proposal = createInboxProposal({
     targetKind: 'memory_update',
     workspaceHash: mem.workspaceHash || '',
@@ -846,10 +848,12 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
     evidence: {
       source: String(ctx.source || `memory_${action}`),
       memoryId: mem.id,
+      ...(sharedVersion ? { sharedVersion } : {}),
       ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {})
     },
     draftPayload: { memoryId: mem.id, action, patch, reason },
-    dedupeKey: `memory_update:${mem.id}:${action}:${computeMemoryContentHash(JSON.stringify(patch))}`
+    dedupeKey: `memory_update:${mem.id}:${action}:${computeMemoryContentHash(JSON.stringify(patch))}` +
+      (sharedVersion ? ':' + sharedVersion : '')
   }, { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
   if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   if (proposal.rejected) return fail('INBOX_FULL', '演进收件箱已满，请先在面板处理待审提案');
@@ -901,6 +905,9 @@ export function applyMemoryPatch(memoryId, patch, {
   const outcome = withMemoryTransaction((db, defer) => {
     if (newerReviewInTx(db, memoryId, rollbackOf)) return reviewConflict();
     const currentTier = db.prepare('SELECT tier FROM project_memories WHERE id=?').get(memoryId)?.tier;
+    if (ctx.sharedVersion && sharedEditVersion(readMemorySnapshotInTx(db, memoryId) || {}) !== ctx.sharedVersion) {
+      return fail('CONFLICT', '共享原件已发生变化，请先同步再核对');
+    }
     const metadataOnly = Object.keys(patch).every(k => ['pinned', 'duplicateOf'].includes(k));
     if (isHardTier(patch.tier) || (isHardTier(currentTier) && !metadataOnly)) return hardTierConflict();
     // 改了唯一键里的字段（标题等）时先查重：撞上另一条记忆就整体不写（含撤销修订的「已撤销」标记），返回可读的冲突
@@ -1015,6 +1022,9 @@ export function applyMemoryForget(memoryId, {
     const before = readMemorySnapshotInTx(db, memoryId);
     if (!before) return { ok: false, code: 'NOT_FOUND' };
     if (isHardTier(before.tier)) return hardTierConflict();
+    if (ctx.sharedVersion && sharedEditVersion(before) !== ctx.sharedVersion) {
+      return fail('CONFLICT', '共享原件已发生变化，请先同步再核对');
+    }
     if (rollbackOf && !markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
     deleteMemoryRowInTx(db, memoryId);
     const revisionId = insertMemoryRevisionInTx(db, {

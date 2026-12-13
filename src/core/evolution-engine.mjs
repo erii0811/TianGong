@@ -79,7 +79,7 @@ import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
 import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
 import { checkRepositoryText } from './rule-patch-files.mjs';
 import { approveFiles, publishChecked, recoverInboxFileApprovals as recoverFileDecisions } from './inbox-file-approval.mjs';
-import { sharedMemoryTitle } from './repo-memory-key.mjs';
+import { sharedEditVersion, sharedEntryHash, sharedMemoryTitle } from './repo-memory-key.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
 import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
@@ -285,48 +285,6 @@ function isSafeRelativeWorkspacePattern(rawPath) {
   }
   if (/(?:^|\/)\.\.(?:\/|$)/.test(norm)) return false;
   return true;
-}
-
-function mergeStringArraysUnique(existingArr, incomingArr) {
-  const out = [];
-  const seen = new Set();
-  for (const list of [existingArr, incomingArr]) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      const clean = String(item ?? '').trim();
-      if (!clean || seen.has(clean)) continue;
-      seen.add(clean);
-      out.push(clean);
-    }
-  }
-  return out;
-}
-
-function getAnchorKey(anchor) {
-  if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) return '';
-  if (typeof anchor.pkg === 'string' && anchor.pkg.trim()) {
-    return `pkg:${anchor.pkg.trim()}`;
-  }
-  if (typeof anchor.file === 'string' && anchor.file.trim()) {
-    const line = Number.isInteger(Number(anchor.line)) ? Math.trunc(Number(anchor.line)) : 1;
-    return `file:${anchor.file.trim()}:${line}:${String(anchor.snippet || '').trim()}`;
-  }
-  return '';
-}
-
-function mergeCodeAnchorsUnique(existingArr, incomingArr) {
-  const out = [];
-  const seen = new Set();
-  for (const list of [existingArr, incomingArr]) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      const key = getAnchorKey(item);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push(sanitizePlainObject(item));
-    }
-  }
-  return out;
 }
 
 function computeProposalDedupeKey(workspaceHash, targetKind, title) {
@@ -2218,7 +2176,21 @@ function unsafeRepositoryContent(value) {
   }
 }
 
-function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approval }) {
+function matchesSharedEntry(raw, expected) {
+  if (!raw || !expected) return false;
+  if (expected.contentHash) return sharedEntryHash(raw) === expected.contentHash;
+  // 升级前仅有数据库投影的条目，标题、正文及可编辑字段须逐项相同。
+  if (sharedMemoryTitle(raw.title) !== expected.title || String(raw.guidance ?? '').trim() !== expected.guidance ||
+      String(raw.category || 'general') !== expected.category ||
+      (raw.memoryType || raw.type || expected.memoryType) !== expected.memoryType) return false;
+  if (['why', 'description', 'howToApply'].some(k => String(raw[k] ?? '').trim() !== expected[k])) return false;
+  if (JSON.stringify(raw.hosts || []) !== JSON.stringify(expected.hosts)) return false;
+  return ['triggers', 'pathGlobs', 'keywords', 'errorSignatures', 'codeAnchors'].every(key =>
+    !raw[key]?.length || JSON.stringify(raw[key]) === JSON.stringify(key === 'triggers'
+      ? expected.triggers.map(({ kind, value }) => ({ kind, value })) : expected[key]));
+}
+
+function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approval, expected, patch }) {
   if (!remove) {
     const unsafe = unsafeRepositoryContent(entry);
     if (unsafe) return unsafe;
@@ -2276,24 +2248,24 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approva
       if (idx >= 0 && approval) {
         return { ok: false, reason: 'duplicate_title', error: '共享文件已有同名记忆，已保留原件。请在记忆台核对后编辑原条目。' };
       }
+      if (!approval && (!matchesSharedEntry(doc.entries[idx], expected) ||
+          doc.entries.some((e, i) => i !== idx && sharedMemoryTitle(e.title) === matchTitle))) {
+        return { ok: false, reason: 'source_changed', error: '共享记忆已手改、改名、删除或存在同名条目，请先同步仓库再核对。' };
+      }
       if (remove) {
-        if (idx < 0) return { ok: true, filePath: targetPath, removed: false };
         doc.entries.splice(idx, 1);
       } else if (idx >= 0) {
-        const prev = doc.entries[idx];
-        const { matchTitle: _ignored, ...cleanEntry } = entry;
-        doc.entries[idx] = {
-          ...prev,
-          ...sanitizePlainObject(cleanEntry),
-          category: entry.category || String(prev.category || 'general'),
-          title: normTitle,
-          guidance: entry.guidance || String(prev.guidance || ''),
-          pathGlobs: entry.replaceTriggers ? (entry.pathGlobs || []) : mergeStringArraysUnique(prev.pathGlobs, entry.pathGlobs),
-          errorSignatures: entry.replaceTriggers ? (entry.errorSignatures || []) : mergeStringArraysUnique(prev.errorSignatures, entry.errorSignatures),
-          keywords: entry.replaceTriggers ? (entry.keywords || []) : mergeStringArraysUnique(prev.keywords, entry.keywords),
-          codeAnchors: mergeCodeAnchorsUnique(prev.codeAnchors, entry.codeAnchors)
-        };
-        delete doc.entries[idx].replaceTriggers;
+        // 只改操作明确指定的字段，不能用库中较旧的投影重构整条共享经验。
+        const changed = { ...doc.entries[idx] };
+        for (const k of ['why', 'howToApply', 'description', 'memoryType', 'hosts']) {
+          if (patch[k] !== undefined) changed[k] = entry[k];
+        }
+        if (patch.title !== undefined) changed.title = normTitle;
+        if (patch.body !== undefined) changed.guidance = entry.guidance;
+        if (entry.replaceTriggers) {
+          for (const k of ['triggers', 'pathGlobs', 'keywords', 'errorSignatures']) changed[k] = entry[k];
+        }
+        doc.entries[idx] = changed;
       } else {
         const { matchTitle: _ignored, replaceTriggers: _ignored2, ...cleanEntry } = entry;
         doc.entries.push(cleanEntry);
@@ -2307,7 +2279,8 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approva
         return { ...result, filePath: targetPath };
       }
       publishChecked(workspaceRoot, targetPath, prevBuf, bytes);
-      return { ok: true, filePath: targetPath, snapshot: { workspaceRoot, existedBefore, prevBuf, bytes } };
+      return { ok: true, filePath: targetPath, contentHash: remove ? '' : sharedEntryHash(doc.entries[idx]),
+        snapshot: { workspaceRoot, existedBefore, prevBuf, bytes } };
     });
   } catch (err) {
     return { ok: false, reason: 'write_failed', error: String(err?.message || '写入共享记忆镜像失败') };
@@ -2553,6 +2526,7 @@ export function applyMemoryChangeDirect({
   dataDir,
   memoryId,
   approvalId = 0,
+  expectedVersion,
   action = 'update',
   patch = {},
   reason = '',
@@ -2586,6 +2560,11 @@ export function applyMemoryChangeDirect({
     if (!repoRoot) {
       return { ok: false, reason: 'missing_workspace_root', error: '修订仓库共享经验需要有效的 workspaceRoot' };
     }
+    if (computeWorkspaceHash(repoRoot, { requireExists: false }) !== mem.workspaceHash ||
+        (expectedVersion !== undefined && expectedVersion !== sharedEditVersion(mem))) {
+      return { ok: false, reason: 'source_changed', error: '共享记忆的项目或版本已经变化，请刷新后核对原件。' };
+    }
+    if (patch.title !== undefined) patch = { ...patch, title: sharedMemoryTitle(patch.title) };
     const p = patch || {};
     // 与库内修订同一语义：只替换列出的类别，保留精确指纹与原有取值
     const triggers = Array.isArray(p.triggers)
@@ -2610,13 +2589,17 @@ export function applyMemoryChangeDirect({
         errorSignatures: triggers.filter((t) => t.kind === 'fingerprint').map((t) => t.value)
       } : {})
     };
-    fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, remove: action === 'forget' });
+    fileRes = writeSharedMemoryMirror({ workspaceRoot: repoRoot, entry, expected: mem, patch: p, remove: action === 'forget' });
     if (!fileRes.ok) {
       return { ok: false, reason: fileRes.reason, error: fileRes.error };
     }
   }
 
   const ctx = { dataDir: resolvedDataDir, now: nowMs };
+  if (fileRes?.snapshot) {
+    ctx.sharedVersion = sharedEditVersion(mem);
+    if (action !== 'forget') patch = { ...patch, contentHash: fileRes.contentHash };
+  }
   const res = action === 'forget'
     ? applyMemoryForget(mem.id, { reason, actor, source: actor, approvalId }, ctx)
     : applyMemoryPatch(mem.id, patch, { reason, actor, source: actor, approvalId }, ctx);
@@ -2661,6 +2644,7 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
     dataDir: resolvedDataDir,
     memoryId: vd.memoryId,
     approvalId: proposal.id,
+    expectedVersion: proposal.evidence?.sharedVersion,
     action: vd.action === 'forget' ? 'forget' : 'update',
     patch: vd.patch || {},
     reason: vd.reason,
@@ -2695,6 +2679,7 @@ function sharedApprovalData(proposal, vd, workspaceHash, approvedMs) {
     entry,
     memory: {
       ...entry, ...extras, workspaceHash, scope: 'project_shared', sourceType: 'native',
+      contentHash: sharedEntryHash(entry),
       sourceEvidence: { ...proposal.evidence, proposalId: proposal.id, sourceFile: REPO_REL.memory },
       governance: 'approved', status: 'active'
     }

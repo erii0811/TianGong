@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { sharedEditVersion } from '../core/repo-memory-key.mjs';
 import { decodeTextFile, describeEncoding } from '../core/text-file-encoding.mjs';
 import { applyMemoryChangeDirect } from '../core/evolution-engine.mjs';
 import {
@@ -413,6 +414,7 @@ export function createMemoryConsoleRpc(ctx) {
       ok: false,
       requiresConfirmation: true,
       targetPath: '.tiangong/memory.json',
+      sharedVersion: sharedEditVersion(mem),
       message: `${verb}仓库共享经验会改写仓库文件 .tiangong/memory.json，改动留在工作区由你提交。`
     };
   }
@@ -491,7 +493,7 @@ export function createMemoryConsoleRpc(ctx) {
         }
         return {
           ok: true,
-          memory: mem,
+          memory: mem.scope === 'project_shared' ? { ...mem, sharedVersion: sharedEditVersion(mem) } : mem,
           file,
           revisions,
           events,
@@ -534,6 +536,7 @@ export function createMemoryConsoleRpc(ctx) {
         return changeResult(applyMemoryChangeDirect({
           dataDir,
           memoryId: mem.id,
+          expectedVersion: params?.sharedVersion,
           action: isDelete ? 'forget' : 'update',
           patch,
           reason: reasonRaw,

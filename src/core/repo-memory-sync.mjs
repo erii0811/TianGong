@@ -26,7 +26,7 @@ import { isManagedHomePath, readManagedRecord, unsafeMemoryPath } from './tiango
 import { ensureRepoTiangongMigrated, getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
 import { decodeUtf8Text } from './text-file-encoding.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
-import { sharedMemoryTitle } from './repo-memory-key.mjs';
+import { sharedEntryHash, sharedMemoryTitle } from './repo-memory-key.mjs';
 
 export const MAX_REPO_MEMORY_FILE_BYTES = 256 * 1024;
 export const REPO_MEMORY_SYNC_STATE_FILENAME = 'repo-memory-sync.json';
@@ -86,7 +86,7 @@ export function computeRepoMemoryContentHash(scope, title, guidance) {
 }
 
 function computeAggregateEntriesHash(items) {
-  const parts = items.map((item) => `${computeRepoMemoryContentHash(item.scope, item.title, item.guidance)}:${item.category || ''}`);
+  const parts = items.map((item) => `${computeRepoMemoryContentHash(item.scope, item.title, item.guidance)}:${item.category || ''}:${item.contentHash}`);
   return createHash('sha256').update(parts.join('\n'), 'utf8').digest('hex');
 }
 
@@ -141,6 +141,7 @@ export function parseRepoMemoryFile(buf) {
       : [];
     entries.push({
       scope: 'project_shared',
+      contentHash: sharedEntryHash(entry),
       sourceType: 'native',
       category,
       memoryType,

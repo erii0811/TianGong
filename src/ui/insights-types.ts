@@ -1303,6 +1303,7 @@ export interface EvolutionDuplicateOf {
 }
 
 export interface EvolutionMemoryItem {
+  sharedVersion?: string;
   id: number;
   scope: EvolutionMemoryScope;
   workspaceHash: string;

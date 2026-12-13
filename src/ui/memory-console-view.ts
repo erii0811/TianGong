@@ -1470,7 +1470,8 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         danger: verb === '删除'
       });
       if (!answer.ok) return null;
-      res = await deps.callHost(method, { ...params, confirmSharedWrite: true }) as Record<string, unknown> | null;
+      const version = params.sharedVersion || res.sharedVersion;
+      res = await deps.callHost(method, { ...params, ...(version ? { sharedVersion: version } : {}), confirmSharedWrite: true }) as Record<string, unknown> | null;
     }
     return res;
   }
@@ -1479,7 +1480,9 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     btn.disabled = true;
     btn.setAttribute('aria-busy', 'true');
     try {
-      const res = await withRepoConfirm('evolution.editMemory', { id: m.id, ...patch, reason: '面板编辑' }, '修改');
+      const res = await withRepoConfirm('evolution.editMemory', {
+        id: m.id, ...patch, ...(m.sharedVersion ? { sharedVersion: m.sharedVersion } : {}), reason: '面板编辑'
+      }, '修改');
       if (disposed || !res) return;
       editingId = 0;
       deps.onStatus?.(`已保存 #${m.id} 的修改`);
@@ -1507,7 +1510,9 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     busy.add(m.id);
     renderList();
     try {
-      const res = await withRepoConfirm('evolution.deleteMemory', { id: m.id, reason: '面板删除' }, '删除');
+      const res = await withRepoConfirm('evolution.deleteMemory', {
+        id: m.id, ...(m.sharedVersion ? { sharedVersion: m.sharedVersion } : {}), reason: '面板删除'
+      }, '删除');
       if (disposed || !res) return;
       expanded.delete(m.id);
       deps.onStatus?.(`已删除 #${m.id}`);
