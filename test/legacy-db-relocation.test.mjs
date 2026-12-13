@@ -252,7 +252,14 @@ test('W1R2-04 跨盘归位成功：复制、核对后删源，清洗整理后落
   const legacy = getLegacy0223DbPath(dataDir);
   legacy0223InsertSignals(dataDir, [{ uid: 'leak-1', ts: 1, target: `npm publish --token ${GH}` }]);
   assert.equal(migrateLegacyEvolutionDb({ dataDir }).state, 'migrated');
-  const spy = spyFsPaths([legacy], { throwFor: (fn, p) => (norm(p) === norm(legacy) && fn === 'renameSync' ? simulated('EXDEV') : null) });
+  // 仅对跨卷那一步注入 EXDEV。同目录内认领不能命中，否则根本没有执行跨卷复制。
+  const backupsDir = getTiangongBackupsDir(resolveTiangongHomeForData(dataDir));
+  let copies = 0;
+  const spy = spyFsPaths([legacy], { observeAll(fn, [src, dest]) {
+    if (!src || !dest || !norm(src).startsWith(norm(join(dataDir, 'db')) + '/') || !norm(dest).startsWith(norm(backupsDir) + '/')) return;
+    if (fn === 'renameSync') throw simulated('EXDEV');
+    if (fn === 'copyFileSync') copies++;
+  } });
   let res;
   try {
     res = relocateTiangongData({ dataDir, now: T0 });
@@ -260,6 +267,7 @@ test('W1R2-04 跨盘归位成功：复制、核对后删源，清洗整理后落
     spy.restore();
   }
   const evo = res.report.evolutionDb;
+  assert.equal(copies, 1, '必须完成一次真实的跨卷复制');
   assert.equal(evo.state, 'moved', JSON.stringify(evo));
   assert.equal(existsSync(legacy), false);
   const backupDb = join(evo.backupDir, 'evolution.db');
