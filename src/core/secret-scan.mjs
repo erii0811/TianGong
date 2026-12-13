@@ -19,6 +19,7 @@ import { checkJsonSource } from './checked-json.mjs';
 import { unsafeToBackupBytes } from './tiangong-home.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { backupContents, inspectBackup, requireIntegrity } from './backup-integrity.mjs';
 import {
   STRUCTURAL_CREDENTIAL_RULE_IDS,
   REDACTION_ERROR_ID,
@@ -403,16 +404,26 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
  * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
  * beforeCommit 在写事务内同步核验本次清洗结果，抛错即回滚。整理失败时 ok 为 false。
  */
-export function redactDatabaseFile(dbPath, { detached = true, beforeCommit } = {}) {
+export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, archive } = {}) {
   let db = null;
   try {
     checkDatabasePaths(dbPath);
+    archive?.verify();
     db = new DatabaseSync(dbPath);
-    db.exec('PRAGMA busy_timeout = 3000;');
+    db.exec(archive ? 'PRAGMA locking_mode=EXCLUSIVE;' : 'PRAGMA busy_timeout = 3000;');
     db.exec('PRAGMA secure_delete = ON;');
-    db.exec('BEGIN IMMEDIATE;');
-    let res;
+    db.exec(archive ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;');
+    let res, expected, allowTriggerGaps = false;
     try {
+      if (archive) {
+        archive.verify(true);
+        requireIntegrity(db);
+        if (tableHasColumn(db, 'memory_triggers', 'memory_id')) {
+          allowTriggerGaps = Boolean(db.prepare(
+            'SELECT min(rowid)=1 AND max(rowid)=count(*) AS contiguous FROM memory_triggers'
+          ).get().contiguous);
+        }
+      }
       res = redactDatabaseSecrets(db);
       // 暂存备份可能是旧库唯一副本。部分提交会改掉业务摘要，导致下次归位把清洗误当成旧版写入。
       if (detached && res.failed.length) {
@@ -446,6 +457,12 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit } = {
       // 会话检索库采用外部内容表。除触发器增量维护外，重建以清除旧检索段。
       if (listContentTables(db).virtual.includes('docs_fts')) db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
       beforeCommit?.(db);
+      if (archive) {
+        const scan = scanDatabaseSecrets(db);
+        if (!scan.ok || scan.total) throw new Error('备份仍有未清洗的内容');
+        allowTriggerGaps &&= res.droppedTriggers > 0;
+        expected = backupContents(db, listContentTables(db), allowTriggerGaps);
+      }
       db.exec('COMMIT;');
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
@@ -454,6 +471,10 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit } = {
     optimizeFtsTable(db);
     const compact = compactDatabase(db);
     const singleFile = !detached || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode === 'delete';
+    if (archive) {
+      requireIntegrity(db);
+      if (backupContents(db, listContentTables(db), allowTriggerGaps) !== expected) throw new Error('整理后的备份内容不符');
+    }
     db.close();
     db = null;
     const check = scanDatabaseFile(dbPath);
@@ -743,10 +764,33 @@ function directoryInventory(root, options, result) {
   return { files, fail, display };
 }
 
+/** 只接管扫描时已确认的普通文件，取 SQLite 独占锁后还要核对同一组文件。 */
+function archiveIdentity(file, maxBytes = MAX_BYTE_SCAN_BYTES) {
+  const parts = () => ({
+    main: requirePlainPath(file),
+    wal: requirePlainPath(file + '-wal', { optional: true }),
+    journal: requirePlainPath(file + '-journal', { optional: true }),
+    shm: requirePlainPath(file + '-shm', { optional: true })
+  });
+  const files = parts();
+  if (Object.values(files).some(st => st && st.size > maxBytes)) throw new Error('备份超出扫描范围');
+  const verify = (locked = false) => {
+    for (const [kind, current] of Object.entries(parts())) {
+      const old = files[kind];
+      // 以 WAL 模式完整关闭的单文件库，SQLite 首次取写锁时会创建空 WAL。
+      if (locked && kind === 'wal' && !old && current?.size === 0) continue;
+      if (old?.dev !== current?.dev || old?.ino !== current?.ino || old?.size !== current?.size ||
+          old?.mtimeMs !== current?.mtimeMs) throw new Error('备份已变化');
+    }
+  };
+  return { files, verify };
+}
+
 /** 逻辑扫描与字节扫描分别报告不完整。孤立日志不能据此恢复或删除。 */
 export function scanDirectorySecrets(root, options = {}) {
   const result = { ok: true, total: 0, files: [], failed: 0, failures: [] };
   const { files, fail, display } = directoryInventory(root, options, result);
+  const pending = [];
   for (const file of files) {
     const db = DB_FILE_RE.test(file);
     if (/\.(?:db|sqlite|sqlite3)-shm$/i.test(file)) {
@@ -757,16 +801,30 @@ export function scanDirectorySecrets(root, options = {}) {
     const labels = new Set();
     if (db) {
       if (DB_MAIN_FILE_RE.test(file)) {
-        const logical = scanDatabaseFile(file);
-        if (!logical.ok) fail(file, 'database_error');
-        for (const f of logical.findings) for (const l of f.labels) labels.add(l);
-        count = logical.total;
+        try {
+          const archive = options.archiveDatabases === false ? null : archiveIdentity(file, options.maxBytes);
+          const inspected = archive ? inspectBackup(file, archive.files, scanDatabaseSecrets) : { logical: scanDatabaseFile(file) };
+          const logical = inspected.logical;
+          if (logical) {
+            if (!logical.ok) throw new Error('备份未能完整读取');
+            for (const f of logical.findings) for (const l of f.labels) labels.add(l);
+            count = logical.total;
+          }
+          archive?.verify();
+          if (inspected.pending) pending.push(display(file));
+          options.archives?.set(file, archive);
+        } catch (err) {
+          fail(file, err.code === 'ARCHIVE_LAYOUT_UNVERIFIED' ? 'database_layout_unverified' : 'database_error');
+        }
       } else if (!existsSync(file.replace(/-(wal|journal)$/i, ''))) {
         fail(file, 'orphan_journal');
       }
     }
     const res = db ? scanFileBytes(file, options) : scanTextFile(file, options);
-    if (!res.ok) fail(file, res.reason);
+    if (!res.ok) {
+      fail(file, res.reason);
+      if (db) options.archives?.delete(file.replace(/-(wal|journal)$/i, ''));
+    }
     for (const label of res.labels) labels.add(label);
     count = Math.max(count, res.count);
     if (count > 0) {
@@ -774,15 +832,23 @@ export function scanDirectorySecrets(root, options = {}) {
       result.files.push({ file: display(file), kind: db ? 'database' : res.binary ? 'binary' : 'text', count, labels: [...labels] });
     }
   }
+  // 按备份家族计一项待整理的历史页，不把未知的历史内容冒充凭据命中，也不重复计算日志命中。
+  const hits = new Set(result.files.map(item => item.file));
+  for (const file of pending) {
+    if (hits.has(file) || hits.has(file + '-wal')) continue;
+    result.total++;
+    result.files.push({ file, kind: 'database', count: 1, labels: ['离线备份历史页待整理'] });
+  }
   result.clean = result.ok && result.total === 0;
   return result;
 }
 
-/** 只清洗已扫描到凭据的副本，绝不直接修改 SQLite 日志，写回后独立复扫。 */
+/** 清洗命中凭据或仍有历史页的副本，绝不直接修改 SQLite 日志，写回后独立复扫。 */
 export function redactDirectorySecrets(root, options = {}) {
   const out = { ok: true, databases: [], textFiles: [], redacted: 0, failed: 0, failures: [] };
   const { files, fail, display } = directoryInventory(root, options, out);
-  const before = scanDirectorySecrets(root, options);
+  const archives = new Map();
+  const before = scanDirectorySecrets(root, { ...options, archives });
   const hits = new Set(before.files.map((f) => f.file));
   for (const file of files) {
     const name = display(file);
@@ -793,7 +859,11 @@ export function redactDirectorySecrets(root, options = {}) {
     }
     if (DB_MAIN_FILE_RE.test(file)) {
       if (![name, name + '-wal', name + '-journal'].some((n) => hits.has(n))) continue;
-      const res = redactDatabaseFile(file);
+      if (!archives.has(file)) {
+        fail(file, 'database_error');
+        continue;
+      }
+      const res = redactDatabaseFile(file, { archive: archives.get(file) });
       out.databases.push({ file: name, redacted: res.redacted, ok: res.ok, vacuumed: Boolean(res.vacuumed) });
       out.redacted += Number(res.redacted || 0);
       if (!res.ok) fail(file, 'database_error');

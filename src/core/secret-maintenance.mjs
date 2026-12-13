@@ -199,7 +199,7 @@ export function scanAllSecrets(opts = {}) {
   const database = scanEvolutionSecrets({ dataDir, residue: true });
   const memoryFiles = scanMemoryFileSecrets({ dataDir });
   const backups = scanDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)));
-  const evolveRuns = scanDirectorySecrets(getEvolveRunsDir(dataDir));
+  const evolveRuns = scanDirectorySecrets(getEvolveRunsDir(dataDir), { archiveDatabases: false });
   const hostCaches = maintainHostCaches(opts, false);
   const hostDatabases = maintainHostDatabases(dataDir, false);
   const sections = [memoryFiles, backups, evolveRuns, hostCaches, hostDatabases];
@@ -256,7 +256,7 @@ export function redactAllSecrets(opts = {}) {
   const backups = redactDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)), {
     readOnlyDir: LEGACY_DB_STAGING_DIRNAME
   });
-  const evolveRuns = redactDirectorySecrets(getEvolveRunsDir(dataDir));
+  const evolveRuns = redactDirectorySecrets(getEvolveRunsDir(dataDir), { archiveDatabases: false });
   const after = scanAllSecrets(opts);
   const sections = [database, memoryFiles, hostCaches, backups, evolveRuns, hostDatabases];
   const redacted = sections.reduce((sum, res) => sum + Number(res.redacted || 0), 0);
