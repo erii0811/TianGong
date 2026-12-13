@@ -3,8 +3,10 @@
  * 先使旧许可失效，提交成功后才发布新许可。若中途退出，下次维护以库内的决定为准。
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { calibratedGuardPatterns, guardCalibration, guardModeAllowed } from './guard-calibration.mjs';
+import { calibratedGuardPatterns, guardCalibration, guardGroupCalibration, guardModeAllowed } from './guard-calibration.mjs';
 import { normalizeGuardPatterns, narrowCommandGuard } from './command-guard.mjs';
 import { hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit } from './command-guard-permit.mjs';
 import {
@@ -12,12 +14,15 @@ import {
   readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
 } from './evolution-store.mjs';
 import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
+import { isInsideMemoryDir, readMemoryFile } from './memory-files.mjs';
+import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 const GUARD = 'command_guard:';
 const SEEN = 'guard_reviewed:';
 const soft = new Set(['T0', 'T1', 'T2']);
 const failed = (reason, error) => ({ ok: false, reason, error });
 const conflict = () => failed('conflict', '记忆、提案或守卫已变化，请核对最新内容');
+const overLimit = () => failed('guard_uncertified', '与现有全局或项目守卫合用时，警告误拦风险超过 1%。请合并模式或先撤下重叠的守卫。');
 const validId = id => Number.isSafeInteger(id) && id > 0;
 const json = text => JSON.parse(text || 'null');
 const sha = obj => createHash('sha256').update(JSON.stringify(obj)).digest('hex');
@@ -50,6 +55,78 @@ function readGuard(db, id) {
   return row ? normalizeApprovedGuard(json(row.value)) : null;
 }
 
+// 即使许可正待发布也计入，不能因索引滞后或一个临时的许可写入失败绕过组合校准。
+function guardRows(db) {
+  const rows = db.prepare(`
+    SELECT g.key,g.value,m.status,m.tier,m.scope,m.workspace_hash,m.source_type
+    FROM schema_meta g LEFT JOIN project_memories m ON m.id=CAST(substr(g.key,?) AS INTEGER)
+    WHERE g.key GLOB 'command_guard:*'`).all(GUARD.length + 1);
+  const result = [];
+  for (const row of rows) {
+    const id = Number(row.key.slice(GUARD.length));
+    if (!validId(id) || row.key !== GUARD + id) continue;
+    let guard;
+    try { guard = normalizeApprovedGuard(json(row.value)); } catch { /* 失效时停止拦截 */ }
+    const active = guard && row.status === 'active' && row.tier === 'T3' && row.source_type === 'native' &&
+      row.workspace_hash === guard.workspaceHash && row.scope === (guard.workspaceHash ? 'project_private' : 'global');
+    result.push({ id, guard: active ? guard : null });
+  }
+  return result;
+}
+
+// 全局与项目可共存，不同项目互斥。相同模式的警告在冻结回放中首拦时刻相同。
+function warnScopes(rows, replacingId) {
+  const scopes = new Map([['', new Map()]]);
+  for (const { id, guard } of rows) {
+    if (id === replacingId || guard?.mode !== 'warn') continue;
+    if (!scopes.has(guard.workspaceHash)) scopes.set(guard.workspaceHash, new Map());
+    scopes.get(guard.workspaceHash).set(guard.digest, guard);
+  }
+  return scopes;
+}
+
+function proposalCalibration(db, m, patterns) {
+  const proof = guardCalibration(patterns);
+  if (!proof) return null;
+  const scopes = warnScopes(guardRows(db), m.id);
+  const global = [...scopes.get('').values(), { mode: 'warn', patterns }];
+  // 全局守卫可能出现在任何已有项目，也适用于项目外。面板显示当前可共存组合中最大的风险。
+  const targets = m.scope === 'global' ? scopes.keys() : [m.workspaceHash];
+  for (const hash of targets) {
+    const local = hash && scopes.get(hash);
+    const group = guardGroupCalibration(local ? [...global, ...local.values()] : global);
+    if (!group) return null;
+    proof.warnRisk = Math.max(proof.warnRisk, group.warnRisk);
+    proof.warn &&= group.warn;
+  }
+  // 已有严格守卫各自要求零误拦，新增严格模式仍单独要求零误拦。
+  return proof;
+}
+
+function unsafeWarnScopes(rows) {
+  const scopes = warnScopes(rows);
+  const global = [...scopes.get('').values()];
+  const unsafe = new Set();
+  if (!guardGroupCalibration(global)?.warn) unsafe.add('');
+  for (const [hash, local] of scopes) {
+    if (hash && !guardGroupCalibration([...global, ...local.values()])?.warn) unsafe.add(hash);
+  }
+  return unsafe;
+}
+
+// 只有签发新许可时才读正文。旧版纯数据库记忆没有文件，已经绑定文件的记忆必须仍为同一原件。
+function canPublishGuard(db, id, ctx) {
+  const m = readMemorySnapshotInTx(db, id);
+  if (!m || m.memoryType !== 'lesson' || m.health === 'conflicted' || !m.body.trim() ||
+      (m.hosts.length && !m.hosts.includes('antigravity'))) return false;
+  if (!m.filePath) return !m.contentHash;
+  if (!m.contentHash || !isInsideMemoryDir(m.filePath, resolveTiangongHomeForData(ctx))) return false;
+  const file = readMemoryFile(m.filePath);
+  return file && !file.encodingBlocked && !file.invalidId && (!file.id || file.id === id) &&
+    file.contentHash === m.contentHash && file.title === m.title &&
+    file.body === m.body.replace(/\r\n?/g, '\n').trim();
+}
+
 function inspect(db, proposalId) {
   if (!validId(proposalId)) return conflict();
   const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND status='pending' AND target_kind='tier_change'").get(proposalId);
@@ -60,7 +137,8 @@ function inspect(db, proposalId) {
   const m = readMemorySnapshotInTx(db, memoryId);
   if (!m || m.status !== 'active' || m.sourceType !== 'native' || m.tier === 'T4' ||
       (fromTier && m.tier !== fromTier) || (toTier === m.tier && !guard)) return conflict();
-  if (m.scope !== 'global' && (m.scope !== 'project_private' || !m.workspaceHash || m.workspaceHash !== item.workspace_hash)) {
+  if (m.scope === 'global' ? m.workspaceHash !== '' :
+    m.scope !== 'project_private' || !m.workspaceHash || m.workspaceHash !== item.workspace_hash) {
     return failed('scope_mismatch', '只允许在原项目内调整私有记忆，不能借升档改变作用域');
   }
   if (guard && (m.memoryType !== 'lesson' || m.health === 'conflicted' || !m.body.trim() ||
@@ -68,15 +146,17 @@ function inspect(db, proposalId) {
     return failed('ineligible', '仅在用、适用于本宿主且无冲突的经验可以设为命令守卫');
   }
   const current = readGuard(db, m.id);
+  const calibration = guard && proposalCalibration(db, m, guard.patterns);
+  if (guard && !calibration?.[guard.mode]) return overLimit();
   const approvalHash = sha([proposalId, checked.value, m.id, m.createdMs, m.tier, m.scope, m.workspaceHash,
-    m.title, m.body, m.memoryType, m.howToApply, m.hosts, m.contentHash, m.health, current]);
+    m.title, m.body, m.memoryType, m.howToApply, m.hosts, m.contentHash, m.health, current, calibration]);
   return {
     ok: true, memory: m, draft: checked.value,
     preview: {
       ok: true, proposalId, approvalHash, memoryId: m.id, fromTier: m.tier, toTier,
       title: redactCredentialText(m.title), reason: checked.value.reason,
       scope: m.scope, workspaceHash: m.workspaceHash, guidance: redactCredentialText(m.body),
-      ...(guard ? { guard, calibration: guardCalibration(guard.patterns) } : {}),
+      ...(guard ? { guard, calibration } : {}),
       ...(current ? { previousMode: current.mode, previousPatterns: current.patterns } : {})
     }
   };
@@ -101,7 +181,7 @@ export function getGuardOptions({ dataDir, memoryId, patterns }) {
     if (!m || m.sourceType !== 'native') return conflict();
     const guard = m.tier === 'T3' ? readGuard(db, memoryId) : null;
     const options = calibratedGuardPatterns();
-    return { ok: true, guard, patterns: options, calibration: guardCalibration(patterns ?? guard?.patterns ?? options) };
+    return { ok: true, guard, patterns: options, calibration: proposalCalibration(db, m, patterns ?? guard?.patterns ?? options) };
   } catch { return conflict(); }
   finally { db?.close(); }
 }
@@ -112,7 +192,7 @@ function record(db, before, tier, next, { action, actor, reason, now, evidence =
   if (next && (!normalizeApprovedGuard(next) || next.workspaceHash !== before.workspaceHash || tier !== 'T3')) {
     throw new Error('不支持的守卫');
   }
-  if (before.tier === 'T3' || previous) io.revoke(id, previous);
+  if (before.tier === 'T3' || previous) io.revoke(db, id, previous);
   if (next) db.prepare('INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)').run(GUARD + id, JSON.stringify(next));
   else db.prepare('DELETE FROM schema_meta WHERE key=?').run(GUARD + id);
   const after = writeMemoryHealthInTx(db, before, { ...before, tier }, { now });
@@ -133,21 +213,22 @@ export function syncGuardPermits(ctx) {
   try {
     const result = withEvolutionWriteTransaction(db => {
       let pending = 0;
-      const rows = db.prepare(`
-        SELECT g.key,g.value,m.status,m.tier,m.workspace_hash,m.source_type
-        FROM schema_meta g LEFT JOIN project_memories m ON m.id=CAST(substr(g.key,?) AS INTEGER)
-        WHERE g.key GLOB 'command_guard:*'`).all(GUARD.length + 1);
-      for (const row of rows) {
-        const id = Number(row.key.slice(GUARD.length));
-        if (!validId(id)) continue;
-        let guard;
-        try { guard = normalizeApprovedGuard(json(row.value)); } catch { /* 失效时停止拦截 */ }
-        const active = guard && row.status === 'active' && row.tier === 'T3' &&
-          row.workspace_hash === guard.workspaceHash && row.source_type === 'native';
-        if (active ? !(hasGuardPermit(id, guard, ctx) || publishGuardPermit(id, guard, ctx)) :
-          !revokeGuardPermit(id, ctx)) pending++;
+      const rows = guardRows(db);
+      const unsafe = unsafeWarnScopes(rows);
+      const active = [];
+      for (const { id, guard } of rows) {
+        if (guard && (guard.mode === 'deny' || !unsafe.has(guard.workspaceHash))) active.push({ id, guard });
+        else if (!revokeGuardPermit(id, ctx)) pending++;
       }
-      return pending;
+      if (pending) return pending;
+      for (const { id, guard } of active) {
+        if (hasGuardPermit(id, guard, ctx)) continue;
+        if (!canPublishGuard(db, id, ctx)) {
+          revokeGuardPermit(id, ctx);
+          pending++;
+        } else if (!publishGuardPermit(id, guard, ctx)) pending++;
+      }
+      return pending + unsafe.size;
     }, ctx);
     return !result.skipped && result.value === 0;
   } catch { return false; }
@@ -155,10 +236,13 @@ export function syncGuardPermits(ctx) {
 
 function change(ctx, fn) {
   const revoked = new Map();
+  let unsafe;
   const io = {
-    revoke(id, guard) {
+    revoke(db, id, guard) {
+      const active = guard && hasGuardPermit(id, guard, ctx);
+      if (active && guard.mode === 'warn') unsafe ??= unsafeWarnScopes(guardRows(db));
       if (!revokeGuardPermit(id, ctx)) throw new Error('旧许可无法撤销');
-      if (guard) revoked.set(id, guard);
+      if (active && (guard.mode === 'deny' || !unsafe.has(guard.workspaceHash))) revoked.set(id, guard);
     }
   };
   try {
@@ -166,6 +250,7 @@ function change(ctx, fn) {
       ...ctx, onRollback() {
         for (const [id, guard] of revoked) publishGuardPermit(id, guard, ctx);
         revoked.clear();
+        unsafe = undefined;
       }
     });
     if (lock.skipped) return failed(lock.reason, '演进库正被占用，请稍后再试');
@@ -175,20 +260,36 @@ function change(ctx, fn) {
   } catch { return failed('guard_write_failed', '守卫或修订写入失败，未批准本次变更'); }
 }
 
+// 仅限用户明确撤下 T3。核实受管目录仍在且原路径确实缺失；链接、无权限、改动、编码异常仍须先处理。
+// 不在此处推断手删或改名，也不复写正文。后续对账按文件头编号和目录完整性决定是否删除索引行。
+function tierSource(db, m, tier, ctx, isCurrent) {
+  if (isCurrent(db, m, ctx)) return {};
+  if (m.tier !== 'T3' || !soft.has(tier) || m.sourceType !== 'native' || !m.filePath || !m.contentHash ||
+      !isInsideMemoryDir(m.filePath, resolveTiangongHomeForData(ctx))) return null;
+  try {
+    if (lstatSync(dirname(m.filePath)).isDirectory() && !lstatSync(m.filePath, { throwIfNoEntry: false })) {
+      return { sourceMissing: true };
+    }
+  } catch { /* 不能把检查失败视为缺失 */ }
+  return null;
+}
+
 export function approveTierChange({ dataDir, proposalId, approvalHash, now = Date.now(), skipIfLocked = true }, isCurrent) {
   const ctx = { dataDir, now, skipIfLocked };
   return change(ctx, (db, io) => {
     const check = inspect(db, proposalId);
     if (!check.ok) return check;
     const { memory: m, draft, preview } = check;
-    if (approvalHash !== preview.approvalHash || !isCurrent(db, m, ctx)) return conflict();
+    if (approvalHash !== preview.approvalHash) return conflict();
+    const source = tierSource(db, m, draft.toTier, ctx, isCurrent);
+    if (!source) return conflict();
     const next = draft.guard ? normalizeApprovedGuard({
       ...draft.guard, guardId: randomBytes(16).toString('hex'), workspaceHash: m.workspaceHash,
       version: preview.calibration.version, digest: preview.calibration.digest
     }) : null;
     if (draft.guard && !next) return conflict();
     const result = record(db, m, draft.toTier, next, {
-      action: 'tier_change', actor: 'approval', reason: draft.reason, now, evidence: { proposalId }
+      action: 'tier_change', actor: 'approval', reason: draft.reason, now, evidence: { proposalId, ...source }
     }, io);
     if (db.prepare("UPDATE evolution_inbox SET status='approved',decided_ms=? WHERE id=? AND status='pending'")
       .run(now, proposalId).changes !== 1) throw new Error('提案已变化');
@@ -203,12 +304,15 @@ export function rollbackTierChange(rev, ctx, isCurrent) {
     const expected = rev.after;
     if (!current || !rev.before || !expected || current.status !== 'active' ||
         ['id','sourceType','scope','workspaceHash','title','body','contentHash','tier'].some(k => current[k] !== expected[k]) ||
-        !isDeepStrictEqual(readGuard(db, current.id), rev.evidence?.afterGuard || null) || !isCurrent(db, current, ctx)) return conflict();
+        !isDeepStrictEqual(readGuard(db, current.id), rev.evidence?.afterGuard || null)) return conflict();
+    const source = tierSource(db, current, rev.before.tier, ctx, isCurrent);
+    if (!source) return conflict();
     const next = rev.evidence?.beforeGuard ? normalizeApprovedGuard(rev.evidence.beforeGuard) : null;
     if (rev.before.tier === 'T3' && (!next || current.health === 'conflicted')) return conflict();
+    if (next && !proposalCalibration(db, current, next.patterns)?.[next.mode]) return overLimit();
     if (!markRevisionRolledBackInTx(db, rev.id, now)) return conflict();
     return record(db, current, rev.before.tier, next, {
-      action: 'tier_rollback', actor: 'panel', reason: '还原档位修订 #' + rev.id, now, evidence: { rollbackOf: rev.id }
+      action: 'tier_rollback', actor: 'panel', reason: '还原档位修订 #' + rev.id, now, evidence: { rollbackOf: rev.id, ...source }
     }, io);
   });
 }

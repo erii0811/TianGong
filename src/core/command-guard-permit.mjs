@@ -2,7 +2,7 @@
  * T3 批准许可与送达索引分开。索引可能滞后，执行前必须重新核对模式、工作区、档位和生效批次。
  * 许可中仅保存摘要。批准和撤销由写方在演进事务互斥区发布，撤销后不再信任旧索引。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertManagedFile, readManagedRecord } from './tiangong-home.mjs';
@@ -33,44 +33,59 @@ function permitPath(memoryId, dataDir) {
   return join(dataDir, 'command-guards', memoryId + '.json');
 }
 
-function fingerprint(memoryId, guard) {
-  return createHash('sha256').update(JSON.stringify([memoryId, guard])).digest('hex');
+function fingerprint(memoryId, guard, batch) {
+  const fields = batch ? [memoryId, guard, batch] : [memoryId, guard];
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
 function knownRecord(record) {
-  return record?.schemaVersion === 1 && Object.keys(record).length === 2 &&
+  if (record?.schemaVersion === 1) return Object.keys(record).length === 2 &&
     (record.approval === '' || isHash(record.approval));
+  return record?.schemaVersion === 2 && Object.keys(record).length === 3 &&
+    typeof record.batch === 'string' && /^[0-9a-f]{32}$/.test(record.batch) && isHash(record.approval);
 }
 
-function writePermit(memoryId, approval, dataDir) {
+function writePermit(memoryId, guard, dataDir) {
   const path = permitPath(memoryId, dataDir);
   const file = readManagedRecord(dataDir, path, { maxBytes: 256, allowBom: false });
   if (file.value && !knownRecord(file.value)) return false;
-  if (approval || file.value?.approval) file.write({ schemaVersion: 1, approval });
+  if (guard) {
+    const batch = randomBytes(16).toString('hex');
+    file.write({ schemaVersion: 2, batch, approval: fingerprint(memoryId, guard, batch) });
+  } else if (file.value?.approval) file.write({ schemaVersion: 1, approval: '' });
   return true;
 }
 
 export function publishGuardPermit(memoryId, guard, { dataDir } = {}) {
   try {
     const checked = normalizeApprovedGuard(guard);
-    return Boolean(checked) && writePermit(memoryId, fingerprint(memoryId, checked), dataDir);
+    return Boolean(checked) && writePermit(memoryId, checked, dataDir);
   } catch { return false; }
 }
 
 export function revokeGuardPermit(memoryId, { dataDir } = {}) {
-  try { return writePermit(memoryId, '', dataDir); }
+  try { return writePermit(memoryId, null, dataDir); }
   catch { return false; }
 }
 
-export function hasGuardPermit(memoryId, guard, { dataDir } = {}) {
+// 守卫编号标识历史审批，放行票还须绑定本次许可。恢复旧审批时不复用撤下前签发的票。
+export function guardPermitBatch(memoryId, guard, { dataDir } = {}) {
   try {
     const checked = normalizeApprovedGuard(guard);
-    if (!checked) return false;
+    if (!checked) return '';
     const path = permitPath(memoryId, dataDir);
     const st = assertManagedFile(dataDir, path);
-    if (!st || st.size > 256) return false;
-    const approval = fingerprint(memoryId, checked);
-    const expected = JSON.stringify({ schemaVersion: 1, approval }, null, 2) + '\n';
-    return readFileSync(path).equals(Buffer.from(expected));
-  } catch { return false; }
+    if (!st || st.size > 256) return '';
+    const bytes = readFileSync(path);
+    const record = JSON.parse(bytes.toString('utf8'));
+    if (!knownRecord(record)) return '';
+    const { batch } = record;
+    const approval = fingerprint(memoryId, checked, batch);
+    const expected = batch ? { schemaVersion: 2, batch, approval } : { schemaVersion: 1, approval };
+    return bytes.equals(Buffer.from(JSON.stringify(expected, null, 2) + '\n')) ? approval : '';
+  } catch { return ''; }
+}
+
+export function hasGuardPermit(memoryId, guard, ctx) {
+  return !!guardPermitBatch(memoryId, guard, ctx);
 }

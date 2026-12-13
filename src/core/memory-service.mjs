@@ -875,8 +875,8 @@ export function applyMemoryPatch(memoryId, patch, {
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
   const outcome = withMemoryTransaction((db, defer) => {
     const currentTier = db.prepare('SELECT tier FROM project_memories WHERE id=?').get(memoryId)?.tier;
-    if (isHardTier(patch.tier) || (isHardTier(currentTier) &&
-        Object.keys(patch).some(k => !['pinned', 'duplicateOf'].includes(k)))) return hardTierConflict();
+    const metadataOnly = Object.keys(patch).every(k => ['pinned', 'duplicateOf'].includes(k));
+    if (isHardTier(patch.tier) || (isHardTier(currentTier) && !metadataOnly)) return hardTierConflict();
     // 改了唯一键里的字段（标题等）时先查重：撞上另一条记忆就整体不写（含撤销修订的「已撤销」标记），返回可读的冲突
     if (['title', 'scope', 'workspaceHash', 'externalRef'].some((k) => effectivePatch?.[k] !== undefined)) {
       const owner = findMemoryUniqueKeyOwnerInTx(db, {
@@ -900,6 +900,13 @@ export function applyMemoryPatch(memoryId, patch, {
     }
     // 重记撤销仅在空路径恢复文件或按已核实的原哈希清理，不再把途中的手改作为新版本对账后删除。
     const original = reactivation?.evidence.reactivatedArchiveId ? null : guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
+    // 置顶和重复标记不会恢复手删的正文。撤下硬档至下一次文件对账之间也保留原件缺失的事实。
+    if (metadataOnly && !original) {
+      const row = readMemorySnapshotInTx(db, memoryId);
+      if (row?.sourceType === 'native' && row.scope !== 'project_shared' && row.filePath) {
+        return fail('CONFLICT', '原记忆文件已缺失，请先同步或恢复文件');
+      }
+    }
     if (rollbackOf) {
       // 先确认记忆还在再标记：返回失败时事务照常提交，标记不能先于「找不到」落库
       if (!readMemorySnapshotInTx(db, memoryId)) return { ok: false, code: 'NOT_FOUND' };
@@ -921,7 +928,8 @@ export function applyMemoryPatch(memoryId, patch, {
     scope = applied.after.scope;
     wsHash = applied.after.workspaceHash;
     const meta = wsHash ? readWorkspaceMeta(wsHash, { dataDir: ctx.dataDir }) : null;
-    const after = persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
+    const after = isHardTier(currentTier) ? readMemorySnapshotInTx(db, memoryId) :
+      persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
     const revisionId = insertMemoryRevisionInTx(db, {
       memoryId,
       action: 'update',

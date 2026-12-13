@@ -40,28 +40,59 @@ export function calibratedGuardPatterns() {
   return FROZEN.version === GUARD_RULE_VERSION ? [...FROZEN.patterns] : [];
 }
 
-export function guardCalibration(patterns) {
-  const normalized = normalizeGuardPatterns(patterns);
-  const { version, total, groups } = FROZEN;
-  if (!normalized || version !== GUARD_RULE_VERSION) return null;
+const observed = FROZEN.groups.reduce((bits, [hit]) => bits | hit, 0);
+
+function patternMask(normalized) {
+  if (!normalized || FROZEN.version !== GUARD_RULE_VERSION) return 0;
   let mask = 0;
   for (const pattern of normalized) {
     const index = FROZEN.patterns.indexOf(pattern);
-    if (index < 0) return null;
+    if (index < 0) return 0;
     mask |= 1 << index;
   }
-  let evidence = 0;
+  return (observed & mask) === mask ? mask : 0;
+}
+
+// 同一会话按守卫分别记首拦。每行只累计一次风险，既不能把各条风险相加，也不能把所有模式并为一条。
+function risks(warnMasks, denyMask) {
+  const { total, groups } = FROZEN;
   let warnRisk = 0;
   let denyRisk = 0;
-  for (const [hit, prior, count, risk] of groups) {
-    if (!(hit & mask)) continue;
-    evidence |= hit;
-    if (!(prior & mask)) warnRisk += risk;
-    denyRisk += risk;
+  for (const [hit, prior, , risk] of groups) {
+    if (!risk) continue;
+    if (hit & denyMask) denyRisk += risk;
+    for (const mask of warnMasks) {
+      if ((hit & mask) && !(prior & mask)) {
+        warnRisk += risk;
+        break;
+      }
+    }
   }
-  if (!mask || (evidence & mask) !== mask) return null;
+  return { total, warnRisk, denyRisk, warn: warnRisk * 100 <= total, deny: denyRisk === 0 };
+}
+
+/** 调用方按实际可共存的作用域分组。个别命令的排除摘要不能作为降低回放风险的凭据。 */
+export function guardGroupCalibration(guards) {
+  if (!Array.isArray(guards) || FROZEN.version !== GUARD_RULE_VERSION) return null;
+  const warnMasks = new Set();
+  let denyMask = 0;
+  for (const guard of guards) {
+    const mask = patternMask(normalizeGuardPatterns(guard?.patterns));
+    if (!mask) return null;
+    if (guard.mode === 'warn') warnMasks.add(mask);
+    else if (guard.mode === 'deny') denyMask |= mask;
+    else return null;
+  }
+  return risks(warnMasks, denyMask);
+}
+
+export function guardCalibration(patterns) {
+  const normalized = normalizeGuardPatterns(patterns);
+  const mask = patternMask(normalized);
+  if (!mask) return null;
+  const { version } = FROZEN;
   const digest = createHash('sha256').update(JSON.stringify([version, normalized])).digest('hex');
-  return { version, digest, total, warnRisk, denyRisk, warn: warnRisk * 100 <= total, deny: denyRisk === 0 };
+  return { version, digest, ...risks([mask], mask) };
 }
 
 export function guardModeAllowed(patterns, mode) {

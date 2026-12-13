@@ -2,7 +2,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { withFileLockSync } from '../../core/atomic-fs.mjs';
 import { guardCommandHash, learnGuardPatterns } from '../../core/command-guard.mjs';
-import { hasGuardPermit, normalizeApprovedGuard } from '../../core/command-guard-permit.mjs';
+import { guardPermitBatch, hasGuardPermit, normalizeApprovedGuard } from '../../core/command-guard-permit.mjs';
+import { guardGroupCalibration } from '../../core/guard-calibration.mjs';
 import { DELIVERY_HOST_ID } from '../../core/evolution-contract.mjs';
 import { appendPendingSignal, getPendingSignalsPath, safeSignalIdentifier } from '../../core/friction-log.mjs';
 import { isSafeConversationId } from '../../core/insights-contract.mjs';
@@ -14,6 +15,7 @@ const PASS_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 32;
 const MAX_WARNED = 400;
 const HOOK_BUDGET_MS = 120;
+const SIGNAL_LOCK_BUDGET_MS = 60;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const validId = id => isSafeConversationId(id) && id === safeSignalIdentifier(id);
 
@@ -61,17 +63,30 @@ export function guardDispatchEntries(entries, scope, ctx) {
   return [...available.values()];
 }
 
-function evaluateHits(entries, command, commandHash, scope, expired) {
+function evaluateHits(entries, command, commandHash, scope, expired, ctx) {
   if (!entries.length || expired()) return [];
   const observed = new Set(learnGuardPatterns(command));
   if (!observed.size) return [];
   const hits = [];
+  const warnings = [];
   for (const entry of entries) {
     if (expired()) return [];
     const guard = candidate(entry, scope);
-    if (!guard || guard.excluded.includes(commandHash)) continue;
+    if (!guard) continue;
+    if (guard.mode === 'warn') warnings.push({ id: entry.id, guard });
+    if (guard.excluded.includes(commandHash)) continue;
     const patterns = guard.patterns.filter(p => observed.has(p));
     if (patterns.length) hits.push({ entry, guard, patterns });
+  }
+  // 升级后首次维护前也可能读到旧组合。只有索引组合超线时才额外查许可，排除失效的旧版本。
+  if (warnings.length > 1 && hits.some(h => h.guard.mode === 'warn') &&
+      !guardGroupCalibration(warnings.map(w => w.guard))?.warn) {
+    const active = [];
+    for (const { id, guard } of warnings) {
+      if (expired()) return [];
+      if (hasGuardPermit(id, guard, ctx)) active.push(guard);
+    }
+    if (!guardGroupCalibration(active)?.warn) return hits.filter(h => h.guard.mode === 'deny');
   }
   return hits;
 }
@@ -81,7 +96,7 @@ function decide(prev, { hits, commandHash, input, now, base }) {
   const pending = (Array.isArray(prev?.pending) ? prev.pending : []).filter(p =>
     p?.expires > now && p.expires <= now + PASS_TTL_MS && /^[a-f0-9]{64}$/.test(p.key) && /^[a-f0-9]{16}$/.test(p.ticket));
   // 一张票只对应此次命中的整组审批。不能将一条命令的授权用于另一条、另一项目或重批后的守卫。
-  const group = hits.map(h => h.guard.guardId).sort();
+  const group = hits.map(h => h.batch).sort();
   const key = digest(JSON.stringify([commandHash, group]));
   const permit = pending.find(p => p.key === key);
   const explicit = permit && input === '#allow-guard-' + permit.ticket;
@@ -112,7 +127,9 @@ function commitDecision(input, dataDir, expired) {
     for (const hit of input.hits) {
       if (expired()) return null;
       const id = hit.entry.id;
-      if (!permitted.has(id) && hasGuardPermit(id, hit.guard, { dataDir })) permitted.set(id, hit);
+      if (permitted.has(id)) continue;
+      const batch = guardPermitBatch(id, hit.guard, { dataDir });
+      if (batch) permitted.set(id, { ...hit, batch });
     }
     const hits = [...permitted.values()];
     if (!hits.length || expired()) return null;
@@ -133,6 +150,7 @@ function recordHits(decision, input, callId, dataDir) {
   const callHash = callId == null || callId === '' ? '' : digest(String(callId));
   const receipt = randomBytes(12).toString('hex');
   const file = getPendingSignalsPath(dataDir);
+  const deadline = performance.now() + SIGNAL_LOCK_BUDGET_MS;
   for (const { entry, guard, patterns } of decision.hits) {
     const blocked = decision.blocks.some(b => b.entry.id === entry.id);
     const guardAction = blocked ? 'guard_block' : decision.passKind ? 'guard_pass' : '';
@@ -145,10 +163,12 @@ function recordHits(decision, input, callId, dataDir) {
     };
     assertManagedFile(dataDir, file);
     assertManagedFile(dataDir, file + '.lock');
-    appendPendingSignal({
+    // 同一命令的所有命中共用争锁时间。超时后不因命中条数线性增加等待。
+    const result = appendPendingSignal({
       ts: now, signalType: 'memory_delivery', conversationId: identity.conversationId,
       workspaceHash: scope.wsHash, target: 'guard', fingerprint: 'guard:' + receipt + ':' + entry.id, payload
-    }, { dataDir });
+    }, { dataDir, timeoutMs: Math.max(0, deadline - performance.now()) });
+    if (!result.ok) break;
   }
 }
 
@@ -163,7 +183,7 @@ export function applyCommandGuards(payload, ctx, base, identity, scope, getEntri
     const start = clock();
     const expired = () => clock() - start > HOOK_BUDGET_MS;
     const commandHash = guardCommandHash(command, cwd, scope.wsHash);
-    const hits = evaluateHits(getEntries(), command, commandHash, scope, expired);
+    const hits = evaluateHits(getEntries(), command, commandHash, scope, expired, ctx);
     if (!hits.length || expired()) return base;
     const input = { hits, commandHash, scope, identity, base, now: ctx.now || Date.now(),
       input: String(payload.lastUserInput || '').trim() };

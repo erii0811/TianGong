@@ -236,7 +236,7 @@ function serializeBoundedSignalLine(record) {
 /**
  * 将一条摩擦信号安全追加至 ${PLUGIN_DATA}/pending-signals.jsonl（单行 JSON <= 4096 字节，全程 Fail-Open）
  */
-export function appendPendingSignal(signal, { dataDir } = {}) {
+export function appendPendingSignal(signal, { dataDir, timeoutMs = 800 } = {}) {
   try {
     if (!signal || typeof signal !== 'object' || Array.isArray(signal)) {
       return { ok: false };
@@ -298,7 +298,7 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
     const filePath = getPendingSignalsPath(dataDir);
     withFileLockSync(`${filePath}.lock`, () => {
       appendFileSyncWithRetry(filePath, line);
-    }, { timeoutMs: 800, staleMs: 10000 });
+    }, { timeoutMs: Number.isFinite(timeoutMs) ? Math.min(800, Math.max(0, timeoutMs)) : 800, staleMs: 10000 });
 
     return {
       ok: true,
