@@ -81,6 +81,22 @@ function fixture(t) {
   return { ctx, now, home, id, filePath, hash, dir, row, revisions, add, proposal, approve, undo, inbox, event };
 }
 
+test('复审只修改明确提议的触发类别，保留精确指纹、未列出的触发器及其证据', t => {
+  const f = fixture(t);
+  assert.equal(applyMemoryPatch(f.id, { triggers: [
+    { kind: 'fingerprint', value: '0123456789abcdef', evidence: { from: 'history' } },
+    { kind: 'path', value: 'lib/*', evidence: { from: 'user' } }
+  ] }, { actor: 'panel' }, f.ctx).ok, true);
+  const old = f.row().triggers;
+  const id = f.proposal('rewrite', { body: '按反例改写', triggers: [{ kind: 'keyword', value: '演示' }] });
+  const applied = f.approve(id);
+  assert.ok(applied.ok, applied.error);
+  assert.deepEqual(f.row().triggers.filter(t => t.kind !== 'keyword'), old);
+  assert.equal(f.row().triggers.find(t => t.kind === 'keyword').value, '演示');
+  assert.ok(f.undo(applied.revisionId).ok);
+  assert.deepEqual(f.row().triggers.map(t => [t.kind, t.value, t.evidence]), old.map(t => [t.kind, t.value, t.evidence]));
+});
+
 for (const operation of ['rewrite', 'supersede', 'verify', 'retire']) {
   test('复审处置、批准、双向审计与撤销 ' + operation, t => {
     const f = fixture(t);

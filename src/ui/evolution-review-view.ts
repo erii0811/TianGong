@@ -110,7 +110,8 @@ export function renderMemoryUpdateDiff(item: EvolutionInboxItem): HTMLElement {
     const from = item.status === 'pending' ? diffValueText(key, original) : null;
     const to = diffValueText(key, patch[key]);
     if (from === to) continue;
-    row(key, label, from, to);
+    const kept = key === 'triggers' && item.status === 'pending' ? Number(before?.fingerprintCount) || 0 : 0;
+    row(key, kept ? label + '（保留 ' + kept + ' 条精确指纹）' : label, from, to);
     changed++;
   }
   if (Array.isArray(draft.parts)) {

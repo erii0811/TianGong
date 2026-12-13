@@ -2648,6 +2648,7 @@ export function createCdpBridge(options = {}) {
                   why: cur.why,
                   howToApply: cur.howToApply,
                   hosts: cur.hosts,
+                  fingerprintCount: cur.triggers.filter(t => t.kind === 'fingerprint').length,
                   triggers: cur.triggers.filter((t) => t.kind !== 'fingerprint').map((t) => ({ kind: t.kind, value: t.value }))
                 }
               : null

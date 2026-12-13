@@ -686,12 +686,15 @@ function validateMemoryUpdatePatch(rawPatch, operation) {
         value: t.value.slice(0, 160),
         ...(isPlainObject(t.evidence) ? { evidence: { from: safeTruncateChars(t.evidence.from || '', 40) } } : {})
       }));
-    // 只替换列出的触发器类别（缺省为整体替换）；精确指纹等未列出的类别在落地时保留
-    if (Array.isArray(rawPatch.triggerKinds)) {
-      out.triggerKinds = rawPatch.triggerKinds
-        .map((k) => String(k || '').trim())
-        .filter((k) => ['error_category', 'command', 'path', 'keyword', 'behavior'].includes(k));
+    // 模型看不到精确指纹，也无权借新增关键词删除其他类别。整组替换仅用于内部快照恢复。
+    const editable = ['error_category', 'command', 'path', 'keyword', 'behavior'];
+    const kinds = rawPatch.triggerKinds ?? [...new Set(out.triggers.map(t => t.kind))];
+    if (!Array.isArray(kinds) || !kinds.every(k => editable.includes(k)) ||
+        out.triggers.some(t => !kinds.includes(t.kind) || !t.value.trim()) ||
+        operation && out.triggers.length !== rawPatch.triggers.length) {
+      return { ok: false, reason: '请核对触发器及其类别，复审不能修改精确指纹' };
     }
+    out.triggerKinds = [...new Set(kinds)];
   }
   if (operation === 'verify') {
     if (!Number.isSafeInteger(rawPatch.reviewDueMs) || rawPatch.reviewDueMs <= 0) {

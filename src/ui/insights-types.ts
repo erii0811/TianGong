@@ -1276,6 +1276,7 @@ export interface EvolutionMemoryTrigger {
 }
 
 export interface EvolutionMemorySnapshot {
+  fingerprintCount?: number;
   reviewDueMs?: number | null;
   duplicateOf?: EvolutionDuplicateOf | null;
   id?: number;
