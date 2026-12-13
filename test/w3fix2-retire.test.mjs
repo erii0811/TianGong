@@ -36,7 +36,7 @@ function fixture(t, { approveGuard = true } = {}) {
     assert.ok(res.ok, res.message);
     return res.id;
   };
-  const id = add('原命令提醒', { commands: ['node -e'] });
+  const id = add('原命令提醒', { commands: ['node -e :escaped_quote'] });
   const guardId = add('同根因守卫');
   const permit = join(ctx.dataDir, 'command-guards', guardId + '.json');
   const reminder = () => getProjectMemoryById(id, ctx);

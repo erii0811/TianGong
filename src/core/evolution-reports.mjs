@@ -326,7 +326,7 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row, ctx) {
         }
         if (draft.operation === 'retire') {
           check(canRetireInTx(db, draft.memoryId, topic.snapshot, ctx),
-            'insufficient_evidence', '原守卫已变化或出现新反例，保留原提醒，请重新复审。');
+            'insufficient_evidence', '无法确认原守卫持续覆盖全部命令，或已有新反例。保留原提醒，请重新复审。');
         }
       }
     } else scope(!draft.operation);

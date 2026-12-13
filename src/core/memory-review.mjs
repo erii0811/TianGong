@@ -277,7 +277,20 @@ function memorySummary(m) {
   };
 }
 
-function establishedGuard(db, m, context, { dataDir, now }) {
+// 退役会一起撤下所有命令提醒。只认同一份已核对的许可，不能拼接多条守卫。
+function coversReminder(guard, reminder) {
+  const commands = reminder.triggers.filter(t => t.kind === 'command');
+  if (!commands.length) return true;
+  // 误拦收窄只留命令上下文摘要，不能证明排除项与原提醒无关。单次放行不改许可。
+  if (guard.excluded?.length) return false;
+  return commands.every(({ value }) => {
+    // T2 与守卫共用的参数约束只有 :escaped_quote。宽触发、通配符和守卫专用结构名均不能推断覆盖。
+    const pattern = value.toLowerCase().replace(/\s+/g, ' ').replace(/^(\S+)\.exe /, '$1 ');
+    return pattern.endsWith(' :escaped_quote') && guard.patterns.includes(pattern);
+  });
+}
+
+function establishedGuard(db, m, reminder, context, { dataDir, now }) {
   if (m.tier !== 'T3') return 0;
   const { revisions, undone, local, contentMs } = context(m);
   // 撤销降档确实恢复了守卫，但不能抹去停用期。重批和收窄也须用当前执行版本的证据。
@@ -286,7 +299,8 @@ function establishedGuard(db, m, context, { dataDir, now }) {
       contentMs > now - MONTH || latest.ts > now - MONTH ||
       local.some(e => e.ts >= now - MONTH && e.eventType === 'failed')) return 0;
   const issuedMs = activeGuardIssuedMsInTx(db, m, latest, { dataDir });
-  return issuedMs && issuedMs <= now - MONTH ? latest.id : 0;
+  if (!issuedMs || issuedMs > now - MONTH) return 0;
+  return coversReminder(json(latest.evidence_json).afterGuard, reminder) ? latest.id : 0;
 }
 
 /** 审批时重读原提案依赖的守卫，后到的反例和撤销不能被提案生成时的快照掩盖。 */
@@ -302,7 +316,7 @@ export function canRetireInTx(db, memoryId, snapshot, { dataDir, now }) {
   return guardingIds.some((id, i) => {
     const guard = readMemorySnapshotInTx(db, id);
     return native(guard, now) && sameScope(guard, current) && cause(guard) === cause(current) &&
-      establishedGuard(db, guard, context, { dataDir, now }) === guardingRevisionIds[i];
+      establishedGuard(db, guard, current, context, { dataDir, now }) === guardingRevisionIds[i];
   });
 }
 
@@ -324,7 +338,7 @@ function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
   const expansion = expansionFor(m, peers, context).slice(-64);
   if (expansion.length) operations.push('expand_scope');
   // 退役针对同一根因的软提醒。不能连同仍在执行的守卫一起删除。
-  const guards = localPeers.map(p => ({ id: p.id, revision: guardRevision(p) })).filter(g => g.revision);
+  const guards = localPeers.map(p => ({ id: p.id, revision: guardRevision(p, m) })).filter(g => g.revision);
   if (guards.length && !examples.some(e => e.ts >= now - MONTH)) operations.push('retire');
   if (!operations.length) return null;
   const promotion = promotionFor(m, ctx);
@@ -379,7 +393,7 @@ export function reviewMemories({
     }
     const topics = [];
     const version = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?');
-    const guardRevision = m => establishedGuard(db, m, contexts, { dataDir, now });
+    const guardRevision = (guard, reminder) => establishedGuard(db, guard, reminder, contexts, { dataDir, now });
     for (const m of visible) {
       const duplicates = external.filter(o => sameScope(m, o) && normalized(m.body) === normalized(o.body) &&
         m.duplicateOf?.memoryId !== o.id).slice(0, 10).map(o => o.id);
