@@ -197,8 +197,8 @@ export function evaluateMemoryHealth(memory, evidence, {
   };
 }
 
-// 自动治理需要同一条 memory_save 的创建修订和创建事件。旧快照、手工导入或仅有 auto 字段均走审批。
-function readContext(db, memory, now) {
+// 事实复核与健康调整共用内容观察期。命中统计、锚点校正等变更不代表重新采纳正文。
+export function readMemoryHealthWindow(db, memory, now) {
   const proposalId = Number(memory.sourceEvidence?.proposalId);
   const adoption = Number.isSafeInteger(proposalId) && proposalId > 0 ?
     db.prepare("SELECT decided_ms FROM evolution_inbox WHERE id = ? AND status = 'approved'").get(proposalId) : null;
@@ -208,6 +208,28 @@ function readContext(db, memory, now) {
     FROM memory_revisions WHERE memory_id = ? AND ts <= ? ORDER BY id
   `).all(memory.id, now);
   const undone = new Set(revisions.filter(r => r.rolled_back_ms && r.rolled_back_ms <= now).map(r => r.id));
+  let contentMs = 0, idleStartMs = 0, resetEventId = 0;
+  for (const rev of revisions) {
+    if (undone.has(rev.id)) continue;
+    const before = json(rev.before_json), after = json(rev.after_json);
+    // 同名重记即使一个字也没改，仍是新观察期。手工 T0 也不能沿用上次归档前的降档时间。
+    const reactivated = before.status === 'archived' && after.status === 'active' &&
+      Number.isSafeInteger(json(rev.evidence_json).reactivatedArchiveId);
+    if (reactivated || after.tier !== 'T0') idleStartMs = 0;
+    else if ((before.tier && before.tier !== 'T0') || (!idleStartMs && after.health === 'idle')) idleStartMs = rev.ts;
+    if (rev.action === 'health_rollback') {
+      resetEventId = Math.max(resetEventId, Number(json(rev.evidence_json).lastEventId || 0));
+      contentMs = rev.ts;
+    } else if (rev.action !== 'health_adjust' && rev.action !== 'migrate' &&
+        (reactivated || rev.action === 'restore' || ['body', 'title', 'why', 'description', 'howToApply', 'memoryType']
+          .some(k => before[k] !== after[k]))) contentMs = rev.ts;
+  }
+  return { revisions, undone, adoptedMs, contentMs: Math.max(contentMs, adoptedMs), idleStartMs, resetEventId };
+}
+
+// 自动治理需要同一条 memory_save 的创建修订和创建事件。旧快照、手工导入或仅有 auto 字段均走审批。
+function readContext(db, memory, now) {
+  const { revisions, undone, adoptedMs, contentMs, idleStartMs, resetEventId } = readMemoryHealthWindow(db, memory, now);
   const events = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
     FROM memory_events WHERE memory_id = ? AND ts >= ? AND ts <= ?
@@ -223,22 +245,7 @@ function readContext(db, memory, now) {
     json(origin.after_json).governance === 'auto' &&
     events.some(e => e.eventType === 'created' && e.channel === 'memory_save' && e.detail.revisionId === origin.id) &&
     !revisions.some(r => r.actor === 'approval' && r.action !== 'health_adjust');
-  let contentMs = 0, idleStartMs = 0, resetEventId = 0;
-  for (const rev of revisions) {
-    if (undone.has(rev.id)) continue;
-    const before = json(rev.before_json), after = json(rev.after_json);
-    if (after.tier !== 'T0') idleStartMs = 0;
-    else if ((before.tier && before.tier !== 'T0') || (!idleStartMs && after.health === 'idle')) idleStartMs = rev.ts;
-    if (rev.action === 'health_rollback') {
-      resetEventId = Math.max(resetEventId, Number(json(rev.evidence_json).lastEventId || 0));
-      contentMs = rev.ts;
-    } else if (rev.action !== 'health_adjust' && rev.action !== 'migrate' &&
-        (rev.action === 'restore' || ['body', 'title', 'why', 'description', 'howToApply', 'memoryType']
-          .some(k => before[k] !== after[k]))) contentMs = rev.ts;
-  }
-  const decision = evaluateMemoryHealth(memory, events, {
-    now, automatic, contentMs: Math.max(contentMs, adoptedMs), idleStartMs, resetEventId
-  });
+  const decision = evaluateMemoryHealth(memory, events, { now, automatic, contentMs, idleStartMs, resetEventId });
   return { decision, automatic, latestRevisionId: revisions.at(-1)?.id || 0, events };
 }
 
