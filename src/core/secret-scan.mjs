@@ -29,7 +29,6 @@ import {
 } from './privacy-redact.mjs';
 
 const BYTE_SCAN_CHUNK = 4 * 1024 * 1024;
-const BYTE_SCAN_OVERLAP = 4096;
 const MAX_BYTE_SCAN_BYTES = 512 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_WALK_FILES = 20000;
@@ -532,27 +531,36 @@ export function scanFileBytes(filePath, { maxBytes = MAX_BYTE_SCAN_BYTES } = {})
     fd = openSync(filePath, 'r');
     if (fstatSync(fd).ino !== st.ino) throw new Error('文件已变化');
     const labels = new Set();
-    let pos = 0;
-    while (pos < total) {
-      // 有些规则返回取值区间，不包含识别所需的前缀。左右各读一段上下文，
-      // 只统计起点位于本块的取值，避免 Bearer、连接串等跨块时丢失或重复。
-      const begin = Math.max(0, pos - BYTE_SCAN_OVERLAP);
-      const end = Math.min(total, pos + BYTE_SCAN_CHUNK);
-      const len = Math.min(total, end + BYTE_SCAN_OVERLAP) - begin;
+    const pending = [];
+    let pendingBytes = 0;
+    // 块大小只决定 I/O。SQLite 页内的零字节不会出现在 UTF-8 多字节序列、令牌、
+    // 认证字段或有效 PEM 文本中。只在这里或文件结尾切分，不在未读完的字段里猜测边界。
+    while (out.bytes < total) {
+      const len = Math.min(BYTE_SCAN_CHUNK, total - out.bytes);
       const buf = Buffer.allocUnsafe(len);
-      const read = readSync(fd, buf, 0, len, begin);
-      if (read !== len) throw new Error('文件读取不完整');
-      out.bytes = end;
-      const text = buf.toString('utf8');
-      const ownStart = buf.subarray(0, pos - begin).toString('utf8').length;
-      const ownEnd = end === total ? text.length : buf.subarray(0, end - begin).toString('utf8').length;
-      // 二进制页里相邻字段首尾相接，只用特征明确的规则，避免拼接出来的误报
-      for (const f of findCredentials(text, { only: STRUCTURAL_CREDENTIAL_RULE_IDS })) {
-        if (f.start < ownStart || f.start >= ownEnd) continue;
-        out.count += 1;
-        labels.add(f.label);
+      if (readSync(fd, buf, 0, len, out.bytes) !== len) throw new Error('文件读取不完整');
+      out.bytes += len;
+      const end = out.bytes === total ? len : buf.lastIndexOf(0) + 1;
+      if (end > 0) {
+        const part = buf.subarray(0, end);
+        const text = (pending.length ? Buffer.concat([...pending, part]) : part).toString('utf8');
+        pending.length = 0;
+        pendingBytes = 0;
+        for (const hit of findCredentials(text, { only: STRUCTURAL_CREDENTIAL_RULE_IDS })) {
+          if (hit.id === REDACTION_ERROR_ID) throw new Error('无法完整识别');
+          out.count += 1;
+          labels.add(hit.label);
+        }
       }
-      pos = end;
+      if (end < len) {
+        pendingBytes += len - end;
+        if (pendingBytes > MAX_TEXT_FILE_BYTES) {
+          out.ok = false;
+          out.reason = 'unterminated_field_limit';
+          break;
+        }
+        pending.push(buf.subarray(end));
+      }
     }
     out.labels = [...labels];
     if (fstatSync(fd).size !== st.size) throw new Error('文件长度已变化');
