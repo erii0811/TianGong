@@ -365,11 +365,15 @@ function loadEvolveSelection(db, { view, wsHash, appDataDir, cutoffTs, untilId, 
     ORDER BY ts ASC, id ASC
   `).all(...view.args, wsHash, ...(attributed ? [wsHash, cutoffTs, nowMs] : []), untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
 
+  const inputs = rows.map(source => prepareEvolutionSignal(source));
+  restrictBlueprintContext(inputs, wsHash, appDataDir);
+  return groupEvolveInputs(rows, inputs);
+}
+
+function groupEvolveInputs(rows, inputs) {
   const clusterMap = new Map();
   const noiseIds = [];
   const noiseByCategory = {};
-  const inputs = rows.map(source => prepareEvolutionSignal(source));
-  restrictBlueprintContext(inputs, wsHash, appDataDir);
   for (const input of inputs) {
     const { row, payload } = input;
     const desc = describeCluster(input);
@@ -852,7 +856,7 @@ export function scanWorkspaceEvolution({
     result.recurrences = attributed.clusters.map(({ key, type, category, relatedMemories, crossWorkspace }) =>
       ({ key, type, category, relatedMemories, crossWorkspace }));
     result.clusters = presented.map(c => ({
-      ...renderCluster(c, fixIndex, normRoot),
+      ...renderCluster(c, fixIndex, normRoot), signalIds: c.ids,
       relatedMemories: c.relatedMemories, crossWorkspace: c.crossWorkspace
     }));
     for (const c of presented) {
@@ -901,6 +905,91 @@ export function scanWorkspaceEvolution({
     return redactCredentialsDeep(result).value;
   } finally {
     try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+// 全局提炼独立记账。项目已审不代表已跨项目审阅，已归因的反例则交给记忆复审。
+// 复用身份过滤、聚类与定点取证，绝不从项目根推断或读取其他仓库的内容。
+export function scanGlobalEvolution({
+  dataDir, appDataDir, sinceDays = 7, now = Date.now(), evidenceLimit = 0
+} = {}) {
+  const nowMs = normalizeNowMs(now);
+  const days = resolveSinceDays(sinceDays);
+  const cutoffTs = Math.trunc(nowMs - days * DAY_MS);
+  const opts = { dataDir: resolvePluginDataDir(dataDir), appDataDir, nowMs, cutoffTs, wsHash: '' };
+  const result = {
+    workspaceRoot: '', workspaceHash: '', sinceDays: days, dbExists: false, sessions: 0, workspaceCount: 0,
+    noWorkspace: 0, totals: emptyTotals(), clusters: [], hints: {}, coverage: [], review: null, evidenceByCluster: {}
+  };
+  const db = openEvolutionDb({ dataDir: opts.dataDir, readOnly: true });
+  if (!db) return result;
+  try {
+    db.exec('BEGIN');
+    result.dbExists = true;
+    const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
+    const view = scanSignalView(db, { ...opts, untilId }, 'scan');
+    const reviewed = new Set(db.prepare(`
+      SELECT DISTINCT j.value AS id FROM evolve_decisions d
+      JOIN evolve_runs r ON d.run_id = r.id, json_each(d.evidence_json, '$.topic.signalIds') j
+      WHERE r.kind = 'global' AND r.status = 'completed' AND d.created_ms >= ?
+        AND json_valid(d.evidence_json) AND j.type = 'integer'
+    `).all(cutoffTs).map(r => r.id));
+    for (const event of db.prepare(`
+      SELECT json_extract(detail_json, '$.signalId') AS id FROM memory_events
+      WHERE event_type IN ('failed','missed','related') AND ts BETWEEN ? AND ?
+        AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.source') = 'attribution' END
+    `).iterate(cutoffTs, nowMs)) reviewed.add(event.id);
+    const rows = db.prepare(view.sql + `
+      SELECT id, ts, workspace_hash, conversation_id, signal_type, target, fingerprint, payload_json
+      FROM friction_signals
+      WHERE id <= ? AND ts BETWEEN ? AND ? AND processed <> 2
+        AND signal_type IN ('cmd_fail', 'user_feedback', 'memory_intent')
+      ORDER BY ts, id
+    `).all(...view.args, untilId, cutoffTs, nowMs);
+    const inputs = [];
+    const workspaces = new Set();
+    const sessions = new Set();
+    const tools = new Set([...SHELL_LEVEL_SET, 'inline_script_syntax', 'regex_parse_error',
+      'unknown_cli_option', 'module_not_found', 'git_error']);
+    for (const source of rows) {
+      if (reviewed.has(source.id)) continue;
+      const item = prepareEvolutionSignal(source);
+      const desc = describeCluster(item);
+      if (desc.noise || (desc.type === 'cmd_fail' && !tools.has(desc.category))) continue;
+      if (desc.type === 'memory_intent' && (item.payload.saved === true ||
+          (Array.isArray(item.payload.receipts) && item.payload.receipts.some(r => String(r?.scope).startsWith('project_'))))) continue;
+      if (source.workspace_hash) workspaces.add(source.workspace_hash);
+      else result.noWorkspace++;
+      if (item.row.conversation_id) sessions.add(item.row.conversation_id);
+      item.row.workspaceHash = source.workspace_hash;
+      inputs.push(item);
+    }
+    const { clusters } = groupEvolveInputs(rows, inputs);
+    result.sessions = sessions.size;
+    result.workspaceCount = workspaces.size;
+    result.coverage = loadCoverage(db, '', readScanMemories(db, opts));
+    db.exec('COMMIT');
+    for (const cluster of clusters.slice(0, SCAN_MAX_CLUSTERS)) {
+      const summary = renderCluster(cluster, new Map(), '');
+      const scopes = new Set(cluster.rows.map(r => r.row.workspaceHash));
+      result.clusters.push({
+        ...summary, signalIds: cluster.ids, workspaceCount: scopes.size - Number(scopes.has('')),
+        noWorkspace: cluster.rows.filter(r => !r.row.workspaceHash).length
+      });
+      result.hints[cluster.category] = topicHint(cluster);
+      if (Number.isInteger(evidenceLimit) && evidenceLimit > 0) {
+        const items = evidenceItems(cluster, appDataDir, '', Math.min(evidenceLimit, EVIDENCE_MAX_ITEMS));
+        result.evidenceByCluster[cluster.key] = { found: true, items };
+      }
+    }
+    result.totals = {
+      ...result.totals, pendingSignals: inputs.length, windowSignals: inputs.length, clusters: clusters.length,
+      presentedClusters: result.clusters.length, truncatedClusters: clusters.length - result.clusters.length,
+      presentedSignals: result.clusters.reduce((sum, c) => sum + c.signalIds.length, 0)
+    };
+    return redactCredentialsDeep(result).value;
+  } finally {
+    db.close();
   }
 }
 
