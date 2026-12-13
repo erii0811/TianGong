@@ -13,6 +13,7 @@ import {
   isThirdPartyModel,
   normalizeModelId
 } from '../../core/models.mjs';
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import {
   getConversationHierarchy,
   getSwarmChildren,
@@ -464,7 +465,7 @@ function handleSwarmAdd(payload, args, ctx) {
 function handleInvokeSubagent(payload, args, ctx) {
   const { settings, dataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
-  const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
+  const typeName = redactCredentialText(args.TypeName ?? args.typeName).trim().toLowerCase();
 
   // 低配额保护区内禁止派生新子代理（内置与自定义子智能体统一拦截）
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
@@ -524,7 +525,7 @@ function handleInvokeSubagent(payload, args, ctx) {
 }
 
 function handleRunWorkflow(payload, args, ctx) {
-  const desc = String(args.Description ?? args.description ?? '').trim().slice(0, 48);
+  const desc = redactCredentialText(args.Description ?? args.description).trim().slice(0, 48);
   // run_workflow 本身属于批量多代理编排，直接适用多代理 5% 只收不发阈值
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
     ruleName: 'quota_workflow_block_run',

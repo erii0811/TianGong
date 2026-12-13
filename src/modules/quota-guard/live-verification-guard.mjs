@@ -11,6 +11,7 @@
  * 5. 三重防死循环护栏：!continuationActive + executionNum === 0 + 按最后一次源码写入锚定的持久化去重键（同一批改动最多提醒 1 次）
  */
 
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
@@ -1193,7 +1194,7 @@ export function extractAppliedEditPathsFromGeneric(content) {
 }
 
 function compactCommandLabel(cmd) {
-  const oneLine = String(cmd || '').replace(/\s+/g, ' ').trim();
+  const oneLine = redactCredentialText(cmd).replace(/\s+/g, ' ').trim();
   if (oneLine.length <= 88) return oneLine;
   return `${oneLine.slice(0, 42)}...${oneLine.slice(-43)}`;
 }
@@ -1544,7 +1545,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
         if (isSubstantiveCodePath(p)) {
           seq += 1;
           lastDirectWrite = { stepIndex, seq, tsMs };
-          const base = basename(p.replace(/\\/g, '/'));
+          const base = basename(redactCredentialText(p).replace(/\\/g, '/'));
           if (base && !substantiveFileSet.has(base)) {
             substantiveFileSet.add(base);
             if (substantiveFiles.length < 5) substantiveFiles.push(base);
@@ -1569,7 +1570,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
         if (act.type === 'write') {
           if (isSubstantiveCodePath(act.path)) {
             lastDirectWrite = { stepIndex, seq, tsMs };
-            const base = basename(act.path.replace(/\\/g, '/'));
+            const base = basename(redactCredentialText(act.path).replace(/\\/g, '/'));
             if (base && !substantiveFileSet.has(base)) {
               substantiveFileSet.add(base);
               if (substantiveFiles.length < 5) substantiveFiles.push(base);
@@ -1796,6 +1797,6 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
 
   return {
     decision: 'continue',
-    reason: buildStopLiveVerifyReason(analysis)
+    reason: redactCredentialText(buildStopLiveVerifyReason(analysis))
   };
 }

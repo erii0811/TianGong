@@ -2250,6 +2250,8 @@ export function evaluateSafetyFence(payload, args, ctx) {
     const pathCtx = resolvePathContext(payload, args);
     const hit = findHighestPriorityHit(norm, pathCtx);
     if (!hit) return null;
+    hit.reason = redactCredentialText(hit.reason);
+    hit.summary = redactCredentialText(hit.summary);
 
     const dataDir = ctx?.dataDir;
     const now = Number.isFinite(Number(ctx?.now)) ? Number(ctx.now) : Date.now();

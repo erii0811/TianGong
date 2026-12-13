@@ -2,8 +2,8 @@
  * 额度守卫模块辅助函数：逃生口检测、角色模型表格式化、角色名推断与收尾状态判定
  */
 
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,14 +13,14 @@ import {
   unlinkSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { formatModelLabel } from '../../core/models.mjs';
 import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
 import { atomicWriteFileSync, withFileLockSync } from '../../core/atomic-fs.mjs';
 import { readEvents } from '../../core/events.mjs';
 import { resolveEffectiveSettings } from '../../core/project-policy.mjs';
 import { getPluginDataDir } from '../../core/settings.mjs';
-import { getStatePath, getStateKey, updateStateKey } from '../../core/state.mjs';
+import { getStatePath, getStateKey, loadState, updateStateKey } from '../../core/state.mjs';
 
 /**
  * 收尾回复末尾固定附带的标准提醒：建议复制提示词开新会话而非回旧会话压缩
@@ -48,7 +48,7 @@ export function shouldUseMultiAgentQuotaThresholds(hierarchy) {
  */
 export function recordCustomSubagentType(parentConversationId, typeName, { dataDir, now = Date.now() } = {}) {
   const pid = String(parentConversationId || '').trim();
-  const lower = String(typeName || '').trim().toLowerCase();
+  const lower = redactCredentialText(typeName).trim().toLowerCase();
   if (!pid || !lower || BUILTIN_SUBAGENT_NAMES.has(lower)) return;
   const key = `${pid}::customSubagents`;
   updateStateKey(key, (existing) => {
@@ -599,7 +599,8 @@ export function isConversationInWindDown(
 }
 
 export function formatShortModelDisplay(modelId) {
-  return formatModelLabel(modelId) || String(modelId || '');
+  const clean = redactCredentialText(modelId);
+  return formatModelLabel(clean) || clean;
 }
 
 const MAX_SILENT_MODE_FILE_BYTES = 16384;
@@ -757,20 +758,13 @@ export function runWithSilentProbeDataDir(ctx, conversationId, fn) {
     if (realDataDir && existsSync(realDataDir)) {
       const probeStateDir = join(probeDir, 'state');
       mkdirSync(probeStateDir, { recursive: true });
-      const candidateFiles = new Set();
-      if (conversationId) {
-        candidateFiles.add(basename(getStatePath(realDataDir, conversationId)));
-      }
-      candidateFiles.add('anon.json');
-      candidateFiles.add('global.json');
-      for (const fileName of candidateFiles) {
-        const src = join(realDataDir, 'state', fileName);
-        if (existsSync(src)) {
-          try {
-            copyFileSync(src, join(probeStateDir, fileName));
-          } catch {
-            // 忽略瞬态拷贝失败
-          }
+      // 旧状态可能含敏感键值，临时探测目录同样不能复制原文。
+      for (const key of new Set([conversationId, 'anon', 'global'].filter(Boolean))) {
+        try {
+          const state = loadState({ dataDir: realDataDir, key, now: ctx?.now });
+          if (Object.keys(state.keys).length) atomicWriteFileSync(getStatePath(probeDir, key), JSON.stringify(state));
+        } catch {
+          // 忽略瞬态拷贝失败
         }
       }
     }

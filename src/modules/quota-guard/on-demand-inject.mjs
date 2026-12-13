@@ -12,6 +12,7 @@
  *    通过显式 /sculta-3d、首轮硬表面/CAD 3D 建模意图（信号 A）或 .sculta 文件轨迹（信号 B）静默唤醒
  */
 
+import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1145,5 +1146,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     }
   }
 
-  return injectSteps.length > 0 ? { injectSteps } : null;
+  if (!injectSteps.length) return null;
+  const prepare = ctx.prepareInjection || ((step) => redactCredentialsDeep(step).value);
+  return { injectSteps: injectSteps.map(prepare) };
 }

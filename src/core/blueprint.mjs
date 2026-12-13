@@ -13,11 +13,9 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import {
-  atomicWriteFileSync,
-  readFileSyncWithRetry,
-  withFileLockSync
-} from './atomic-fs.mjs';
+import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
+import { safeSignalIdentifier } from './friction-log.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import {
   REPO_PROCESS_FILE_REL_PATHS,
@@ -250,7 +248,7 @@ function sanitizeSlice(raw, waveIdx, sliceIdx) {
   const workspaceMode = VALID_WORKSPACE_MODES.has(wsModeRaw) ? wsModeRaw : 'inherit';
   const writeScopes = dedupeStrings(
     (Array.isArray(raw.writeScopes) ? raw.writeScopes : (Array.isArray(raw.files) ? raw.files : []))
-      .map(normalizeScopePath)
+      .map((path) => normalizeScopePath(requirePlanTarget(path)))
   );
   const dependsOn = dedupeStrings(raw.dependsOn);
   const verifyCmd = String(raw.verifyCmd || raw.verify || '').trim();
@@ -289,7 +287,7 @@ function sanitizePhase(raw, idx, kind) {
   // Freeze (Wave 0)
   const fr = stagesRaw.freeze && typeof stagesRaw.freeze === 'object' ? stagesRaw.freeze : {};
   const sharedFiles = dedupeStrings(
-    (Array.isArray(fr.sharedFiles) ? fr.sharedFiles : []).map(normalizeScopePath)
+    (Array.isArray(fr.sharedFiles) ? fr.sharedFiles : []).map((path) => normalizeScopePath(requirePlanTarget(path)))
   );
   const contracts = dedupeStrings(fr.contracts);
   const hasFreezeWork = sharedFiles.length > 0 || contracts.length > 0;
@@ -390,7 +388,7 @@ export function sanitizeBlueprint(raw) {
     ? raw.phases.map((p, idx) => sanitizePhase(p, idx, kind)).filter(Boolean)
     : [];
 
-  return {
+  return cleanPlanRecord({
     version: BLUEPRINT_VERSION,
     id: String(raw.id || '').trim() || `bp-${Date.now().toString(36)}`,
     kind,
@@ -412,7 +410,7 @@ export function sanitizeBlueprint(raw) {
     activeConversationId: String(raw.activeConversationId || '').trim(),
     createdAt: Number(raw.createdAt || 0) || 0,
     updatedAt: Number(raw.updatedAt || 0) || 0
-  };
+  });
 }
 
 /**
@@ -753,10 +751,7 @@ export function resolveBlueprintPath(conversationId, {
 export function readBlueprint(blueprintPath) {
   if (!blueprintPath || !existsSync(blueprintPath)) return null;
   try {
-    const raw = readFileSyncWithRetry(blueprintPath);
-    if (raw === null) return null;
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    return sanitizeBlueprint(parsed);
+    return sanitizeBlueprint(readPlanJson(blueprintPath));
   } catch {
     return null;
   }
@@ -765,9 +760,7 @@ export function readBlueprint(blueprintPath) {
 export function writeBlueprint(blueprintPath, bp) {
   const sanitized = sanitizeBlueprint(bp);
   if (!sanitized) throw new Error('无效的蓝图对象');
-  withFileLockSync(`${blueprintPath}.lock`, () => {
-    atomicWriteFileSync(blueprintPath, JSON.stringify(sanitized, null, 2) + '\n');
-  });
+  withPlanFileLock(blueprintPath, (write) => write(sanitized));
   return sanitized;
 }
 
@@ -776,8 +769,8 @@ export function writeBlueprint(blueprintPath, bp) {
  */
 export function updateBlueprint(blueprintPath, updater) {
   let out = { updated: false, blueprint: null, meta: null };
-  withFileLockSync(`${blueprintPath}.lock`, () => {
-    const current = readBlueprint(blueprintPath);
+  withPlanFileLock(blueprintPath, (write, old) => {
+    const current = old ? sanitizeBlueprint(JSON.parse(old)) : null;
     const res = updater(current);
     if (!res || !res.blueprint) {
       out = { updated: false, blueprint: current, meta: res?.meta ?? null };
@@ -788,7 +781,7 @@ export function updateBlueprint(blueprintPath, updater) {
       out = { updated: false, blueprint: current, meta: res?.meta ?? null };
       return;
     }
-    atomicWriteFileSync(blueprintPath, JSON.stringify(sanitized, null, 2) + '\n');
+    write(sanitized);
     out = { updated: true, blueprint: sanitized, meta: res?.meta ?? null };
   });
   return out;
@@ -813,6 +806,7 @@ function formatStageTag(status) {
  * 将结构化蓝图确定性渲染为可读的 .tiangong/execution-board.md（供人工审阅、抗压缩与 /handoff 复用）
  */
 export function renderExecutionBoardMarkdown(bp) {
+  bp = cleanPlanRecord(bp);
   const lines = [];
   const title = bp.projectTitle || 'Swarm 工程施工板';
   lines.push(`# ${title} · 执行板`);
@@ -889,12 +883,13 @@ export function renderExecutionBoardMarkdown(bp) {
     lines.push('');
   }
 
-  return lines.join('\n').trimEnd() + '\n';
+  return redactCredentialText(lines.join('\n')).trimEnd() + '\n';
 }
 
 export function syncExecutionBoardFile(bp) {
   if (!bp || !bp.workspaceRoot) return '';
-  const rootAbs = resolve(bp.workspaceRoot);
+  const rootAbs = resolve(requirePlanTarget(bp.workspaceRoot));
+  requirePlanTarget(bp.boardFile);
   const candidate = resolve(rootAbs, bp.boardFile || DEFAULT_BOARD_REL_PATH);
   const rel = relative(rootAbs, candidate);
   // 严禁 boardFile 路径穿越越出工作区根目录；越界安全回退默认交接板路径
@@ -902,9 +897,7 @@ export function syncExecutionBoardFile(bp) {
     ? resolve(rootAbs, DEFAULT_BOARD_REL_PATH)
     : candidate;
   const content = renderExecutionBoardMarkdown(bp);
-  withFileLockSync(`${boardPath}.lock`, () => {
-    atomicWriteFileSync(boardPath, content);
-  });
+  withPlanFileLock(boardPath, (write) => write(content), rootAbs);
   return boardPath;
 }
 
@@ -920,7 +913,8 @@ export function initBlueprint(rawInput, {
   dataDir,
   now = Date.now()
 } = {}) {
-  const resolvedWorkspace = resolve(workspaceRoot || rawInput?.workspaceRoot || process.cwd());
+  const resolvedWorkspace = resolve(requirePlanTarget(workspaceRoot || rawInput?.workspaceRoot || process.cwd()));
+  requirePlanTarget(blueprintPath);
   const targetPath = blueprintPath ? resolve(blueprintPath) : getWorkspaceBlueprintPath(resolvedWorkspace);
   const projectTitle = String(rawInput?.projectTitle || '').trim()
     || resolvedWorkspace.split(/[\\/]/).filter(Boolean).pop()
@@ -1194,10 +1188,10 @@ export function advanceBlueprintStage({
     }
 
     const targetPhase = phaseId
-      ? cur.phases.find((p) => p.id === phaseId)
+      ? cur.phases.find((p) => p.id === safeSignalIdentifier(phaseId))
       : getActiveBlueprintPhase(cur);
     if (!targetPhase) {
-      return { blueprint: null, meta: { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` } };
+      return { blueprint: null, meta: { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${safeSignalIdentifier(phaseId)}"` } };
     }
 
     if (cur.status === 'ready') {
@@ -1210,7 +1204,7 @@ export function advanceBlueprintStage({
     if (sliceId) {
       let foundSlice = null;
       for (const w of targetPhase.stages.build.waves) {
-        const hit = w.slices.find((s) => s.id === sliceId);
+        const hit = w.slices.find((s) => s.id === safeSignalIdentifier(sliceId));
         if (hit) {
           hit.status = nextStatus;
           foundSlice = hit;
@@ -1220,7 +1214,7 @@ export function advanceBlueprintStage({
       if (!foundSlice) {
         return {
           blueprint: null,
-          meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `阶段 ${targetPhase.id} 中未找到切片 "${sliceId}"` }
+          meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `阶段 ${targetPhase.id} 中未找到切片 "${safeSignalIdentifier(sliceId)}"` }
         };
       }
       const allSlices = targetPhase.stages.build.waves.flatMap((w) => w.slices);
@@ -1236,7 +1230,7 @@ export function advanceBlueprintStage({
           meta: {
             ok: false,
             code: 'INVALID_STAGE',
-            message: `无效的阶段名 "${stage}"，仅支持：${BLUEPRINT_STAGES.join(' / ')}`
+            message: `无效的阶段名 "${redactCredentialText(stage)}"，仅支持：${BLUEPRINT_STAGES.join(' / ')}`
           }
         };
       }
@@ -1336,7 +1330,7 @@ export function advanceBlueprintStage({
         };
       }
     } catch (err) {
-      relaySync = { synced: false, error: err?.message || String(err) };
+      relaySync = { synced: false, error: redactCredentialText(err?.message || String(err)) };
     }
   }
 
@@ -1365,9 +1359,9 @@ function buildScopeAuditOutput(phase, changedFiles) {
   const outOfScope = [];
   for (const file of filtered) {
     if (declaredScopes.length === 0 || matchPathToScopes(file, declaredScopes)) {
-      inScope.push(file);
+      inScope.push(redactCredentialText(file));
     } else {
-      outOfScope.push(file);
+      outOfScope.push(redactCredentialText(file));
     }
   }
 
@@ -1402,9 +1396,10 @@ export function checkBlueprintWorkspaceScope({
   if (!bp) {
     return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
   }
-  const phase = phaseId ? bp.phases.find((p) => p.id === phaseId) : getActiveBlueprintPhase(bp);
+  const safePhaseId = safeSignalIdentifier(phaseId);
+  const phase = phaseId ? bp.phases.find((p) => p.id === safePhaseId) : getActiveBlueprintPhase(bp);
   if (!phase) {
-    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` };
+    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${safePhaseId}"` };
   }
 
   let changedFiles = [];
@@ -1439,9 +1434,10 @@ export async function checkBlueprintWorkspaceScopeAsync({
   if (!bp) {
     return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
   }
-  const phase = phaseId ? bp.phases.find((p) => p.id === phaseId) : getActiveBlueprintPhase(bp);
+  const safePhaseId = safeSignalIdentifier(phaseId);
+  const phase = phaseId ? bp.phases.find((p) => p.id === safePhaseId) : getActiveBlueprintPhase(bp);
   if (!phase) {
-    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` };
+    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${safePhaseId}"` };
   }
 
   const effectiveBase = String(baseCommit || phase.baselineCommit || '').trim();

@@ -12,11 +12,10 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import {
-  atomicWriteFileSync,
-  readFileSyncWithRetry,
-  withFileLockSync
-} from './atomic-fs.mjs';
+import { readFileSyncWithRetry } from './atomic-fs.mjs';
+import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
+import { safeSignalIdentifier } from './friction-log.mjs';
+import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import {
   getAntigravityRoot,
   isSwarmSystemRoleName,
@@ -142,9 +141,12 @@ function normalizeStageItem(raw, idx) {
   if (typeof raw === 'string') {
     const text = raw.trim();
     if (!text) return null;
+    // 先取原始分隔位置，不能把脱敏占位中的冒号当成阶段分隔符。
     const colonIdx = text.indexOf(':');
-    const id = (colonIdx > 0 ? text.slice(0, colonIdx) : text).trim();
-    const title = (colonIdx > 0 ? text.slice(colonIdx + 1) : text).trim() || id;
+    const originalId = (colonIdx > 0 ? text.slice(0, colonIdx) : text).trim();
+    const id = safeSignalIdentifier(originalId);
+    const clean = redactCredentialText(text);
+    const title = (colonIdx > 0 && id === originalId ? clean.slice(colonIdx + 1) : clean).trim() || id;
     return {
       id,
       title,
@@ -197,7 +199,7 @@ export function sanitizeRelayState(raw) {
     : [];
   const mode = String(raw.mode || 'swarm').trim().toLowerCase() === 'single' ? 'single' : 'swarm';
 
-  return {
+  return cleanPlanRecord({
     version: RELAY_STATE_VERSION,
     enabled: raw.enabled !== false,
     projectTitle: String(raw.projectTitle || '').trim(),
@@ -217,16 +219,13 @@ export function sanitizeRelayState(raw) {
     hardStopped: Boolean(raw.hardStopped),
     hardStopReason: String(raw.hardStopReason || '').trim(),
     updatedAt: Number(raw.updatedAt || 0) || 0
-  };
+  });
 }
 
 export function readRelayState(statePath) {
   if (!statePath || !existsSync(statePath)) return null;
   try {
-    const raw = readFileSyncWithRetry(statePath);
-    if (raw === null) return null;
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    return sanitizeRelayState(parsed);
+    return sanitizeRelayState(readPlanJson(statePath));
   } catch {
     return null;
   }
@@ -235,21 +234,19 @@ export function readRelayState(statePath) {
 export function writeRelayState(statePath, state) {
   const sanitized = sanitizeRelayState(state);
   if (!sanitized) throw new Error('无效的接力状态对象');
-  withFileLockSync(`${statePath}.lock`, () => {
-    atomicWriteFileSync(statePath, JSON.stringify(sanitized, null, 2) + '\n');
-  });
+  withPlanFileLock(statePath, (write) => write(sanitized));
   return sanitized;
 }
 
 export function updateRelayState(statePath, updater) {
   let result = null;
-  withFileLockSync(`${statePath}.lock`, () => {
-    const current = readRelayState(statePath);
+  withPlanFileLock(statePath, (write, old) => {
+    const current = old ? sanitizeRelayState(JSON.parse(old)) : null;
     const next = updater(current);
     if (!next) return;
     const sanitized = sanitizeRelayState(next);
     if (!sanitized) return;
-    atomicWriteFileSync(statePath, JSON.stringify(sanitized, null, 2) + '\n');
+    write(sanitized);
     result = sanitized;
   });
   return result;
@@ -274,7 +271,8 @@ export function initRelayState({
   dataDir,
   now = Date.now()
 }) {
-  const resolvedWorkspace = resolve(workspaceRoot || process.cwd());
+  const resolvedWorkspace = resolve(requirePlanTarget(workspaceRoot || process.cwd()));
+  requirePlanTarget(statePath);
   const targetStatePath = statePath ? resolve(statePath) : getWorkspaceRelayStatePath(resolvedWorkspace);
   const normalizedStages = stages.map(normalizeStageItem).filter(Boolean);
   if (normalizedStages.length === 0) {
@@ -348,14 +346,14 @@ export function markRelayStageCompleted({
   const nextState = updateRelayState(resolvedPath, (cur) => {
     if (!cur) return null;
     const target = stageId
-      ? cur.stages.find((s) => s.id === stageId)
+      ? cur.stages.find((s) => s.id === safeSignalIdentifier(stageId))
       : (cur.stages.find((s) => s.status === 'in_progress') || cur.stages.find((s) => s.status === 'pending'));
     if (!target) {
-      throw new Error(stageId ? `未找到阶段 "${stageId}"` : '没有可标记完成的进行中或待办阶段');
+      throw new Error(stageId ? `未找到阶段 "${safeSignalIdentifier(stageId)}"` : '没有可标记完成的进行中或待办阶段');
     }
     target.status = 'completed';
     if (baselineCommit) target.baselineCommit = String(baselineCommit).trim();
-    if (summary) target.summary = String(summary).trim();
+    if (summary) target.summary = redactCredentialText(summary).trim();
     target.completedAt = now;
     completedStage = { ...target };
     cur.updatedAt = now;
@@ -367,21 +365,20 @@ export function markRelayStageCompleted({
     try {
       const bpPath = getRepoTiangongPath(nextState.workspaceRoot, 'blueprint');
       if (existsSync(bpPath)) {
-        withFileLockSync(`${bpPath}.lock`, () => {
-          const rawBp = readFileSyncWithRetry(bpPath);
+        withPlanFileLock(bpPath, (write, rawBp) => {
           if (!rawBp) return;
-          const parsedBp = JSON.parse(rawBp.replace(/^\uFEFF/, ''));
+          const parsedBp = cleanPlanRecord(JSON.parse(rawBp));
           if (!parsedBp || !Array.isArray(parsedBp.phases)) return;
           const phase = parsedBp.phases.find((p) => p && p.id === completedStage.id);
           if (!phase || !phase.stages || !phase.stages.land) return;
           if (phase.stages.land.status !== 'completed') {
             phase.stages.land.status = 'completed';
             if (baselineCommit) phase.stages.land.commitHash = String(baselineCommit).trim();
-            if (summary) phase.stages.land.summary = String(summary).trim();
+            if (summary) phase.stages.land.summary = completedStage.summary;
             phase.stages.land.updatedAt = now;
           }
           if (baselineCommit) phase.baselineCommit = String(baselineCommit).trim();
-          if (summary) phase.summary = String(summary).trim();
+          if (summary) phase.summary = completedStage.summary;
           phase.status = 'completed';
           const nextPending = parsedBp.phases.find((p) => p && p.status === 'pending');
           if (nextPending && !parsedBp.phases.some((p) => p && p.status === 'in_progress')) {
@@ -391,8 +388,8 @@ export function markRelayStageCompleted({
             parsedBp.status = 'completed';
           }
           parsedBp.updatedAt = now;
-          atomicWriteFileSync(bpPath, JSON.stringify(parsedBp, null, 2) + '\n');
-        });
+          write(parsedBp);
+        }, nextState.workspaceRoot);
       }
     } catch {
       // 反向同步 Fail-Open，不阻断接力阶段记录
@@ -531,7 +528,7 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
       if (isSwarmSystemRoleName(cleanName)) continue;
       totalWorkers += 1;
       if (!info?.killed) {
-        activeWorkers.push(cleanName);
+        activeWorkers.push(safeSignalIdentifier(cleanName));
       }
     }
     return { hasSwarm: true, totalWorkers, activeWorkers };
@@ -644,7 +641,7 @@ export function evaluateRelayReadiness(conversationId, {
     activeBusinessWorkers: workersInfo.activeWorkers,
     remainingCount,
     hopCount: state.hopCount,
-    latestModel: latestGen?.normalizedModel || latestGen?.modelName || ''
+    latestModel: detectCredentialLabel(latestGen?.modelName) ? '' : redactCredentialText(latestGen?.normalizedModel || latestGen?.modelName || '')
   };
 
   if (remainingCount === 0) {
@@ -821,6 +818,10 @@ export function buildRelayPrompt(state, {
   cliPath = '',
   appDataDir
 } = {}) {
+  state = cleanPlanRecord(state);
+  if (targetStage) targetStage = cleanPlanRecord(targetStage);
+  requirePlanTarget(cliPath);
+  requirePlanTarget(appDataDir);
   const ws = normalizeSlashPath(state.workspaceRoot);
   const hopNext = Number(state.hopCount || 0) + 1;
   const completedIds = state.stages.filter((s) => s.status === 'completed').map((s) => s.id);
@@ -889,7 +890,7 @@ export function buildRelayPrompt(state, {
   lines.push('- 全部阶段彻底完成后运行 `stop` 结束接力链；若触发低配额强收尾或项目硬停止，立即按 /handoff 安全停机，不要拉起新会话。');
   lines.push('- 读完上述必读文档后直接推进，无需复述，无需等待确认。');
 
-  return lines.join('\n');
+  return redactCredentialText(lines.join('\n'));
 }
 
 async function callConversationApi(lsAddress, csrfToken, method, body, fetchImpl = globalThis.fetch) {
@@ -1029,8 +1030,8 @@ export async function executeRelayHandoff({
     return {
       ok: false,
       code: 'DIRTY_WORKTREE',
-      dirtyFiles: gitInfo.dirtyFiles.slice(0, 15),
-      message: `工作区存在未提交改动（${gitInfo.dirtyFiles.slice(0, 8).join('、')}${gitInfo.dirtyFiles.length > 8 ? ` 等 ${gitInfo.dirtyFiles.length} 个` : ''}），请先验收提交基线 commit 后再交棒（或显式传 --allow-dirty）。`
+      dirtyFiles: gitInfo.dirtyFiles.slice(0, 15).map(redactCredentialText),
+      message: `工作区存在未提交改动（${gitInfo.dirtyFiles.slice(0, 8).map(redactCredentialText).join('、')}${gitInfo.dirtyFiles.length > 8 ? ` 等 ${gitInfo.dirtyFiles.length} 个` : ''}），请先验收提交基线 commit 后再交棒（或显式传 --allow-dirty）。`
     };
   }
 
@@ -1056,8 +1057,12 @@ export async function executeRelayHandoff({
   ).trim();
 
   const hopIndex = state.hopCount + 1;
-  const title = String(titleOverride || '').trim() || `[${state.projectTitle}] ${targetStage.id} ${targetStage.title} (棒${hopIndex})`;
+  const title = redactCredentialText(String(titleOverride || '').trim() || `[${state.projectTitle}] ${targetStage.id} ${targetStage.title} (棒${hopIndex})`);
   const baselineCommit = gitInfo.headShort || state.stages.filter((s) => s.status === 'completed').slice(-1)[0]?.baselineCommit || '';
+  if ([effectiveConvId, projectId, targetModel, baselineCommit, cliPath, appDataDir].some(detectCredentialLabel)
+      || (!modelOverride && !state.model && detectCredentialLabel(latestGen?.modelName))) {
+    return { ok: false, code: 'UNSAFE_TARGET', message: '接力执行路径或标识含疑似凭据，已取消本次拉起。' };
+  }
   const promptText = buildRelayPrompt(state, {
     targetStage,
     branch: gitInfo.branch,
@@ -1081,9 +1086,10 @@ export async function executeRelayHandoff({
     try {
       createRes = await callConversationApi(lsAddress, csrfToken, 'CreateConversation', createPayload, fetchImpl);
       if (createRes.ok) break;
-      lastError = `HTTP ${createRes.status}: ${createRes.text.slice(0, 200)}`;
+      const errorText = createRes.json ? JSON.stringify(redactCredentialsDeep(createRes.json).value) : redactCredentialText(createRes.text);
+      lastError = `HTTP ${createRes.status}: ${errorText.slice(0, 200)}`;
     } catch (err) {
-      lastError = err?.message || String(err);
+      lastError = redactCredentialText(err?.message || String(err));
     }
     if (attempt < 2) await sleepImpl(500);
   }
@@ -1091,7 +1097,7 @@ export async function executeRelayHandoff({
   const newConvId = createRes?.ok
     ? String(createRes.json?.conversation?.id || createRes.json?.id || '').trim()
     : '';
-  if (!newConvId) {
+  if (!newConvId || detectCredentialLabel(newConvId)) {
     const sandboxHint = /ECONNREFUSED|EPERM|EACCES|ENETUNREACH|fetch failed|network|socket|timeout|aborted/i.test(lastError)
       ? '；若已开启 Antigravity v2.39+ 终端沙箱网络隔离，本机环回（localhost）连接可能被拦截，请检查沙箱网络放行设置或在非隔离终端执行'
       : '';
@@ -1168,16 +1174,15 @@ export async function executeRelayHandoff({
   try {
     const bpPath = getRepoTiangongPath(state.workspaceRoot, 'blueprint');
     if (existsSync(bpPath)) {
-      withFileLockSync(`${bpPath}.lock`, () => {
-        const rawBp = readFileSyncWithRetry(bpPath);
+      withPlanFileLock(bpPath, (write, rawBp) => {
         if (!rawBp) return;
-        const parsedBp = JSON.parse(rawBp.replace(/^\uFEFF/, ''));
+        const parsedBp = cleanPlanRecord(JSON.parse(rawBp));
         if (parsedBp && typeof parsedBp === 'object') {
           parsedBp.activeConversationId = newConvId;
           parsedBp.updatedAt = now;
-          atomicWriteFileSync(bpPath, JSON.stringify(parsedBp, null, 2) + '\n');
+          write(parsedBp);
         }
-      });
+      }, state.workspaceRoot);
       markStateKey(`${newConvId}::blueprintBinding`, {
         workspaceRoot: resolve(state.workspaceRoot),
         blueprintPath: bpPath
@@ -1201,7 +1206,7 @@ export async function executeRelayHandoff({
     ok: true,
     alreadySpawned: false,
     conversationId: newConvId,
-    runState: confirmedRunState || 'UNKNOWN',
+    runState: redactCredentialText(confirmedRunState || 'UNKNOWN'),
     title,
     model: targetModel,
     stageId: targetStage.id,

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { loadSettings, getPluginDataDir } from '../core/settings.mjs';
 import { quotaGuardModule } from '../modules/quota-guard/index.mjs';
+import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 
 export const REGISTERED_MODULES = Object.freeze([
   quotaGuardModule
@@ -20,7 +21,7 @@ export function defaultHookResult(eventName) {
 /**
  * 合并多个模块对同一钩子事件的输出
  */
-function mergeHookResults(eventName, results) {
+function mergeHookResults(eventName, results, prepareInjection) {
   if (!results.length) return defaultHookResult(eventName);
   if (eventName === 'PreToolUse') {
     let decision = '';
@@ -31,7 +32,7 @@ function mergeHookResults(eventName, results) {
       if (r.overwrite && typeof r.overwrite === 'object') {
         overwrite = { ...(overwrite || {}), ...r.overwrite };
       }
-      if (r.reason) reasons.push(r.reason);
+      if (r.reason) reasons.push(redactCredentialText(r.reason));
       if (r.decision === 'deny') {
         return { decision: 'deny', ...(reasons.length ? { reason: reasons.join('\n') } : {}) };
       }
@@ -45,7 +46,13 @@ function mergeHookResults(eventName, results) {
     }
     const out = { decision: decision || 'allow' };
     if (reasons.length) out.reason = reasons.join('\n');
-    if (overwrite) out.overwrite = overwrite;
+    // 只输出已检查的改写。执行参数一旦有凭据或不能无损检查，就放弃该次改写，不给宿主下发占位命令。
+    if (overwrite) {
+      const checked = redactCredentialsDeep(overwrite);
+      if (!checked.failed && !checked.count && JSON.stringify(checked.value) === JSON.stringify(overwrite)) {
+        out.overwrite = overwrite;
+      }
+    }
     return out;
   }
 
@@ -61,7 +68,7 @@ function mergeHookResults(eventName, results) {
       }
     }
     const out = {};
-    if (injectSteps.length) out.injectSteps = injectSteps;
+    if (injectSteps.length) out.injectSteps = injectSteps.map(prepareInjection);
     if (terminationBehavior) out.terminationBehavior = terminationBehavior;
     return out;
   }
@@ -69,7 +76,7 @@ function mergeHookResults(eventName, results) {
   if (eventName === 'Stop') {
     for (const r of results) {
       if (r && r.decision === 'continue') {
-        return { decision: 'continue', ...(r.reason ? { reason: r.reason } : {}) };
+        return { decision: 'continue', ...(r.reason ? { reason: redactCredentialText(r.reason) } : {}) };
       }
     }
     return {};
@@ -87,7 +94,16 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
     const settings = options.settings || loadSettings({ dataDir });
     if (!settings.enabled) return defaultHookResult(eventName);
 
+    // 情境提醒必须在预算内完成出口检查，其他模块（含早退的熔断分支）在合并时统一检查。
+    const prepared = new WeakSet();
+    const prepareInjection = (step) => prepared.has(step) ? step : redactCredentialsDeep(step).value;
     const ctx = {
+      prepareSystemMessage(text) {
+        const message = Object.freeze({ systemMessage: redactCredentialText(text) });
+        const step = Object.freeze({ systemMessage: message });
+        prepared.add(step);
+        return step;
+      },
       settings,
       dataDir,
       appDataDir: options.appDataDir,
@@ -115,7 +131,7 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
         // 单模块异常 Fail-Open，不影响其他模块
       }
     }
-    return mergeHookResults(eventName, results);
+    return mergeHookResults(eventName, results, prepareInjection);
   } catch {
     return defaultHookResult(eventName);
   }

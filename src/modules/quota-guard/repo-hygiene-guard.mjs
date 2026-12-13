@@ -9,6 +9,7 @@
  *    支持 #skip-hygiene 逃生口，自动豁免子会话与定时自动化任务；全链路 try/catch Fail-Open。
  */
 
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -486,7 +487,7 @@ export function evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy
 
       return {
         decision: 'deny',
-        reason: reasonLines.join('\n')
+        reason: redactCredentialText(reasonLines.join('\n'))
       };
     }
 
@@ -617,7 +618,7 @@ export function collectReviewHygieneSummary(files, payload, ctx) {
       return (a.line || 0) - (b.line || 0);
     });
 
-    return formatHygieneFindings({ findings: mergedFindings }, { maxItems: 6, includeWarnings: true }).trim();
+    return redactCredentialText(formatHygieneFindings({ findings: mergedFindings }, { maxItems: 6, includeWarnings: true })).trim();
   } catch {
     return '';
   }

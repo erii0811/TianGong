@@ -12,6 +12,7 @@
  * 4. 精准避让：/swarm 活跃会话（自动让位于 Swarm 审改体系）、非顶层子会话、定时自动化、低配额保护区（防与禁新派死锁）、以及 #skip-review 逃生口均自动放行。
  */
 
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -255,7 +256,7 @@ function normalizeRawFilePath(rawPath) {
 }
 
 function toDisplayFileLabel(rawPath) {
-  const norm = String(rawPath || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  const norm = redactCredentialText(rawPath).trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
   const parts = norm.split('/').filter(Boolean);
   if (parts.length <= 2) return parts.join('/') || basename(norm);
   return parts.slice(-2).join('/');
@@ -465,7 +466,7 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
       knownReviewSubagentIds.has(recipient) &&
       message.length >= 15
     ) {
-      actions.push({ type: 'review', label: `re-review(${recipient.slice(0, 8)})` });
+      actions.push({ type: 'review', label: `re-review(${redactCredentialText(recipient).slice(0, 8)})` });
     }
     return actions;
   }
@@ -474,7 +475,7 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
     const desc = unwrapString(args.Description ?? args.description).trim();
     const script = unwrapString(args.Script ?? args.script).trim();
     if ((REVIEW_ROLE_RE.test(desc) || REVIEW_STRONG_PROMPT_RE.test(desc)) && /\bagent\s*\(/.test(script)) {
-      actions.push({ type: 'review', label: `workflow:${desc.slice(0, 32)}` });
+      actions.push({ type: 'review', label: `workflow:${redactCredentialText(desc).slice(0, 32)}` });
     }
     return actions;
   }
@@ -1109,7 +1110,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
 
   return {
     decision: isCommit ? 'deny' : 'continue',
-    reason
+    reason: redactCredentialText(reason)
   };
 }
 

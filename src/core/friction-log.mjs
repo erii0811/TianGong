@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { appendFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
-import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
+import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const MAX_SIGNAL_LINE_BYTES = 4096;
 const KNOWN_SIGNAL_KEYS = new Set([
@@ -22,6 +22,12 @@ const KNOWN_SIGNAL_KEYS = new Set([
   'payload'
 ]);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// 标识用于关联与幂等，不能用相同的脱敏占位串合并不同记录。与库侧的异常标识保持同一摘要口径。
+export function safeSignalIdentifier(value) {
+  const raw = String(value ?? '');
+  return detectCredentialLabel(raw) ? createHash('sha256').update(raw).digest('hex').slice(0, 24) : raw;
+}
 
 /**
  * 解析天工插件数据目录（零内部模块耦合，保持 Hook 侧极简启动开销）
@@ -236,18 +242,18 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
       return { ok: false };
     }
 
-    const signalType = String(signal.signalType ?? signal.type ?? '').trim();
+    const signalType = safeSignalIdentifier(String(signal.signalType ?? signal.type ?? '').trim());
     if (!signalType) {
       return { ok: false };
     }
 
     const rawTs = Number(signal.ts);
     const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now();
-    const workspaceHash = String(signal.workspaceHash ?? '').trim();
-    const conversationId = String(signal.conversationId ?? '').trim();
+    const workspaceHash = safeSignalIdentifier(String(signal.workspaceHash ?? '').trim());
+    const conversationId = safeSignalIdentifier(String(signal.conversationId ?? '').trim());
     const rawTarget = String(signal.target ?? '');
     const target = redactCredentialText(rawTarget);
-    const fingerprint = String(signal.fingerprint ?? '').trim();
+    const fingerprint = safeSignalIdentifier(String(signal.fingerprint ?? '').trim());
 
     const extraPayload = {};
     for (const [k, v] of Object.entries(signal)) {
@@ -271,7 +277,7 @@ export function appendPendingSignal(signal, { dataDir } = {}) {
       const rawUid = signal.uid.trim();
       uid = Buffer.byteLength(rawUid, 'utf8') > 64
         ? createHash('sha256').update(rawUid, 'utf8').digest('hex').slice(0, 24)
-        : rawUid;
+        : safeSignalIdentifier(rawUid);
     } else {
       uid = computeSignalUid({ ts, conversationId, signalType, target: rawTarget, fingerprint });
     }

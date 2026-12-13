@@ -49,7 +49,8 @@ import {
 import { readEvolveProjectId } from './evolve-workspace.mjs';
 import {
   computeSignalUid,
-  resolvePluginDataDir
+  resolvePluginDataDir,
+  safeSignalIdentifier
 } from './friction-log.mjs';
 import {
   extractCommandProgram,
@@ -209,6 +210,16 @@ export function canonicalEditFileKey(filePath) {
   const norm = String(filePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
   if (!norm) return '';
   return (/^[A-Za-z]:\//.test(norm) || process.platform === 'win32') ? norm.toLowerCase() : norm;
+}
+
+// 只在内存中规范化原路径。旧版字典键已转小写，不能靠凭据模式还原识别，统一升级成同一摘要。
+function editDigest(path) {
+  const key = canonicalEditFileKey(path);
+  return key ? 'sha256:' + createHash('sha256').update(key).digest('hex') : '';
+}
+
+function storedEditDigest(key) {
+  return /^sha256:[a-f0-9]{64}$/.test(key) ? key : editDigest(key);
 }
 
 /**
@@ -608,7 +619,7 @@ function sanitizeEvolvePending(raw) {
   return {
     firstMs: Math.trunc(firstMs),
     checks: Number.isFinite(checks) && checks > 0 ? Math.trunc(checks) : 1,
-    reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 32) : ''
+    reason: typeof raw.reason === 'string' ? redactCredentialText(raw.reason).slice(0, 32) : ''
   };
 }
 
@@ -621,15 +632,13 @@ export function sanitizeSessionState(raw, convId) {
   base.offset = Number.isFinite(Number(raw.offset)) && Number(raw.offset) >= 0 ? Math.trunc(Number(raw.offset)) : 0;
   base.lastMtimeMs = Number.isFinite(Number(raw.lastMtimeMs)) && Number(raw.lastMtimeMs) >= 0 ? Math.trunc(Number(raw.lastMtimeMs)) : 0;
   base.lastSeenMs = Number.isFinite(Number(raw.lastSeenMs)) && Number(raw.lastSeenMs) >= 0 ? Math.trunc(Number(raw.lastSeenMs)) : 0;
-  base.workspaceHash = typeof raw.workspaceHash === 'string' ? raw.workspaceHash.trim() : '';
-  // 旧版本写下的命令原文与报错摘要可能未脱敏：读入时统一脱敏，下次落盘即清掉残留
-  const scrubCommandItem = (item) => (item && typeof item === 'object' && !Array.isArray(item)
-    ? {
-        ...item,
-        ...(typeof item.command === 'string' ? { command: redactCredentialText(item.command) } : {}),
-        ...(typeof item.errorSummary === 'string' ? { errorSummary: redactCredentialText(item.errorSummary) } : {})
-      }
-    : item);
+  base.workspaceHash = typeof raw.workspaceHash === 'string' ? safeSignalIdentifier(raw.workspaceHash.trim()) : '';
+  // 旧程序名已经过大小写归一，丢弃后由安全命令重新提取。其他异常字段及扩展字段也逐项清洗。
+  const scrubCommandItem = (item) => {
+    const safe = redactCredentialsDeep(item).value;
+    if (safe && typeof safe === 'object' && 'program' in safe) safe.program = extractCommandProgram(safe.command || '');
+    return safe;
+  };
   base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? raw.pendingToolCalls.slice(-MAX_PENDING_TOOL_CALLS).map(scrubCommandItem) : [];
   base.lastCommand = raw.lastCommand && typeof raw.lastCommand === 'object' ? scrubCommandItem(raw.lastCommand) : null;
   base.recentFailedCmds = Array.isArray(raw.recentFailedCmds) ? raw.recentFailedCmds.slice(-MAX_RECENT_FAILED_CMDS).map(scrubCommandItem) : [];
@@ -637,12 +646,12 @@ export function sanitizeSessionState(raw, convId) {
     for (const [k, v] of Object.entries(raw.editCounts).slice(0, MAX_EDIT_TRACKED_FILES)) {
       const cnt = Number(v);
       if (k && Number.isFinite(cnt) && cnt > 0) {
-        base.editCounts[k] = Math.trunc(cnt);
+        base.editCounts[storedEditDigest(k)] = Math.trunc(cnt);
       }
     }
   }
   if (Array.isArray(raw.emittedRepeats)) {
-    base.emittedRepeats = raw.emittedRepeats.map((s) => String(s)).filter(Boolean).slice(-MAX_EDIT_TRACKED_FILES);
+    base.emittedRepeats = raw.emittedRepeats.map(storedEditDigest).filter(Boolean).slice(-MAX_EDIT_TRACKED_FILES);
   }
   base.evolveChecked = raw.evolveChecked === true;
   base.evolveExcluded = raw.evolveExcluded === true;
@@ -656,10 +665,10 @@ export function sanitizeSessionState(raw, convId) {
         ts: Number(raw.openIntent.ts) || 0,
         lastActivityTs: Number(raw.openIntent.lastActivityTs) || 0,
         quote: redactCredentialText(String(raw.openIntent.quote || '')),
-        intent: String(raw.openIntent.intent || ''),
-        corrections: Array.isArray(raw.openIntent.corrections) ? raw.openIntent.corrections.map(String).slice(0, 9) : [],
+        intent: redactCredentialText(String(raw.openIntent.intent || '')),
+        corrections: Array.isArray(raw.openIntent.corrections) ? raw.openIntent.corrections.slice(0, 9).map(redactCredentialText) : [],
         contextSummary: redactCredentialText(String(raw.openIntent.contextSummary || '')).slice(0, MAX_CONTEXT_SUMMARY_CHARS),
-        writes: Array.isArray(raw.openIntent.writes) ? raw.openIntent.writes.map(String).slice(0, MAX_INTENT_WRITES) : [],
+        writes: Array.isArray(raw.openIntent.writes) ? raw.openIntent.writes.slice(0, MAX_INTENT_WRITES).map(redactCredentialText) : [],
         memorySaveCalls: Number(raw.openIntent.memorySaveCalls) || 0,
         memorySaveOk: raw.openIntent.memorySaveOk === true,
         memorySaveFailed: raw.openIntent.memorySaveFailed === true
@@ -743,7 +752,7 @@ export function extractTranscriptFrictionSignals(
 
   const recordFileEdit = (rawFilePath, entryTs, toolName) => {
     if (isAgentScratchPath(rawFilePath)) return;
-    const key = canonicalEditFileKey(rawFilePath);
+    const key = editDigest(rawFilePath);
     if (!key) return;
     if (Object.keys(sessionState.editCounts).length >= MAX_EDIT_TRACKED_FILES && !(key in sessionState.editCounts)) {
       return;
@@ -754,7 +763,7 @@ export function extractTranscriptFrictionSignals(
     if (nextCount >= repeatThreshold && !emittedSet.has(key)) {
       emittedSet.add(key);
       const displayPath = redactCredentialText(String(rawFilePath || '').trim()).replace(/\\/g, '/').slice(0, 240);
-      const fp = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16);
+      const fp = key.slice('sha256:'.length, 'sha256:'.length + 16); // 与旧路径指纹相同
       signals.push({
         uid: computeSignalUid({
           ts: entryTs,
@@ -772,7 +781,7 @@ export function extractTranscriptFrictionSignals(
         payload: {
           filePath: displayPath,
           editCount: nextCount,
-          toolName: String(toolName || '')
+          toolName: redactCredentialText(String(toolName || ''))
         }
       });
     }
@@ -822,7 +831,7 @@ export function extractTranscriptFrictionSignals(
         }
         if (open && call.editPaths.length > 0) {
           for (const p of call.editPaths) {
-            const display = String(p || '').replace(/\\/g, '/');
+            const display = redactCredentialText(p).replace(/\\/g, '/');
             if (display && !open.writes.includes(display) && open.writes.length < MAX_INTENT_WRITES) {
               open.writes.push(display);
             }
@@ -830,7 +839,7 @@ export function extractTranscriptFrictionSignals(
         }
         if (call.kind === 'memory_save') {
           if (open) open.memorySaveCalls += 1;
-          pendingQueue.push({ kind: 'memory_save', toolName: call.toolName, command: '', program: '', ts: entryTs });
+          pendingQueue.push({ kind: 'memory_save', toolName: redactCredentialText(call.toolName), command: '', program: '', ts: entryTs });
           if (pendingQueue.length > MAX_PENDING_TOOL_CALLS) pendingQueue.shift();
           continue;
         }
@@ -849,18 +858,19 @@ export function extractTranscriptFrictionSignals(
         }
         // 命令原文入状态与线索前统一脱敏（密钥、令牌、口令、连接串）
         const safeCommand = call.command ? redactCredentialText(call.command) : '';
+        const program = safeCommand ? extractCommandProgram(safeCommand) : '';
         if (call.kind === 'command' && safeCommand) {
           sessionState.lastCommand = {
             command: safeCommand,
-            program: call.program,
+            program,
             ts: entryTs
           };
         }
         pendingQueue.push({
           kind: call.kind,
-          toolName: call.toolName,
+          toolName: redactCredentialText(call.toolName),
           command: safeCommand,
-          program: call.program,
+          program,
           truncatedBatchEdit: Boolean(call.truncatedBatchEdit),
           ts: entryTs
         });
@@ -1154,15 +1164,15 @@ export function readTranscriptIncrementalChunk(filePath, prevOffset = 0, maxByte
 export function classifyEventRecord(ev, { convWorkspaceMap = null, fallbackTs = Date.now() } = {}) {
   if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
 
-  const action = String(ev.action ?? '').trim().toLowerCase();
+  const action = safeSignalIdentifier(String(ev.action ?? '').trim()).toLowerCase();
   // 规则名、事件名、目标与原因先脱敏再截断（旧版本写下的事件目标可能是带口令或令牌的命令原文）
   const rule = redactCredentialText(String(ev.rule ?? '')).trim();
   const eventName = redactCredentialText(String(ev.event ?? '')).trim();
   const reason = redactCredentialText(String(ev.reason ?? ''));
   const target = redactCredentialText(String(ev.target ?? ''));
-  const conversationId = String(ev.conversationId ?? '').trim();
+  const conversationId = safeSignalIdentifier(String(ev.conversationId ?? '').trim());
   const ts = Number.isFinite(Number(ev.ts)) && Number(ev.ts) > 0 ? Math.trunc(Number(ev.ts)) : fallbackTs;
-  const workspaceHash = String(ev.workspaceHash ?? '').trim() ||
+  const workspaceHash = safeSignalIdentifier(String(ev.workspaceHash ?? '').trim()) ||
     (conversationId && convWorkspaceMap ? (convWorkspaceMap.get(conversationId) || '') : '');
   const eventId = String(ev.id ?? '').trim();
 
@@ -1239,7 +1249,7 @@ function readFirstEventLineId(eventsPath) {
     const firstLine = (firstNl >= 0 ? slice.slice(0, firstNl) : slice).trim();
     if (!firstLine) return '';
     const parsed = JSON.parse(firstLine);
-    return String(parsed?.id ?? '');
+    return safeSignalIdentifier(parsed?.id);
   } catch {
     return '';
   } finally {
@@ -1385,14 +1395,14 @@ function readCollectorState(statePath) {
     if (parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
       for (const [cid, s] of Object.entries(parsed.sessions)) {
         if (!cid) continue;
-        sessions[cid] = sanitizeSessionState(s, cid);
+        sessions[safeSignalIdentifier(cid)] = sanitizeSessionState(s, cid);
       }
     }
     const wsBackfillTried = {};
     if (parsed.wsBackfillTried && typeof parsed.wsBackfillTried === 'object' && !Array.isArray(parsed.wsBackfillTried)) {
       for (const [cid, ts] of Object.entries(parsed.wsBackfillTried)) {
         const n = Number(ts);
-        if (cid && Number.isFinite(n) && n > 0) wsBackfillTried[cid] = Math.trunc(n);
+        if (cid && Number.isFinite(n) && n > 0) wsBackfillTried[safeSignalIdentifier(cid)] = Math.trunc(n);
       }
     }
     // \u6682\u5B58\u7684\u4E8B\u4EF6\u7EBF\u7D22\u8BFB\u5165\u65F6\u518D\u8131\u654F\u4E00\u6B21\uFF08\u4E0E\u5199\u5165\u65F6\u540C\u4E00\u53E3\u5F84\uFF0C\u515C\u4F4F\u65E7\u7248\u672C\u6216\u624B\u5DE5\u6539\u8FC7\u7684\u72B6\u6001\u6587\u4EF6\uFF09
@@ -1406,7 +1416,7 @@ function readCollectorState(statePath) {
     if (parsed.evolvePendingOutside && typeof parsed.evolvePendingOutside === 'object' && !Array.isArray(parsed.evolvePendingOutside)) {
       for (const [cid, p] of Object.entries(parsed.evolvePendingOutside)) {
         const clean = sanitizeEvolvePending(p);
-        if (cid && isSafeConversationId(cid) && clean) evolvePendingOutside[cid] = clean;
+        if (cid && isSafeConversationId(cid) && clean) evolvePendingOutside[safeSignalIdentifier(cid)] = clean;
       }
     }
     return {
@@ -1415,7 +1425,7 @@ function readCollectorState(statePath) {
       eventsOffset: Number.isFinite(Number(parsed.eventsOffset)) && Number(parsed.eventsOffset) >= 0
         ? Math.trunc(Number(parsed.eventsOffset))
         : 0,
-      eventsHeadId: typeof parsed.eventsHeadId === 'string' ? parsed.eventsHeadId : '',
+      eventsHeadId: typeof parsed.eventsHeadId === 'string' ? safeSignalIdentifier(parsed.eventsHeadId) : '',
       sessions,
       wsBackfillTried,
       deferredEvents,
@@ -1476,7 +1486,7 @@ function buildConversationWorkspaceMap(convIds, { appDataDir, workspaceByConvers
       : Object.entries(workspaceByConversation);
     for (const [cid, ws] of entries) {
       if (cid && typeof ws === 'string' && ws.trim()) {
-        map.set(cid, ws.trim());
+        map.set(cid, safeSignalIdentifier(ws.trim()));
       }
     }
   }
@@ -1535,7 +1545,7 @@ function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSess
   for (const dirent of dirs) {
     if (!dirent.isDirectory()) continue;
     const convId = dirent.name;
-    if (!isSafeConversationId(convId)) continue;
+    if (!isSafeConversationId(convId) || safeSignalIdentifier(convId) !== convId) continue;
     const transcriptPath = join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
     if (!existsSync(transcriptPath)) continue;
     try {
@@ -1820,7 +1830,7 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
 
   const missing = listConversationsMissingWorkspace({ dataDir, limit: BACKFILL_LIST_LIMIT });
   const candidates = missing
-    .filter((cid) => isSafeConversationId(cid) && !(tried[cid] && nowMs - tried[cid] < BACKFILL_RETRY_MS))
+    .filter((cid) => isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid && !(tried[cid] && nowMs - tried[cid] < BACKFILL_RETRY_MS))
     .slice(0, BACKFILL_BATCH);
   if (candidates.length === 0) return { updated: 0, changed };
 

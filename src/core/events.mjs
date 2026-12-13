@@ -14,7 +14,8 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
-import { redactCredentialText } from './privacy-redact.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
+import { safeSignalIdentifier } from './friction-log.mjs';
 
 export const MAX_EVENTS = 200;
 const COMPACT_TRIGGER_BYTES = 48 * 1024;
@@ -35,7 +36,12 @@ function parseJsonlLines(raw) {
     if (!trimmed) continue;
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object') items.push(parsed);
+      if (parsed && typeof parsed === 'object') {
+        for (const key of ['id', 'conversationId', 'event', 'rule', 'action']) {
+          if (typeof parsed[key] === 'string') parsed[key] = safeSignalIdentifier(parsed[key]);
+        }
+        items.push(redactCredentialsDeep(parsed).value);
+      }
     } catch {
       // 跳过损坏行
     }
@@ -69,13 +75,13 @@ export function appendEvent(entry, { dataDir } = {}) {
     const filePath = join(dir, 'events.jsonl');
     const ts = Number.isFinite(entry?.ts) ? entry.ts : Date.now();
     const record = {
-      id: entry?.id || `${ts}-${randomBytes(3).toString('hex')}`,
+      id: safeSignalIdentifier(entry?.id || `${ts}-${randomBytes(3).toString('hex')}`),
       ts,
       iso: new Date(ts).toISOString(),
-      event: String(entry?.event || 'Unknown'),
-      rule: String(entry?.rule || 'unknown'),
-      action: String(entry?.action || 'info'),
-      conversationId: String(entry?.conversationId || ''),
+      event: safeSignalIdentifier(entry?.event || 'Unknown'),
+      rule: safeSignalIdentifier(entry?.rule || 'unknown'),
+      action: safeSignalIdentifier(entry?.action || 'info'),
+      conversationId: safeSignalIdentifier(entry?.conversationId || ''),
       target: redactCredentialText(String(entry?.target || '')),
       reason: redactCredentialText(String(entry?.reason || '')).slice(0, 600),
       estimatedSavedUsd: Number.isFinite(Number(entry?.estimatedSavedUsd))

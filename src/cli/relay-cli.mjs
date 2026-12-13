@@ -10,6 +10,7 @@
  */
 
 import { fileURLToPath } from 'node:url';
+import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
@@ -87,7 +88,7 @@ function parseCliArgs(argv) {
   let startIdx = 0;
 
   if (list.length > 0 && !String(list[0]).startsWith('-')) {
-    command = String(list[0] || '').trim().toLowerCase();
+    command = redactCredentialText(list[0]).trim().toLowerCase();
     startIdx = 1;
   }
 
@@ -183,7 +184,7 @@ function tryReadGitHead(workspaceRoot) {
 }
 
 function printJson(obj) {
-  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+  process.stdout.write(JSON.stringify(redactCredentialsDeep(obj).value, null, 2) + '\n');
 }
 
 function emitRelayOutput(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}) {
@@ -191,7 +192,7 @@ function emitRelayOutput(payload, exitCode, { compact = false, outcome = '', tex
   if (compact) {
     const lines = [];
     for (const raw of textLines) {
-      const clean = sanitizeTerminalText(raw, { singleLine: true });
+      const clean = sanitizeTerminalText(redactCredentialText(raw), { singleLine: true });
       if (clean) lines.push(clean);
     }
     lines.push(formatDoneLine('relay', {
@@ -199,7 +200,7 @@ function emitRelayOutput(payload, exitCode, { compact = false, outcome = '', tex
       ok: Boolean(payload.ok),
       exit: exitCode,
       outcome: resolvedOutcome,
-      ...doneFields
+      ...redactCredentialsDeep(doneFields).value
     }));
     process.stdout.write(lines.join('\n') + '\n');
   } else {
@@ -468,7 +469,7 @@ if (isDirectEntry) {
   runRelayCli().then((code) => {
     process.exitCode = code;
   }).catch((err) => {
-    process.stderr.write(`${err?.message || String(err)}\n`);
+    process.stderr.write(`${redactCredentialText(err?.message || String(err))}\n`);
     process.exitCode = 1;
   });
 }
