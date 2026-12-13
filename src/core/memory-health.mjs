@@ -8,7 +8,7 @@ import { isNoiseErrorCategory } from './error-fingerprint.mjs';
 import { MAX_MEMORY_TRIGGER_VALUE_CHARS } from './evolution-contract.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, normalizeTriggerInputs, queueMemoryHealthIndexInTx,
-  readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
+  readEvolveDeliveryConversationsInTx, readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
 } from './evolution-store.mjs';
 import {
   flushMemoryHealthIndexes, isMemoryHealthFileCurrent, finishMemoryHealthArchive,
@@ -123,6 +123,8 @@ export function evaluateMemoryHealth(memory, evidence, {
   for (const e of events) {
     const cid = e.conversationId;
     const type = e.eventType;
+    // 提炼会话的送达原件留在时间线，但不参与使用、闲置和误送样本。独立的修订仍按原规则复核。
+    if (e.evolveExcluded && ['delivered', 'used', 'held', 'missed', 'failed', 'misdelivered'].includes(type)) continue;
     if (type === 'used' || type === 'held' || (type === 'delivered' && e.channel === 'memory_get')) lastUsedMs = e.ts;
     if (e.ts < since || isDismissed?.(e)) continue;
     const recent = e.ts >= now - WINDOW;
@@ -216,14 +218,14 @@ function adjustmentEvidence(decision, events) {
 }
 
 // 自动治理需要同一条 memory_save 的创建修订和创建事件。旧快照、手工导入或仅有 auto 字段均走审批。
-function readContext(db, memory, now) {
+function readContext(db, memory, now, excluded = readEvolveDeliveryConversationsInTx(db)) {
   const { revisions, undone, adoptedMs, contentMs, idleStartMs, idleSinceMs, isDismissed } = readMemoryHealthWindow(db, memory, now);
   const events = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
     FROM memory_events WHERE memory_id = ? AND ts >= ? AND ts <= ?
       AND event_type IN ('created','used','held','missed','failed','delivered','misdelivered','corrected','anchor_broken','anchor_verified')
     ORDER BY ts, id
-  `).all(memory.id, adoptedMs, now).map(e => ({ ...e, detail: json(e.detail_json) }))
+  `).all(memory.id, adoptedMs, now).map(e => ({ ...e, detail: json(e.detail_json), evolveExcluded: excluded.has(e.conversationId) }))
     .filter(e => e.eventType !== 'corrected' || !undone.has(e.detail.revisionId));
   const origin = revisions[0];
   const automatic = memory.governance === 'auto' && memory.sourceType === 'native' &&
@@ -309,6 +311,7 @@ function daily(db, ctx) {
   const result = { ok: true, skipped: false, adjustments: [], proposals: [], deferred: [], archives: [] };
   if (last && now - last < DAY) return { ...result, skipped: true, reason: 'daily_limit' };
   const indexedThrough = Number(readMeta.get(LAST_EVENT)?.value || 0);
+  const excluded = readEvolveDeliveryConversationsInTx(db);
   const memories = db.prepare(`
     SELECT id FROM project_memories
     WHERE status = 'active' AND source_type = 'native' AND created_ms <= ? ORDER BY id
@@ -317,7 +320,7 @@ function daily(db, ctx) {
     const memory = readMemorySnapshotInTx(db, id);
     let context;
     try {
-      context = readContext(db, memory, now);
+      context = readContext(db, memory, now, excluded);
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err;
       result.deferred.push({ memoryId: id, reason: 'invalid_evidence' });

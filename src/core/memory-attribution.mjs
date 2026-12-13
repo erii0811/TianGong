@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
-import { readConversationEvolveVerdicts, readConversationWorkspaceScopes } from './friction-collector.mjs';
+import { readConversationEvolveVerdicts, readConversationWorkspaceScopes, readEvolveSignalScope } from './friction-collector.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
@@ -16,7 +16,8 @@ import { matchCommandPattern } from './memory-delivery-format.mjs';
 import { EVOLVE_SIGNAL_TYPES, SIGNAL_RETENTION_DAYS } from './evolution-contract.mjs';
 import { noiseEditSql } from './evolution-noise.mjs';
 import {
-  checkExclusiveLockSkip, insertMemoryEventInTx, openEvolutionDb, withEvolutionWriteTransaction
+  checkExclusiveLockSkip, excludeEvolveDeliveriesInTx, insertMemoryEventInTx, openEvolutionDb,
+  readEvolveDeliveryConversationsInTx, withEvolutionWriteTransaction
 } from './evolution-store.mjs';
 import {
   correctedMemoryIds, readScanMemories, readSignalHistory, signalActionTime, signalMemoryRelation, triggersAt
@@ -178,7 +179,7 @@ function planChanges(db, nowMs) {
     if (detail.key) previous.set(keyOf(e.memory_id, detail.key), { ...e, detail });
   }
   return {
-    previous, mark, pending, remove,
+    previous, mark, pending, remove, exclude: new Set(),
     set(base, eventType, ts, key, detail) {
       const id = keyOf(base.memoryId, key);
       const prior = previous.get(id);
@@ -207,6 +208,7 @@ function planChanges(db, nowMs) {
 }
 
 function commitPlan(db, plan) {
+  excludeEvolveDeliveriesInTx(db, plan.exclude);
   const update = db.prepare('UPDATE memory_events SET event_type=?,ts=?,channel=?,conversation_id=?,parent_conversation_id=?,is_subsession=?,workspace_hash=?,detail_json=? WHERE id=?');
   let inserted = 0, updated = 0;
   for (const { prior, event, json } of plan.pending.values()) {
@@ -402,11 +404,20 @@ function collectPlan(db, opts) {
   const observed = db.prepare('SELECT *,' + noiseEditSql({ untilTs: nowMs }) +
     ' AS noiseEdit FROM friction_signals WHERE ts>=? AND ts<=? AND signal_type IN (' + SIGNALS.map(() => '?').join(',') + ') ORDER BY ts,id');
   for (const row of observed.iterate(start, nowMs, ...SIGNALS)) group(row.workspace_hash).rows.push(row);
-  const delivered = db.prepare(`SELECT DISTINCT workspace_hash,conversation_id FROM memory_events
-    WHERE (event_type='delivered' OR (event_type='related' AND channel='memory_get')) AND ts BETWEEN ? AND ?
-    UNION SELECT workspace_hash,conversation_id FROM friction_signals WHERE signal_type='memory_hit' AND ts BETWEEN ? AND ?`);
-  for (const r of delivered.iterate(cutoff, nowMs, cutoff, nowMs)) {
-    if (safeId(r.conversation_id)) group(r.workspace_hash).ids.add(r.conversation_id);
+  const delivered = db.prepare(`SELECT workspace_hash, conversation_id, ts >= ? AS recent,
+      event_type='delivered' AND channel <> 'dispatch_brief' AS stable,
+      CASE WHEN is_subsession AND channel='context_reminder' THEN parent_conversation_id END AS root
+    FROM memory_events WHERE conversation_id <> '' AND ts BETWEEN ? AND ?
+      AND ((event_type='delivered' AND (ts >= ? OR channel IN ('context_reminder','memory_get'))) OR
+           (event_type='related' AND channel='memory_get' AND ts >= ?))
+    UNION SELECT workspace_hash,conversation_id,1,0,NULL FROM friction_signals
+      WHERE signal_type='memory_hit' AND ts BETWEEN ? AND ?`);
+  const stable = new Set(), parents = new Map();
+  for (const r of delivered.iterate(cutoff, start, nowMs, cutoff, cutoff, cutoff, nowMs)) {
+    if (!safeId(r.conversation_id)) continue;
+    if (r.recent) group(r.workspace_hash).ids.add(r.conversation_id);
+    if (r.stable) stable.add(r.conversation_id);
+    if (r.root && r.root !== r.conversation_id && safeId(r.root)) parents.set(r.conversation_id, r.root);
   }
   for (const r of db.prepare("SELECT DISTINCT workspace_hash FROM project_memories WHERE scope IN ('project_private','project_shared') AND status='active' AND source_type='native' AND source_evidence_json LIKE '%\"facts\"%'").iterate()) group(r.workspace_hash);
   // Hook 送达独立于采集窗口。提炼会话及未决父链不能从送达记录绕过采集器重新参与归因。
@@ -415,14 +426,29 @@ function collectPlan(db, opts) {
     for (const cid of ids) candidates.add(cid);
     for (const row of rows) if (row.conversation_id) candidates.add(row.conversation_id);
   }
-  const verdicts = readConversationEvolveVerdicts([...candidates], { dataDir: opts.dataDir, appDataDir: opts.root });
+  const confirmed = readEvolveDeliveryConversationsInTx(db);
+  const scope = { dataDir: opts.dataDir, appDataDir: opts.root };
+  const verdicts = readConversationEvolveVerdicts([...candidates].filter(cid => !confirmed.has(cid)), scope);
+  // 误送与排序不限于近 90 天。旧送达只需批查角色，禁止扩大转录读取和重新归因的窗口。
+  // 子摘要尚未写入时，情境提醒仍有 Hook 载荷中的根会话编号。只补充明确的提炼结论。
+  const check = [...stable].filter(cid => !confirmed.has(cid) &&
+    (!candidates.has(cid) || (parents.has(cid) && verdicts.get(cid) === null)));
+  if (check.length) {
+    const history = readEvolveSignalScope(check, { ...scope, parents });
+    for (const [cid, verdict] of history.verdicts) if (verdict === true) verdicts.set(cid, true);
+  }
+  for (const cid of stable) if (verdicts.get(cid) === true) plan.exclude.add(cid);
+  for (const cid of confirmed) verdicts.set(cid, true);
   for (const g of groups.values()) {
     for (const cid of g.ids) if (verdicts.get(cid) !== false) g.ids.delete(cid);
     g.rows = g.rows.filter(row => !row.conversation_id || verdicts.get(row.conversation_id) === false);
   }
   // 摘要晚于送达时可能已有归因。仅在确认提炼后撤回派生结论，保留送达原件及独立修订。
   for (const e of plan.previous.values()) {
-    if (verdicts.get(e.conversation_id) === true && !e.detail.revisionId) plan.remove.add(e.id);
+    if (verdicts.get(e.conversation_id) === true && !e.detail.revisionId) {
+      plan.remove.add(e.id);
+      if (e.event_type === 'used') plan.exclude.add(e.conversation_id);
+    }
   }
   const snapshots = new Map();
   const summaries = new Map();
@@ -455,7 +481,7 @@ export function runMemoryAttribution({ dataDir, appDataDir, now = Date.now(), sk
     reader.exec('BEGIN');
     const plan = collectPlan(reader, { root: getAntigravityRoot(appDataDir), dataDir, nowMs, workspaceRoots });
     reader.exec('COMMIT');
-    if (!plan.pending.size && !plan.remove.size && !plan.mark.size) return { ...empty, ok: true };
+    if (!plan.pending.size && !plan.remove.size && !plan.mark.size && !plan.exclude.size) return { ...empty, ok: true };
     const result = withEvolutionWriteTransaction(db => {
       // 读转录时不占写锁。并发提交后原快照可能不再有效，放弃整批，下一次重新归因。
       if (version() !== initial) return { ...empty, ok: false, skipped: true, reason: 'snapshot_changed' };

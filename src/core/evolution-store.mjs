@@ -1661,13 +1661,55 @@ function parseDuplicateOf(rawJson) {
   return normalizeDuplicateOf(safeParseJsonObject(rawJson));
 }
 
-// 旧版没有用到事件，保留最后一次历史命中作为排序依据。已知只是提醒或守卫送达则不算用到。
+// 每个已确认的提炼会话只引用一条归属稳定的送达原件。派工可能重新认领，不能用作依据。
+// 不复制会话编号和正文，不修改原件。后续同会话的送达（包括审批前刚发生的取用）沿用该结论。
+const EVOLVE_DELIVERY_PREFIX = 'memory_evolve_delivery:';
+const EVOLVE_CONVERSATIONS_SQL = `
+  SELECT e.conversation_id FROM schema_meta role
+  JOIN memory_events e ON e.id = CAST(substr(role.key, ${EVOLVE_DELIVERY_PREFIX.length + 1}) AS INTEGER)
+  WHERE role.key GLOB '${EVOLVE_DELIVERY_PREFIX}*' AND e.event_type = 'delivered'
+    AND e.channel <> 'dispatch_brief' AND e.conversation_id <> ''`;
+export const EVOLVE_MEMORY_EVENT_SQL = `conversation_id IN (${EVOLVE_CONVERSATIONS_SQL})`;
+
+export function readEvolveDeliveryConversationsInTx(db) {
+  return new Set(db.prepare(EVOLVE_CONVERSATIONS_SQL).all().map(row => row.conversation_id));
+}
+
+export function excludeEvolveDeliveriesInTx(db, cids) {
+  if (!cids.size) return;
+  const anchor = db.prepare(`SELECT id FROM memory_events WHERE conversation_id = ?
+    AND event_type = 'delivered' AND channel <> 'dispatch_brief' LIMIT 1`);
+  const mark = db.prepare("INSERT OR IGNORE INTO schema_meta(key,value) VALUES(?, '1')");
+  const affected = db.prepare(`SELECT DISTINCT memory_id FROM memory_events WHERE conversation_id = ?
+    AND (event_type = 'used' OR (event_type = 'delivered' AND channel IN ('memory_get','context_reminder','guard')))`);
+  const pending = new Set();
+  for (const cid of cids) {
+    const event = anchor.get(cid);
+    if (event) mark.run(EVOLVE_DELIVERY_PREFIX + event.id);
+    // 迟到撤回不产生新事件编号，不能只靠日调水位触发索引补偿。
+    for (const row of affected.iterate(cid)) pending.add(row.memory_id);
+  }
+  for (const id of pending) queueMemoryHealthIndexInTx(db, id);
+}
+
+// 旧版没有用到事件，保留最后一次历史命中作为排序依据。即使提醒来自提炼会话，
+// last_hit_ms 也可能已经被它刷新，仍须按送达原件阻止命中时间冒充使用。
 const LAST_USED_SQL = `COALESCE(
   (SELECT MAX(ts) FROM memory_events WHERE memory_id = project_memories.id AND
-    (event_type = 'used' OR (event_type = 'delivered' AND channel = 'memory_get'))),
+    (event_type = 'used' OR (event_type = 'delivered' AND channel = 'memory_get'))
+    AND NOT (${EVOLVE_MEMORY_EVENT_SQL})),
   CASE WHEN NOT EXISTS (SELECT 1 FROM memory_events WHERE memory_id = project_memories.id
     AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard'))
     THEN last_hit_ms END, 0) AS last_used_ms`;
+
+// 情境提醒同分时按最近命中排序。面板仍展示全部命中，只有索引排除已确认提炼会话的命中。
+// 无原件的历史时间保留。最近命中确定来自提炼时，只回退到有账本依据的普通命中。
+const INDEX_LAST_HIT_SQL = `CASE WHEN EXISTS (
+    SELECT 1 FROM memory_events WHERE memory_id = project_memories.id AND ts = project_memories.last_hit_ms
+      AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND ${EVOLVE_MEMORY_EVENT_SQL})
+  THEN (SELECT MAX(ts) FROM memory_events WHERE memory_id = project_memories.id
+    AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND NOT (${EVOLVE_MEMORY_EVENT_SQL}))
+  ELSE last_hit_ms END AS last_hit_ms`;
 
 function mapMemoryRow(row, triggers = []) {
   if (!row) return null;
@@ -2618,7 +2660,7 @@ export function consumeMemoryFeedbackSignals({
               WHEN last_hit_ms IS NULL OR last_hit_ms < ? THEN ?
               ELSE last_hit_ms
             END,
-            updated_ms = ?
+            updated_ms = COALESCE(?, updated_ms)
         WHERE id = ?
       `);
       const stmtMarkProcessed = db.prepare('UPDATE friction_signals SET processed = 1 WHERE id = ?');
@@ -2679,7 +2721,7 @@ export function consumeMemoryFeedbackSignals({
         }
 
         if (signalType === 'memory_delivery') {
-          // 送达即记账（§6.6）：每条记忆写一条 delivered 事件；按情境命中的提醒与守卫同时计为一次命中（最近用到）
+          // 情境提醒与守卫保留真实命中次数和时间。送达不修改记忆，避免采集时刻参与 §6.1 的更新时间排序。
           const ids = extractIds(payload);
           const channel = String(payload.channel || row.target || '').trim();
           const isHit = channel === 'context_reminder' || channel === 'guard';
@@ -2708,7 +2750,7 @@ export function consumeMemoryFeedbackSignals({
             }, { now: nowMs });
             if (inserted > 0) deliveryEvents += 1;
             if (isHit) {
-              const uRes = stmtHitMem.run(sigTs, sigTs, nowMs, memId);
+              const uRes = stmtHitMem.run(sigTs, sigTs, null, memId);
               hitUpdates += Number(uRes?.changes || 0);
             }
           }
@@ -3206,7 +3248,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       pending = Boolean(db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(EXTERNAL_PENDING_PREFIX + wsHash));
       rows = db.prepare(`
         SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, category, tier, pinned, title,
-               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, last_hit_ms, updated_ms,
+               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, ${INDEX_LAST_HIT_SQL}, updated_ms,
                health, rank_score, ${LAST_USED_SQL}
         FROM project_memories
         WHERE status = 'active'
@@ -3787,13 +3829,15 @@ export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return [];
     const safeLimit = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 100)));
-    return db.prepare('SELECT * FROM memory_events WHERE memory_id = ? ORDER BY ts DESC, id DESC LIMIT ?')
+    return db.prepare(`SELECT *, ${EVOLVE_MEMORY_EVENT_SQL} AS evolve_excluded
+      FROM memory_events WHERE memory_id = ? ORDER BY ts DESC, id DESC LIMIT ?`)
       .all(Math.trunc(Number(memoryId)), safeLimit)
       .map((r) => ({
         id: Number(r.id),
         memoryId: Number(r.memory_id),
         ts: Number(r.ts || 0),
         eventType: String(r.event_type || ''),
+        ...(r.evolve_excluded ? { evolveExcluded: true } : {}),
         conversationId: String(r.conversation_id || ''),
         parentConversationId: String(r.parent_conversation_id || ''),
         isSubsession: Number(r.is_subsession || 0) === 1,
