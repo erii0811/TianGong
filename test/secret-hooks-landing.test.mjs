@@ -64,7 +64,7 @@ function env(t) {
   });
   const ctx = { dataDir, appDataDir, agConfigRoot, workspaceRoot, now: Date.now(), perfNow: () => 1 };
   const payload = { conversationId: 'test', rootConversationId: 'test', workspacePaths: [workspaceRoot], lastUserInput: '开工' };
-  function memory(overrides = {}) {
+  function memory(overrides = {}, additional = []) {
     const wh = workspaceHash(workspaceRoot);
     const index = getMemoryIndexPathForHook(wh, ctx);
     mkdirSync(dirname(index), { recursive: true });
@@ -72,7 +72,8 @@ function env(t) {
       id: 86, scope: 'global', memoryType: 'lesson', tier: 'T2', title: 'sqlcmd 连接测试库',
       guidance: '数据库备份', howToApply: '用 -E', hosts: ['antigravity'], commands: ['sqlcmd *'], ...overrides
     };
-    writeFileSync(index, JSON.stringify({ schemaVersion: EVOLUTION_SCHEMA_VERSION, generatedMs: ctx.now, workspaceHash: wh, entries: [entry] }));
+    const entries = [entry, ...additional.map(extra => ({ ...entry, ...extra }))];
+    writeFileSync(index, JSON.stringify({ schemaVersion: EVOLUTION_SCHEMA_VERSION, generatedMs: ctx.now, workspaceHash: wh, entries }));
   }
   return { ...ctx, payload, memory, settings: loadSettings(ctx) };
 }
@@ -251,6 +252,7 @@ test('SA-08 敏感文件拦截和低额度拒绝先脱敏再截断，执行用�
 
 test('SA-08 待注入旧提醒的脱敏受预算约束，超时保留队列，下轮送出只记一次', t => {
   const ctx = env(t);
+  ctx.memory({ id: 1, title: '检查 ' + token, guidance: '再次检查 ' + other });
   const key = 'test::memoryDelivery';
   const file = getStatePath(ctx.dataDir, key);
   mkdirSync(dirname(file), { recursive: true });
@@ -262,12 +264,14 @@ test('SA-08 待注入旧提醒的脱敏受预算约束，超时保留队列，�
   assert.equal(readFileSync(file, 'utf8'), legacy);
   const result = run(() => 0);
   assert.match(JSON.stringify(result), /检查/);
+  assert.match(JSON.stringify(result), /再次检查/);
   clean(result, readFileSync(file, 'utf8'));
   assert.deepEqual(run(() => 0), {});
 });
 
 test('SA-08 待送提醒取锁竞争立即放弃，锁内核对后超过 8ms 不写状态，恰好 8ms 仍送达一次', t => {
   const ctx = env(t);
+  ctx.memory({ id: 1, title: '提醒正文' });
   const key = 'test::memoryDelivery';
   const file = getStatePath(ctx.dataDir, key);
   const lock = file + '.lock';
@@ -290,6 +294,8 @@ test('SA-08 待送提醒取锁竞争立即放弃，锁内核对后超过 8ms 不
 
 test('SA-08 旧待送触发器与正文合看，过滤异常条目，保留正常提醒与记账', t => {
   const ctx = env(t);
+  ctx.memory({ id: 1, commands: ['-P ' + password] },
+    [{ id: 2, title: '验证脚本', guidance: '执行单测', howToApply: '发布时', commands: ['npm test'] }]);
   const key = 'test::memoryDelivery';
   const file = getStatePath(ctx.dataDir, key);
   const pending = [

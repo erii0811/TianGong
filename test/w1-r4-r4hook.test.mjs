@@ -68,8 +68,33 @@ function queued(t, { external = false } = {}) {
     const { payload: p } = JSON.parse(line);
     return [p.ids, p.mode, p.trigger.kind];
   });
-  return { run, state, file, signal, events, removeExternal: () => put([pathHit, cmdHit]) };
+  return {
+    run, state, file, signal, events, removeExternal: () => put([pathHit, cmdHit]),
+    replaceQueued: updates => put(updates ? [{ ...cmdHit, ...updates, pathGlobs: [] }] : [])
+  };
 }
+
+test('非阻断提醒排队后降档、撤销模式或移除记忆，取消待送且不虚记送达', t => {
+  for (const updates of [{ tier: 'T0' }, { tier: 'T1' }, { commands: ['npm test'] }, null]) {
+    const f = queued(t);
+    f.replaceQueued(updates);
+    assert.deepEqual(f.run(), []);
+    assert.deepEqual(f.state().pending, []);
+    assert.deepEqual(f.state().reminded, []);
+    assert.equal(existsSync(f.signal), false);
+  }
+});
+
+test('排队后过时与正文更新，投递时按当前索引重新渲染', t => {
+  const f = queued(t);
+  f.replaceQueued({ health: 'outdated', title: '构建环境变更', guidance: '重新安装依赖' });
+  const steps = f.run();
+  assert.equal(steps.length, 1);
+  assert.match(steps[0], /待核实.*构建环境变更/);
+  assert.match(steps[0], /重新安装依赖/);
+  assert.doesNotMatch(steps[0], /构建提醒/);
+  assert.deepEqual(f.events(), [[[2], 'after_tool', 'command']]);
+});
 
 function assertBoth(f, steps) {
   assert.equal(steps.length, 2);

@@ -908,25 +908,28 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
 
 // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
 function preparePendingReminders(s, scope, ctx, overBudget, prepareStep) {
-  let entries;
-  let available;
-  if (s.pending.some(p => p.external)) {
-    entries = loadDeliverableEntries(scope, ctx);
-    available = new Map(entries.filter(e => e.sourceType === 'external').map(e => [String(e.id), e]));
-  }
+  const entries = loadDeliverableEntries(scope, ctx);
+  const available = new Map(entries.filter(e => e.tier === 'T2').map(e => [String(e.id), e]));
+  const { maxChars } = reminderSettings(ctx);
+  const reserved = new Set();
   const queued = new Set();
   const texts = [];
   const deliveries = [];
   for (const p of s.pending) {
     if (overBudget()) return null;
     const ids = Array.isArray(p.ids) ? p.ids : [];
-    if (p.external) {
-      const entry = ids.length === 1 && available.get(String(ids[0]));
-      if (!entry || !p.externalVersion || externalReminderVersion(entry) !== p.externalVersion) continue;
-    }
-    if (ids.some(id => queued.has(String(id)))) continue;
-    for (const id of ids) queued.add(String(id));
-    texts.push(p.text);
+    if (ids.length !== 1) continue;
+    const key = String(ids[0]);
+    reserved.add(key);
+    const entry = available.get(key);
+    if (!entry || queued.has(key) || (p.indexKey && p.indexKey !== scope.indexKey)) continue;
+    if (Boolean(p.external) !== (entry.sourceType === 'external')) continue;
+    if (p.external && (!p.externalVersion || externalReminderVersion(entry) !== p.externalVersion)) continue;
+    if (p.trigger && (p.trigger.kind !== 'command' || !entry.commands.includes(p.trigger.value) ||
+        !safeTrigger(entry, p.trigger.value))) continue;
+    // 排队时只是占位。投递前按当前索引和正文重新渲染，旧队列也不能绕过暂停送达或删除。
+    texts.push(renderFullReminder(entry, p.trigger, maxChars));
+    queued.add(key);
     deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
   }
   let step;
@@ -935,6 +938,7 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep) {
     if (!step || overBudget()) return null;
     s.reminded = addIds(s.reminded, queued);
   }
+  s.reminded = s.reminded.filter(id => !reserved.has(id) || queued.has(id));
   s.pending = [];
   return { entries, step, deliveries };
 }
@@ -1214,7 +1218,7 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
       s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));
       for (const m of nonBlocking) {
         s.pending.push({
-          text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern },
+          text: render(m), ids: [m.entry.id], indexKey: scope.indexKey, trigger: { kind: 'command', value: m.pattern },
           ...(m.entry.sourceType === 'external' ? { external: true, externalVersion: externalReminderVersion(m.entry) } : {})
         });
       }
