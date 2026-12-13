@@ -2,6 +2,7 @@
  * 天工（TianGong）「天工演进」专用工作区（方案 §7.5 的 W1 部分）
  * - 首次提炼前用 Language Server 本地接口 LanguageServerService/CreateProject 创建 AG 项目「天工演进」，工作区目录指向天工目录；
  *   项目编号由天工生成并先写入 config.json（evolve.projectId），创建前用 ReadProjects 按编号查重，已存在就复用
+ * - ReadProjects 读失败不等于不存在：HTTP 失败、返回 200 但 failedIds / errorMessages 带该编号或有部分失败时都不创建、本次不拉起
  * - config.json 读不出（损坏）或编号格式不对时按读取失败处理：本次不拉起、不生成新编号、不新建项目，提示手工处理
  * - 提炼协议写在 <天工目录>/.agents/rules/tiangong-evolve.md（该项目的工作区规则，只对项目内会话常驻），启动提示只保留本轮参数
  * - 采集器按项目编号排除提炼会话（readEvolveProjectId）
@@ -182,9 +183,44 @@ function buildProjectBody(id, home) {
   };
 }
 
-function projectListed(res, id) {
-  const projects = Array.isArray(res?.json?.projects) ? res.json.projects : [];
-  return projects.some((p) => String(p?.id || '') === id);
+/**
+ * 解读 ReadProjects 的结果（响应定义见 W0：projects、notFoundIds、failedIds、errorMessages）：
+ * - found：projects 里有该编号
+ * - missing：HTTP 成功、JSON 能解析、没有任何部分失败字段，且该编号不在 projects 里（notFoundIds 含它或干脆没提）
+ * - failed：HTTP 失败、响应不是 JSON 对象、failedIds 含该编号或 errorMessages 带该编号的错误、projects 不是数组；
+ *   以及 failedIds / errorMessages 非空而又没有说明该编号的情况（部分失败时分不清是不是这个编号读失败）。读失败不等于不存在
+ * 返回 { state, reason }
+ */
+export function interpretReadProjects(res, id) {
+  if (!res?.ok) return { state: 'failed', reason: res?.status ? `HTTP ${res.status}` : String(res?.text || '请求失败') };
+  const json = res.json;
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return { state: 'failed', reason: '响应不是 JSON 对象' };
+  if (json.projects !== undefined && !Array.isArray(json.projects)) return { state: 'failed', reason: 'projects 字段格式不对' };
+  const projects = Array.isArray(json.projects) ? json.projects : [];
+  if (projects.some((p) => String(p?.id || '') === id)) return { state: 'found', reason: '' };
+  const failedIds = Array.isArray(json.failedIds) ? json.failedIds.map((x) => String(x ?? '')) : [];
+  const errorMessages = readProjectsErrorMessages(json.errorMessages);
+  const ownError = errorMessages.find((e) => e.key === id);
+  if (failedIds.includes(id) || ownError) {
+    const detail = ownError?.value ? `：${String(ownError.value).slice(0, 120)}` : '';
+    return { state: 'failed', reason: `ReadProjects 对该编号读取失败${detail}` };
+  }
+  if (json.failedIds !== undefined && !Array.isArray(json.failedIds)) return { state: 'failed', reason: 'failedIds 字段格式不对' };
+  if (failedIds.length > 0 || errorMessages.length > 0) return { state: 'failed', reason: 'ReadProjects 返回部分失败，无法确认该编号是否存在' };
+  return { state: 'missing', reason: '' };
+}
+
+/**
+ * errorMessages 是 protobuf map：JSON 里通常是对象（键为编号），也兼容 [{ key, value }] 数组形态
+ */
+function readProjectsErrorMessages(raw) {
+  if (Array.isArray(raw)) {
+    return raw.filter((e) => e && typeof e === 'object').map((e) => ({ key: String(e.key ?? ''), value: e.value }));
+  }
+  if (raw && typeof raw === 'object') {
+    return Object.entries(raw).map(([key, value]) => ({ key: String(key), value }));
+  }
+  return [];
 }
 
 let ensuringProject = null;
@@ -229,10 +265,12 @@ async function ensureEvolveProjectOnce({
   let projectId = idState.projectId;
   if (projectId) {
     const read = await callLanguageServer(origin, csrfToken, 'ReadProjects', { ids: [projectId] }, { fetchImpl });
-    if (!read.ok) {
-      return { ok: false, projectId, code: 'READ_PROJECTS_FAILED', message: `ReadProjects 失败（${read.status ? `HTTP ${read.status}` : read.text}）` };
+    const verdict = interpretReadProjects(read, projectId);
+    // 读失败（含 200 但 failedIds / errorMessages 带该编号或部分失败）不等于不存在：不盲目创建，本次不拉起
+    if (verdict.state === 'failed') {
+      return { ok: false, projectId, code: 'READ_PROJECTS_FAILED', message: `ReadProjects 失败（${verdict.reason}）` };
     }
-    if (projectListed(read, projectId)) return { ok: true, projectId, created: false, reused: true };
+    if (verdict.state === 'found') return { ok: true, projectId, created: false, reused: true };
   } else {
     // 先写编号再建项目；写入在配置锁内复核：别的进程刚写下的编号直接沿用，读不出或写不进时不建项目
     let chosen = randomUUID();
@@ -260,8 +298,14 @@ async function ensureEvolveProjectOnce({
   if (!created.ok) {
     return { ok: false, projectId, code: 'CREATE_PROJECT_FAILED', message: `CreateProject 失败（${created.status ? `HTTP ${created.status}` : created.text}）` };
   }
+  // 复核：建完再读一次。明确查不到（CreateProject 返回成功却没有建出来）时不拉起，避免提炼会话落在项目之外；
+  // 复核本身读失败（含部分失败）时分不清，按已创建继续、只标记未复核
   const verify = await callLanguageServer(origin, csrfToken, 'ReadProjects', { ids: [projectId] }, { fetchImpl });
-  return { ok: true, projectId, created: true, reused: false, verified: Boolean(verify.ok && projectListed(verify, projectId)) };
+  const verdict = interpretReadProjects(verify, projectId);
+  if (verdict.state === 'missing') {
+    return { ok: false, projectId, code: 'CREATE_PROJECT_UNVERIFIED', message: 'CreateProject 返回成功，但随后 ReadProjects 查不到该项目' };
+  }
+  return { ok: true, projectId, created: true, reused: false, verified: verdict.state === 'found' };
 }
 
 /**

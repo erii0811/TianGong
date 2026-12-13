@@ -16,6 +16,7 @@ import {
   buildEvolveRoundPrompt,
   ensureEvolveProject,
   getEvolveRulesPath,
+  interpretReadProjects,
   readEvolveProjectId,
   toAgFolderUri,
   writeEvolveRules
@@ -34,9 +35,10 @@ test.after(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
 });
 
-function startFakeLanguageServer({ failRead = false } = {}) {
+function startFakeLanguageServer({ failRead = false, readMode = null } = {}) {
   const requests = [];
   const projects = new Map();
+  const state = { readMode };
   const server = createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
@@ -56,6 +58,10 @@ function startFakeLanguageServer({ failRead = false } = {}) {
           return;
         }
         const ids = Array.isArray(body.ids) ? body.ids : [];
+        if (typeof state.readMode === 'function') {
+          res.end(JSON.stringify(state.readMode(ids, projects)));
+          return;
+        }
         res.end(JSON.stringify({
           projects: ids.filter((id) => projects.has(id)).map((id) => projects.get(id)),
           notFoundIds: ids.filter((id) => !projects.has(id))
@@ -74,7 +80,7 @@ function startFakeLanguageServer({ failRead = false } = {}) {
   return new Promise((resolveStart) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolveStart({ origin: `http://127.0.0.1:${port}`, requests, projects, close: () => new Promise((r) => server.close(r)) });
+      resolveStart({ origin: `http://127.0.0.1:${port}`, requests, projects, state, close: () => new Promise((r) => server.close(r)) });
     });
   });
 }
@@ -157,6 +163,88 @@ test('ensureEvolveProject: ReadProjects 失败时不盲目创建；缺凭据时�
   }
   const noCred = await ensureEvolveProject({ dataDir: makeTempDir(), origin: '', csrfToken: '' });
   assert.equal(noCred.code, 'LS_UNAVAILABLE');
+});
+
+test('W1R2-21 ReadProjects 返回 200 但 failedIds / errorMessages 带该编号或有部分失败时按读取失败处理：不创建项目、不拉起；明确不存在时照常重建', async () => {
+  const dataDir = makeTempDir();
+  const ls = await startFakeLanguageServer();
+  try {
+    const first = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+    assert.equal(first.ok, true, first.message);
+    const projectId = first.projectId;
+    const cases = [
+      ['failedIds 含该编号', (ids) => ({ projects: [], failedIds: ids })],
+      ['errorMessages（对象）带该编号', (ids) => ({ projects: [], errorMessages: Object.fromEntries(ids.map((i) => [i, 'permission denied'])) })],
+      ['errorMessages（键值数组）带该编号', (ids) => ({ projects: [], errorMessages: ids.map((i) => ({ key: i, value: 'io error' })) })],
+      ['failedIds 与 errorMessages 同时带', (ids) => ({ projects: [], failedIds: ids, errorMessages: Object.fromEntries(ids.map((i) => [i, 'x'])) })],
+      ['部分失败但没指明编号', () => ({ projects: [], failedIds: ['someone-else-0001'] })],
+      ['projects 字段不是数组', () => ({ projects: 'oops' })],
+      ['响应不是对象', () => ['not', 'an', 'object']]
+    ];
+    for (const [label, mode] of cases) {
+      ls.projects.clear();
+      ls.state.readMode = mode;
+      const before = ls.requests.length;
+      const res = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+      assert.equal(res.ok, false, `${label}：不当成「不存在」`);
+      assert.equal(res.code, 'READ_PROJECTS_FAILED', label);
+      assert.equal(ls.requests.slice(before).some((r) => r.url.endsWith('/CreateProject')), false, `${label}：不去 CreateProject`);
+      assert.equal(readEvolveProjectId({ dataDir }).projectId, projectId, `${label}：编号不变`);
+    }
+    // 对照：该编号在 notFoundIds 里（明确不存在）时按同一编号重建
+    ls.state.readMode = null;
+    ls.projects.clear();
+    const rebuilt = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+    assert.equal(rebuilt.ok, true);
+    assert.equal(rebuilt.created, true);
+    assert.equal(rebuilt.projectId, projectId);
+    // 部分失败只涉及别的编号、而该编号在 projects 里：照常复用
+    ls.state.readMode = (ids, projects) => ({ projects: ids.filter((i) => projects.has(i)).map((i) => projects.get(i)), failedIds: ['someone-else-0001'] });
+    const reused = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.reused, true);
+  } finally {
+    await ls.close();
+  }
+});
+
+test('W1R2-21 同类：CreateProject 返回成功但复核 ReadProjects 明确查不到时不拉起；复核本身部分失败时按已创建继续、标记未复核', async () => {
+  const dataDir = makeTempDir();
+  const ls = await startFakeLanguageServer();
+  try {
+    // CreateProject 返回 200 却没建出来：复核明确查不到
+    ls.state.readMode = (ids) => ({ projects: [], notFoundIds: ids });
+    const res = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'CREATE_PROJECT_UNVERIFIED');
+    // 复核部分失败：分不清，按已创建继续
+    ls.state.readMode = (ids, projects) => (projects.size > 0 && ls.requests.filter((r) => r.url.endsWith('/CreateProject')).length > 1
+      ? { projects: [], failedIds: ids }
+      : { projects: [], notFoundIds: ids });
+    const res2 = await ensureEvolveProject({ dataDir, origin: ls.origin, csrfToken: 'csrf-1' });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.created, true);
+    assert.equal(res2.verified, false);
+  } finally {
+    await ls.close();
+  }
+});
+
+test('interpretReadProjects：找到、明确不存在与各种读失败的判定', () => {
+  const id = 'abcdef12-0000';
+  const ok = (json) => ({ ok: true, status: 200, json });
+  assert.equal(interpretReadProjects(ok({ projects: [{ id }] }), id).state, 'found');
+  assert.equal(interpretReadProjects(ok({ projects: [{ id }], failedIds: ['other'] }), id).state, 'found');
+  assert.equal(interpretReadProjects(ok({ projects: [], notFoundIds: [id] }), id).state, 'missing');
+  assert.equal(interpretReadProjects(ok({}), id).state, 'missing');
+  assert.equal(interpretReadProjects(ok({ projects: [], failedIds: [id] }), id).state, 'failed');
+  assert.equal(interpretReadProjects(ok({ projects: [], errorMessages: { [id]: 'x' } }), id).state, 'failed');
+  assert.match(interpretReadProjects(ok({ projects: [], errorMessages: { [id]: 'permission denied' } }), id).reason, /permission denied/);
+  assert.equal(interpretReadProjects(ok({ projects: [], failedIds: ['other'] }), id).state, 'failed');
+  assert.equal(interpretReadProjects(ok({ projects: [], failedIds: 'x' }), id).state, 'failed');
+  assert.equal(interpretReadProjects(ok(null), id).state, 'failed');
+  assert.equal(interpretReadProjects({ ok: false, status: 500, json: null }, id).state, 'failed');
+  assert.equal(interpretReadProjects({ ok: false, status: 0, json: null, text: 'timeout' }, id).reason, 'timeout');
 });
 
 test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天工目录，提示只保留本轮参数', () => {

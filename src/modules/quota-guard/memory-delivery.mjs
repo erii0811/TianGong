@@ -47,7 +47,7 @@ import {
   selectSubSessionEntries,
   subagentCanRunCommands
 } from '../../core/memory-delivery-format.mjs';
-import { matchGlob, normalizeGlobSegments, normalizeSlashes } from '../../core/path-glob.mjs';
+import { matchPathGlob, matchSegmentWildcard, normalizeGlobSegments, normalizeSlashes } from '../../core/path-glob.mjs';
 import { collectResidentCorpus, findResidentMemoryIds } from '../../core/resident-rules.mjs';
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from '../../core/workspace-key.mjs';
@@ -60,6 +60,9 @@ import {
 import { extractMatchedPathsFromToolCall } from './on-demand-inject.mjs';
 
 const DEFAULT_REMINDER_BUDGET_MS = 8;
+// 路径比对时除逐条记忆看一次预算外，单条记忆里每比对这么多组「glob × 编辑路径」再看一次
+// （手工改过的送达索引里单条记忆可能带成百上千个 glob）；预编译后单组比对约 0.05–0.12 µs
+const PATH_PAIRS_PER_BUDGET_CHECK = 256;
 const DEFAULT_REMINDER_MAX_CHARS = 1200;
 const DEFAULT_MAX_REMINDERS = 2;
 const MAX_TRANSCRIPT_TAIL_BYTES = 256 * 1024;
@@ -649,6 +652,43 @@ function collectTurnToolRelativePaths(turnEntries, candidateRoots) {
   return out;
 }
 
+/**
+ * 预先拆好的路径段（小写），与 matchGlob 对路径的处理一致
+ */
+function splitRelPathForGlob(relPath) {
+  const norm = normalizeSlashes(relPath).replace(/\/+$/, '');
+  return norm ? norm.split('/').filter(Boolean).map((seg) => seg.toLowerCase()) : [];
+}
+
+/**
+ * 预先编译 glob（与 matchGlob 同一口径）：含斜杠的按段匹配，单段的只匹配文件名，`**` 匹配任何路径；无效时返回 null
+ */
+function compileGlobForMatch(globPattern) {
+  try {
+    const normPat = normalizeSlashes(globPattern).replace(/\/+$/, '');
+    if (!normPat) return null;
+    if (normPat.includes('/')) {
+      const segs = normalizeGlobSegments(normPat);
+      return segs.length > 0 ? { segs } : null;
+    }
+    if (normPat === '**') return { any: true };
+    return { single: normPat.replace(/\*{2,}/g, '*').toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+function matchCompiledGlob(compiled, pathSegs) {
+  if (!compiled || pathSegs.length === 0) return false;
+  try {
+    if (compiled.any) return true;
+    if (compiled.single !== undefined) return matchSegmentWildcard(compiled.single, pathSegs[pathSegs.length - 1]);
+    return matchPathGlob(compiled.segs, pathSegs);
+  } catch {
+    return false;
+  }
+}
+
 function computeGlobSpecificityBonus(globPattern) {
   const normPat = normalizeSlashes(globPattern).replace(/\/+$/, '');
   if (!normPat) return 0;
@@ -662,10 +702,11 @@ function computeGlobSpecificityBonus(globPattern) {
 }
 
 /**
- * 关键词提醒（任意一轮用户消息）：记忆有 2 个以上关键词时至少命中 2 个；只有 1 个关键词时要求它至少 4 个字符且命中
+ * 关键词提醒（任意一轮用户消息）：记忆有 2 个以上关键词时至少命中 2 个；只有 1 个关键词时要求它至少 4 个字符且命中。
+ * lowered 为 true 表示 userText 已转小写（情境提醒逐条比对时只转一次）
  */
-export function scoreKeywordHit(entry, userText) {
-  const lower = String(userText || '').toLowerCase();
+export function scoreKeywordHit(entry, userText, { lowered = false } = {}) {
+  const lower = lowered ? String(userText || '') : String(userText || '').toLowerCase();
   if (!lower.trim()) return 0;
   const unique = new Set(entry.keywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean));
   if (unique.size === 0) return 0;
@@ -747,30 +788,42 @@ function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
       if (turnEntries.length > 0) {
         // 1. 报错类别（执行后提醒，100 分；精确指纹加 20 分；只有指纹的旧记忆按指纹命中 100 分）
         const errors = collectLastStepCommandErrors(turnEntries);
+        if (overBudget()) return null;
         for (const err of errors) {
           const usableCategory = err.category && err.category !== 'other' && !isNoiseErrorCategory(err.category) ? err.category : '';
           for (const entry of candidates) {
+            if (overBudget()) return null;
             const categoryHit = usableCategory && entry.errorCategories.includes(usableCategory);
             const fingerprintHit = entry.errorHashes.some((h) => err.fingerprints.has(h));
             if (categoryHit) bump(entry, 100 + (fingerprintHit ? 20 : 0), { kind: 'error_category', value: usableCategory });
             else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: '' });
           }
         }
-        // 2. 路径（60 分 + 按最细匹配 glob 段数加权，上限 20）
+        // 2. 路径（60 分 + 按最细匹配 glob 段数加权，上限 20）：逐条记忆看预算，单条记忆里每比对一批再看一次，
+        //    超预算即放弃本次（病态规模下不先算完再丢弃）；路径段只拆一次，glob 逐个编译后与各路径比对
         if (candidates.some((e) => e.pathGlobs.length > 0)) {
           const relPaths = collectTurnToolRelativePaths(turnEntries, scope.roots);
-          if (relPaths.length > 0) {
+          const pathSegsList = relPaths.map(splitRelPathForGlob).filter((segs) => segs.length > 0);
+          if (pathSegsList.length > 0) {
             for (const entry of candidates) {
+              if (entry.pathGlobs.length === 0) continue;
+              if (overBudget()) return null;
+              let pairs = 0;
               let best = -1;
               let bestGlob = '';
               for (const glob of entry.pathGlobs) {
-                for (const relPath of relPaths) {
-                  if (matchGlob(glob, relPath)) {
+                const compiled = compileGlobForMatch(glob);
+                if (!compiled) continue;
+                for (const pathSegs of pathSegsList) {
+                  if (++pairs % PATH_PAIRS_PER_BUDGET_CHECK === 0 && overBudget()) return null;
+                  if (matchCompiledGlob(compiled, pathSegs)) {
                     const bonus = computeGlobSpecificityBonus(glob);
                     if (bonus > best) {
                       best = bonus;
                       bestGlob = glob;
                     }
+                    // 加分只取决于 glob 本身：同一个 glob 命中一个路径即可，不再比对其余路径
+                    break;
                   }
                 }
               }
@@ -781,11 +834,13 @@ function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
       }
     }
   } else if (invNum === 0) {
-    // 3. 关键词：任意一轮用户消息都可触发
+    // 3. 关键词：任意一轮用户消息都可触发（用户消息只转一次小写）
     const userText = String(payload?.lastUserInput || '');
     if (userText.trim()) {
+      const lowered = userText.toLowerCase();
       for (const entry of candidates) {
-        const score = scoreKeywordHit(entry, userText);
+        if (overBudget()) return null;
+        const score = scoreKeywordHit(entry, lowered, { lowered: true });
         if (score > 0) bump(entry, score, { kind: 'keyword', value: entry.keywords[0] || '' });
       }
     }
@@ -801,7 +856,11 @@ function evaluateContextReminders(payload, ctx, identity, scope, state, opts) {
   // 之后按条脱敏与渲染照常计入
   const warmStart = nowPerf();
   if (warmUpCredentialRules()) t0 += nowPerf() - warmStart;
-  const blocks = picked.map((p) => renderReminderBlock(p.entry, readFullMemoryText(p.entry, reminderKeepChars(maxChars)), { trigger: p.trigger, maxChars }));
+  const blocks = [];
+  for (const p of picked) {
+    if (overBudget()) return null;
+    blocks.push(renderReminderBlock(p.entry, readFullMemoryText(p.entry, reminderKeepChars(maxChars)), { trigger: p.trigger, maxChars }));
+  }
   if (overBudget()) return null;
   return {
     text: [REMINDER_HEADER, ...blocks].join('\n\n'),

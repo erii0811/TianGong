@@ -66,8 +66,9 @@ import {
   isMemoryWriteToolName,
   quoteForEvidence
 } from './memory-intent.mjs';
-import { redactCredentialText } from './privacy-redact.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { loadSettings } from './settings.mjs';
+import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
@@ -91,6 +92,20 @@ const GIT_ROOT_MAX_DEPTH = 12;
 const INTENT_FINALIZE_IDLE_MS = 10 * 60 * 1000;
 const MAX_INTENT_WRITES = 12;
 const MAX_CONTEXT_SUMMARY_CHARS = 300;
+// 「是不是提炼会话」判不了时的复查上限：本轮不扫描、不推进游标、不缓存结论，下一轮再查；
+// 连续判不了达到次数且距第一次达到时长后按「不是提炼会话」定论（照常采集，游标没推进过，不丢内容）：
+// - summary_gap：会话摘要里查不到这个会话或会话库读不到（W0 实测子代理首轮时会话库里还没有它的记录；会话库被 AG 写锁占住）。
+//   最多等约半小时（Sidecar 每 5 分钟采集一次，约 6 轮）
+// - project_empty：摘要行在、所属项目为空、又看不出工作区（「天工演进」项目里的会话工作区就是天工目录）。
+//   行已经写出，所属项目只可能晚几秒，复查一次（至少隔 1 分钟）即定论
+// - config_unreadable：「天工演进」项目编号读不到（config.json 读不出），不设上限，修好配置之前一直等
+export const EVOLVE_PENDING_LIMITS = Object.freeze({
+  summary_gap: Object.freeze({ checks: 6, ms: 30 * 60 * 1000 }),
+  project_empty: Object.freeze({ checks: 2, ms: 60 * 1000 })
+});
+// 判不了归属的门禁与逃生口事件先暂存在采集状态里，等会话能判定再计入（与会话复查同一上限，超限后照常计入）；
+// 暂存条数上限防止异常时无限增长，超出时最早的一批按当时的判断直接计入
+const MAX_DEFERRED_EVENT_SIGNALS = 200;
 
 const COMMAND_TOOLS = new Set([
   'run_command',
@@ -562,9 +577,38 @@ function createEmptySessionState(convId) {
     emittedRepeats: [],
     evolveChecked: false,
     evolveExcluded: false,
+    evolvePending: null,
     userTurns: 0,
     lastAssistantSummary: '',
     openIntent: null
+  };
+}
+
+/**
+ * 读入并规整单个会话的采集状态（旧版本写下的命令原文、报错摘要与上下文摘要在这里统一脱敏）
+ */
+/**
+ * 暂存进采集状态的事件线索落盘前再深度脱敏一次（classifyEventRecord 已先脱敏再截断，这里兜住任何漏网字段）；
+ * 识别出错时 redactCredentialsDeep 已把出错字段换成占位，不返回原文
+ */
+function redactCredentialsDeepSafe(sig) {
+  try {
+    const res = redactCredentialsDeep(sig);
+    return res?.value && typeof res.value === 'object' ? res.value : {};
+  } catch {
+    return {};
+  }
+}
+
+function sanitizeEvolvePending(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const firstMs = Number(raw.firstMs);
+  const checks = Number(raw.checks);
+  if (!Number.isFinite(firstMs) || firstMs <= 0) return null;
+  return {
+    firstMs: Math.trunc(firstMs),
+    checks: Number.isFinite(checks) && checks > 0 ? Math.trunc(checks) : 1,
+    reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 32) : ''
   };
 }
 
@@ -602,6 +646,7 @@ export function sanitizeSessionState(raw, convId) {
   }
   base.evolveChecked = raw.evolveChecked === true;
   base.evolveExcluded = raw.evolveExcluded === true;
+  base.evolvePending = sanitizeEvolvePending(raw.evolvePending);
   base.userTurns = Number.isFinite(Number(raw.userTurns)) && Number(raw.userTurns) > 0 ? Math.trunc(Number(raw.userTurns)) : 0;
   base.lastAssistantSummary = typeof raw.lastAssistantSummary === 'string'
     ? redactCredentialText(raw.lastAssistantSummary).slice(0, MAX_CONTEXT_SUMMARY_CHARS)
@@ -1327,7 +1372,9 @@ function readCollectorState(statePath) {
     eventsOffset: 0,
     eventsHeadId: '',
     sessions: {},
-    wsBackfillTried: {}
+    wsBackfillTried: {},
+    deferredEvents: [],
+    evolvePendingOutside: {}
   };
   try {
     const raw = readFileSyncWithRetry(statePath);
@@ -1348,6 +1395,20 @@ function readCollectorState(statePath) {
         if (cid && Number.isFinite(n) && n > 0) wsBackfillTried[cid] = Math.trunc(n);
       }
     }
+    // \u6682\u5B58\u7684\u4E8B\u4EF6\u7EBF\u7D22\u8BFB\u5165\u65F6\u518D\u8131\u654F\u4E00\u6B21\uFF08\u4E0E\u5199\u5165\u65F6\u540C\u4E00\u53E3\u5F84\uFF0C\u515C\u4F4F\u65E7\u7248\u672C\u6216\u624B\u5DE5\u6539\u8FC7\u7684\u72B6\u6001\u6587\u4EF6\uFF09
+    const deferredEvents = Array.isArray(parsed.deferredEvents)
+      ? parsed.deferredEvents
+        .filter((s) => s && typeof s === 'object' && !Array.isArray(s) && typeof s.uid === 'string' && typeof s.signalType === 'string')
+        .slice(-MAX_DEFERRED_EVENT_SIGNALS)
+        .map((s) => redactCredentialsDeepSafe(s))
+      : [];
+    const evolvePendingOutside = {};
+    if (parsed.evolvePendingOutside && typeof parsed.evolvePendingOutside === 'object' && !Array.isArray(parsed.evolvePendingOutside)) {
+      for (const [cid, p] of Object.entries(parsed.evolvePendingOutside)) {
+        const clean = sanitizeEvolvePending(p);
+        if (cid && isSafeConversationId(cid) && clean) evolvePendingOutside[cid] = clean;
+      }
+    }
     return {
       version: 1,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Math.trunc(Number(parsed.updatedAt)) : 0,
@@ -1356,7 +1417,9 @@ function readCollectorState(statePath) {
         : 0,
       eventsHeadId: typeof parsed.eventsHeadId === 'string' ? parsed.eventsHeadId : '',
       sessions,
-      wsBackfillTried
+      wsBackfillTried,
+      deferredEvents,
+      evolvePendingOutside
     };
   } catch {
     return empty;
@@ -1548,42 +1611,146 @@ function summaryFor(ctx, cid) {
 }
 
 /**
+ * 一次查询预取一批会话的摘要（已缓存结论或本轮已查过的跳过）；查不到的记为 null，避免逐个再开库
+ */
+function prefetchSummaries(ctx, cids, appDataDir) {
+  const need = [...new Set(cids.map((c) => String(c || '').trim()))]
+    .filter((c) => c && isSafeConversationId(c) && !ctx.summaryById.has(c) && !ctx.state.sessions[c]?.evolveChecked);
+  if (need.length === 0) return;
+  let rows = [];
+  try {
+    rows = readConversationSummaries({ appDataDir, conversationIds: need });
+  } catch {
+    rows = [];
+  }
+  const found = new Map(rows.filter((r) => r?.conversationId).map((r) => [r.conversationId, r]));
+  for (const c of need) ctx.summaryById.set(c, found.get(c) || null);
+}
+
+/**
+ * 子代理首条消息里的 sender（会话库里还没有子代理的记录时，靠它找到父会话）
+ */
+function transcriptSenderOf(ctx, cid) {
+  const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
+  if (String(first?.type || '').toUpperCase() !== 'SYSTEM_MESSAGE') return '';
+  const content = typeof first?.content === 'string' ? first.content : '';
+  const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(content);
+  return m && m[1] !== cid ? m[1] : '';
+}
+
+/**
+ * 没有所属项目可看时按父会话链判断：任一父会话是提炼会话即是；有父会话判不了即判不了；父会话都确定不是即不是。
+ * 没有父会话可追（顶层会话）时：摘要行在、工作区明确不在天工目录（「天工演进」项目的工作区）即不是；
+ * 摘要行在但看不出工作区为 project_empty，摘要行不在为 summary_gap（都判不了）
+ */
+function verdictFromParents(cid, sum, ctx, depth) {
+  let nullReason = '';
+  let sawFalse = false;
+  const consider = (parentId) => {
+    const v = evolveVerdictOf(parentId, ctx, depth + 1);
+    if (v.value === true) return true;
+    if (v.value === null) nullReason = nullReason || v.reason;
+    else sawFalse = true;
+    return false;
+  };
+  const summaryParent = String(sum?.parentConversationId || '').trim();
+  if (summaryParent && summaryParent !== cid && consider(summaryParent)) return { value: true, reason: 'parent' };
+  const sender = transcriptSenderOf(ctx, cid);
+  if (sender && sender !== summaryParent && consider(sender)) return { value: true, reason: 'parent' };
+  if (nullReason) return { value: null, reason: nullReason };
+  if (sawFalse) return { value: false, reason: 'parent' };
+  if (!sum) return { value: null, reason: 'summary_gap' };
+  const paths = (Array.isArray(sum.workspaces) ? sum.workspaces : []).map((w) => String(w?.path || '').trim()).filter(Boolean);
+  if (paths.length > 0 && !paths.some((p) => isUnderTiangongHome(p, ctx.tiangongHomeKey))) return { value: false, reason: 'outside_project' };
+  return { value: null, reason: 'project_empty' };
+}
+
+function canonicalPathKeyOf(p) {
+  const s = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(s) || process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+function isUnderTiangongHome(p, homeKey) {
+  if (!homeKey) return true;
+  const key = canonicalPathKeyOf(p);
+  return key === homeKey || key.startsWith(`${homeKey}/`);
+}
+
+/**
  * 判断会话是否为「天工演进」项目里的提炼与复审会话或其子会话（提炼过程自身的尝试不应回流为项目摩擦）
  * 识别依据（§7.5）：会话所属 AG 项目等于天工目录 config.json 记录的「天工演进」项目编号；
- * 子会话沿父会话链与子代理首条消息的 sender 追溯。
- * 返回 true / false；「天工演进」项目编号读不到（config.json 读不出）而会话属于某个项目时返回 null（判不了，本轮不下结论）
+ * 子会话沿父会话链与子代理首条消息的 sender 追溯。返回 { value, reason }：
+ * - value 为 true / false 是定论（reason：project 属于该项目 | other_project 属于别的项目 | no_project 还没建过「天工演进」项目 |
+ *   parent 随父会话 | outside_project 不属于任何项目且工作区不在天工目录 | cached 沿用已缓存的结论 | invalid、cycle 编号不合法或父会话链成环）
+ * - value 为 null 是判不了，本轮不下结论：config_unreadable 会话属于某个项目而「天工演进」项目编号读不到（config.json 读不出）|
+ *   summary_gap 会话摘要里暂时查不到这个会话或会话库读不到 | project_empty 摘要行在、所属项目为空且看不出工作区
+ *   （摘要可能晚于会话写入，空的所属项目不能当成「不属于」）
+ * useCache 为 false 时不沿用这个会话自己已缓存的结论（用于复查），父会话照常沿用
  */
-function isEvolveConversation(convId, ctx, depth = 0) {
+function evolveVerdictOf(convId, ctx, depth = 0, { useCache = true } = {}) {
   const cid = String(convId || '').trim();
-  if (!cid || depth > 3 || !isSafeConversationId(cid)) return false;
+  if (!cid || depth > 3 || !isSafeConversationId(cid)) return { value: false, reason: 'invalid' };
+  // 还没创建过「天工演进」项目：编号先写进 config.json 才建项目、才拉起提炼会话，此前出现的会话都不可能属于它
+  if (!ctx.evolveProjectId && !ctx.evolveProjectUnknown) return { value: false, reason: 'no_project' };
+  const known = ctx.state.sessions[cid];
+  if (useCache) {
+    if (known?.evolveChecked) return { value: known.evolveExcluded === true, reason: 'cached' };
+    if (ctx.memo.has(cid)) return ctx.memo.get(cid);
+  }
+  ctx.memo.set(cid, { value: false, reason: 'cycle' });
+  const sum = summaryFor(ctx, cid);
+  const projectId = String(sum?.projectId || '').trim();
+  let verdict;
+  if (projectId) {
+    if (ctx.evolveProjectUnknown) verdict = { value: null, reason: 'config_unreadable' };
+    else verdict = projectId === ctx.evolveProjectId ? { value: true, reason: 'project' } : { value: false, reason: 'other_project' };
+  } else {
+    verdict = verdictFromParents(cid, sum, ctx, depth);
+  }
+  ctx.memo.set(cid, verdict);
+  return verdict;
+}
+
+/**
+ * 判不了时记一次复查（pending 为 { firstMs, checks, reason } 或 null，返回新的复查记录与是否到了上限）：
+ * 按原因取 EVOLVE_PENDING_LIMITS，连续判不了达到次数且距第一次达到时长即到上限；config_unreadable 没有上限
+ */
+function notePendingEvolveCheck(pending, reason, nowMs) {
+  const next = pending && typeof pending === 'object'
+    ? { firstMs: Number(pending.firstMs) || nowMs, checks: (Number(pending.checks) || 0) + 1, reason }
+    : { firstMs: nowMs, checks: 1, reason };
+  const limit = Object.prototype.hasOwnProperty.call(EVOLVE_PENDING_LIMITS, reason) ? EVOLVE_PENDING_LIMITS[reason] : null;
+  const expired = Boolean(limit) && next.checks >= limit.checks && nowMs - next.firstMs >= limit.ms;
+  return { pending: next, expired };
+}
+
+/**
+ * 判断窗口外会话（只出现在事件日志里）的归属，判不了时按复查上限处理：返回 true / false / null（null 表示本轮继续暂存）
+ */
+function resolveOutsideEvolveVerdict(cid, ctx, nowMs) {
   const known = ctx.state.sessions[cid];
   if (known?.evolveChecked) return known.evolveExcluded === true;
-  if (ctx.memo.has(cid)) return ctx.memo.get(cid);
-  ctx.memo.set(cid, false);
-
-  let result = false;
-  const sum = summaryFor(ctx, cid);
-  const projectId = String(sum?.projectId || '');
-  if (projectId && ctx.evolveProjectUnknown) {
-    result = null;
-  } else if (ctx.evolveProjectId && sum && projectId === ctx.evolveProjectId) {
-    result = true;
-  } else {
-    const parent = sum?.parentConversationId ? isEvolveConversation(sum.parentConversationId, ctx, depth + 1) : false;
-    if (parent !== false) {
-      result = parent;
-    } else {
-      const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
-      const firstType = String(first?.type || '').toUpperCase();
-      const firstContent = typeof first?.content === 'string' ? first.content : '';
-      if (firstType === 'SYSTEM_MESSAGE') {
-        const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(firstContent);
-        if (m && m[1] !== cid) result = isEvolveConversation(m[1], ctx, depth + 1);
-      }
+  const verdict = evolveVerdictOf(cid, ctx);
+  const book = ctx.state.evolvePendingOutside;
+  if (verdict.value !== null) {
+    if (book[cid]) {
+      delete book[cid];
+      ctx.dirty = true;
     }
+    return verdict.value;
   }
-  ctx.memo.set(cid, result);
-  return result;
+  if (!ctx.outsideNoted.has(cid)) {
+    ctx.outsideNoted.add(cid);
+    const noted = notePendingEvolveCheck(book[cid], verdict.reason, nowMs);
+    ctx.dirty = true;
+    if (noted.expired) {
+      delete book[cid];
+      ctx.outsideExpired.add(cid);
+      return false;
+    }
+    book[cid] = noted.pending;
+  }
+  return ctx.outsideExpired.has(cid) ? false : null;
 }
 
 function findGitRoot(startPath) {
@@ -1688,10 +1855,13 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
 
 /**
  * 兜底补记（§5.2）：本轮没调 memory_save 的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案。
- * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录：记忆意图按本轮写入落在工作区内外决定去向（§2.5）
+ * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录：记忆意图按本轮写入落在工作区内外决定去向（§2.5）；
+ * 天工登记的工作区作为已知工作区传给提案构造（只读一次，读不到按空列表）：写进另一个已知工作区时去向待定、
+ * 与本工作区哈希相同的已知工作区（worktree 会话写进主仓库）算工作区内
  */
 export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now(), resolveWorkspaceRoot = null } = {}) {
   const out = { created: 0, merged: 0, rejected: 0 };
+  let knownWorkspaces = null;
   for (const sig of Array.isArray(signals) ? signals : []) {
     const type = String(sig?.signalType || '');
     if (type !== 'memory_intent' && type !== 'user_feedback') continue;
@@ -1712,8 +1882,16 @@ export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked =
         workspaceRoot = '';
       }
     }
+    if (type === 'memory_intent' && knownWorkspaces === null) {
+      try {
+        const metas = listRecordedWorkspaceMetas({ dataDir });
+        knownWorkspaces = Array.isArray(metas) ? metas : [];
+      } catch {
+        knownWorkspaces = [];
+      }
+    }
     const proposal = type === 'memory_intent'
-      ? buildIntentProposal({ ...base, workspaceRoot, writes: Array.isArray(payload.writes) ? payload.writes : [] })
+      ? buildIntentProposal({ ...base, workspaceRoot, writes: Array.isArray(payload.writes) ? payload.writes : [], knownWorkspaces: knownWorkspaces || [] })
       : buildCorrectionProposal({ ...base, category: String(payload.category || sig.target || '') });
     const res = createInboxProposal(proposal, { dataDir, skipIfLocked, now });
     if (res?.deduplicated) out.merged += 1;
@@ -1807,6 +1985,12 @@ export function collectFrictionSignalsOnce({
     });
     // 「天工演进」项目编号读不到（config.json 读不出）时不当作「没有编号」：属于某个项目的会话本轮不下结论
     const evolveProject = readEvolveProjectId({ dataDir });
+    let tiangongHomeKey = '';
+    try {
+      tiangongHomeKey = canonicalPathKeyOf(resolveTiangongHomeForData(dataDir));
+    } catch {
+      tiangongHomeKey = '';
+    }
     const evolveCtx = {
       state,
       memo: new Map(),
@@ -1814,9 +1998,13 @@ export function collectFrictionSignalsOnce({
       loadSummary: (cid) => readConversationSummaries({ appDataDir, conversationIds: [cid] })[0] || null,
       evolveProjectId: evolveProject.ok ? evolveProject.projectId : '',
       evolveProjectUnknown: !evolveProject.ok,
-      brainDir: join(getAntigravityRoot(appDataDir), 'brain')
+      brainDir: join(getAntigravityRoot(appDataDir), 'brain'),
+      tiangongHomeKey,
+      outsideNoted: new Set(),
+      outsideExpired: new Set(),
+      dirty: false
     };
-
+    // 窗口里批量查过的会话摘要之外（事件日志里的会话、子代理的父会话）按需再查；事件涉及的会话在处理事件前一次查完
     const collectedSignals = [];
     let scannedSessions = 0;
 
@@ -1837,13 +2025,25 @@ export function collectFrictionSignalsOnce({
       }
 
       if (!prev.evolveChecked) {
-        const verdict = isEvolveConversation(item.convId, evolveCtx);
-        if (verdict === null) {
-          // 判不了是不是提炼会话（「天工演进」项目编号读不到）：本轮不扫描、不推进游标、不缓存结论，配置恢复后再判
-          continue;
+        const verdict = evolveVerdictOf(item.convId, evolveCtx);
+        if (verdict.value === null) {
+          // 判不了是不是提炼会话（会话摘要里暂时查不到、会话库读不到、所属项目为空，或「天工演进」项目编号读不到）：
+          // 本轮不扫描、不推进游标、不缓存结论，下一轮再查；超过复查上限后按「不是提炼会话」定论
+          const noted = notePendingEvolveCheck(prev.evolvePending, verdict.reason, nowMs);
+          if (!noted.expired) {
+            prev.evolvePending = noted.pending;
+            // 只记最近看到的时间（采集状态按它过期清理），不动游标与修改时间，下一轮照常复查
+            prev.lastSeenMs = nowMs;
+            state.sessions[item.convId] = prev;
+            stateDirty = true;
+            continue;
+          }
+          prev.evolveExcluded = false;
+        } else {
+          prev.evolveExcluded = verdict.value;
         }
-        prev.evolveExcluded = verdict;
         prev.evolveChecked = true;
+        prev.evolvePending = null;
         stateDirty = true;
       }
       if (prev.evolveExcluded) {
@@ -1886,16 +2086,46 @@ export function collectFrictionSignalsOnce({
       now: nowMs
     });
     if (eventsRes.changed) stateDirty = true;
-    collectedSignals.push(...eventsRes.signals.filter((sig) => {
+    // 门禁与逃生口事件：会话判定为提炼会话的不计入；判不了归属的（会话摘要暂时查不到、所属项目为空、编号读不到）
+    // 先暂存在采集状态里（事件游标已推进，直接丢弃会永久丢失用户会话里的事件），等能判定再计入或丢弃；
+    // 会话在窗口里的跟随窗口里的复查进度，窗口外的单独计复查次数，超过上限后照常计入
+    const pendingEvents = [...state.deferredEvents, ...eventsRes.signals];
+    const hadDeferred = state.deferredEvents.length > 0;
+    prefetchSummaries(evolveCtx, pendingEvents.map((sig) => sig?.conversationId), appDataDir);
+    const stillDeferred = [];
+    for (const sig of pendingEvents) {
       const cid = String(sig?.conversationId || '').trim();
-      if (!cid) return true;
+      if (!cid) {
+        collectedSignals.push(sig);
+        continue;
+      }
       const known = state.sessions[cid];
-      if (known?.evolveChecked) return known.evolveExcluded !== true;
-      // 未进入本轮会话窗口的会话按标题/父会话链/transcript 开头补查，结果仅缓存在本轮 memo；
-      // 判不了（「天工演进」项目编号读不到）的门禁事件照常计入，事件游标已推进，丢弃会永久丢失用户会话里的事件
-      return isEvolveConversation(cid, evolveCtx) !== true;
-    }));
-
+      let isEvolve;
+      if (known?.evolveChecked) {
+        isEvolve = known.evolveExcluded === true;
+      } else if (known?.evolvePending) {
+        // 窗口里正在复查的会话：事件跟着会话一起等
+        isEvolve = null;
+      } else {
+        isEvolve = resolveOutsideEvolveVerdict(cid, evolveCtx, nowMs);
+      }
+      if (isEvolve === null) stillDeferred.push(sig);
+      else if (isEvolve !== true) collectedSignals.push(sig);
+    }
+    if (evolveCtx.dirty) stateDirty = true;
+    // 暂存超出上限时最早的一批按「不是提炼会话」计入（不丢用户会话里的事件）
+    const overflow = stillDeferred.length > MAX_DEFERRED_EVENT_SIGNALS ? stillDeferred.splice(0, stillDeferred.length - MAX_DEFERRED_EVENT_SIGNALS) : [];
+    collectedSignals.push(...overflow);
+    const nextDeferred = stillDeferred.map((sig) => redactCredentialsDeepSafe(sig)).filter((sig) => sig && typeof sig.uid === 'string');
+    if (hadDeferred || nextDeferred.length > 0) stateDirty = true;
+    // 暂存的会话已不在采集状态里也不再出现时，复查记录随之清理
+    const deferredCids = new Set(nextDeferred.map((sig) => String(sig.conversationId || '')));
+    for (const cid of Object.keys(state.evolvePendingOutside)) {
+      if (!deferredCids.has(cid)) {
+        delete state.evolvePendingOutside[cid];
+        stateDirty = true;
+      }
+    }
     // memory_get 调用不入线索库，只用于回填 MCP 送达事件的会话编号（§6.6）
     const memoryGetCalls = [];
     for (let i = collectedSignals.length - 1; i >= 0; i -= 1) {
@@ -1997,6 +2227,8 @@ export function collectFrictionSignalsOnce({
     if (stateDirty) {
       state.updatedAt = nowMs;
       state.sessions = pruneCollectorSessions(state.sessions, nowMs);
+      // 暂存事件与线索入库同一轮落盘：入库失败或被独占锁让步时上面已提前返回、不写状态，下一轮按旧水位重来
+      state.deferredEvents = nextDeferred;
       atomicWriteFileSync(statePath, JSON.stringify(state) + '\n');
     }
 
@@ -2009,7 +2241,9 @@ export function collectFrictionSignalsOnce({
       mergedPending,
       feedback,
       deliveryBackfill,
-      backfilledWorkspaceSignals: backfill.updated
+      backfilledWorkspaceSignals: backfill.updated,
+      deferredEvents: nextDeferred.length,
+      evolvePendingSessions: Object.values(state.sessions).filter((s) => s?.evolvePending).length + Object.keys(state.evolvePendingOutside).length
     };
   } catch {
     return baseResult;

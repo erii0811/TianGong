@@ -510,43 +510,254 @@ function tokenizeShellWords(text) {
 }
 
 const COMMAND_PREFIX_WORDS = new Set(['sudo', '&', '.', 'call', 'time', 'nohup', 'env', 'exec', 'command', 'builtin', 'start', 'invoke-expression', 'iex']);
+// 表达式求值前缀：后面跟的是一段带引号的脚本时取出来再判断（iex "Remove-Item a"）
+const EVAL_PREFIX_WORDS = new Set(['invoke-expression', 'iex']);
 const FILE_MUTATING_WORDS = new Set([
   'rm', 'del', 'erase', 'rmdir', 'rd', 'mv', 'move', 'cp', 'copy', 'xcopy', 'robocopy', 'mkdir', 'md', 'touch', 'ren', 'rename',
   'ln', 'chmod', 'chown', 'truncate', 'unlink', 'shred', 'ni', 'ri', 'rni', 'mi', 'cpi', 'sc', 'ac', 'clc',
   'remove-item', 'move-item', 'copy-item', 'new-item', 'set-item', 'rename-item', 'clear-item', 'set-itemproperty',
   'new-itemproperty', 'remove-itemproperty', 'rename-itemproperty', 'clear-content', 'set-content', 'add-content', 'out-file',
-  'export-csv', 'export-clixml', 'expand-archive', 'compress-archive'
+  'export-csv', 'export-clixml', 'expand-archive', 'compress-archive', 'start-bitstransfer',
+  // 装依赖（PowerShell 模块与脚本、Python 虚拟环境）
+  'install-module', 'uninstall-module', 'update-module', 'save-module', 'install-package', 'uninstall-package',
+  'install-script', 'uninstall-script', 'update-script', 'save-script', 'install-psresource', 'uninstall-psresource',
+  'update-psresource', 'save-psresource', 'virtualenv'
 ]);
 const PACKAGE_MUTATING = Object.freeze({
-  npm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'up', 'upgrade', 'publish', 'version', 'link', 'unlink', 'ci', 'dedupe', 'prune'],
-  pnpm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'publish', 'link', 'unlink', 'prune'],
+  npm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'up', 'upgrade', 'publish', 'version', 'link', 'unlink', 'ci', 'dedupe', 'prune', 'install-test', 'it', 'install-ci-test', 'cit'],
+  pnpm: ['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'publish', 'link', 'unlink', 'prune', 'import'],
   yarn: ['', 'install', 'add', 'remove', 'upgrade', 'up', 'publish', 'version', 'link', 'unlink'],
   bun: ['install', 'i', 'add', 'remove', 'rm', 'update', 'upgrade', 'publish', 'link', 'unlink'],
   pip: ['install', 'uninstall'],
   pip3: ['install', 'uninstall'],
-  uv: ['add', 'remove', 'sync', 'pip'],
+  pipx: ['install', 'uninstall', 'upgrade', 'upgrade-all', 'reinstall', 'reinstall-all', 'inject', 'uninject', 'ensurepath'],
+  uv: ['add', 'remove', 'sync', 'lock', 'venv', 'init'],
   poetry: ['add', 'remove', 'install', 'update', 'lock'],
   pipenv: ['install', 'uninstall', 'update', 'lock'],
-  dotnet: ['add', 'new', 'publish', 'remove'],
+  conda: ['install', 'remove', 'uninstall', 'update', 'upgrade', 'create'],
+  mamba: ['install', 'remove', 'uninstall', 'update', 'upgrade', 'create'],
+  micromamba: ['install', 'remove', 'uninstall', 'update', 'upgrade', 'create'],
+  dotnet: ['add', 'new', 'publish', 'remove', 'restore'],
   cargo: ['add', 'install', 'publish', 'remove', 'update'],
   go: ['get', 'install'],
+  gem: ['install', 'uninstall', 'update'],
+  bundle: ['install', 'update', 'add', 'remove'],
+  composer: ['install', 'require', 'remove', 'update', 'create-project'],
+  corepack: ['enable', 'disable', 'install', 'prepare', 'use', 'up'],
   winget: ['install', 'uninstall', 'upgrade'],
   choco: ['install', 'uninstall', 'upgrade'],
   scoop: ['install', 'uninstall', 'update'],
-  brew: ['install', 'uninstall', 'upgrade'],
-  apt: ['install', 'remove', 'purge', 'upgrade'],
-  'apt-get': ['install', 'remove', 'purge', 'upgrade']
+  brew: ['install', 'uninstall', 'upgrade', 'reinstall', 'tap', 'untap'],
+  apt: ['install', 'remove', 'purge', 'upgrade', 'autoremove', 'dist-upgrade', 'full-upgrade', 'reinstall'],
+  'apt-get': ['install', 'remove', 'purge', 'upgrade', 'autoremove', 'dist-upgrade', 'reinstall'],
+  dnf: ['install', 'remove', 'erase', 'update', 'upgrade', 'reinstall', 'downgrade', 'autoremove'],
+  yum: ['install', 'remove', 'erase', 'update', 'upgrade', 'reinstall', 'downgrade', 'autoremove'],
+  snap: ['install', 'remove', 'refresh']
 });
+// 子命令下还要再看一级的包管理器写法（dotnet tool install、uv pip install 等）
+const PACKAGE_NESTED_MUTATING = Object.freeze({
+  dotnet: { tool: ['install', 'uninstall', 'update', 'restore'], workload: ['install', 'uninstall', 'update', 'restore', 'repair'] },
+  uv: { pip: ['install', 'uninstall', 'sync'], tool: ['install', 'uninstall', 'upgrade'], python: ['install', 'uninstall'] },
+  yarn: { global: ['add', 'remove', 'upgrade'] }
+});
+// 包管理器在子命令之前可以带的取值参数（pnpm -C <目录> install、npm --prefix <目录> install 等；按小写比较）
+const PACKAGE_VALUE_OPTIONS = Object.freeze({
+  npm: ['--prefix', '-w', '--workspace', '--registry', '--cache', '--userconfig', '--globalconfig', '--loglevel', '--location'],
+  pnpm: ['-c', '--dir', '--filter', '-f', '--reporter', '--loglevel', '--store-dir', '--workspace-concurrency'],
+  yarn: ['--cwd', '--registry', '--cache-folder', '--modules-folder', '--network-timeout'],
+  bun: ['--cwd', '--config'],
+  pip: ['--proxy', '--python', '--cache-dir', '--log', '--timeout', '--retries', '--cert', '--client-cert', '--exists-action'],
+  pip3: ['--proxy', '--python', '--cache-dir', '--log', '--timeout', '--retries', '--cert', '--client-cert', '--exists-action'],
+  poetry: ['-c', '--directory', '-p', '--project'],
+  uv: ['--directory', '--project', '--cache-dir', '--config-file'],
+  conda: ['-n', '--name', '-p', '--prefix'],
+  go: ['-c']
+});
+const PYTHON_WORDS_RE = /^(?:python(?:\d+(?:\.\d+)*)?|pythonw|py)$/;
+// python -m 后面这些模块会创建虚拟环境或安装 pip，本身就是改动
+const PYTHON_MUTATING_MODULES = new Set(['venv', 'virtualenv', 'ensurepip']);
 const GIT_MUTATING_SUBCOMMANDS = new Set([
   'commit', 'push', 'add', 'reset', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'rm', 'mv', 'restore', 'clean', 'apply',
-  'am', 'revert', 'pull', 'init', 'clone', 'gc', 'prune', 'notes'
+  'am', 'revert', 'pull', 'init', 'clone', 'gc', 'prune', 'notes',
+  // 写对象库、引用与索引的底层命令
+  'update-index', 'update-ref', 'read-tree', 'checkout-index', 'filter-branch', 'filter-repo', 'repack', 'pack-refs', 'fast-import',
+  'commit-tree', 'mktree', 'mktag'
 ]);
+// git 子命令下再看一级的写法（只读形式不算；'' 表示不带下一级时也写）
+const GIT_NESTED_MUTATING = Object.freeze({
+  'sparse-checkout': ['set', 'add', 'init', 'reapply', 'disable'],
+  bisect: ['start', 'good', 'bad', 'new', 'old', 'skip', 'reset', 'run', 'replay'],
+  lfs: ['install', 'uninstall', 'track', 'untrack', 'pull', 'fetch', 'checkout', 'push', 'migrate', 'prune', 'update'],
+  maintenance: ['run', 'start', 'stop', 'register', 'unregister'],
+  reflog: ['expire', 'delete'],
+  bundle: ['create'],
+  rerere: ['', 'clear', 'forget', 'gc']
+});
 const GIT_VALUE_OPTIONS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
-const OUTPUT_FILE_FLAGS = new Set(['-outfile', '--outfile', '--out-file', '--output-file', '--out', '--outdir', '--out-dir', '-outputpath']);
+// git 把结果写进文件的输出参数：diff 家族（diff、log、show、format-patch 等）的 --output，archive 与 format-patch 的 -o
+const GIT_OUTPUT_FLAG_RE = /^--output(?:=|$)/;
+const GIT_OUTPUT_DIR_FLAG_RE = /^(?:-o|--output-directory(?:=.*)?)$/;
+const OUTPUT_FILE_FLAGS = new Set([
+  '-outfile', '--outfile', '--out-file', '--output-file', '--out', '--outdir', '--out-dir', '-outputpath',
+  '-redirectstandardoutput', '-redirectstandarderror'
+]);
 
 function commandWordOf(token) {
   const base = String(token || '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop().toLowerCase();
   return base.replace(/\.(?:exe|cmd|bat|ps1)$/, '');
+}
+
+/**
+ * 包管理器名归一：pip3.11、pip3 这类带版本号的 pip 都按 pip 判断
+ */
+function packageManagerOf(word) {
+  return /^pip\d+(?:\.\d+)*$/.test(word) ? 'pip' : word;
+}
+
+/**
+ * 只取表里自有的数组取值（命令里的 constructor、__proto__ 之类不会查到原型链上）
+ */
+function ownList(table, key) {
+  return table && Object.prototype.hasOwnProperty.call(table, key) && Array.isArray(table[key]) ? table[key] : null;
+}
+
+const NULL_DEVICE_RE = /^(?:nul|\$null|\/dev\/null)$/i;
+
+/**
+ * 包管理器命令是否装、删、升级依赖或改锁文件：跳过子命令前的全局参数（带值的参数连同取值一起跳过），
+ * 子命令命中改动类，或「子命令 + 下一级」命中（dotnet tool install、uv pip install 等）
+ */
+function isPackageCommandMutating(manager, args) {
+  const list = ownList(PACKAGE_MUTATING, manager);
+  if (!list) return false;
+  const lower = args.map((a) => a.toLowerCase());
+  const valueOpts = ownList(PACKAGE_VALUE_OPTIONS, manager) || [];
+  let k = 0;
+  while (k < lower.length && lower[k].startsWith('-')) k += valueOpts.includes(lower[k]) ? 2 : 1;
+  const sub = k < lower.length ? lower[k] : '';
+  if (list.includes(sub)) return true;
+  const nestedTable = Object.prototype.hasOwnProperty.call(PACKAGE_NESTED_MUTATING, manager) ? PACKAGE_NESTED_MUTATING[manager] : null;
+  const nested = ownList(nestedTable, sub);
+  if (!nested) return false;
+  let n = k + 1;
+  while (n < lower.length && lower[n].startsWith('-')) n += 1;
+  return nested.includes(n < lower.length ? lower[n] : '');
+}
+
+/**
+ * python / py 以 -m 运行的模块：返回 { module, rest }；-c 内联脚本、脚本文件或没有 -m 时返回 null
+ */
+function pythonModuleInvocationOf(args) {
+  for (let k = 0; k < args.length; k += 1) {
+    const a = args[k];
+    if (a === '-m') return { module: String(args[k + 1] || '').toLowerCase(), rest: args.slice(k + 2) };
+    if (/^-m[A-Za-z_]/.test(a)) return { module: a.slice(2).toLowerCase(), rest: args.slice(k + 1) };
+    if (a === '-c' || !a.startsWith('-')) return null;
+    // 带值的解释器选项（-X utf8、-W ignore）；py 启动器的版本选项（-3、-3.11、-V:3.11）不带值
+    if (a === '-X' || a === '-W') k += 1;
+  }
+  return null;
+}
+
+const PYTHON_PACKAGE_MODULES = new Set(['pip', 'pipx', 'uv', 'poetry', 'pipenv']);
+
+// powershell.exe（5.1）带值的启动参数（允许前缀缩写）；没有 -Command / -File / -EncodedCommand 时，其后第一个非参数词起的全部内容按命令执行
+const POWERSHELL_VALUE_PARAMS = ['executionpolicy', 'windowstyle', 'inputformat', 'outputformat', 'version', 'psconsolefile', 'configurationname', 'workingdirectory', 'settingsfile', 'customshellhost'];
+
+/**
+ * 包了一层的 Shell 里的脚本文本（取不出时返回空串）：
+ * powershell / pwsh -Command（含 -c 与 -com… 缩写）与 -EncodedCommand，bash / sh / zsh -c（含 -lc、-ec 等组合），cmd /c、/k；
+ * powershell.exe 不带 -Command 直接跟命令（其默认参数是 -Command；pwsh 默认是 -File，脚本文件判断不了）
+ * （iex / Invoke-Expression 按命令前缀处理，见 isSegmentMutating）
+ */
+function wrappedScriptOf(word, args, lowerArgs) {
+  if (['powershell', 'pwsh', 'bash', 'sh', 'zsh', 'cmd'].includes(word)) {
+    const isShFamily = word === 'bash' || word === 'sh' || word === 'zsh';
+    const isPs = word === 'powershell' || word === 'pwsh';
+    const flagIdx = lowerArgs.findIndex((a) => ['-c', '-command', '/c', '/k', '-lc', '-ic'].includes(a) ||
+      (isPs && a.length >= 4 && '-command'.startsWith(a)) ||
+      (isShFamily && /^-[a-z]*c[a-z]*$/.test(a)));
+    if (flagIdx >= 0) return args.slice(flagIdx + 1).join(' ');
+    if (isPs) {
+      const encIdx = lowerArgs.findIndex((a) => a === '-e' || a === '-ec' || (a.length >= 4 && '-encodedcommand'.startsWith(a)));
+      if (encIdx >= 0 && /^[A-Za-z0-9+/=]{4,}$/.test(String(args[encIdx + 1] || ''))) {
+        try {
+          return Buffer.from(String(args[encIdx + 1]), 'base64').toString('utf16le');
+        } catch {
+          return '';
+        }
+      }
+    }
+    if (word === 'powershell') {
+      for (let k = 0; k < args.length; k += 1) {
+        const a = lowerArgs[k];
+        if (!a.startsWith('-') || a === '-') return args.slice(k).join(' ');
+        const p = a.slice(1);
+        if (p.length >= 2 && 'file'.startsWith(p)) return '';
+        if (p.length >= 2 && POWERSHELL_VALUE_PARAMS.some((v) => v.startsWith(p))) k += 1;
+      }
+    }
+    return '';
+  }
+  return '';
+}
+
+// Start-Process 的参数（PowerShell 允许无歧义的前缀缩写）
+const START_PROCESS_VALUE_PARAMS = ['credential', 'redirectstandarderror', 'redirectstandardinput', 'redirectstandardoutput', 'windowstyle', 'workingdirectory', 'verb'];
+const START_PROCESS_SWITCH_PARAMS = ['loaduserprofile', 'nonewwindow', 'passthru', 'usenewenvironment', 'wait'];
+
+/**
+ * Start-Process <程序> [-ArgumentList <参数>]：拼回「程序 参数」这条命令再判断（ArgumentList 的逗号数组按空格连接）；
+ * 没有给程序时返回空串
+ */
+function startProcessCommandOf(args) {
+  let filePath = '';
+  let argList = '';
+  let hasArgList = false;
+  const positional = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const a = args[k];
+    if (!a.startsWith('-') || a.length < 2) {
+      positional.push(a);
+      continue;
+    }
+    const p = a.slice(1).toLowerCase();
+    if (p === 'args' || 'argumentlist'.startsWith(p)) {
+      argList = String(args[k + 1] || '');
+      hasArgList = true;
+      k += 1;
+    } else if (p === 'path' || p === 'pspath' || 'filepath'.startsWith(p)) {
+      filePath = String(args[k + 1] || '');
+      k += 1;
+    } else if (START_PROCESS_VALUE_PARAMS.some((v) => v.startsWith(p)) && !START_PROCESS_SWITCH_PARAMS.some((v) => v.startsWith(p))) {
+      k += 1;
+    }
+  }
+  if (!filePath) filePath = String(positional.shift() || '');
+  if (!hasArgList && positional.length > 0) argList = positional.join(' ');
+  if (!filePath.trim()) return '';
+  const program = /\s/.test(filePath) ? `"${filePath}"` : filePath;
+  return `${program} ${argList.replace(/,/g, ' ')}`.trim();
+}
+
+/**
+ * git 会写文件的输出参数：--output / --output=（diff、log、show 等）、archive 的 -o，format-patch 的 -o 与 --output-directory；
+ * 指向空设备（NUL、$null、/dev/null）的不算
+ */
+function gitWritesOutputFile(sub, rest) {
+  const valueOf = (k) => {
+    const a = rest[k];
+    const eq = a.indexOf('=');
+    return eq >= 0 ? a.slice(eq + 1) : String(rest[k + 1] || '');
+  };
+  for (let k = 0; k < rest.length; k += 1) {
+    const a = rest[k];
+    const outputFile = GIT_OUTPUT_FLAG_RE.test(a);
+    const outputDir = (sub === 'archive' || sub === 'format-patch') && GIT_OUTPUT_DIR_FLAG_RE.test(a);
+    if ((outputFile || outputDir) && !NULL_DEVICE_RE.test(valueOf(k).trim())) return true;
+  }
+  // format-patch 不带 --stdout 时把补丁写成文件（当前目录或 -o 指定的目录）
+  return sub === 'format-patch' && !rest.includes('--stdout');
 }
 
 function isGitMutating(args) {
@@ -568,6 +779,20 @@ function isGitMutating(args) {
   const flags = rest.filter((t) => t.startsWith('-'));
   const positional = rest.filter((t) => !t.startsWith('-'));
   if (GIT_MUTATING_SUBCOMMANDS.has(sub)) return true;
+  if (gitWritesOutputFile(sub, rest)) return true;
+  const nested = ownList(GIT_NESTED_MUTATING, sub);
+  if (nested) return nested.includes(String(positional[0] || '').toLowerCase());
+  // merge-file 不带 -p / --stdout 时把合并结果写回第一个文件
+  if (sub === 'merge-file') return !flags.some((f) => f === '-p' || f === '--stdout');
+  // replace：-l / --list 只列出，其余（建立、删除、编辑替换对象）都写引用
+  if (sub === 'replace') {
+    if (flags.some((f) => /^(?:-l|--list|--format)/.test(f))) return false;
+    return positional.length > 0 || flags.some((f) => /^(?:-d|-e|-g|-f|--delete|--edit|--graft|--convert-graft-file|--force)$/.test(f));
+  }
+  // symbolic-ref：一个参数是读，两个参数或 -d 是写
+  if (sub === 'symbolic-ref') return positional.length >= 2 || flags.some((f) => f === '-d' || f === '--delete');
+  // hash-object 只有 -w 才写对象库
+  if (sub === 'hash-object') return flags.includes('-w');
   if (sub === 'stash') return !['list', 'show'].includes(String(positional[0] || '').toLowerCase());
   if (sub === 'tag') {
     if (flags.some((f) => /^(?:-d|-a|-s|-f|-m|-F|-u|--delete|--annotate|--sign|--force|--message|--file)$/.test(f))) return true;
@@ -591,40 +816,71 @@ function isGitMutating(args) {
 }
 
 /**
- * 判断单条命令（已去掉语句分隔符）是否为改动类操作；masked 为引号内容替换成占位后的同长度文本
+ * 判断单条命令（已去掉语句分隔符）是否为改动类操作；masked 为引号内容替换成占位后的同长度文本。
+ * 各类写法逐条判断，任何一条判为改动即算改动（git 只读子命令之后照样看重定向与输出参数）
  */
 function isSegmentMutating(original, masked, depth) {
   const tokens = tokenizeShellWords(original);
   let i = 0;
-  while (i < tokens.length && (COMMAND_PREFIX_WORDS.has(tokens[i].toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i += 1;
+  let evalPrefix = false;
+  while (i < tokens.length && (COMMAND_PREFIX_WORDS.has(tokens[i].toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) {
+    if (EVAL_PREFIX_WORDS.has(tokens[i].toLowerCase())) evalPrefix = true;
+    i += 1;
+  }
   if (i >= tokens.length) return false;
+  // iex / Invoke-Expression 后面是一段脚本文本：整段取出来按命令再判断（iex "Remove-Item a"、iex 'ri . -r -fo'）
+  if (evalPrefix && depth < 2) {
+    const script = tokens.slice(i).filter((t) => !/^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i.test(t)).join(' ');
+    if (script && isLikelyMutatingCommandInternal(script, depth + 1)) return true;
+  }
   const word = commandWordOf(tokens[i]);
   const args = tokens.slice(i + 1);
   const lowerArgs = args.map((a) => a.toLowerCase());
 
-  // 包了一层的 Shell：取出脚本文本再判断一次
-  if (depth < 2 && ['powershell', 'pwsh', 'bash', 'sh', 'zsh', 'cmd'].includes(word)) {
-    const flagIdx = lowerArgs.findIndex((a) => ['-c', '-command', '/c', '/k', '-lc', '-ic'].includes(a));
-    if (flagIdx >= 0) {
-      const script = args.slice(flagIdx + 1).join(' ');
-      if (script && isLikelyMutatingCommandInternal(script, depth + 1)) return true;
+  // 包了一层的 Shell 与 Start-Process：取出里面的命令再判断一次
+  if (depth < 2) {
+    const script = wrappedScriptOf(word, args, lowerArgs);
+    if (script && isLikelyMutatingCommandInternal(script, depth + 1)) return true;
+    if (word === 'start-process' || word === 'saps') {
+      const inner = startProcessCommandOf(args);
+      if (inner && isLikelyMutatingCommandInternal(inner, depth + 1)) return true;
     }
   }
   if (FILE_MUTATING_WORDS.has(word)) return true;
-  if (word === 'git') return isGitMutating(args);
-  const pkg = PACKAGE_MUTATING[word];
-  if (pkg) {
-    const sub = String(lowerArgs.find((a) => !a.startsWith('-')) || '');
-    if (pkg.includes(sub)) return true;
+  if (word === 'git' && isGitMutating(args)) return true;
+  const manager = packageManagerOf(word);
+  if (ownList(PACKAGE_MUTATING, manager) && isPackageCommandMutating(manager, args)) return true;
+  if (PYTHON_WORDS_RE.test(word)) {
+    // python -m pip install …、py -3 -m pip uninstall …、python -m venv .venv 等
+    const inv = pythonModuleInvocationOf(args);
+    if (inv) {
+      if (PYTHON_MUTATING_MODULES.has(inv.module)) return true;
+      if (PYTHON_PACKAGE_MODULES.has(inv.module) && isPackageCommandMutating(packageManagerOf(inv.module), inv.rest)) return true;
+    }
   }
   if ((word === 'sed' || word === 'perl') && lowerArgs.some((a) => /^-[a-z]*i/.test(a) || a === '--in-place' || a.startsWith('--in-place='))) return true;
-  if (word === 'curl' || word === 'wget') {
+  if (word === 'curl') {
     // -o / --output 后面是空设备（NUL、/dev/null）时不写文件
     const outIdx = args.findIndex((a) => /^(?:-o|-O|--output|--remote-name|--output-document)$/.test(a) || /^-[A-Za-z]*[oO]$/.test(a));
-    if (outIdx >= 0 && !/^(?:nul|\$null|\/dev\/null)$/i.test(String(args[outIdx + 1] || ''))) return true;
+    if (outIdx >= 0 && !NULL_DEVICE_RE.test(String(args[outIdx + 1] || ''))) return true;
   }
+  if (word === 'wget') {
+    // wget 默认把下载内容存成文件；-O - 或 -O 空设备、--spider 只检查不落盘
+    if (lowerArgs.includes('--spider')) return false;
+    const outIdx = args.findIndex((a) => /^(?:-O|--output-document)$/.test(a));
+    const outVal = outIdx >= 0 ? String(args[outIdx + 1] || '') : (args.find((a) => a.startsWith('--output-document=')) || '').split('=').slice(1).join('=');
+    if (!(outVal === '-' || NULL_DEVICE_RE.test(outVal))) return true;
+  }
+  if (word === 'tar' || word === 'bsdtar') {
+    // 打包与解包都写文件；只列内容（-t / --list）不算
+    const modes = lowerArgs.filter((a) => /^-?[a-z]+$/.test(a) && !a.startsWith('--')).join('');
+    const listOnly = lowerArgs.includes('--list') || (/t/.test(modes) && !/[cxru]/.test(modes));
+    if (!listOnly && (/[cxru]/.test(modes) || lowerArgs.some((a) => /^--(?:create|extract|get|append|update)$/.test(a)))) return true;
+  }
+  if (word === 'unzip' && !lowerArgs.some((a) => /^-[a-z]*[lvtzp]/.test(a))) return true;
+  if (['7z', '7za', '7zr'].includes(word) && ['a', 'x', 'e', 'u', 'd', 'rn'].includes(lowerArgs.find((a) => !a.startsWith('-')) || '')) return true;
   if (lowerArgs.some((a) => OUTPUT_FILE_FLAGS.has(a.split('=')[0]))) return true;
-  if (word === 'tee-object' || word === 'tee') return args.some((a) => !a.startsWith('-'));
+  if ((word === 'tee-object' || word === 'tee') && args.some((a) => !a.startsWith('-'))) return true;
   // 重定向写文件（> / >>；2> 与 >&、到空设备的不算）
   return /(?:^|[^2&>=\-])>{1,2}\s*(?!&|\$?null\b|nul\b|\/dev\/null\b)[^\s|&]/i.test(masked);
 }

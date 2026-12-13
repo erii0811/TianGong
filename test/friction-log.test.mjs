@@ -34,6 +34,7 @@ import {
   getEvolutionDbPath,
   getPendingOffsetPath,
   insertFrictionSignals,
+  listInboxProposals,
   listProjectMemories,
   openEvolutionDb,
   readMemoryIndex,
@@ -44,6 +45,7 @@ import {
 } from '../src/core/evolution-store.mjs';
 import {
   collectFrictionSignalsOnce,
+  createFallbackMemoryProposals,
   extractCommandOutcome,
   extractTranscriptFrictionSignals,
   getFrictionCollectorStatePath,
@@ -75,16 +77,28 @@ function writeTranscriptLines(appDataDir, convId, entries) {
  * 写会话摘要库（只含采集器用到的列）并在天工目录 config.json 登记「天工演进」项目编号
  */
 function writeEvolveProjectFixture(dataDir, appDataDir, rows, projectId = 'evolve-project-0001') {
+  writeSummaryRows(appDataDir, rows);
+  updateTiangongConfig({ evolve: { projectId } }, resolveTiangongHomeForData(dataDir));
+  return projectId;
+}
+
+/**
+ * 写（或覆盖）会话摘要库里的行；workspace 给出时写成 AG 的 file:// 工作区地址
+ */
+function writeSummaryRows(appDataDir, rows) {
+  mkdirSync(appDataDir, { recursive: true });
   const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
   db.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
     conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '',
-    parent_conversation_id TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '', last_modified_time TEXT NOT NULL DEFAULT ''
+    parent_conversation_id TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '', last_modified_time TEXT NOT NULL DEFAULT '',
+    workspace_uris TEXT NOT NULL DEFAULT ''
   )`);
-  const stmt = db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, project_id, parent_conversation_id) VALUES (?, ?, ?, ?)');
-  for (const r of rows) stmt.run(r.id, r.title || '', r.projectId || '', r.parent || '');
+  const stmt = db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, project_id, parent_conversation_id, workspace_uris) VALUES (?, ?, ?, ?, ?)');
+  for (const r of rows) {
+    const uri = r.workspace ? `file:///${String(r.workspace).replace(/\\/g, '/').replace(/^\/+/, '')}` : '';
+    stmt.run(r.id, r.title || '', r.projectId || '', r.parent || '', uri);
+  }
   db.close();
-  updateTiangongConfig({ evolve: { projectId } }, resolveTiangongHomeForData(dataDir));
-  return projectId;
 }
 
 test.after(() => {
@@ -936,10 +950,11 @@ test('friction-collector: 「天工演进」项目里的提炼会话及其子代
     }
   ];
 
-  // 按项目识别：提炼主会话属于「天工演进」项目，标题与提示词不再参与判断
+  // 按项目识别：提炼主会话属于「天工演进」项目，标题与提示词不再参与判断；普通会话的工作区是用户自己的仓库
+  const normalWs = makeTempDir('tg-fc-evo-ws-');
   writeEvolveProjectFixture(dataDir, appDataDir, [
     { id: mainId, title: '天工语义提炼：Demo', projectId: 'evolve-project-0001' },
-    { id: normalId, title: '天工语义提炼：普通会话标题巧合', projectId: '' }
+    { id: normalId, title: '天工语义提炼：普通会话标题巧合', projectId: '', workspace: normalWs }
   ]);
   writeTranscriptLines(appDataDir, mainId, [
     { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' },
@@ -993,7 +1008,7 @@ test('friction-collector: config.json 读不出时「天工演进」项目编号
   ];
   writeEvolveProjectFixture(dataDir, appDataDir, [
     { id: mainId, title: '天工语义提炼：Demo', projectId: 'evolve-project-0001' },
-    { id: normalId, title: '修构建', projectId: '' }
+    { id: normalId, title: '修构建', projectId: '', workspace: makeTempDir('tg-fc-cfg-ws-') }
   ]);
   writeTranscriptLines(appDataDir, mainId, [
     { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' },
@@ -1139,4 +1154,230 @@ test('friction-collector: 回填不被最近 20 个不可解析会话饿死；�
   } finally {
     db.close();
   }
+});
+
+// =============================================================================
+// W1R2-15：会话摘要里暂时查不到时不把「不是提炼会话」永久缓存
+// =============================================================================
+
+const W1R2_15_EVOLVE_PID = 'evolve-project-0015';
+const failStepsAt = (base) => [
+  { type: 'PLANNER_RESPONSE', created_at: new Date(base).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: '"node -e \\"[x]\\""' } }] },
+  { type: 'GENERIC', created_at: new Date(base + 1000).toISOString(), content: "Command exited with code 1.\nCommand output:\nParserError: Missing type name after '['." }
+];
+
+function appendTranscriptLines(appDataDir, convId, entries) {
+  const filePath = join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+  writeFileSync(filePath, readFileSync(filePath, 'utf8') + entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+}
+
+function signalsByConversation(dataDir) {
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  if (!db) return {};
+  try {
+    const out = {};
+    for (const r of db.prepare('SELECT conversation_id AS c, signal_type AS t, COUNT(*) AS n FROM friction_signals GROUP BY conversation_id, signal_type').all()) {
+      out[`${r.c}:${r.t}`] = r.n;
+    }
+    return out;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 提炼会话 evo 与普通会话 normal 各有一次失败命令；first 决定第一轮采集时会话库的样子，之后补上正确的所属项目再采一轮
+ */
+function runLateSummaryScenario(first) {
+  const dataDir = makeTempDir('tg-fc-late-data-');
+  const appDataDir = makeTempDir('tg-fc-late-app-');
+  const wsRoot = makeTempDir('tg-fc-late-ws-');
+  const now = Date.parse('2026-12-12T10:00:00Z');
+  const evo = 'aaaaaaaa-1515-2222-3333-444444444444';
+  const normal = 'bbbbbbbb-1515-2222-3333-444444444444';
+  updateTiangongConfig({ evolve: { projectId: W1R2_15_EVOLVE_PID } }, resolveTiangongHomeForData(dataDir));
+  if (first === 'late_row') writeSummaryRows(appDataDir, [{ id: normal, workspace: wsRoot }]);
+  if (first === 'empty_project') writeSummaryRows(appDataDir, [{ id: evo, projectId: '' }, { id: normal, workspace: wsRoot }]);
+  if (first === 'db_unreadable') {
+    mkdirSync(appDataDir, { recursive: true });
+    writeFileSync(join(appDataDir, 'conversation_summaries.db'), 'not a sqlite database', 'utf8');
+  }
+  writeTranscriptLines(appDataDir, evo, [{ type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '执行一轮天工语义提炼（/evolve）' }, ...failStepsAt(now - 50_000)]);
+  writeTranscriptLines(appDataDir, normal, [{ type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '修一下构建' }, ...failStepsAt(now - 40_000)]);
+  appendEvent({ id: 'ev-late-evo', ts: now - 30_000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: evo, target: 'Remove-Item', reason: '拦截' }, { dataDir });
+  const wsMap = { [evo]: 'ws-late', [normal]: 'ws-late' };
+
+  const r1 = collectFrictionSignalsOnce({ dataDir, appDataDir, now, workspaceByConversation: wsMap });
+  const s1 = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  // 摘要补上正确的所属项目（会话库恢复可读），提炼会话又失败一次，再采一轮
+  if (first === 'db_unreadable') rmSync(join(appDataDir, 'conversation_summaries.db'), { force: true });
+  writeSummaryRows(appDataDir, [{ id: evo, projectId: W1R2_15_EVOLVE_PID }, { id: normal, workspace: wsRoot }]);
+  appendTranscriptLines(appDataDir, evo, failStepsAt(now + 60_000));
+  const r2 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 120_000, workspaceByConversation: wsMap });
+  const s2 = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  return { dataDir, evo, normal, r1, r2, s1, s2, signals: signalsByConversation(dataDir) };
+}
+
+for (const [first, label] of [
+  ['late_row', '摘要行晚到（第一轮会话库里还没有提炼会话这一行）'],
+  ['db_unreadable', '会话库暂时读不到（第一轮会话库文件读不出）'],
+  ['empty_project', '所属项目为空（第一轮提炼会话那一行的 project_id 还是空的）']
+]) {
+  test(`W1R2-15 ${label}：本轮不扫描、不推进游标、不缓存「不是提炼会话」，门禁事件暂存；补上所属项目后提炼会话按项目排除，暂存的门禁事件丢弃`, () => {
+    const { evo, normal, r1, r2, s1, s2, signals } = runLateSummaryScenario(first);
+    // 第一轮：提炼会话判不了，失败命令不采；普通会话照常采（会话库读不到时普通会话同样判不了，等下一轮）
+    assert.equal(s1.sessions[evo]?.evolveChecked === true, false, '判不了时不缓存结论');
+    assert.ok(s1.sessions[evo]?.evolvePending?.checks >= 1, '记下复查进度');
+    assert.equal(s1.sessions[evo]?.offset || 0, 0, '不推进游标');
+    assert.equal(r1.signalsByType.gate_intercept, 0, '判不了归属的门禁事件本轮不计入');
+    assert.equal((s1.deferredEvents || []).some((sig) => sig.conversationId === evo), true, '门禁事件暂存在采集状态里');
+    assert.equal(r1.deferredEvents, 1);
+    // 第二轮：所属项目已补上，提炼会话按项目排除
+    assert.equal(s2.sessions[evo].evolveChecked, true);
+    assert.equal(s2.sessions[evo].evolveExcluded, true, '补上所属项目后判为提炼会话');
+    assert.equal(s2.sessions[evo].evolvePending, null);
+    assert.equal(signals[`${evo}:cmd_fail`] || 0, 0, '提炼会话的失败命令一条都不进线索库');
+    assert.equal(signals[`${evo}:gate_intercept`] || 0, 0, '暂存的提炼会话门禁事件丢弃');
+    assert.equal((s2.deferredEvents || []).length, 0, '暂存清空');
+    assert.equal(signals[`${normal}:cmd_fail`], 1, '普通会话的失败命令照常采集（只采一次）');
+    assert.equal(s2.sessions[normal].evolveExcluded, false);
+    assert.equal(r2.deferredEvents, 0);
+  });
+}
+
+test('W1R2-15 复查上限：摘要一直查不到时，最多约半小时、6 轮后按「不是提炼会话」定论并补采，暂存的门禁事件照常计入；工作区明确不在天工目录的顶层会话不等', () => {
+  const dataDir = makeTempDir('tg-fc-limit-data-');
+  const appDataDir = makeTempDir('tg-fc-limit-app-');
+  const wsRoot = makeTempDir('tg-fc-limit-ws-');
+  const t0 = Date.parse('2026-12-12T11:00:00Z');
+  const ghost = 'cccccccc-1515-2222-3333-444444444444';
+  const normal = 'dddddddd-1515-2222-3333-444444444444';
+  updateTiangongConfig({ evolve: { projectId: W1R2_15_EVOLVE_PID } }, resolveTiangongHomeForData(dataDir));
+  writeSummaryRows(appDataDir, [{ id: normal, workspace: wsRoot }]);
+  writeTranscriptLines(appDataDir, ghost, [{ type: 'USER_INPUT', created_at: new Date(t0 - 60_000).toISOString(), content: '修一下' }, ...failStepsAt(t0 - 50_000)]);
+  writeTranscriptLines(appDataDir, normal, [{ type: 'USER_INPUT', created_at: new Date(t0 - 60_000).toISOString(), content: '修一下' }, ...failStepsAt(t0 - 40_000)]);
+  appendEvent({ id: 'ev-ghost', ts: t0 - 30_000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: ghost, target: 'Remove-Item', reason: '拦截' }, { dataDir });
+
+  const first = collectFrictionSignalsOnce({ dataDir, appDataDir, now: t0, windowMs: 7 * 24 * 3600_000 });
+  assert.equal(first.signalsByType.cmd_fail, 1, '工作区明确不在天工目录的普通会话第一轮就采');
+  // Sidecar 每 5 分钟采集一次：前几轮一直判不了
+  let last = first;
+  for (let i = 1; i <= 4; i += 1) {
+    last = collectFrictionSignalsOnce({ dataDir, appDataDir, now: t0 + i * 5 * 60_000, windowMs: 7 * 24 * 3600_000 });
+    assert.equal(last.signalsByType.cmd_fail, 0, `第 ${i + 1} 轮仍在等摘要`);
+    assert.equal(last.signalsByType.gate_intercept, 0);
+  }
+  const mid = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.equal(mid.sessions[ghost].evolveChecked, false);
+  assert.equal(mid.sessions[ghost].evolvePending.reason, 'summary_gap');
+  // 达到 6 轮且满半小时：定论为不是提炼会话，失败命令与门禁事件补采（内容没丢）
+  last = collectFrictionSignalsOnce({ dataDir, appDataDir, now: t0 + 31 * 60_000, windowMs: 7 * 24 * 3600_000 });
+  assert.equal(last.signalsByType.cmd_fail, 1, '超过上限后补采失败命令');
+  assert.equal(last.signalsByType.gate_intercept, 1, '暂存的门禁事件照常计入');
+  const done = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.equal(done.sessions[ghost].evolveChecked, true);
+  assert.equal(done.sessions[ghost].evolveExcluded, false);
+  assert.equal((done.deferredEvents || []).length, 0);
+});
+
+test('W1R2-15 同类：只在事件日志里出现、会话摘要里还没有的会话，门禁事件暂存到能判定；「天工演进」编号读不到时同样暂存，配置恢复后按项目丢弃', () => {
+  const dataDir = makeTempDir('tg-fc-outside-data-');
+  const appDataDir = makeTempDir('tg-fc-outside-app-');
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const evo = 'eeeeeeee-1515-2222-3333-444444444444';
+  updateTiangongConfig({ evolve: { projectId: W1R2_15_EVOLVE_PID } }, resolveTiangongHomeForData(dataDir));
+  writeSummaryRows(appDataDir, []);
+  appendEvent({ id: 'ev-outside', ts: now - 10_000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: evo, target: 'Remove-Item', reason: '拦截' }, { dataDir });
+  const r1 = collectFrictionSignalsOnce({ dataDir, appDataDir, now });
+  assert.equal(r1.signalsByType.gate_intercept, 0, '窗口外、摘要里还没有的会话：事件先暂存');
+  assert.equal(r1.deferredEvents, 1);
+
+  // config.json 损坏：属于某个项目的会话判不了，继续暂存（不设上限）
+  writeSummaryRows(appDataDir, [{ id: evo, projectId: W1R2_15_EVOLVE_PID }]);
+  const cfgPath = join(resolveTiangongHomeForData(dataDir), 'config.json');
+  const good = readFileSync(cfgPath);
+  writeFileSync(cfgPath, Buffer.from(good.toString('utf8').replace(/\}\s*$/, ',}')));
+  for (let i = 1; i <= 8; i += 1) {
+    const r = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + i * 10 * 60_000 });
+    assert.equal(r.signalsByType.gate_intercept, 0, `配置读不出的第 ${i} 轮仍暂存`);
+    assert.equal(r.deferredEvents, 1);
+  }
+  writeFileSync(cfgPath, good);
+  const r3 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 2 * 3600_000 });
+  assert.equal(r3.signalsByType.gate_intercept, 0, '配置恢复后按项目判为提炼会话，事件丢弃');
+  assert.equal(r3.deferredEvents, 0);
+  const st = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.deepEqual(st.evolvePendingOutside, {}, '复查记录清理');
+  assert.equal(signalsByConversation(dataDir)[`${evo}:gate_intercept`] || 0, 0);
+});
+
+test('W1R2-15 暂存的门禁事件落盘前脱敏；旧采集状态里暂存的原文读入时再脱敏、下次落盘即清掉', () => {
+  const dataDir = makeTempDir('tg-fc-defer-redact-data-');
+  const appDataDir = makeTempDir('tg-fc-defer-redact-app-');
+  const now = Date.parse('2026-12-12T13:00:00Z');
+  const cid = 'ffffffff-1515-2222-3333-444444444444';
+  updateTiangongConfig({ evolve: { projectId: W1R2_15_EVOLVE_PID } }, resolveTiangongHomeForData(dataDir));
+  writeSummaryRows(appDataDir, []);
+  const token = ['gh', 'p_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+  const eventsPath = getEventsPath(dataDir);
+  mkdirSync(dirname(eventsPath), { recursive: true });
+  // 旧版本写下的原样事件行（目标与原因带令牌）
+  writeFileSync(eventsPath, `${JSON.stringify({ id: 'ev-secret', ts: now - 5000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: cid, target: `curl -H "Authorization: Bearer ${token}"`, reason: `token ${token}` })}\n`, 'utf8');
+  const r1 = collectFrictionSignalsOnce({ dataDir, appDataDir, now });
+  assert.equal(r1.deferredEvents, 1);
+  const statePath = getFrictionCollectorStatePath(dataDir);
+  const raw = readFileSync(statePath, 'utf8');
+  assert.equal(raw.includes(token), false, '采集状态里没有令牌原文');
+  assert.equal(raw.includes(token.slice(0, 12)), false, '也没有令牌残片');
+
+  // 旧采集状态里暂存的事件带原文（手工改过或旧版本写下）：读入即脱敏，下一次落盘清掉
+  const st = JSON.parse(raw);
+  st.deferredEvents[0].payload.reason = `token ${token}`;
+  writeFileSync(statePath, JSON.stringify(st), 'utf8');
+  const r2 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 60_000 });
+  assert.equal(r2.deferredEvents, 1);
+  assert.equal(readFileSync(statePath, 'utf8').includes(token.slice(0, 12)), false);
+});
+
+// =============================================================================
+// W1R2-37（承接第 7 组）：兜底补记把天工登记的工作区作为已知工作区
+// =============================================================================
+
+test('W1R2-37 兜底补记按天工登记的工作区判断去向：写进另一个已登记工作区时去向待定并挂在该工作区上；worktree 会话写进主仓库算本工作区', () => {
+  const dataDir = makeTempDir('tg-fc-known-ws-');
+  // 合成的工作区路径（不在系统临时目录下：那里的写入按会话草稿处理、不算写入），只用于登记与判断，不创建
+  const base = process.platform === 'win32' ? 'D:/demo-known' : '/demo-known';
+  const wsA = `${base}/repo-a`;
+  const wsB = `${base}/repo-b`;
+  const hashA = computeWorkspaceHash(wsA, { requireExists: false });
+  const hashB = computeWorkspaceHash(wsB, { requireExists: false });
+  const now = Date.parse('2026-12-12T14:00:00Z');
+  assert.equal(recordWorkspaceMeta(hashA, { workspaceRoot: wsA, dataDir, now }), true);
+  assert.equal(recordWorkspaceMeta(hashB, { workspaceRoot: wsB, dataDir, now }), true);
+
+  // 会话在 repo-a，本轮把内容写进了 repo-b 的文档
+  const res = createFallbackMemoryProposals([{
+    signalType: 'memory_intent', conversationId: 'conv-known-1', workspaceHash: hashA, ts: now,
+    payload: { saved: false, quote: '记一下：发布前先跑冒烟测试', writes: [`${wsB}/docs/notes.md`] }
+  }], { dataDir, skipIfLocked: false, now, resolveWorkspaceRoot: () => wsA });
+  assert.equal(res.created, 1);
+  const pending = listInboxProposals({ dataDir }).find((p) => p.dedupeKey === `memory_intent:conv-known-1:${now}`);
+  assert.ok(pending, '提案已入库');
+  assert.equal(pending.evidence.routePending, true, '写进另一个已登记工作区：去向待定');
+  assert.deepEqual(pending.evidence.candidateWorkspaces.map((c) => c.workspaceHash), [hashB], '候选工作区是 repo-b');
+  assert.equal(pending.workspaceHash, hashB, '只有一个候选时提案挂在该工作区上');
+  assert.equal(pending.evidence.sourceWorkspaceHash, hashA, '记着来源工作区');
+  assert.equal(pending.targetKind, 'memory_global');
+
+  // worktree 会话：会话记录的根目录是 worktree，哈希与主仓库相同（已登记），写进主仓库算本工作区
+  const worktree = `${base}/repo-a-wt`;
+  const res2 = createFallbackMemoryProposals([{
+    signalType: 'memory_intent', conversationId: 'conv-known-2', workspaceHash: hashA, ts: now + 1000,
+    payload: { saved: false, quote: '记一下：这个仓库的发布脚本在 scripts 下', writes: [`${wsA}/docs/release.md`] }
+  }], { dataDir, skipIfLocked: false, now: now + 1000, resolveWorkspaceRoot: () => worktree });
+  assert.equal(res2.created, 1);
+  const inside = listInboxProposals({ dataDir }).find((p) => p.dedupeKey === `memory_intent:conv-known-2:${now + 1000}`);
+  assert.equal(inside.targetKind, 'memory_private', '写进同一哈希的主仓库：本工作区项目记忆');
+  assert.equal(inside.workspaceHash, hashA);
+  assert.equal(inside.evidence.routePending, undefined);
 });

@@ -640,6 +640,76 @@ test('情境提醒·关键词与路径: 任意一轮用户消息都可按关键�
   assert.ok(env.signals().length > before);
 });
 
+test('W1R2-22 情境提醒预算在逐条记忆的比对里检查：病态规模（200 条 × 10 个路径 glob × 64 个编辑路径）下超预算即提前放弃，不先算完；不超预算时照常算完并提醒', () => {
+  const env = createFixture();
+  const now = Date.parse('2026-12-12T06:30:00Z');
+  const entries = [];
+  for (let i = 1; i <= 200; i += 1) {
+    entries.push(memoryEntry(i, { tier: 'T2', title: `路径记忆 ${i}`, pathGlobs: Array.from({ length: 10 }, (_, k) => `src/**/m${i}k${k}/**/*.mjs`) }));
+  }
+  // 最后一条才能命中：要比完前面全部组合才找得到
+  entries[199].pathGlobs = ['src/a/d63/*.mjs'];
+  // 单条记忆带上千个 glob（手工改过的送达索引，仍在索引读取上限内）：单条里也要分批看预算
+  entries[0].pathGlobs = Array.from({ length: 1000 }, (_, k) => `lib/**/x${k}/*.mjs`);
+  env.writeIndex(entries);
+  assert.equal(readMemoryIndexForHook(env.wsHash, { dataDir: env.dataDir })?.entries.length, 200, '夹具在索引读取上限内');
+  const transcriptPath = env.writeTranscript('conv-budget', [
+    { type: 'USER_INPUT', step_index: 1, content: '改一批文件' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: Array.from({ length: 64 }, (_, k) => ({ name: 'edit_file', args: { TargetFile: join(env.workspaceRoot, 'src', 'a', `d${k}`, `f${k}.mjs`) } })) }
+  ]);
+  const payload = { conversationId: 'conv-budget', rootConversationId: 'conv-budget', workspacePaths: [env.workspaceRoot], invocationNum: 1, transcriptPath, lastUserInput: '改一批文件' };
+  const ctx = { settings: saveSettings({}, { dataDir: env.dataDir }), dataDir: env.dataDir, appDataDir: env.appDataDir, now, agConfigRoot: env.configRoot };
+
+  // 注入时钟：每读一次前进 0.5 ms。只在几个阶段之间读时钟时，要算完全部组合才发现超预算；逐条看预算时读十几次就退出
+  let reads = 0;
+  const res = evaluateMemoryDeliveryPreInvocation(payload, ctx, { nowPerf: () => { reads += 1; return reads * 0.5; } });
+  assert.deepEqual(res, {}, '超预算放弃本次提醒');
+  assert.ok(reads <= 24, `比对到预算用完即退出（读时钟 ${reads} 次，约 8 ms ÷ 0.5 ms）`);
+
+  // 冻结时钟（不超预算）：逐条记忆都看了预算，单条上千个 glob 的那条里分批看，算完后排在最后的那条照常命中
+  let frozenReads = 0;
+  const frozen = evaluateMemoryDeliveryPreInvocation(
+    { ...payload, conversationId: 'conv-budget-2', rootConversationId: 'conv-budget-2' },
+    ctx,
+    { nowPerf: () => { frozenReads += 1; return 1000; } }
+  );
+  assert.match(injectedText(frozen), /#200 \[lesson\] 路径记忆 200（项目记忆，命中路径 src\/a\/d63\/\*\.mjs）/);
+  assert.ok(frozenReads >= 200 + Math.floor((1000 * 64) / 256), `逐条记忆与单条里的每一批都看了预算（读时钟 ${frozenReads} 次）`);
+});
+
+test('W1R2-22 同类：报错类别与关键词的逐条比对同样在循环里看预算；渲染每条提醒前也看', () => {
+  const env = createFixture();
+  const now = Date.parse('2026-12-12T06:40:00Z');
+  const entries = [];
+  for (let i = 1; i <= 200; i += 1) {
+    entries.push(memoryEntry(i, { tier: 'T2', title: `报错记忆 ${i}`, errorCategories: ['pwsh_parser_error'], keywords: [`甲乙丙丁${i}`, `戊己庚辛${i}`] }));
+  }
+  env.writeIndex(entries);
+  const transcriptPath = env.writeTranscript('conv-budget-err', [
+    { type: 'USER_INPUT', step_index: 1, content: '提交' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'run_command', args: { CommandLine: '$x = (git rev-parse HEAD' } }] },
+    { type: 'GENERIC', step_index: 3, content: "Command exited with code 1.\n\nCommand output:\nParserError: Unexpected token '=' in expression or statement." }
+  ]);
+  const ctx = { settings: saveSettings({}, { dataDir: env.dataDir }), dataDir: env.dataDir, appDataDir: env.appDataDir, now, agConfigRoot: env.configRoot };
+  let reads = 0;
+  const errRes = evaluateMemoryDeliveryPreInvocation(
+    { conversationId: 'conv-be', rootConversationId: 'conv-be', workspacePaths: [env.workspaceRoot], invocationNum: 1, transcriptPath, lastUserInput: '提交' },
+    ctx,
+    { nowPerf: () => { reads += 1; return reads * 0.5; } }
+  );
+  assert.deepEqual(errRes, {});
+  assert.ok(reads <= 24, `报错类别逐条比对时超预算即退出（读时钟 ${reads} 次）`);
+
+  let kwReads = 0;
+  const kwRes = evaluateMemoryDeliveryPreInvocation(
+    { conversationId: 'conv-bk', rootConversationId: 'conv-bk', workspacePaths: [env.workspaceRoot], invocationNum: 0, initialNumSteps: 30, lastUserInput: '甲乙丙丁200 戊己庚辛200' },
+    ctx,
+    { nowPerf: () => { kwReads += 1; return kwReads * 0.5; } }
+  );
+  assert.equal(injectedText(kwRes).includes('#200 '), false);
+  assert.ok(kwReads <= 24, `关键词逐条比对时超预算即退出（读时钟 ${kwReads} 次）`);
+});
+
 test('情境提醒·命令（执行前）: 同会话首次命中拦截并给正确写法、重发放行；project 类改为下一次调用前的非阻断提醒；静默期不拦截', () => {
   const env = createFixture();
   const now = Date.parse('2026-12-12T07:00:00Z');
