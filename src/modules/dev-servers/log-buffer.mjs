@@ -1,10 +1,14 @@
 /**
  * 开发服务器日志环形缓冲区与本机预览 URL 提取工具
- * - 零第三方依赖，仅使用标准 ECMAScript 能力
+ * - 零第三方依赖，复用核心凭据规则
  * - 支持 ANSI 转义清洗、\r\n / \n 拆行、\r 进度条覆盖、超长截断与环形淘汰
  */
 
+import { sanitizeTerminalText } from '../../core/cli-contract.mjs';
+import { redactCredentialText, REDACTED_MARK_PREFIX } from '../../core/privacy-redact.mjs';
+
 const MAX_LINE_LENGTH = 4096;
+const MAX_PENDING_LENGTH = 256 * 1024;
 const TRUNCATE_SUFFIX = '…[truncated]';
 const DEFAULT_MAX_LINES = 1000;
 
@@ -36,6 +40,8 @@ export function extractLocalUrl(line) {
   if (!clean) return null;
   LOCAL_URL_REGEX.lastIndex = 0;
   for (const match of clean.matchAll(LOCAL_URL_REGEX)) {
+    // 脱敏占位与不完整 URL 都不能变成可打开的预览链接。
+    if (match[0].includes(REDACTED_MARK_PREFIX) || match[0].includes(TRUNCATE_SUFFIX)) continue;
     const port = Number.parseInt(match[1], 10);
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     let url = match[0];
@@ -76,7 +82,7 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
     : DEFAULT_MAX_LINES;
 
   const entries = [];
-  const crActiveSeq = new Map();
+  const streams = new Map();
   let nextSeq = 1;
   let stderrCount = 0;
   let lastErrorLine = '';
@@ -99,53 +105,65 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
         lastErrorLine = cleanText;
       }
     }
-    return entry;
+    return { ...entry };
   }
 
-  function push(stream, chunkText) {
-    const normalizedStream = stream === 'stderr' || stream === 'system' ? stream : 'stdout';
-    const cleaned = stripAnsi(String(chunkText ?? ''));
-    if (!cleaned) return [];
-
-    const normalized = cleaned.replace(/\r\n/g, '\n');
-    const endedWithNewline = normalized.endsWith('\n');
-    const endedWithCrOnly = !endedWithNewline && normalized.endsWith('\r');
-    const rawLines = normalized.split('\n');
-    if (endedWithNewline) {
-      rawLines.pop();
-    }
-
+  // 独立维护 stdout/stderr 的未完行。既不送出半截令牌，也不让无换行输出无限占用内存。
+  function push(stream, chunkText, filter) {
+    const key = stream === 'stderr' || stream === 'system' ? stream : 'stdout';
+    const raw = String(chunkText ?? '');
+    if (!raw) return [];
+    const state = streams.get(key) || { pending: '', overflow: false, privateKey: false };
+    streams.set(key, state);
     const touched = [];
-    for (let i = 0; i < rawLines.length; i++) {
-      const lineText = truncateLine(resolveCarriageReturn(rawLines[i]));
-      const isLastSegment = i === rawLines.length - 1;
-      const pendingCrSeq = i === 0 ? crActiveSeq.get(normalizedStream) : undefined;
-
-      if (pendingCrSeq !== undefined) {
-        crActiveSeq.delete(normalizedStream);
-        const target = entries.find((item) => item.seq === pendingCrSeq && item.stream === normalizedStream);
-        if (target) {
-          target.text = lineText;
-          target.ts = Date.now();
-          if (normalizedStream === 'stderr' && lineText.trim().length > 0) {
-            lastErrorLine = lineText;
+    let start = 0;
+    while (start < raw.length) {
+      const end = raw.indexOf('\n', start);
+      const length = (end === -1 ? raw.length : end) - start;
+      if (state.pending.length + length > MAX_PENDING_LENGTH) {
+        state.pending = '';
+        state.overflow = true;
+      } else if (!state.overflow) {
+        state.pending += raw.slice(start, start + length);
+      }
+      if (end === -1) break;
+      start = end + 1;
+      let line = state.overflow ? '[已脱敏:日志行过长]' : stripAnsi(state.pending).replace(/\r$/, '');
+      state.pending = '';
+      state.overflow = false;
+      // PEM 的边界可能分属多个数据块或多行。只记录是否处于块内，不缓存密钥正文。
+      if (state.privateKey || /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/i.test(line)) {
+        state.privateKey = !/-----END (?:[A-Z]+ )?PRIVATE KEY-----/i.test(line);
+        line = '[已脱敏:私钥]';
+      } else {
+        if (line.includes('\r')) {
+          const joined = sanitizeTerminalText(line.replaceAll('\r', ''), { singleLine: false });
+          if (redactCredentialText(joined) !== joined || (filter && filter(joined) !== joined)) {
+            line = '[已脱敏:凭据]';
           }
-          if (isLastSegment && endedWithCrOnly) {
-            crActiveSeq.set(normalizedStream, target.seq);
-          }
-          touched.push({ ...target });
-          continue;
         }
+        line = sanitizeTerminalText(resolveCarriageReturn(line), { singleLine: false });
+        line = redactCredentialText(line);
+        if (filter) line = filter(line);
       }
-
-      const created = appendEntry(normalizedStream, lineText);
-      if (isLastSegment && endedWithCrOnly) {
-        crActiveSeq.set(normalizedStream, created.seq);
-      }
-      touched.push({ ...created });
+      touched.push(appendEntry(key, line));
     }
-
     return touched;
+  }
+
+  function flush(stream, filter) {
+    const state = streams.get(stream);
+    const touched = state?.pending || state?.overflow ? push(stream, '\n', filter) : [];
+    streams.delete(stream);
+    return touched;
+  }
+
+  // 无换行的就绪提示仍可触发探针。只返回布尔值，不向日志或事件发布残行。
+  function pendingMatches(stream, pattern) {
+    const state = streams.get(stream);
+    return Boolean(state?.pending && !state.privateKey && pattern.test(
+      truncateLine(resolveCarriageReturn(stripAnsi(state.pending)))
+    ));
   }
 
   function isNumericOption(val) {
@@ -199,9 +217,16 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
     return limit;
   }
 
-  function clear() {
+  function clear({ resetStreams = false } = {}) {
     entries.length = 0;
-    crActiveSeq.clear();
+    if (resetStreams) streams.clear();
+    else {
+      // 用户在分块之间清空日志，丢弃这条未完行直至换行，保留 PEM 块的边界状态。
+      for (const state of streams.values()) {
+        if (state.pending) state.overflow = true;
+        state.pending = '';
+      }
+    }
     stderrCount = 0;
     lastErrorLine = '';
   }
@@ -217,6 +242,8 @@ export function createLogBuffer(maxLines = DEFAULT_MAX_LINES) {
 
   return {
     push,
+    flush,
+    pendingMatches,
     query,
     clear,
     stats,

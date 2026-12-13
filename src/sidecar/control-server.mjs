@@ -6,14 +6,12 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { loadSettings } from '../core/settings.mjs';
+import { assertSafeServerInput, inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import {
   deleteServerConfig,
-  loadWorkspaceServerConfigs,
-  resolveSafeCwd,
+  ensureServerConfigFile,
   saveServerGroups,
   upsertServerConfig
 } from '../modules/dev-servers/config.mjs';
@@ -95,8 +93,9 @@ export function validateOpenUrl(rawUrl) {
 
   const host = parsed.hostname.toLowerCase();
   if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
-    throw createCodedError(`预览地址 url 仅允许本机环回主机（localhost / 127.0.0.1 / [::1]）：${host}`, 'INVALID_URL', 400);
+    throw createCodedError('预览地址 url 仅允许本机环回主机（localhost / 127.0.0.1 / [::1]）。', 'INVALID_URL', 400);
   }
+  assertSafeServerInput(trimmed);
 
   return {
     url: trimmed,
@@ -217,36 +216,12 @@ export async function openConfigFile(workspaceRoot, source = 'launch.json', opti
     throw createCodedError(`不支持的配置来源：${resolvedSource}`, 'INVALID_SOURCE', 400);
   }
 
-  const {
-    workspaceRoot: normRoot,
-    launchJsonPath,
-    privatePath
-  } = loadWorkspaceServerConfigs(workspaceRoot, { dataDir: options.dataDir });
-
-  let targetPath = resolvedSource === 'private' ? privatePath : launchJsonPath;
-  if (resolvedSource === 'launch.json') {
-    try {
-      resolveSafeCwd(normRoot, '.tiangong');
-      targetPath = resolveSafeCwd(normRoot, '.tiangong/launch.json');
-    } catch (err) {
-      throw createCodedError(err?.message || '配置文件路径超出工作区边界。', 'INVALID_PATH', 400);
-    }
-  } else {
-    let isPrivateSymlink = false;
-    try {
-      isPrivateSymlink = lstatSync(targetPath).isSymbolicLink();
-    } catch {
-      isPrivateSymlink = false;
-    }
-    if (isPrivateSymlink) {
-      throw createCodedError('私密配置文件不允许为符号链接。', 'INVALID_PATH', 400);
-    }
-  }
-  if (!existsSync(targetPath)) {
-    const initialDoc = resolvedSource === 'private'
-      ? { version: '0.0.1', workspaceRoot: normRoot, configurations: [] }
-      : { version: '0.0.1', configurations: [] };
-    atomicWriteFileSync(targetPath, JSON.stringify(initialDoc, null, 2) + '\n');
+  let targetPath;
+  try {
+    targetPath = ensureServerConfigFile(workspaceRoot, resolvedSource, options.dataDir);
+  } catch (err) {
+    if (err?.code === 'SENSITIVE_SERVER_CONFIG') throw err;
+    throw createCodedError(err?.message || '配置文件路径无效。', 'INVALID_PATH', 400);
   }
 
   if (typeof options.openFileFn === 'function') {
@@ -259,7 +234,7 @@ export async function openConfigFile(workspaceRoot, source = 'launch.json', opti
 
 function sendJson(res, statusCode, payload, req = null) {
   if (res.writableEnded) return;
-  const body = JSON.stringify(payload);
+  const body = JSON.stringify(statusCode >= 400 ? inspectServerPayload(payload).value : payload);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body, 'utf8'),
@@ -275,6 +250,10 @@ function sendJson(res, statusCode, payload, req = null) {
   }
   res.writeHead(statusCode, headers);
   res.end(body);
+}
+
+function sendServerJson(res, payload) {
+  sendJson(res, 200, inspectServerPayload(payload).value);
 }
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
@@ -723,6 +702,10 @@ export function createControlServer(options = {}) {
             throw createCodedError('控制面未配置 RPC 分发回调。', 'RPC_UNAVAILABLE', 501);
           }
           const result = await onRpc(rpcMethod, body.params || {});
+          if (rpcMethod.startsWith('servers.')) {
+            sendServerJson(res, { ok: true, result });
+            return;
+          }
           sendJson(res, 200, { ok: true, result });
           return;
         }
@@ -752,13 +735,13 @@ export function createControlServer(options = {}) {
           const result = await supervisor.listWorkspace(body.workspaceRoot, {
             includeDetected: Boolean(body.includeDetected)
           });
-          sendJson(res, 200, result);
+          sendServerJson(res, result);
           return;
         }
 
         case '/servers/all': {
           const running = supervisor.listAllRunning();
-          sendJson(res, 200, { running });
+          sendServerJson(res, { running });
           return;
         }
 
@@ -774,14 +757,15 @@ export function createControlServer(options = {}) {
             if (!rawName) {
               throw createCodedError('待删除的服务名称 name 不能为空。', 'INVALID_REQUEST', 400);
             }
-            await supervisor.stopServer(body.workspaceRoot, rawName);
             const deletedRes = deleteServerConfig(body.workspaceRoot, rawName, {
               target: body.target || 'auto',
               dataDir
             });
+            // 只在配置成功删除后停止进程，拒绝改写旧配置时不改变运行态。
+            if (deletedRes.deleted) await supervisor.stopServer(body.workspaceRoot, rawName);
             const listed = await supervisor.listWorkspace(body.workspaceRoot);
             onWorkspaceChanged(listed.workspaceRoot);
-            sendJson(res, 200, {
+            sendServerJson(res, {
               saved: true,
               deleted: deletedRes.deleted,
               source: deletedRes.source,
@@ -799,7 +783,7 @@ export function createControlServer(options = {}) {
             });
             const listed = await supervisor.listWorkspace(body.workspaceRoot);
             onWorkspaceChanged(listed.workspaceRoot);
-            sendJson(res, 200, {
+            sendServerJson(res, {
               saved: true,
               targetPath: upserted.targetPath,
               source: upserted.source,
@@ -829,7 +813,7 @@ export function createControlServer(options = {}) {
               timeoutSec: body.timeoutSec,
               ...(body.env && typeof body.env === 'object' && !Array.isArray(body.env) ? { env: body.env } : {})
             });
-            sendJson(res, 200, result);
+            sendServerJson(res, result);
             return;
           }
           const result = await supervisor.startServer(body.workspaceRoot, trimmedName, {
@@ -838,7 +822,7 @@ export function createControlServer(options = {}) {
             timeoutSec: body.timeoutSec,
             ...(body.env && typeof body.env === 'object' && !Array.isArray(body.env) ? { env: body.env } : {})
           });
-          sendJson(res, 200, result);
+          sendServerJson(res, result);
           return;
         }
 
@@ -857,14 +841,14 @@ export function createControlServer(options = {}) {
           if (isAll) {
             if (typeof body.workspaceRoot === 'string' && body.workspaceRoot.trim()) {
               const resStop = await supervisor.stopWorkspaceAll(body.workspaceRoot);
-              sendJson(res, 200, {
+              sendServerJson(res, {
                 stopped: resStop.stopped,
                 servers: resStop.servers
               });
               return;
             }
             const resAll = await supervisor.stopAll();
-            sendJson(res, 200, {
+            sendServerJson(res, {
               stopped: resAll.stopped,
               servers: []
             });
@@ -876,12 +860,12 @@ export function createControlServer(options = {}) {
           }
           if (trimmedGroup) {
             const resGroup = await supervisor.stopGroup(body.workspaceRoot, trimmedGroup);
-            sendJson(res, 200, resGroup);
+            sendServerJson(res, resGroup);
             return;
           }
           const resOne = await supervisor.stopServer(body.workspaceRoot, trimmedName);
           const listed = await supervisor.listWorkspace(body.workspaceRoot);
-          sendJson(res, 200, {
+          sendServerJson(res, {
             stopped: resOne.stopped ? [trimmedName] : [],
             server: resOne.server,
             servers: listed.servers
@@ -897,7 +881,7 @@ export function createControlServer(options = {}) {
           const saved = saveServerGroups(body.workspaceRoot, target, body.groups, { dataDir });
           const listed = await supervisor.listWorkspace(body.workspaceRoot);
           onWorkspaceChanged(listed.workspaceRoot);
-          sendJson(res, 200, {
+          sendServerJson(res, {
             ok: true,
             saved: true,
             targetPath: saved.targetPath,
@@ -916,7 +900,7 @@ export function createControlServer(options = {}) {
             supervisor,
             findPortOwnerFn
           });
-          sendJson(res, 200, result);
+          sendServerJson(res, result);
           return;
         }
 
@@ -930,7 +914,7 @@ export function createControlServer(options = {}) {
           if (result.retried && typeof body.workspaceRoot === 'string' && body.workspaceRoot.trim()) {
             onWorkspaceChanged(body.workspaceRoot.trim());
           }
-          sendJson(res, 200, result);
+          sendServerJson(res, result);
           return;
         }
 
@@ -947,7 +931,7 @@ export function createControlServer(options = {}) {
             stream: body.stream,
             grep: body.grep
           });
-          sendJson(res, 200, logs);
+          sendServerJson(res, logs);
           return;
         }
 
@@ -959,13 +943,13 @@ export function createControlServer(options = {}) {
             throw createCodedError('缺少服务名称 name。', 'INVALID_REQUEST', 400);
           }
           const clearedRes = supervisor.clearLogs(body.workspaceRoot, body.name);
-          sendJson(res, 200, { cleared: Boolean(clearedRes.cleared) });
+          sendServerJson(res, { cleared: Boolean(clearedRes.cleared) });
           return;
         }
 
         case '/servers/open-url': {
           const opened = await openUrlInBrowser(body.url, { openUrlFn });
-          sendJson(res, 200, opened);
+          sendServerJson(res, opened);
           return;
         }
 
@@ -977,7 +961,7 @@ export function createControlServer(options = {}) {
             dataDir,
             openFileFn
           });
-          sendJson(res, 200, opened);
+          sendServerJson(res, opened);
           return;
         }
 

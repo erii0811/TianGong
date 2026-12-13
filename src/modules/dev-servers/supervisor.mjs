@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { isPidAlive } from '../../core/atomic-fs.mjs';
 import { loadSettings } from '../../core/settings.mjs';
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import {
   loadWorkspaceServerConfigs,
   normalizeWorkspaceRoot,
@@ -17,6 +18,7 @@ import {
   workspaceHash
 } from './config.mjs';
 import { detectWorkspaceServers } from './detector.mjs';
+import { createServerLogFilter, inspectServerPayload } from './credentials.mjs';
 import { createLogBuffer, extractLocalUrl } from './log-buffer.mjs';
 import {
   buildSafeSpawnSpec,
@@ -53,7 +55,7 @@ function sanitizeEphemeralEnv(rawEnv) {
 }
 
 function createCodedError(message, code, extra = {}) {
-  const err = new Error(message);
+  const err = new Error(redactCredentialText(message));
   err.code = code;
   Object.assign(err, extra);
   return err;
@@ -261,7 +263,7 @@ function buildStoppedSnapshot(workspaceRoot, workspaceKey, config) {
     autoRestartCount: 0,
     logSeq: 0,
     stderrCount: 0,
-    config: cloneConfig(config)
+    config: inspectServerPayload(config).value
   };
 }
 
@@ -282,12 +284,12 @@ function toSnapshot(inst) {
     stoppedAt: inst.stoppedAt,
     exitCode: inst.exitCode,
     exitSignal: inst.exitSignal,
-    error: inst.error,
-    portOwner: inst.portOwner || null,
+    error: redactCredentialText(inst.error),
+    portOwner: inst.portOwner ? inspectServerPayload(inst.portOwner).value : null,
     autoRestartCount: inst.autoRestartCount || 0,
     logSeq: Math.max(0, stats.nextSeq - 1),
     stderrCount: stats.stderrCount,
-    config: cloneConfig(inst.config)
+    config: inspectServerPayload(inst.config).value
   };
 }
 
@@ -385,7 +387,9 @@ export function createServerSupervisor(options = {}) {
   function safeEmit(evt) {
     if (!onEvent) return;
     try {
-      onEvent(evt);
+      const view = inspectServerPayload(evt).value;
+      // 宿主用事件路径登记工作区，不能把脱敏副本当真路径传入。
+      if (view.workspaceRoot === evt.workspaceRoot) onEvent(view);
     } catch {
       // 事件回调异常不得影响守护引擎主流程
     }
@@ -424,7 +428,7 @@ export function createServerSupervisor(options = {}) {
       batch = { inst, lines: [] };
       pendingLogEvents.set(key, batch);
     }
-    batch.lines.push(...newLines);
+    for (const line of newLines) batch.lines.push(line);
 
     if (logThrottleMs === 0) {
       flushLogEvents(key);
@@ -628,7 +632,7 @@ export function createServerSupervisor(options = {}) {
     return true;
   }
 
-  function attachChildLifecycle(inst, child, myRunId, timeoutMs) {
+  function attachChildLifecycle(inst, child, myRunId, timeoutMs, filterLog) {
     let settledReady = false;
     let pollTimer = null;
     let readyTimer = null;
@@ -701,8 +705,8 @@ export function createServerSupervisor(options = {}) {
       }
     }
 
-    const handlePushedLines = (lines) => {
-      if (!lines || lines.length === 0) return;
+    const handlePushedLines = (lines, matchedPending = false) => {
+      if (!lines.length && !matchedPending) return;
       queueLogEvents(inst, lines);
       if (inst.runId !== myRunId) return;
       if (inst.status !== 'starting' && inst.status !== 'running') return;
@@ -733,18 +737,15 @@ export function createServerSupervisor(options = {}) {
       }
 
       if (readyCheck?.type === 'logRegex' && readyRegex && inst.status === 'starting') {
-        for (const line of lines) {
-          if (readyRegex.test(line.text)) {
-            if (!inst.url && inst.actualPort) {
-              inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
-                || `http://localhost:${inst.actualPort}`;
-            }
-            inst.status = 'running';
-            inst.error = '';
-            emitState(inst);
-            resolveReady(true);
-            break;
+        if (matchedPending || lines.some((line) => readyRegex.test(line.text))) {
+          if (!inst.url && inst.actualPort) {
+            inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
+              || `http://localhost:${inst.actualPort}`;
           }
+          inst.status = 'running';
+          inst.error = '';
+          emitState(inst);
+          resolveReady(true);
         }
       }
     };
@@ -752,75 +753,42 @@ export function createServerSupervisor(options = {}) {
     const bindStream = (readable, streamName) => {
       if (!readable) return () => {};
       const decoder = new StringDecoder('utf8');
-      let pending = '';
       let microTimer = null;
       let cleaned = false;
-
-      const flushPending = () => {
-        if (microTimer) {
-          clearTimeout(microTimer);
-          microTimer = null;
-        }
-        if (inst.runId !== myRunId) {
-          pending = '';
-          return;
-        }
-        if (!pending) return;
-        const text = pending;
-        pending = '';
-        const pushed = inst.logBuffer.push(streamName, text);
-        handlePushedLines(pushed);
-      };
 
       const onData = (chunk) => {
         if (inst.runId !== myRunId) return;
         const decoded = typeof chunk === 'string' ? chunk : decoder.write(chunk);
         if (!decoded) return;
-        pending += decoded;
-        const lastNewline = pending.lastIndexOf('\n');
-        if (lastNewline !== -1) {
-          if (microTimer) {
-            clearTimeout(microTimer);
+        handlePushedLines(inst.logBuffer.push(streamName, decoded, filterLog));
+        // 计时器只做就绪判断。即使分块间隔超过 40ms，也不能把半行送给客户端。
+        if (readyRegex && inst.status === 'starting' && !microTimer) {
+          microTimer = setTimeout(() => {
             microTimer = null;
-          }
-          const completePart = pending.slice(0, lastNewline + 1);
-          pending = pending.slice(lastNewline + 1);
-          const pushed = inst.logBuffer.push(streamName, completePart);
-          handlePushedLines(pushed);
-        }
-        if (pending && !microTimer) {
-          microTimer = setTimeout(flushPending, 40);
+            if (inst.runId === myRunId && inst.status === 'starting' &&
+                inst.logBuffer.pendingMatches(streamName, readyRegex)) {
+              handlePushedLines([], true);
+            }
+          }, 40);
           if (typeof microTimer.unref === 'function') microTimer.unref();
         }
       };
 
       const onEnd = () => {
-        if (inst.runId !== myRunId) return;
-        const tail = decoder.end();
-        if (tail) pending += tail;
-        flushPending();
-      };
-
-      readable.on('data', onData);
-      readable.once('end', onEnd);
-
-      return () => {
         if (cleaned) return;
         cleaned = true;
         readable.off('data', onData);
         readable.off('end', onEnd);
-        if (microTimer) {
-          clearTimeout(microTimer);
-          microTimer = null;
-        }
-        if (inst.runId === myRunId) {
-          const tail = decoder.end();
-          if (tail) pending += tail;
-          flushPending();
-        } else {
-          pending = '';
-        }
+        if (microTimer) clearTimeout(microTimer);
+        if (inst.runId !== myRunId) return;
+        const tail = decoder.end();
+        if (tail) handlePushedLines(inst.logBuffer.push(streamName, tail, filterLog));
+        handlePushedLines(inst.logBuffer.flush(streamName, filterLog));
       };
+
+      readable.on('data', onData);
+      readable.once('end', onEnd);
+      return onEnd;
     };
 
     const flushStdout = bindStream(child.stdout, 'stdout');
@@ -951,7 +919,7 @@ export function createServerSupervisor(options = {}) {
     let spawnErrorMessage = '';
     child.once('error', (err) => {
       if (inst.runId !== myRunId) return;
-      spawnErrorMessage = err?.message || '子进程启动失败';
+      spawnErrorMessage = filterLog(redactCredentialText(err?.message || '子进程启动失败'));
       const pushed = inst.logBuffer.push('stderr', `${spawnErrorMessage}\n`);
       queueLogEvents(inst, pushed);
       if (!inst.manualStop && inst.status === 'starting') {
@@ -1024,7 +992,7 @@ export function createServerSupervisor(options = {}) {
                 if (disposed || inst.manualStop || inst.runId !== scheduledRunId) return;
                 inst.status = 'crashed';
                 const tail5 = inst.logBuffer.query({ tail: 5 }).map((l) => l.text).filter(Boolean);
-                const baseErr = err?.message || '自动重启失败';
+                const baseErr = redactCredentialText(err?.message || '自动重启失败');
                 inst.error = tail5.length > 0 ? `${baseErr}\n最近日志：\n${tail5.join('\n')}` : baseErr;
                 emitState(inst);
               });
@@ -1383,9 +1351,10 @@ export function createServerSupervisor(options = {}) {
         );
         queueLogEvents(inst, pushed);
       } else {
-        inst.logBuffer.clear();
+        inst.logBuffer.clear({ resetStreams: true });
       }
 
+      const filterLog = createServerLogFilter(config, mergedConfigEnv);
       let child;
       try {
         child = spawn(spec.command, spec.args, {
@@ -1397,7 +1366,7 @@ export function createServerSupervisor(options = {}) {
         inst.child = null;
         inst.pid = null;
         inst.stoppedAt = Date.now();
-        inst.error = err?.message || '子进程启动失败';
+        inst.error = redactCredentialText(err?.message || '子进程启动失败');
         emitState(inst);
         throw err;
       }
@@ -1406,7 +1375,7 @@ export function createServerSupervisor(options = {}) {
 
       const effectiveTimeoutSec = timeoutSec !== undefined ? timeoutSec : config.readyCheck?.timeoutSec;
       const timeoutMs = Math.max(1000, Math.round(getConfiguredReadyTimeoutSec(effectiveTimeoutSec) * 1000));
-      pendingReadyPromise = attachChildLifecycle(inst, child, myRunId, timeoutMs);
+      pendingReadyPromise = attachChildLifecycle(inst, child, myRunId, timeoutMs, filterLog);
       emitState(inst);
       return null;
     });

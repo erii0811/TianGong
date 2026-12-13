@@ -10,6 +10,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { isPidAlive } from '../../core/atomic-fs.mjs';
+import { redactCredentialText } from '../../core/privacy-redact.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
@@ -613,7 +614,7 @@ export async function findPortOwner(port, { execFileAsyncFn, platform } = {}) {
           ],
           1500
         );
-        commandSummary = psOut.replace(/\s+/g, ' ').trim().slice(0, 240);
+        commandSummary = redactCredentialText(psOut).replace(/\s+/g, ' ').trim().slice(0, 240);
       }
 
       return {
@@ -636,7 +637,7 @@ export async function findPortOwner(port, { execFileAsyncFn, platform } = {}) {
     let commandSummary = '';
     if (parsed.pid >= 100 && !PROTECTED_PROCESS_NAME_REGEX.test(parsed.processName)) {
       const psOut = await execCommandText(runExec, 'ps', ['-p', String(parsed.pid), '-o', 'args='], 1500);
-      commandSummary = psOut.replace(/\s+/g, ' ').trim().slice(0, 240);
+      commandSummary = redactCredentialText(psOut).replace(/\s+/g, ' ').trim().slice(0, 240);
     }
 
     return {

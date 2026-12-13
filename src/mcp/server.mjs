@@ -25,6 +25,8 @@ import {
 } from '../core/quota-sampler.mjs';
 import { hydrateRuntimePricing } from '../core/pricing-store.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
+import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
+import { assertSafeServerInput, inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { MEMORY_TYPES } from '../core/evolution-contract.mjs';
 import {
   forgetMemory,
@@ -114,14 +116,20 @@ function buildSidecarErrorResult(res, fallbackMessage = 'Sidecar 请求失败', 
 function formatSingleLogLine(line, maxLineChars = DEFAULT_LOG_LINE_MAX_CHARS) {
   const seq = line?.seq ?? '?';
   const stream = sanitizeTerminalText(line?.stream || 'stdout', { singleLine: true }) || 'stdout';
-  const text = sanitizeTerminalText(line?.text ?? '', { singleLine: true, maxChars: maxLineChars });
+  const text = limitedServerText(line?.text, maxLineChars);
   return `#${seq} [${stream}] ${text}`;
+}
+
+function limitedServerText(value, maxChars) {
+  const text = redactCredentialText(sanitizeTerminalText(value, { singleLine: true }));
+  return sanitizeTerminalText(text, { singleLine: true, maxChars });
 }
 
 /**
  * 格式化 dev_server_list 紧凑摘要：异常/崩溃服务永远置顶免截断，其余按预算紧凑排列
  */
 export function formatDevServerListSummary(payload, opts = {}) {
+  payload = inspectServerPayload(payload).value;
   const maxDetected = normalizePositiveInt(opts.maxDetected, DEFAULT_LIST_MAX_DETECTED);
   const maxOther = normalizePositiveInt(opts.maxOtherRunning, DEFAULT_LIST_MAX_OTHER_RUNNING);
 
@@ -151,10 +159,7 @@ export function formatDevServerListSummary(payload, opts = {}) {
       const name = sanitizeTerminalText(s?.name || 'unknown', { singleLine: true });
       const status = sanitizeTerminalText(s?.status || 'crashed', { singleLine: true });
       const port = s?.actualPort ? `:${s.actualPort}` : (s?.configuredPort ? `:cfg ${s.configuredPort}` : '');
-      const errMsg = sanitizeTerminalText(s?.error || '进程异常退出，请调用 dev_server_logs 查看错误输出', {
-        singleLine: true,
-        maxChars: 200
-      });
+      const errMsg = limitedServerText(s?.error || '进程异常退出，请调用 dev_server_logs 查看错误输出', 200);
       lines.push(`! ${name} | ${status}${port} | ${errMsg}`);
     }
   }
@@ -211,6 +216,7 @@ export function formatDevServerListSummary(payload, opts = {}) {
  * - stderr 与高置信报错行在预算之外置顶保底，绝不因日志刷屏被截断丢失
  */
 export function formatDevServerLogsResult(payload, opts = {}) {
+  payload = inspectServerPayload(payload).value;
   const maxBodyChars = normalizePositiveInt(opts.maxBodyChars, DEFAULT_LOG_BODY_MAX_CHARS);
   const maxLineChars = normalizePositiveInt(opts.maxLineChars, DEFAULT_LOG_LINE_MAX_CHARS);
   const maxPinnedAlerts = normalizePositiveInt(opts.maxPinnedAlerts, DEFAULT_LOG_MAX_PINNED_ALERTS);
@@ -389,6 +395,7 @@ export function formatMemorySaveResult(res) {
  * 格式化 memory_get 结果
  */
 export function formatMemoryGetResult(res) {
+  res = redactCredentialsDeep(res).value;
   const blocks = [];
   for (const m of res.items || []) {
     const head = `#${m.id} [${m.memoryType}] ${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.hosts?.length ? `，宿主：${m.hosts.join('、')}` : ''}${m.sourceType === 'external' ? '，外部导入只读' : ''}${m.status !== 'active' ? `，状态：${m.status}` : ''}）`;
@@ -543,6 +550,23 @@ function registerMemoryTools(server, dataDir) {
   );
 }
 
+// 注册信息和输入模型不变，统一保护正常、失败和分组操作的两种模型输出。
+// SDK 在调用业务处理函数前就可能拒绝参数，并把原输入写进校验错误。
+class TianGongMcpServer extends McpServer {
+  registerTool(name, definition, handler) {
+    const inspect = name.startsWith('dev_server_') ? inspectServerPayload : redactCredentialsDeep;
+    return super.registerTool(name, definition, async (...args) => {
+      const result = await handler(...args);
+      const safe = inspect(result);
+      return safe.failed ? this.createToolError('凭据检查失败，已隐藏工具结果。') : safe.value;
+    });
+  }
+
+  createToolError(message) {
+    return super.createToolError(redactCredentialText(message));
+  }
+}
+
 /**
  * 构建天工 MCP Server 实例（导出供单元测试与 CLI 复用）
  */
@@ -552,7 +576,7 @@ export function createTianGongMcpServer(options = {}) {
   const sidecarRequestFn = options.sidecarRequestFn || requestSidecar;
   const version = readInstalledVersion(pluginRoot, FALLBACK_VERSION);
 
-  const server = new McpServer({
+  const server = new TianGongMcpServer({
     name: 'tiangong',
     version
   });
@@ -680,6 +704,12 @@ export function createTianGongMcpServer(options = {}) {
         };
       }
 
+      // 可能仍连着旧版 Sidecar，先在本端拒绝敏感写入，不用脱敏副本替换实际参数。
+      try {
+        assertSafeServerInput(args);
+      } catch (err) {
+        return buildSidecarErrorResult({ code: err.code, error: err.message });
+      }
       const res = await sidecarRequestFn('/servers/configure', {
         method: 'POST',
         body: {
@@ -803,7 +833,7 @@ export function createTianGongMcpServer(options = {}) {
         if (data.ok === false || failed) {
           const failedName = sanitizeTerminalText(failed?.name || 'unknown', { singleLine: true });
           const failedCode = sanitizeTerminalText(failed?.code || 'START_FAILED', { singleLine: true });
-          const failedErr = sanitizeTerminalText(failed?.error || '启动失败', { singleLine: true, maxChars: 240 });
+          const failedErr = limitedServerText(failed?.error || '启动失败', 240);
           const startedText = started.length > 0
             ? started.map((s) => sanitizeTerminalText(s, { singleLine: true })).join('、')
             : '无';
@@ -872,10 +902,7 @@ export function createTianGongMcpServer(options = {}) {
       };
 
       if (serverSnapshot.status === 'crashed') {
-        const errText = sanitizeTerminalText(
-          serverSnapshot.error || '请调用 dev_server_logs 查看错误输出',
-          { singleLine: true, maxChars: 240 }
-        );
+        const errText = limitedServerText(serverSnapshot.error || '请调用 dev_server_logs 查看错误输出', 240);
         const safeName = sanitizeTerminalText(trimmedName, { singleLine: true }) || 'unknown';
         const headerLine = neutralizeUntrustedFenceTags(
           `开发服务器「${safeName}」启动后异常退出：${errText}`

@@ -34,7 +34,7 @@ import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-ho
 const MAX_STATE_FILES_SCANNED = 2000;
 const CACHE_NAMES = [
   'friction-collector-state.json', 'events.jsonl', 'context-ledger.json', 'cache-stats.json', 'update-state.json',
-  'prefix-fingerprints.json', 'model-catalog-cache.json', 'pricing-cache.json', 'quota-samples.json', 'account-timeline.json'
+  'prefix-fingerprints.json', 'model-catalog-cache.json', 'pricing-cache.json', 'byok-state.json', 'quota-samples.json', 'account-timeline.json'
 ];
 
 function reportPath(path) {

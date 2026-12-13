@@ -15,6 +15,7 @@ import {
 import { getExternalLaunchJsonPath, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
 import { getPluginDataDir } from '../../core/settings.mjs';
 import { decodeUtf8Text } from '../../core/text-file-encoding.mjs';
+import { assertSafeServerInput, inspectServerPayload } from './credentials.mjs';
 import {
   normalizeWorkspaceRoot,
   realpathWithNearestAncestor,
@@ -118,7 +119,7 @@ function validateUrl(rawUrl) {
   }
   const host = parsed.hostname.toLowerCase();
   if (!ALLOWED_LOOPBACK_HOSTS.has(host)) {
-    throw new Error(`预览地址 url 仅允许本机环回主机（localhost / 127.0.0.1 / [::1]）：${host}`);
+    throw new Error('预览地址 url 仅允许本机环回主机（localhost / 127.0.0.1 / [::1]）。');
   }
   return trimmed;
 }
@@ -530,6 +531,7 @@ function getWorkspaceConfigPaths(workspaceRoot, dataDir) {
 function readConfigDoc(filePath, { throwOnError = false, format } = {}) {
   let text;
   try {
+    assertConfigTarget(filePath);
     const bytes = readFileSyncWithRetry(filePath, { encoding: null });
     if (bytes === null) return null;
     text = decodeUtf8Text(bytes);
@@ -542,21 +544,21 @@ function readConfigDoc(filePath, { throwOnError = false, format } = {}) {
     if (throwOnError) throw err;
     return null;
   }
+  let parsed;
   try {
-    const parsed = JSON.parse(text);
-    if (!isPlainObject(parsed)) {
-      if (throwOnError) {
-        throw new Error(`配置文件根节点必须为 JSON 对象：${filePath}`);
-      }
-      return null;
-    }
-    return parsed;
-  } catch (err) {
-    if (throwOnError) {
-      throw new Error(`配置文件 JSON 解析失败：${filePath}（${err.message}）`);
-    }
+    parsed = JSON.parse(text);
+  } catch {
+    // V8 的解析异常可能包含已截断的配置原文。
+    if (throwOnError) throw new Error('配置文件 JSON 解析失败，未改写。');
     return null;
   }
+  if (!isPlainObject(parsed)) {
+    if (throwOnError) throw new Error('配置文件根节点必须为 JSON 对象。');
+    return null;
+  }
+  // 锁内读取的旧文档也要检查，避免覆盖原凭据或把未知扩展字段复制到新文件。
+  if (throwOnError) assertSafeServerInput(parsed);
+  return parsed;
 }
 
 // 锁与配置同目录：取锁前检查一次，写回前再检查，避免在联接目录里创建锁或改写用户配置。
@@ -568,9 +570,29 @@ function assertConfigTarget(path) {
 }
 
 function writeConfigDoc(path, doc, format) {
+  assertSafeServerInput(doc);
   assertConfigTarget(path);
   const json = JSON.stringify(doc, null, 2) + '\n';
   atomicWriteFileSync(path, (format.bom ? '\uFEFF' : '') + (format.crlf ? json.replaceAll('\n', '\r\n') : json));
+}
+
+/** 面板首次打开配置时与正常修改共用同一把锁和目录、凭据检查。 */
+export function ensureServerConfigFile(workspaceRoot, source, dataDir) {
+  assertSafeServerInput(workspaceRoot);
+  const { launchJsonPath, privatePath, legacyPrivatePath, normalizedRoot } = getWorkspaceConfigPaths(workspaceRoot, dataDir);
+  const useLegacy = !existsSync(privatePath) && legacyPrivatePath && existsSync(legacyPrivatePath);
+  const path = source === 'private' ? (useLegacy ? legacyPrivatePath : privatePath) : launchJsonPath;
+  assertSafeServerInput(path);
+  assertConfigTarget(path);
+  if (existsSync(path)) return path;
+  withFileLockSync(`${path}.lock`, () => {
+    assertConfigTarget(path);
+    if (!existsSync(path)) {
+      const doc = { version: '0.0.1', ...(source === 'private' ? { workspaceRoot: normalizedRoot } : {}), configurations: [] };
+      writeConfigDoc(path, doc, {});
+    }
+  });
+  return path;
 }
 
 function extractValidConfigs(doc, workspaceRoot, source) {
@@ -689,6 +711,7 @@ function mergeConfigForDisk(existingRaw, validated) {
  * 新增或更新单条开发服务器配置（原子锁写，无损保留原有 version 与兼容扩展字段）
  */
 export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
+  assertSafeServerInput({ workspaceRoot, configInput, target: options?.target });
   const { normalizedRoot, launchJsonPath, privatePath, legacyPrivatePath } = getWorkspaceConfigPaths(
     workspaceRoot,
     options?.dataDir
@@ -701,6 +724,7 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
   const validated = validateServerConfig(configInput, normalizedRoot);
   const targetPath = target === 'launch.json' ? launchJsonPath : privatePath;
 
+  assertSafeServerInput(targetPath);
   assertConfigTarget(targetPath);
   withFileLockSync(`${targetPath}.lock`, () => {
     const readSourcePath = (
@@ -742,9 +766,7 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
     targetPath,
     source: target,
     config: validated,
-    configs: reloaded.configs,
-    groups: reloaded.groups,
-    groupSources: reloaded.groupSources
+    ...displayConfigs(reloaded)
   };
 }
 
@@ -752,6 +774,7 @@ export function upsertServerConfig(workspaceRoot, configInput, options = {}) {
  * 保存开发服务器组定义到指定配置源（原子锁写，保留已有 configurations 与其他根字段）
  */
 export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
+  assertSafeServerInput({ workspaceRoot, target, groups });
   const effectiveTarget = target ?? 'launch.json';
   if (effectiveTarget !== 'launch.json' && effectiveTarget !== 'private') {
     throw new Error(`不支持的配置写入目标：${String(effectiveTarget)}`);
@@ -764,6 +787,7 @@ export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
   const validatedGroups = validateServerGroups(groups);
   const targetPath = effectiveTarget === 'launch.json' ? launchJsonPath : privatePath;
 
+  assertSafeServerInput(targetPath);
   assertConfigTarget(targetPath);
   withFileLockSync(`${targetPath}.lock`, () => {
     const readSourcePath = (
@@ -796,13 +820,12 @@ export function saveServerGroups(workspaceRoot, target, groups, options = {}) {
     targetPath,
     source: effectiveTarget,
     targetGroups: validatedGroups,
-    groups: reloaded.groups,
-    groupSources: reloaded.groupSources,
-    configs: reloaded.configs
+    ...displayConfigs(reloaded)
   };
 }
 
 function deleteFromConfigFile(targetPath, trimmedName, { legacyReadPath = '', normalizedRoot = '' } = {}) {
+  assertSafeServerInput(targetPath);
   const hasPrimary = existsSync(targetPath);
   const useLegacyBaseline = Boolean(
     !hasPrimary &&
@@ -841,6 +864,7 @@ function deleteFromConfigFile(targetPath, trimmedName, { legacyReadPath = '', no
  * 按来源删除指定名称的开发服务器配置
  */
 export function deleteServerConfig(workspaceRoot, name, options = {}) {
+  assertSafeServerInput({ workspaceRoot, name, target: options?.target });
   const { normalizedRoot, launchJsonPath, privatePath, legacyPrivatePath } = getWorkspaceConfigPaths(
     workspaceRoot,
     options?.dataDir
@@ -880,8 +904,11 @@ export function deleteServerConfig(workspaceRoot, name, options = {}) {
     deleted,
     source: externalOnly ? 'external' : source,
     ...(externalOnly ? { readOnly: true } : {}),
-    configs: reloaded.configs,
-    groups: reloaded.groups,
-    groupSources: reloaded.groupSources
+    ...displayConfigs(reloaded)
   };
+}
+
+// 写操作还会返回其他来源的服务，它们可能含旧版保存或由外部工具维护的凭据。
+function displayConfigs({ configs, groups, groupSources }) {
+  return inspectServerPayload({ configs, groups, groupSources }).value;
 }

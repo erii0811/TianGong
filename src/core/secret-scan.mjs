@@ -13,6 +13,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, fstatSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { countLegacyClaudeTriggers, invalidateLegacyClaudeTriggers } from './claude-trigger-migration.mjs';
+import { inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
@@ -53,6 +54,7 @@ function checkJsonSource(text, value) {
   let keys = 0;
   let depth = 0;
   let numbersSafe = true;
+  let serverArgs = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '"') {
@@ -76,9 +78,10 @@ function checkJsonSource(text, value) {
     const node = pending.pop();
     if (!node || typeof node !== 'object') continue;
     if (!Array.isArray(node)) keys -= Object.keys(node).length;
+    if (Array.isArray(node.runtimeArgs)) serverArgs = true;
     for (const child of Object.values(node)) if (child && typeof child === 'object') pending.push(child);
   }
-  return { duplicate: keys !== 0, numbersSafe };
+  return { duplicate: keys !== 0, numbersSafe, serverArgs };
 }
 
 function changedLocation(before, after) {
@@ -95,8 +98,8 @@ function inspectJson(text, { strict = false, write = false, preserveLayout = fal
     return strict ? { text, failed: true, count: 0, labels: [] } : null;
   }
   try {
-    const { duplicate, numbersSafe } = checkJsonSource(text, value);
-    const res = redactCredentialsDeep(value);
+    const { duplicate, numbersSafe, serverArgs } = checkJsonSource(text, value);
+    const res = serverArgs ? inspectServerPayload(value, { preserveArguments: write }) : redactCredentialsDeep(value);
     if (duplicate || res.failed || (write && res.count && (!numbersSafe || changedLocation(value, res.value)))) {
       return { text, failed: true, count: 0, labels: [] };
     }

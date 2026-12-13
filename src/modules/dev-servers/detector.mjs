@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { normalizeWorkspaceRoot, validateServerConfig } from './config.mjs';
+import { inspectServerPayload } from './credentials.mjs';
 
 const MAX_SCAN_DIRS = 40;
 const SKIP_DIRS = new Set([
@@ -59,6 +60,7 @@ function readDirSafe(dirPath) {
 }
 
 function sanitizeCandidateName(rawName, fallback = 'server') {
+  if (inspectServerPayload(rawName).count) return '';
   const cleaned = String(rawName || '')
     .replace(/[\x00-\x1f\x7f]/g, '-')
     .trim();
@@ -200,6 +202,7 @@ function detectNodeInDir(dir, rootDir, relCwd) {
   const { framework, port } = inferNodeFrameworkAndPort(matchedScript, matchedScriptCmd, pkg);
 
   let rawName = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+  if (inspectServerPayload(rawName).count) return null;
   if (rawName.startsWith('@') && rawName.includes('/')) {
     rawName = rawName.split('/').pop() || rawName;
   }
@@ -415,7 +418,7 @@ export function detectWorkspaceServers(workspaceRoot, options = {}) {
   const results = [];
 
   for (const item of rawCandidates) {
-    if (existingNames.has(item.name)) {
+    if (!item.name || existingNames.has(item.name) || inspectServerPayload(item).count) {
       continue;
     }
 
