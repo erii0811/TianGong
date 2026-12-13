@@ -208,7 +208,7 @@ function buildProjectBody(id, home) {
 
 /**
  * 解读 ReadProjects 的结果（响应定义见 W0：projects、notFoundIds、failedIds、errorMessages）：
- * - found：projects 里有该编号
+ * - found：projects 里有该编号，且没有同号读取失败
  * - missing：HTTP 成功、JSON 能解析、没有任何部分失败字段，且该编号不在 projects 里（notFoundIds 含它或干脆没提）
  * - failed：HTTP 失败、响应不是 JSON 对象、failedIds 含该编号或 errorMessages 带该编号的错误、projects 不是数组；
  *   以及 failedIds / errorMessages 非空而又没有说明该编号的情况（部分失败时分不清是不是这个编号读失败）。读失败不等于不存在
@@ -220,15 +220,21 @@ export function interpretReadProjects(res, id) {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return { state: 'failed', reason: '响应不是 JSON 对象' };
   if (json.projects !== undefined && !Array.isArray(json.projects)) return { state: 'failed', reason: 'projects 字段格式不对' };
   const projects = Array.isArray(json.projects) ? json.projects : [];
-  if (projects.some((p) => String(p?.id || '') === id)) return { state: 'found', reason: '' };
-  const failedIds = Array.isArray(json.failedIds) ? json.failedIds.map((x) => String(x ?? '')) : [];
+  const failedIds = json.failedIds === undefined ? [] : json.failedIds;
+  if (!Array.isArray(failedIds) || failedIds.some((x) => typeof x !== 'string' || !x.trim())) {
+    return { state: 'failed', reason: 'failedIds 字段格式不对' };
+  }
   const errorMessages = readProjectsErrorMessages(json.errorMessages);
+  if (!errorMessages || errorMessages.some((e) => typeof e.key !== 'string' || !e.key.trim())) {
+    return { state: 'failed', reason: 'errorMessages 字段格式不对' };
+  }
   const ownError = errorMessages.find((e) => e.key === id);
   if (failedIds.includes(id) || ownError) {
     const detail = ownError?.value ? `：${redactCredentialText(String(ownError.value)).slice(0, 120)}` : '';
     return { state: 'failed', reason: `ReadProjects 对该编号读取失败${detail}` };
   }
-  if (json.failedIds !== undefined && !Array.isArray(json.failedIds)) return { state: 'failed', reason: 'failedIds 字段格式不对' };
+  // 同一编号的失败优先于命中。其他编号的部分失败不妨碍复用已读到的项目。
+  if (projects.some((p) => String(p?.id || '') === id)) return { state: 'found', reason: '' };
   if (failedIds.length > 0 || errorMessages.length > 0) return { state: 'failed', reason: 'ReadProjects 返回部分失败，无法确认该编号是否存在' };
   return { state: 'missing', reason: '' };
 }
@@ -238,12 +244,12 @@ export function interpretReadProjects(res, id) {
  */
 function readProjectsErrorMessages(raw) {
   if (Array.isArray(raw)) {
-    return raw.filter((e) => e && typeof e === 'object').map((e) => ({ key: String(e.key ?? ''), value: e.value }));
+    return raw.map((e) => ({ key: e?.key, value: e?.value }));
   }
   if (raw && typeof raw === 'object') {
     return Object.entries(raw).map(([key, value]) => ({ key: String(key), value }));
   }
-  return [];
+  return raw === undefined ? [] : null;
 }
 
 let ensuringProject = null;
