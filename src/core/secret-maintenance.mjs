@@ -11,8 +11,8 @@
  */
 
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, getLegacyMigrationMarkerPath, LEGACY_DB_CLAIM_NAME } from './evolution-db-location.mjs';
+import { dirname, join } from 'node:path';
+import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, getLegacyMigrationMarkerPath, LEGACY_DB_CLAIM_NAME, MIGRATING_DB_NAME } from './evolution-db-location.mjs';
 import { redactCredentials } from './privacy-redact.mjs';
 import { LEGACY_REPO_FILE_MOVES, REPO_FILE_NAMES } from './repo-tiangong.mjs';
 import { EVOLVE_RUNS_DIRNAME } from './evolution-contract.mjs';
@@ -145,6 +145,20 @@ function maintainHostDatabases(dataDir, write) {
   const out = { ok: true, total: 0, redacted: 0, files: [] };
   const dir = join(resolvePluginDataDir(dataDir), 'db');
   try {
+    // 首次迁移崩溃留下的副本也可能是唯一的一份。这里与扫描旧库一样只读，
+    // 不借存量清洗之名改写无法确认归属的库或孤立日志。
+    const dbDir = dirname(getHomeEvolutionDbPath({ dataDir }));
+    if (requirePlainPath(dbDir, { directory: true, optional: true })) {
+      const copies = new Set(readdirSync(dbDir).map(name => name.replace(/-(?:wal|journal|shm)$/, ''))
+        .filter(name => MIGRATING_DB_NAME.test(name)));
+      for (const name of copies) {
+        const result = scanDatabaseFamily(join(dbDir, name));
+        const total = databaseCount(result);
+        if (!result.ok || total) out.ok = false;
+        out.total += total;
+        out.files.push({ file: name, total, ok: result.ok && !total, reason: 'migration_copy_pending' });
+      }
+    }
     if (!requirePlainPath(dir, { directory: true, optional: true })) return out;
     const files = readdirSync(dir);
     // 认领件只由归位流程持锁处理。普通清洗不得改写、删日志或把中断现场报为干净。

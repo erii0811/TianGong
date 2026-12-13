@@ -9,8 +9,8 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isPidAlive, withFileLockSync } from './atomic-fs.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
@@ -18,7 +18,7 @@ import {
   businessDigests, checkedMarker, checkedOrigin, checkMarkerVersion, dbDigest, encodeMarker, validLegacyId, writeMarker
 } from './legacy-db-guard.mjs';
 import { setMigrationSection } from './migration-status.mjs';
-import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
+import { checkDatabasePaths, redactDatabaseFile, requirePlainPath } from './secret-scan.mjs';
 import { resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 export const LEGACY_DB_MIGRATED_MARKER = 'evolution.db.migrated.json';
@@ -235,24 +235,61 @@ function samePath(a, b) {
   return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
 }
 
-/**
- * 锁内只清理与本次 VACUUM 快照逐字节相同的旧副本。非空日志、链接、内容不同或无法核实的文件成套保留。
- * 候选不交给 SQLite 打开，避免它创建或回收旁边的日志。
- */
+export const MIGRATING_DB_NAME = /^evolution\.db\.migrating-[1-9]\d{0,9}-[a-f0-9]{8}$/;
+
+// 先给刚生成的原始快照记录身份和摘要。重启后旧进程可能已经追加数据，
+// 不能把不同于最新快照的旧内容当垃圾删除，更不能按前缀接管用户自己的文件。
+function vacuumProof(file, st, digest) {
+  const path = join(dirname(file), '.vacuum-' + basename(file).slice('evolution.db.migrating-'.length));
+  const text = JSON.stringify({ dev: st.dev, ino: st.ino, created: st.birthtimeMs, digest });
+  const matches = () => requirePlainPath(path, { optional: true })?.size === Buffer.byteLength(text) &&
+    readFileSync(path, 'utf8') === text;
+  return {
+    record() { writeFileSync(path, text, { flag: 'wx', mode: 0o600 }); },
+    matches,
+    clear() {
+      try { if (matches()) unlinkSync(path); } catch { /* 不清理变化的记录 */ }
+    }
+  };
+}
+
+function preserveInterruptedSnapshot(file, original, digest) {
+  const backups = join(dirname(dirname(file)), 'backups');
+  requirePlainPath(backups, { directory: true, optional: true });
+  mkdirSync(backups, { recursive: true });
+  requirePlainPath(backups, { directory: true });
+  const dir = join(backups, 'interrupted-' + Date.now() + '-' + randomBytes(6).toString('hex'));
+  mkdirSync(dir, { mode: 0o700 });
+  const dest = join(dir, 'evolution.db');
+  if (checkDatabasePaths(dest, { optional: true })) throw new Error('备份目标已存在');
+  checkFileIdentity(file, original);
+  if (dbDigest(file) !== digest) throw new Error('临时副本已变化');
+  renameSync(file, dest);
+  // 先保留在受扫描的备份目录，再清洗。清洗中断时存量清洗仍能发现并处理这份副本。
+  return redactDatabaseFile(dest).ok;
+}
+
+/** 锁内清除完全相同的重复件，核实后保留不同版本。非空日志或不明来源成套保留待核对。 */
 function cleanupStaleMigratingFiles(tmpPath) {
   const dir = dirname(tmpPath);
   const current = checkDatabasePaths(tmpPath);
   let digest;
   let pending = 0;
   for (const name of readdirSync(dir)) {
-    if (!/^evolution\.db\.migrating-[1-9]\d{0,9}-[a-f0-9]{8}$/.test(name)) continue;
+    if (!MIGRATING_DB_NAME.test(name)) continue;
     const candidate = join(dir, name);
     if (candidate === tmpPath) continue;
     try {
       const original = checkDatabasePaths(candidate);
       const sides = ['-wal', '-shm', '-journal'].map(s => candidate + s);
-      if (original.size !== current.size || sides.some(p => requirePlainPath(p, { optional: true })?.size > 0) ||
-          dbDigest(candidate) !== (digest ??= dbDigest(tmpPath))) {
+      if (sides.some(p => requirePlainPath(p, { optional: true })?.size > 0)) {
+        pending++;
+        continue;
+      }
+      const prior = dbDigest(candidate);
+      const proof = vacuumProof(candidate, original, prior);
+      const identical = original.size === current.size && prior === (digest ??= dbDigest(tmpPath));
+      if (!identical && !proof.matches()) {
         pending++;
         continue;
       }
@@ -262,8 +299,13 @@ function cleanupStaleMigratingFiles(tmpPath) {
         if (side) unlinkSync(p);
       }
       checkFileIdentity(candidate, original);
-      if (dbDigest(candidate) !== digest) throw new Error('临时副本已变化');
-      unlinkSync(candidate);
+      if (identical) {
+        if (dbDigest(candidate) !== digest) throw new Error('临时副本已变化');
+        unlinkSync(candidate);
+      } else if (!preserveInterruptedSnapshot(candidate, original, prior)) {
+        pending++;
+      }
+      proof.clear();
     } catch {
       pending++;
     }
@@ -328,6 +370,7 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
       let src = null;
       let dst = null;
       let owned;
+      let proof;
       let published = false;
       try {
         const id = readLegacyDbId(legacyPath);
@@ -346,6 +389,8 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
         src = null;
 
         checkFileIdentity(tmpPath, owned);
+        proof = vacuumProof(tmpPath, owned, dbDigest(tmpPath));
+        proof.record();
         const pendingCopies = cleanupStaleMigratingFiles(tmpPath);
         checkFileIdentity(tmpPath, owned);
         dst = new DatabaseSync(tmpPath);
@@ -403,6 +448,7 @@ export function migrateLegacyEvolutionDb(dataDirOrOpts, { now = Date.now() } = {
             unlinkSync(tmpPath);
           } catch { /* 身份不明的文件保留 */ }
         }
+        if (published || !existsSync(tmpPath)) proof?.clear();
       }
     });
   } catch {
