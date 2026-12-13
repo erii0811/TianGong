@@ -841,7 +841,11 @@ const COMMAND_SHORT_PASSWORD_FLAGS = Object.freeze([
   { re: /(?<![\w.-])(?:psexec|psexec64|paexec)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false },
   { re: /(?<![\w.-])(?:mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false },
   { re: /(?<![\w.-])(?:docker|podman|nerdctl|buildah|skopeo|oras|az|oc|cf)(?:\.exe)?(?![\w.-])/gi, flag: 'p', attached: false, login: true }
-]);
+].map((spec) => ({
+  ...spec,
+  option: '-' + spec.flag,
+  flagRe: new RegExp(`(?<![\\w-])-${spec.flag}(${spec.attached ? '(?=[^\\s-])|' : ''}[ \\t]+(?=[^\\s-]))`, 'g')
+})));
 
 // 中文标签取值的引号（ASCII 引号、反引号、中文引号与直角引号）与对应的收尾引号
 const ZH_QUOTE_CLOSERS = Object.freeze({ '"': '"', "'": "'", '`': '`', '\u201c': '\u201d', '\u2018': '\u2019', '\u300c': '\u300d', '\u300e': '\u300f' });
@@ -897,7 +901,9 @@ function findUrlPassword(authority) {
 }
 
 /**
- * 统一凭据规则：find(text) 返回 { start, end } 需替换的凭据片段（只覆盖密钥本体，保留键名与上下文）
+ * 统一凭据规则：find(text) 返回 { start, end } 需替换的凭据片段（只覆盖密钥本体，保留键名与上下文）。
+ * 送达会逐字段及合并后分别调用。只在规则内部按各分支共有的必要条件跳过扫描，
+ * 保留每条规则入口与异常处理。新增写法时须同步检查该规则的前置条件。
  */
 export const CREDENTIAL_RULES = Object.freeze([
   {
@@ -905,6 +911,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '私钥',
     find(text) {
       const out = [];
+      if (!text.includes('-----')) return out;
       const re = new RegExp(PEM_BLOCK_RE.source, 'g');
       let m;
       while ((m = re.exec(text)) !== null) {
@@ -926,6 +933,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '令牌',
     find(text) {
       const out = [];
+      if (!/gh[pousr]_|github_pat_|xox[baprs]-|eyJ|npm_/i.test(text)) return out;
       // 前缀不区分大小写：报错文本经小写归一化后仍能识别
       const patterns = [
         /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/gi,
@@ -948,6 +956,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '密钥',
     find(text) {
       const out = [];
+      if (!/AIza|sk-|AKIA|ASIA|AKID|LTAI/i.test(text)) return out;
       const patterns = [
         /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}(?![A-Za-z0-9_-])/gi,
         /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])/g,
@@ -974,6 +983,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '令牌',
     find(text) {
       const out = [];
+      if (!/Bearer|Basic/i.test(text)) return out;
       const re = /\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})/gi;
       let m;
       while ((m = re.exec(text)) !== null) {
@@ -993,7 +1003,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '连接串',
     find(text) {
       const out = [];
-      if (!text.includes('://')) return out;
+      if (!text.includes('://') || !text.includes('@')) return out;
       // 协议名限长并锚定在词首；用户名允许为空（redis://:口令@主机）。口令里可以有 @ 与 /（P@ssw0rd、Ab12/Cd34）：
       // 在同一个无空白片段内（到下一个协议头为止、最多 2048 字）按「@ 之后紧跟主机名」定界
       const re = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//g;
@@ -1024,7 +1034,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '连接串',
     find(text) {
       const out = [];
-      if (!CONN_CONTEXT_RE.test(text)) return out;
+      if (!text.includes('=') || !CONN_CONTEXT_RE.test(text)) return out;
       const re = /(?<![A-Za-z0-9_])(?:password|pwd)\s*=\s*(?:"([^"\r\n]{3,256})"|'([^'\r\n]{3,256})'|([^;'"`\s\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]{3,}))/gi;
       let m;
       while ((m = re.exec(text)) !== null) {
@@ -1105,6 +1115,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      if (!text.includes('-') && !text.includes('/')) return out;
       // 长参数与 PowerShell / Go 风格参数：--password X、--db-password=X、-Password 'X'、-NuGetApiKey X、-storepass X
       const re = /(?<![\w-])(-{1,2})([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)(?:[ \t]*[=:][ \t]*|[ \t]+)(?=[^\s-])/g;
       let m;
@@ -1150,8 +1161,12 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      if (!text.includes('-')) return out;
       for (const spec of COMMAND_SHORT_PASSWORD_FLAGS) {
-        const re = new RegExp(spec.re.source, spec.re.flags);
+        if (!text.includes(spec.option)) continue;
+        // 命令与参数的模式固定。每次使用前清零，避免上次扫描异常中断后漏掉开头。
+        const { re, flagRe } = spec;
+        re.lastIndex = 0;
         let m;
         while ((m = re.exec(text)) !== null) {
           // 命令名作为参数取值出现（docker run --name mongo -p 27017 mongo）时不启用
@@ -1162,7 +1177,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           const segment = text.slice(from, to);
           // 同一语句里后面再出现的命令名，其参数段是本段的后缀：一次扫完，保持线性耗时
           re.lastIndex = Math.max(re.lastIndex, to);
-          const flagRe = new RegExp(`(?<![\\w-])-${spec.flag}(${spec.attached ? '(?=[^\\s-])|' : ''}[ \\t]+(?=[^\\s-]))`, 'g');
+          flagRe.lastIndex = 0;
           for (const f of commandFlags(segment, flagRe)) {
             const arg = readArgValue(segment, f.index + f[0].length);
             if (!arg) continue;
@@ -1175,6 +1190,8 @@ export const CREDENTIAL_RULES = Object.freeze([
         }
       }
       // curl 的 -u 用户:口令、--user 用户:口令（只脱敏冒号后的口令）；smbclient 的 -U 用户%口令
+      // --user 和 --proxy-user 也都包含 -u。
+      if (!text.includes('-u') && !text.includes('-U')) return out;
       const userRe = /(?<![\w.-])(?:curl|smbclient|rpcclient)(?:\.exe)?(?![\w.\\/:-])/gi;
       let m;
       while ((m = userRe.exec(text)) !== null) {
@@ -1213,7 +1230,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     find(text) {
       const out = [];
       // ConvertTo-SecureString '明文' -AsPlainText（含 -String 写法与管道写法 '明文' | ConvertTo-SecureString -AsPlainText）
-      if (!/-AsPlainText/i.test(text)) return out;
+      if (!text.includes('-') || !/-AsPlainText/i.test(text)) return out;
       const re = /ConvertTo-SecureString/gi;
       let m;
       let boundary = 0;
@@ -1250,6 +1267,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      if (!/[密口秘令]/.test(text)) return out;
       // 中文标签：密码是 X、密码：X、口令 X、密钥=X、令牌为 X（裸值仅取 ASCII，排除「密码错误」「令牌数」等普通说法）。
       // 标签后允许一段括注（密码（测试库）：X）或不超过 64 个汉字的说明（改为、设置为、换成了），说明要以是、为、成、了结尾
       // 或后接冒号、等号，且不是长度、次数、有效期、文件、指纹这类属性说明；取值可以包一层引号（ASCII 引号、反引号、中文引号），
@@ -1319,7 +1337,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     find(text) {
       const out = [];
       // 每次只处理一个开始标签。按属性顺序读取完整引号对，避免把其他属性内的 key=、value= 或 > 当作边界。
-      if (!/value\s*=/i.test(text)) return out;
+      if (!text.includes('=') || !/value\s*=/i.test(text)) return out;
       // 日志还会只摘出一对属性。没有标签边界时保留原有的同一行、相邻且键在前的片段识别。
       if (!text.includes('<')) {
         const pair = /(?<![\w:.-])(?:key|name)[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,80})\1[ \t]+value[ \t]*=[ \t]*(\\?["'])([^"'<>\r\n\\]{1,256})\3/gi;
@@ -1364,6 +1382,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      if (!/:(?:\d{1,5}|\*):/.test(text)) return out;
       // .pgpass 五字段，字段内的 \: 与 \\ 各算一个字符。单标签主机容易与冒号分隔的缓存键混淆，
       // 要求独占一行（允许中文标签前缀）且库名、用户名不纯为编号。带点主机及 localhost 仍允许嵌入文本。
       const re = /(?<![\w.:/@\\#-])(\*|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(\d{1,5}|\*):((?:\\[:\\]|[^\s:'"`\\]){1,128}):((?:\\[:\\]|[^\s:'"`\\]){1,128}):/g;
@@ -1408,6 +1427,7 @@ export const CREDENTIAL_RULES = Object.freeze([
     label: '口令',
     find(text) {
       const out = [];
+      if (!/net|schtasks/i.test(text)) return out;
       // 位置参数口令（按命令名逐个识别）：net user 用户 口令、net use \\服务器\共享 口令 /user:用户（口令也可在 /user 之后）、
       // schtasks 的 /RP 口令与 /P 口令、dotnet user-secrets set 键 值（键名像口令、密钥、令牌时）；* 表示交互输入，不算
       const re = /(?<![\w.\\/-])(net|net1|schtasks|dotnet)(?:\.exe)?(?![\w.-])/gi;
@@ -1481,6 +1501,7 @@ function collectCredentialSpans(text, onlyRuleIds = null) {
       if (span && span.end > span.start) spans.push({ ...span, id: rule.id, label: rule.label });
     }
   }
+  if (spans.length === 0) return spans;
   spans.sort((a, b) => a.start - b.start || b.end - a.end);
   const merged = [];
   for (const span of spans) {
