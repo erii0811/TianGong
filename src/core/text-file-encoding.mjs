@@ -211,12 +211,76 @@ const KOREAN_DOCUMENT_SYLLABLES = new Set(
   '자작장저전절점접정제젝조종주준줄중증지진질차참책처청체초최출측치칙침코크타태터테토통트파판패포표품프피필하한할함합항해행허현형호화확환후'
 );
 
-function looksLikeKorean(buf) {
+// 短标题里的外来词、动词和日常用语不能单独作强证据。与 GBK 读法比较时才把这类音节计入。
+const KOREAN_TITLE_SYLLABLES = new Set(
+  '각갔갖같객것겨격견곁곧골곱곳과괴굴궁극급길깃깅깊까께꼭꽃꿈꿉뀐끝낌날남납낮널넷녁놀누눈뉴느닌닐닫달당댑더덱델돈되두뒷듈득듣등따딸' +
+  '또뜻락람랑랜런렉렌령론롬롭롯루룹르른름릴립링막많맑맞매맥맵머먹먼멈못물믹밀밋박밤방밴번벌벤벽볼봄북붙브빈빌빙빛빠삭산살새샘셋션속' +
+  '손솔솟송쇼순숨숫슨슬습승쌍쓰씨아암앞애액앨앱약억얻얼엄없열온옴옵완울워월웨윈육으읽잇있잘잠재쟁적젯져족존좋즈직짐집짧찾채천첨첫쳐' +
+  '추축취친칭칸캐커컬컴케쿠큰클키킬탕턴텍텐템툴튼틴팀팁팅페편펼평폰폴푸퓨픈플핑학핵햇향험헤혼홍활회획효휴흐흔히힌힘'
+);
+
+// 只需比较 GB2312 与韩文音节重合的部分。常用汉字取自项目说明、更新记录及源码中的中文，另含日常用字。
+// 两边全是常用字时再核对相邻字组。这里只保留同样能读成两个常用韩文音节的高频组合或常用词。
+// 固定字表，不在读取用户规则时访问语料或加载分词词典。
+const GBK_TITLE_CHARS = new Set(
+  '丁七三不且丢两个串临举久么乐九乱了二互交产京亮亲人仅今介仍从仓付代令们件价任份企会传估伴但低何你例供侧便促保倍倒候借假偏健偶储僵' +
+  '充光克免兜入全八公六共关其具典兼内册冒冗军冰冲决况冷冻净减凑几凡凭出击函分切划列刚创初判别到刻前剖剥剪副劈力办功加动包化北匹区千' +
+  '半单南卡即却卷厂历去参叉及反发取变叠口句另可号吃各合名后吗否吧含启呈告命和品哈哪唤嘛器囊回固国地场均坏坑块坚垂垫城基堆塞境壳处备' +
+  '复多够大夹奇契女好如妈姑娘媒存孤安官定宝客家容宽密富察寸对导封将尔尝就尺尽局层居屏峰崩嵌巢工差己布带帮常幂幅干平年并广库底废度康' +
+  '建开弃弟弱弹强归当录彩彻径待律得徽必忍忙快忽急恒恢恰悄患情感慢懒成戒或截戳户房扁才扑打扛扣扩扰批承技把抖抗抛抢护报披抵抽担拆拉拍' +
+  '拒拟拦括拼拿持挂按挡挤挪捕换据捷掉排掘接控描插搬搭摩摸撑撤播操擎擦改攻放故敏救敛料斥断方旁旗既日旦旧明春普景暗暴曲更朋服期末本机' +
+  '权李村杜杠来板极构林枚果架柄某染查标栏核根格框案档桥检棒棵概榜槛槽模横次欧歌此步歧残段毁母每毒比毫民气求汇汉池沉没法泛波洁洞活派' +
+  '流浅测浑浪浮淀混清渐渡溃滑滚满滤漂漏激火灯灰灵点炼热焦然熔燃爆爱父爸片版牌牛狗独猜率环班理瓷男画界留略病登白百的皮监盖盘目盲看眠' +
+  '矩短码破础确碍碑碰磁票禁离秋秒积称程稿空穿窗立竞端笔符第等答策签简管箭篇类粒粗精紧累纠红级纪纯纳经绑结绕绘给络绝继绿缓编缝缺美群' +
+  '翻老考而耗聊联聚背胶能脉脑脚腐膨航舱节花若苹范草荐荣荷获菜落蒙蓝蔽藏蜂补表被裁裸裹覆见观规览觉角解触警计订认让记论访评词诚话该请' +
+  '读调谱豁负败购贵费赋赖起超趋跑距跟跨路踩车轨轮软轻较辅辑边达迁过近返还进连迟迭迷迹逆递逗逻遍道避那邻部都配采里量金鉴钩钮铺链错锚' +
+  '键镜长门闭间队防阶附际陈降除隆隔集雕零露静非靠面韩顶顿领频额风餐饭馈驱驳驾骨高黄默齐'
+);
+const GBK_TITLE_PAIRS = new Set([
+  '且全 且单 且可 且抗 且按 且标 且距 令前 令标 令模 令里 价格 价模 价版 价目 价覆 传给 何内 何凭 何可 何模 例后 例如 促其',
+  '免前 免单 免后 免覆 免规 全且 全包 全局 全归 全目 全策 全表 全角 全静 公开 其后 其固 具备 具栏 具里 内其 内刚 内单 内可',
+  '内按 内滚 内版 内配 决策 凭记 切模 刚刚 刚开 前全 前内 前历 前可 前后 前快 前按 前没 前版 前登 前目 加后 加固 加给 包内',
+  '包包 包废 单价 单内 单决 单屏 单标 单模 单记 单里 去历 变场 变技 叠加 可合 可归 可扩 可按 可撤 可标 可等 可见 可访 可配',
+  '合标 合规 后可 后合 后必 后按 后标 后没 后目 后立 后覆 后过 哪里 器内 器单 器可 器按 器连 器配 场记 塞其 备凭 如何 如开',
+  '家盲 尔开 局内 局广 局目 局记 局配 局静 屏切 屏后 屏器 废弃 康评 开单 开后 开器 开场 开官 开局 开过 开配 弃后 归前 归后',
+  '归档 归纳 快乐 按内 按历 按合 按固 按归 按标 按模 按没 按父 按目 按角 按记 按过 救急 某切 标可 标必 标按 标模 标目 标脚',
+  '标记 栏内 栏可 栏开 栏版 栏角 格单 格可 格按 框包 框快 档模 档记 概览 榜单 没变 没给 没记 泛泛 流表 混合 滚全 炼后 炼目',
+  '炼规 炼过 父目 版前 版可 登记 目且 目内 目切 目前 目可 目开 目按 目标 目目 目策 目聚 目表 目规 目记 目连 目配 目里 盲目',
+  '秒开 积滚 积累 立全 立开 立盲 立配 等价 等具 累加 累积 纳标 纳聚 给模 给父 绝覆 老版 聚合 背包 航栏 荐基 荐模 表内 表决',
+  '表单 表格 表登 表里 见开 规格 规模 规登 览副 览器 角标 角配 记登 记目 记覆 记记 记过 记里 评价 败前 败后 败抛 败记 辑器',
+  '辑等 辑记 辑采 过且 过前 过包 过单 过历 过可 过后 过按 过父 过记 配且 配全 配合 配器 配表 采积 采纳 里全 里前 里单 里可',
+  '里合 里后 里哪 里某 里标 里没 里记 阿里 风格'
+].join(' ').split(' '));
+
+function ambiguousShortTitle(text, syllables, familiar) {
+  if (familiar * 2 < syllables) return false;
+  let han = 0;
+  let pairs = 0;
+  let repeats = 0;
+  let prev = '';
+  for (const ch of text) {
+    if (!isHanCodePoint(ch.codePointAt(0))) {
+      prev = '';
+      continue;
+    }
+    if (GBK_TITLE_CHARS.has(ch)) han += 1;
+    if (prev === ch) repeats += 1;
+    else if (prev && GBK_TITLE_PAIRS.has(prev + ch)) pairs += 1;
+    prev = ch;
+  }
+  if (familiar > han) return true;
+  // 两种读法均全是常用字时，单个偶合的词不足以确认中文。叠词还需有不同汉字组成的常用字组。
+  const chinesePhrase = pairs >= 2 || (pairs > 0 && repeats >= 2);
+  return familiar === syllables && !chinesePhrase;
+}
+
+function looksLikeKorean(buf, gbk) {
   const kr = decodeStrict(buf, 'euc-kr');
   if (!kr || CONTROL_CHAR_RE.test(kr)) return false;
   let syllables = 0;
   let others = 0;
   let common = 0;
+  let extra = 0;
   for (const ch of kr) {
     const cp = ch.codePointAt(0);
     if (cp < 0x80 || isFullwidthPunctuation(cp)) continue;
@@ -226,11 +290,13 @@ function looksLikeKorean(buf) {
     }
     syllables += 1;
     if (KOREAN_DOCUMENT_SYLLABLES.has(ch)) common += 1;
+    else if (KOREAN_TITLE_SYLLABLES.has(ch)) extra += 1;
   }
   if (syllables < 4 || syllables < others * 8) return false;
   if (syllables >= 12 || (syllables >= 6 && /[가-힣]\s+[가-힣]/.test(kr))) return true;
-  // 短标题没有空格也可能是韩文。四五个音节须全部常用，六个起至少三分之二。
-  return syllables < 6 ? common === syllables : common * 3 >= syllables * 2;
+  // 保留高置信的韩文判据，剩余 4～11 音节纯韩文候选再比较两种读法。
+  if (syllables < 6 ? common === syllables : common * 3 >= syllables * 2) return true;
+  return others === 0 && ambiguousShortTitle(gbk, syllables, common + extra);
 }
 
 /** GBK 严格往返成功后再核对双字节：Big5 低尾字节、西欧重音字母接 ASCII 等会集中落在 GB2312 区外。 */
@@ -262,7 +328,7 @@ function gbkAmbiguity(buf, text) {
     if (count <= 3 ? outside * 2 >= count : outside >= 2 && outside * 4 >= count) return 'big5_or_sjis';
   }
   // EUC-KR 韩文音节恰落在 GB2312 一级汉字区前半。
-  if (korean && han >= 4 && looksLikeKorean(buf)) return 'korean';
+  if (korean && han >= 4 && looksLikeKorean(buf, text)) return 'korean';
   return '';
 }
 
