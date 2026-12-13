@@ -490,18 +490,22 @@ function maskQuotedSpans(command, hashComments) {
 /**
  * 按空白切词，引号包住的整段算一个词（去掉引号）
  */
-function tokenizeShellWords(text) {
+function tokenizeShellWords(text, preserveQuotes = false) {
   const tokens = [];
   let cur = '';
   let quote = '';
   let started = false;
   for (const ch of String(text ?? '')) {
     if (quote) {
-      if (ch === quote) quote = '';
+      if (ch === quote) {
+        if (preserveQuotes) cur += ch;
+        quote = '';
+      }
       else cur += ch;
       continue;
     }
     if (ch === '"' || ch === "'") {
+      if (preserveQuotes) cur += ch;
       quote = ch;
       started = true;
       continue;
@@ -680,14 +684,21 @@ const POWERSHELL_VALUE_PARAMS = ['executionpolicy', 'windowstyle', 'inputformat'
  * powershell.exe 不带 -Command 直接跟命令（其默认参数是 -Command；pwsh 默认是 -File，脚本文件判断不了）
  * （iex / Invoke-Expression 按命令前缀处理，见 isSegmentMutating）
  */
-function wrappedScriptOf(word, args, lowerArgs) {
+function wrappedScriptOf(word, args, lowerArgs, command) {
   if (['powershell', 'pwsh', 'bash', 'sh', 'zsh', 'cmd'].includes(word)) {
     const isShFamily = word === 'bash' || word === 'sh' || word === 'zsh';
     const isPs = word === 'powershell' || word === 'pwsh';
     const flagIdx = lowerArgs.findIndex((a) => ['-c', '-command', '/c', '/k', '-lc', '-ic'].includes(a) ||
       (isPs && a.length >= 4 && '-command'.startsWith(a)) ||
       (isShFamily && /^-[a-z]*c[a-z]*$/.test(a)));
-    if (flagIdx >= 0) return args.slice(flagIdx + 1).join(' ');
+    if (flagIdx >= 0) {
+      // cmd /c git log --format="%h->%s" 中引号属于内部参数，只有整段脚本被包起来时才剥掉外引号。
+      const count = args.length - flagIdx - 1;
+      if ((word === 'cmd' || isPs) && count > 1 && commandWordOf(args[flagIdx + 1]) === 'git') {
+        return tokenizeShellWords(command, true).slice(-count).join(' ');
+      }
+      return args.slice(flagIdx + 1).join(' ');
+    }
     if (isPs) {
       const encIdx = lowerArgs.findIndex((a) => a === '-e' || a === '-ec' || (a.length >= 4 && '-encodedcommand'.startsWith(a)));
       if (encIdx >= 0 && /^[A-Za-z0-9+/=]{4,}$/.test(String(args[encIdx + 1] || ''))) {
@@ -809,10 +820,13 @@ function isGitMutating(args) {
   }
   const sub = String(args[i] || '').toLowerCase();
   const rest = args.slice(i + 1);
-  const flags = rest.filter((t) => t.startsWith('-'));
+  // 独立的 -- 结束选项，后面的路径即使形似 --output、-o 或 --stdout 也只是参数。
+  const end = rest.indexOf('--');
+  const options = end < 0 ? rest : rest.slice(0, end);
+  const flags = options.filter((t) => t.startsWith('-'));
   const positional = rest.filter((t) => !t.startsWith('-'));
   if (GIT_MUTATING_SUBCOMMANDS.has(sub)) return true;
-  if (gitWritesOutputFile(sub, rest)) return true;
+  if (gitWritesOutputFile(sub, options) || flags.some((f) => OUTPUT_FILE_FLAGS.has(f.toLowerCase().split('=')[0]))) return true;
   const nested = ownList(GIT_NESTED_MUTATING, sub);
   if (nested) return nested.includes(String(positional[0] || '').toLowerCase());
   // merge-file 不带 -p / --stdout 时把合并结果写回第一个文件
@@ -845,11 +859,12 @@ function isGitMutating(args) {
 }
 
 // 遇到文件输出立即返回 null。合并流和空设备的重定向从命令中剔除，以免被当成 Git 参数。
-function stripOutputRedirects(original, masked) {
+function stripOutputRedirects(original, masked, git = false) {
   let text = '';
   let start = 0;
   // 引号内的空白已被占位。遇到下一个重定向或表达式结束符就停，例如 @(git diff 2>$null)。
-  for (const match of masked.matchAll(/(?<![=>-])>>?[ \t]*(\S[^\s<>)}]*)/g)) {
+  const redirects = git ? />>?[ \t]*(\S[^\s<>)}]*)/g : /(?<![=>-])>>?[ \t]*(\S[^\s<>)}]*)/g;
+  for (const match of masked.matchAll(redirects)) {
     const end = match.index + match[0].length;
     const target = original.slice(end - match[1].length, end);
     const device = /^(["']).*\1$/.test(target) ? target.slice(1, -1) : target;
@@ -894,16 +909,23 @@ function isSegmentMutating(original, masked, depth) {
 
   // 包了一层的 Shell 与 Start-Process：取出里面的命令再判断一次
   if (depth < 2) {
-    const script = wrappedScriptOf(word, args, lowerArgs);
-    // cmd /c 内的 # 是普通参数，不能吞掉后面的重定向。
-    if (script && isLikelyMutatingCommandInternal(script, depth + 1, word !== 'cmd')) return true;
+    const script = wrappedScriptOf(word, args, lowerArgs, command);
+    // cmd /c 内的 # 是普通参数；脚本的参数由内部命令解释，外层不再把路径当作输出选项。
+    if (script) return isLikelyMutatingCommandInternal(script, depth + 1, word !== 'cmd');
     if (word === 'start-process' || word === 'saps') {
       const inner = startProcessCommandOf(args);
       if (inner && isLikelyMutatingCommandInternal(inner, depth + 1)) return true;
     }
   }
   if (FILE_MUTATING_WORDS.has(word)) return true;
-  if (word === 'git' && isGitMutating(args)) return true;
+  if (word === 'git') {
+    // Git 参数末尾的 - 或 = 不会转义紧随其后的 >。只在确认命令后处理，避免误判脚本里的箭头。
+    if (/[=-]>/.test(masked)) {
+      const stripped = stripOutputRedirects(original, masked, true);
+      return stripped === null || isGitMutating(tokenizeShellWords(stripped).slice(i + 1));
+    }
+    return isGitMutating(args);
+  }
   const manager = packageManagerOf(word);
   if (ownList(PACKAGE_MUTATING, manager) && isPackageCommandMutating(manager, args)) return true;
   if (PYTHON_WORDS_RE.test(word)) {

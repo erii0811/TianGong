@@ -758,9 +758,9 @@ function safeTrigger(entry, value) {
   return !findContextualTriggerCredentials(context, [value])[0].length;
 }
 
-function evaluateContextReminders(payload, ctx, scope, state, overBudget) {
+function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries = loadDeliverableEntries(scope, ctx)) {
   const skip = new Set([...state.reminded, ...state.residentIds]);
-  const candidates = loadDeliverableEntries(scope, ctx).filter((e) => e.tier === 'T2' && !skip.has(String(e.id)));
+  const candidates = entries.filter((e) => e.tier === 'T2' && !skip.has(String(e.id)));
   if (candidates.length === 0 || overBudget()) return null;
 
   const invNum = Number(payload?.invocationNum);
@@ -891,69 +891,75 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
     const budgetRaw = Number(opts.budgetMs);
     const budgetMs = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? budgetRaw : DEFAULT_REMINDER_BUDGET_MS;
     let callStartedAt = nowPerf();
-    const overBudget = () => {
+    const overBudget = (limit = budgetMs) => {
       const elapsed = nowPerf() - callStartedAt;
-      return !Number.isFinite(elapsed) || elapsed > budgetMs;
+      return !Number.isFinite(elapsed) || elapsed > limit;
     };
 
-    let state = readDeliveryState(identity.conversationId, ctx);
-    if (!state.startAt && Number(payload?.invocationNum) === 0) {
+    if (Number(payload?.invocationNum) === 0 && !readDeliveryState(identity.conversationId, ctx).startAt) {
       const beforeStart = nowPerf();
       const startText = evaluateSessionStart(payload, ctx, identity, scope);
       if (startText) injectSteps.push(prepareStep(startText));
       callStartedAt += nowPerf() - beforeStart;
-      state = readDeliveryState(identity.conversationId, ctx);
     }
 
-    if (state.pending.length > 0 && !overBudget()) {
-      let pending = [];
-      let step;
-      const flushed = patchDeliveryState(identity.conversationId, ctx, (s) => {
-        if (!s.pending.length) return false;
-        // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧版与本地提醒仍按原语义处理。
-        pending = s.pending;
-        if (pending.some((p) => p.external)) {
-          const available = new Set(loadDeliverableEntries(scope, ctx).filter((e) => e.sourceType === 'external').map((e) => String(e.id)));
-          pending = pending.filter((p) => !p.external || (Array.isArray(p.ids) && p.ids.length && p.ids.every((id) => available.has(String(id)))));
+    // 同一份会话快照上准备两组提醒。锁内只复核原件和最终预算，提交成功后才注入、记账。
+    const steps = [];
+    const deliveries = [];
+    const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
+      const hadPending = s.pending.length > 0;
+      let entries;
+      if (hadPending) {
+        // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
+        let available;
+        if (s.pending.some(p => p.external)) {
+          entries = loadDeliverableEntries(scope, ctx);
+          available = new Set(entries.filter(e => e.sourceType === 'external').map(e => String(e.id)));
         }
-        if (pending.length) step = prepareStep([REMINDER_HEADER, ...pending.map((p) => p.text)].join('\n\n'));
+        const queued = new Set();
+        const texts = [];
+        for (const p of s.pending) {
+          if (overBudget()) return false;
+          const ids = Array.isArray(p.ids) ? p.ids : [];
+          if (p.external && (!ids.length || !ids.every(id => available.has(String(id))))) continue;
+          if (ids.some(id => queued.has(String(id)))) continue;
+          for (const id of ids) queued.add(String(id));
+          texts.push(p.text);
+          deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
+        }
+        if (texts.length) {
+          const step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
+          if (!step || overBudget()) return false;
+          steps.push(step);
+          s.reminded = addIds(s.reminded, queued);
+        }
         s.pending = [];
-      }, overBudget);
-      if (flushed && pending.length > 0) {
-        injectSteps.push(step);
-        for (const p of pending) {
-          recordDelivery({
-            channel: 'context_reminder',
-            ids: p.ids || [],
-            conversationId: identity.conversationId,
-            parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
-            isSubsession: identity.isSubsession,
-            workspaceHash: scope.wsHash,
-            extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) }
-          }, ctx);
-        }
       }
-    }
 
-    const reminder = !overBudget() && evaluateContextReminders(payload, ctx, scope, state, overBudget);
-    const step = reminder && prepareStep(reminder.text);
-    // 记不住「已提醒」时不提醒：同会话同一条只提醒一次
-    if (step && patchDeliveryState(identity.conversationId, ctx, (s) => {
-      if (reminder.ids.some((id) => s.reminded.includes(String(id)) || s.residentIds.includes(String(id)))) return false;
+      // 已有待送内容时留出最后四分之一给状态准备、取锁和复核，避免重载下的新候选一直挤掉队列。
+      const stopMatching = steps.length ? () => overBudget(budgetMs * 0.75) : overBudget;
+      const reminder = !stopMatching() && evaluateContextReminders(payload, ctx, scope, s, stopMatching, entries);
+      if (!reminder) return hadPending;
+      const step = prepareStep(reminder.text);
+      if (!step || overBudget()) return false;
+      steps.push(step);
       s.reminded = addIds(s.reminded, reminder.ids);
-    }, overBudget)) {
-      injectSteps.push(step);
       reminder.ids.forEach((id, i) => {
+        deliveries.push({ ids: [id], extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {} });
+      });
+    }, overBudget);
+    if (saved) {
+      injectSteps.push(...steps);
+      for (const delivery of deliveries) {
         recordDelivery({
           channel: 'context_reminder',
-          ids: [id],
           conversationId: identity.conversationId,
           parentConversationId: identity.isSubsession ? identity.rootConversationId : '',
           isSubsession: identity.isSubsession,
           workspaceHash: scope.wsHash,
-          extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {}
+          ...delivery
         }, ctx);
-      });
+      }
     }
 
     return injectSteps.length ? { injectSteps } : {};
