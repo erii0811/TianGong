@@ -111,9 +111,13 @@ function isMemoryMarkdownName(name) {
   return lower.endsWith('.md') && lower !== CLAUDE_MEMORY_INDEX_FILENAME.toLowerCase();
 }
 
-// 每轮只处理一页。页外仍在目录中的名字只在本轮核对删除时使用，不把未检查的名字写进状态。
+// 页外仍在目录中的名字只在本轮核对删除时使用，不把未检查的名字写进状态。
+function directoryKey(name) {
+  return process.platform === 'win32' ? name.toLowerCase() : name;
+}
+
 function namePage(names, limit, offset, visit = (name) => name) {
-  const start = Number.isSafeInteger(offset) && offset > 0 && offset < names.length ? offset : 0;
+  const start = Number.isSafeInteger(offset) && offset > 0 ? Math.min(offset, names.length) : 0;
   const items = [];
   let end = start;
   while (end < names.length && items.length < limit) {
@@ -121,8 +125,8 @@ function namePage(names, limit, offset, visit = (name) => name) {
     if (item) items.push(item);
   }
   const deferred = new Set();
-  for (let i = 0; i < start; i++) deferred.add(names[i]);
-  for (let i = end; i < names.length; i++) deferred.add(names[i]);
+  for (let i = 0; i < start; i++) deferred.add(directoryKey(names[i]));
+  for (let i = end; i < names.length; i++) deferred.add(directoryKey(names[i]));
   return { items, deferred, nextOffset: end < names.length ? end : 0 };
 }
 
@@ -132,17 +136,27 @@ function namePage(names, limit, offset, visit = (name) => name) {
 export function listClaudeProjectMemoryDirs(configDir, offset = 0) {
   const projectsDir = join(String(configDir || ''), 'projects');
   let names;
+  const links = new Set();
   try {
     const st = lstatSync(projectsDir, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) return { ok: true, projects: [], unsafeDirectory: true };
     if (!st || !st.isDirectory()) return { ok: true, projects: [], code: '' };
-    names = readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+    names = [];
+    for (const e of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (e.isSymbolicLink()) links.add(e.name);
+      else if (!e.isDirectory()) continue;
+      names.push(e.name);
+    }
+    names.sort();
   } catch (err) {
     return { ok: false, projects: [], code: String(err?.code || 'UNKNOWN') };
   }
   const { items: projects, deferred, nextOffset } = namePage(names, MAX_PROJECT_DIRS, offset, (projectKey) => {
     const memoryDir = join(projectsDir, projectKey, 'memory');
     try {
+      if (links.has(projectKey)) return { projectKey, memoryDir, unsafeDirectory: true };
       const st = lstatSync(memoryDir, { throwIfNoEntry: false });
+      if (st?.isSymbolicLink()) return { projectKey, memoryDir, unsafeDirectory: true };
       return st?.isDirectory() ? { projectKey, memoryDir } : null;
     } catch {
       // 单个项目不可访问时跳过，由导入轮记录
@@ -178,7 +192,7 @@ export function countClaudeProjectMemories(configDir) {
   let projects = 0;
   let memoryFiles = 0;
   for (const p of listed.projects) {
-    if (p.unreadable) continue;
+    if (p.unreadable || p.unsafeDirectory) continue;
     const files = listClaudeMemoryFileNames(p.memoryDir);
     if (files.ok && files.files.length > 0) {
       projects += 1;

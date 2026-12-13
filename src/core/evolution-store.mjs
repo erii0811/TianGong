@@ -4137,32 +4137,43 @@ function externalRefKey(ref) {
   return /^[A-Za-z]:\//.test(norm) || process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
 
-/**
- * 列出某个导入器写入的外部记忆（只读 Fail-Open）：返回 Map<规范化来源路径, { id, workspaceHash, externalState, contentHash,
- * title, externalRef, projectKey }>；converted 为已「转为天工记忆」的来源路径集合（之后不再跟随源文件）
- */
-export function listExternalMemoryRows({ dataDir, importer } = {}) {
+// 旧版按原路径写入，同一来源可能已有多个编号。优先沿用仍在送达的最早编号，其余行保留历史。
+function externalRowsInDb(db, importer) {
   const rows = new Map();
+  const allRows = [];
+  for (const r of db.prepare(
+    "SELECT id, workspace_hash, external_state, content_hash, title, external_ref, source_evidence_json FROM project_memories WHERE source_type = 'external' ORDER BY id"
+  ).iterate()) {
+    const ev = safeParseJsonObject(r.source_evidence_json);
+    if (importer && ev.importer !== importer) continue;
+    const row = {
+      id: Number(r.id),
+      needsTriggerRefresh: hasLegacyClaudeTriggers(ev),
+      workspaceHash: String(r.workspace_hash || ''),
+      externalState: String(r.external_state || ''),
+      contentHash: String(r.content_hash || ''),
+      title: String(r.title || ''),
+      externalRef: String(r.external_ref || ''),
+      projectKey: typeof ev.projectKey === 'string' ? ev.projectKey : ''
+    };
+    const key = externalRefKey(row.externalRef);
+    const current = rows.get(key);
+    if (!current || (current.externalState !== 'active' && row.externalState === 'active')) rows.set(key, row);
+    allRows.push(row);
+  }
+  return { rows, allRows };
+}
+
+/** rows 按规范路径索引，allRows 包括旧版同源重复记录，converted 为已转为天工记忆的来源。 */
+export function listExternalMemoryRows({ dataDir, importer } = {}) {
   const converted = new Set();
+  const empty = { rows: new Map(), allRows: [], converted };
   let db = null;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
-    if (!db) return { rows, converted };
-    for (const r of db.prepare(
-      "SELECT id, workspace_hash, external_state, content_hash, title, external_ref, source_evidence_json FROM project_memories WHERE source_type = 'external'"
-    ).all()) {
-      const ev = safeParseJsonObject(r.source_evidence_json);
-      if (importer && ev.importer !== importer) continue;
-      rows.set(externalRefKey(r.external_ref), {
-        id: Number(r.id),
-        needsTriggerRefresh: hasLegacyClaudeTriggers(ev),
-        workspaceHash: String(r.workspace_hash || ''),
-        externalState: String(r.external_state || ''),
-        contentHash: String(r.content_hash || ''),
-        title: String(r.title || ''),
-        externalRef: String(r.external_ref || ''),
-        projectKey: typeof ev.projectKey === 'string' ? ev.projectKey : ''
-      });
+    if (!db) {
+      const location = resolveEvolutionDbLocation(dataDir, { migrate: false });
+      return { ...empty, ok: location.state !== 'legacy_fallback' && !existsSync(location.path) };
     }
     for (const r of db.prepare(
       "SELECT source_evidence_json FROM project_memories WHERE source_type = 'native' AND source_evidence_json LIKE '%convertedFrom%'"
@@ -4172,22 +4183,23 @@ export function listExternalMemoryRows({ dataDir, importer } = {}) {
         converted.add(externalRefKey(from.externalRef));
       }
     }
+    const cursor = safeParseJsonObject(db.prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get(`external_cursor:${importer}`)?.value);
+    return { ...externalRowsInDb(db, importer), ok: true, converted, cursor };
   } catch {
-    // Fail-Open：读不到按「还没有导入过」处理
+    return { ...empty, ok: false };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
-  return { rows, converted };
 }
 
 export { externalRefKey as normalizeExternalRefKey };
 
-function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
+function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason, rows }) {
   const ref = String(rec.externalRef || '').trim();
   if (!ref || [ref, rec.fileName, rec.projectKey, rec.displayPath].some(unsafeMemoryPath)) return { ok: false };
-  const existing = db.prepare(
-    "SELECT id FROM project_memories WHERE source_type = 'external' AND external_ref = ?"
-  ).get(ref);
+  const key = externalRefKey(ref);
+  const existing = rows.get(key);
   const triggers = normalizeTriggerInputs({
     keywords: rec.keywords,
     pathGlobs: rec.pathGlobs,
@@ -4228,6 +4240,7 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
       memoryId: id, eventType: 'created', workspaceHash: rec.workspaceHash || '', channel: `import:${importer}`,
       detail: { revisionId, sourceFile: evidence.sourceFile }
     }, { now: nowMs });
+    rows.set(key, { id });
     return { ok: true, id, created: true, workspaceHash: rec.workspaceHash || '' };
   }
   const id = Number(existing.id);
@@ -4293,9 +4306,9 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason }) {
  * - { op: 'state', ids, state, reason }：切换来源状态（deleted / paused / unreachable / active），记 source_state 或 source_deleted 事件
  * - { op: 'relink', ids, workspaceHash }：改挂工作区（手动关联或工作区识别变化）
  */
-export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(), skipIfLocked = true } = {}) {
+export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(), skipIfLocked = true, cursor } = {}) {
   const list = (Array.isArray(ops) ? ops : []).filter((o) => o && typeof o === 'object');
-  if (list.length === 0) return { skipped: false, results: [], affectedWorkspaces: [] };
+  if (list.length === 0 && !cursor) return { skipped: false, results: [], affectedWorkspaces: [] };
   if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
     return { skipped: true, reason: 'exclusive_lock', results: [], affectedWorkspaces: [] };
   }
@@ -4303,9 +4316,11 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
   const affected = new Set();
   const results = runWriteTransaction(dataDir, (db) => {
     const out = [];
+    // 持有写事务后再取一次映射，覆盖并发同步和本批内重复写入。
+    const rows = list.some((op) => op.op === 'upsert') ? externalRowsInDb(db, importer).rows : null;
     for (const op of list) {
       if (op.op === 'upsert') {
-        const res = upsertExternalMemoryInTx(db, op.record || {}, { nowMs, importer, reason: op.reason });
+        const res = upsertExternalMemoryInTx(db, op.record || {}, { nowMs, importer, reason: op.reason, rows });
         if (res.ok) {
           if (res.workspaceHash) affected.add(res.workspaceHash);
           if (res.previousWorkspaceHash) affected.add(res.previousWorkspaceHash);
@@ -4352,6 +4367,11 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
         }
         out.push({ op: 'relink', changed });
       }
+    }
+    // 只记翻页位置，与正文、来源状态和账本一起提交。明细缓存无法写入时下一进程仍能继续。
+    if (cursor) {
+      db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+        .run(`external_cursor:${importer}`, JSON.stringify(cursor));
     }
     return out;
   });

@@ -972,6 +972,13 @@ function createEvolutionMaintainer({
       const targets = collectObservedWorkspaces(null, { now });
       const res = runExternalImports({ now, sourceId, forceDetect: true, workspaceRoots: targets.map((t) => t.wsRoot) });
       if (res.changed > 0) emitUpdated({ action: 'externalImport', changed: res.changed });
+      const failed = Object.values(res.sources).find((s) => s?.ok === false);
+      if (failed) {
+        return {
+          ok: false, skipped: failed.skipped, reason: failed.reason,
+          summary: failed.message || '外部来源同步未完成', ...res
+        };
+      }
       return { ok: true, skipped: false, summary: `外部来源同步完成（变化 ${res.changed} 条）`, ...res };
     }, { skipIfBusy: false });
   }

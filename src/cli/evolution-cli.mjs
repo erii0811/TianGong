@@ -630,8 +630,8 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         const switched = setExternalSourceEnabled(sourceId, enable, base);
         if (!switched.ok) throw new Error(switched.message || '修改导入开关失败');
         const sync = enable ? syncExternalSource(sourceId, base) : null;
-        emitJson(writeOut, { ok: true, enabled: enable, sync, source: getExternalSourceStatus(sourceId, base) });
-        return EVOLUTION_CLI_EXIT_CODES.OK;
+        emitJson(writeOut, { ok: sync?.ok !== false, enabled: enable, sync, source: getExternalSourceStatus(sourceId, base) });
+        return sync?.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
       }
       if (command === 'import-sync') {
         const sync = syncExternalSource(sourceId, base);
@@ -647,8 +647,8 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
         const linked = linkExternalProject(sourceId, projectKey, flags.clear ? '' : flags.workspace.trim(), { dataDir });
         if (!linked.ok) throw new Error(linked.message || '手动关联失败');
         const sync = syncExternalSource(sourceId, base);
-        emitJson(writeOut, { ok: true, linked, sync });
-        return EVOLUTION_CLI_EXIT_CODES.OK;
+        emitJson(writeOut, { ok: sync.ok !== false, linked, sync });
+        return sync.ok === false ? EVOLUTION_CLI_EXIT_CODES.ERROR : EVOLUTION_CLI_EXIT_CODES.OK;
       }
     }
 

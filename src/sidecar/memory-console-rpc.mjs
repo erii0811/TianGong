@@ -199,6 +199,13 @@ export function createMemoryConsoleRpc(ctx) {
     return { ok: res.ok !== false, sources: { [sourceId]: res } };
   }
 
+  // 设置已提交，后续同步失败时仍通知面板刷新，避免把部分成功显示成全部成功或配置未保存。
+  function checkImportSync(sync, sourceId, applied = '') {
+    if (sync?.ok !== false) return;
+    const result = sync.sources?.[sourceId];
+    throw createCodedError(applied + (result?.message || '外部来源同步未完成，请稍后重试'), result?.code || 'IMPORT_SYNC_FAILED', 409);
+  }
+
   function failIfNotOk(res) {
     if (res && res.ok === false) {
       throw createCodedError(res.message || '操作失败', res.code || 'RPC_ERROR', res.code === 'LOCKED' ? 409 : 400);
@@ -226,6 +233,7 @@ export function createMemoryConsoleRpc(ctx) {
         const res = failIfNotOk(setExternalSourceEnabled(sourceId, params.enabled, { dataDir, adapterOpts }));
         const sync = params.enabled ? await runSyncNow(sourceId) : null;
         broadcastEvolutionUpdated({ action: 'externalImport', sourceId, enabled: params.enabled });
+        checkImportSync(sync, sourceId, '已开启导入。');
         return { ok: true, enabled: res.enabled, sync, source: getExternalSourceStatus(sourceId, { dataDir, adapterOpts }) };
       }
       case 'external.linkProject': {
@@ -236,6 +244,7 @@ export function createMemoryConsoleRpc(ctx) {
         failIfNotOk(linkExternalProject(sourceId, projectKey, workspaceRoot, { dataDir }));
         const sync = await runSyncNow(sourceId);
         broadcastEvolutionUpdated({ action: 'externalImport', sourceId, projectKey });
+        checkImportSync(sync, sourceId, workspaceRoot ? '已关联工作区。' : '已解除工作区关联。');
         return { ok: true, sync, source: getExternalSourceStatus(sourceId, { dataDir, adapterOpts }) };
       }
       case 'external.dismissHint': {
@@ -247,6 +256,7 @@ export function createMemoryConsoleRpc(ctx) {
         const sourceId = requireSourceId(params);
         const sync = await runSyncNow(sourceId);
         broadcastEvolutionUpdated({ action: 'externalImport', sourceId });
+        checkImportSync(sync, sourceId);
         return { ok: true, sync, source: getExternalSourceStatus(sourceId, { dataDir, adapterOpts }) };
       }
       case 'external.listProjectRuleHints': {
