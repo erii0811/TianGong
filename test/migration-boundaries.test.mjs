@@ -14,7 +14,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -305,10 +305,15 @@ test('W1R2-28 .git/info/exclude 写不进：迁移记录如实标出该文件当
   } finally {
     spy.restore();
   }
-  assert.deepEqual(first.moved.map((m) => m.to), ['.tiangong/execution-board.md']);
+  assert.deepEqual(first.moved, [], '无法排除时不再让原件进入未跟踪清单');
+  assert.equal(readFileSync(join(root, '.claude', 'execution-board.md'), 'utf8'), '# board\n');
+  assert.equal(git(root, ['status', '--porcelain', '-uall']).trim(), '');
   assert.deepEqual(first.excluded, []);
   assert.deepEqual(first.excludePending, ['.tiangong/execution-board.md'], '写不进的排除记为待补写');
   assert.equal(first.state, 'partial');
+  // 还原旧版本在排除写入前就已移动的现场，保留既有断点恢复覆盖。
+  renameSync(join(root, '.claude', 'execution-board.md'), join(root, '.tiangong', 'execution-board.md'));
+  rmSync(join(root, '.claude'), { recursive: true });
   assert.match(git(root, ['status', '--porcelain', '-uall']), /\?\? \.tiangong\/execution-board\.md/, '此时该文件确实没有被忽略');
   const rec = readMigrationStatus(home).repos[hash];
   assert.equal(rec.state, 'partial');
@@ -344,6 +349,8 @@ test('W1R2-28 没再打开该仓库时，面板读取迁移状态前同样补写
     spy.restore();
   }
   assert.equal(reconcileRepoMigrationRecords(home).changed > 0, true);
+  assert.equal(readMigrationStatus(home).repos[workspaceHash(root)].excludePending, undefined);
+  assert.equal(ensureRepoTiangongMigrated(root, { tiangongHome: home }).moved.length, 1);
   assert.equal(git(root, ['status', '--porcelain', '-uall']).trim(), '');
   const rec = readMigrationStatus(home).repos[workspaceHash(root)];
   assert.equal(rec.state, 'migrated');

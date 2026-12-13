@@ -199,21 +199,27 @@ function git(root, args, { input } = {}) {
   });
 }
 
-function detectGitIgnored(root, relPaths) {
+function gitIgnoredPaths(root, relPaths) {
+  if (relPaths.length === 0) return new Set();
   try {
-    git(root, ['rev-parse', '--is-inside-work-tree']);
-  } catch {
+    const out = git(root, ['check-ignore', '-z', '--stdin'], { input: relPaths.join('\0') + '\0' });
+    return new Set(out.split('\0').filter(Boolean));
+  } catch (err) {
+    if (err.status === 1) return new Set();
+    throw err;
+  }
+}
+
+function detectGitIgnored(root, relPaths) {
+  if (!isInsideGitWorkTree(root)) {
+    // 有仓库标记却无法调用 Git 时不能把所有文件都当作普通文件迁走。
+    for (let dir = root; ; dir = dirname(dir)) {
+      if (lstatSync(join(dir, '.git'), { throwIfNoEntry: false })) throw new Error('无法确认 Git 忽略状态，保留原件');
+      if (dir === dirname(dir)) break;
+    }
     return { isRepo: false, ignored: new Set() };
   }
-  let out = '';
-  try {
-    out = git(root, ['check-ignore', '--stdin'], { input: `${relPaths.join('\n')}\n` });
-  } catch (err) {
-    // check-ignore 无命中时退出码为 1
-    out = typeof err?.stdout === 'string' ? err.stdout : '';
-  }
-  const ignored = new Set(out.split(/\r?\n/).map((l) => l.trim().replace(/\\/g, '/')).filter(Boolean));
-  return { isRepo: true, ignored };
+  return { isRepo: true, ignored: gitIgnoredPaths(root, relPaths) };
 }
 
 function isInsideGitWorkTree(root) {
@@ -229,26 +235,33 @@ function isInsideGitWorkTree(root) {
  * - { ok: true, added, present, excludePath }：added 为这次写进去的条目（带前导斜杠），present 为本来就在的条目
  * - { ok: true, notRepo: true, added: [] }：不是 Git 仓库（isRepo 为 true 时不做这项判断）
  * - { ok: false, code, error, excludePath }：写不进（被占用、权限、git 子进程失败），调用方据此记为待补写，不能当作已忽略
- * 缓存的标准路径无需再起 git 子进程；其他路径必须经 Git 核实，不能把检查状态里的任意路径当成排除文件
+ * 追加前由 Git 解析排除文件与工作树前缀，追加后按实际忽略结果判断是否成功
  */
 export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_COMMENT, { excludePath: knownPath = '', isRepo = false } = {}) {
   const rels = [...new Set((Array.isArray(relPaths) ? relPaths : [])
     .map((r) => String(r || '').replace(/\\/g, '/').replace(/^\/+/, ''))
     .filter(Boolean))];
   if (rels.length === 0) return { ok: true, added: [], present: [], excludePath: String(knownPath || '') };
+  if (/[\r\n\0]/.test(comment) || rels.some(rel => /[\r\n\0]/.test(rel) || rel.split('/').includes('..'))) {
+    return { ok: false, added: [], present: [], excludePath: '', code: 'INVALID_PATH', error: 'Git 排除项无效' };
+  }
   if ([root, comment, ...rels].some(unsafeMemoryPath)) {
     return { ok: false, added: [], present: [], excludePath: '', code: 'SECRET_DETECTED', error: '排除项包含疑似凭据，请手工处理' };
   }
-  let excludePath = cachedExcludePath(root, knownPath);
-  if (!excludePath) {
-    try {
-      excludePath = git(root, ['rev-parse', '--git-path', 'info/exclude']).trim();
-    } catch (err) {
-      if (!isRepo && !isInsideGitWorkTree(root)) return { ok: true, notRepo: true, added: [], present: [], excludePath: '' };
-      return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: redactCredentialText(err?.message || err).slice(0, 300) };
+  let excludePath = '';
+  let prefix;
+  try {
+    // --git-path 给出的路径相对于当前工作目录，排除规则却相对于工作树根。
+    // 两者都由 Git 决定，不能信任先前记录的路径。
+    const lines = git(root, ['rev-parse', '--show-prefix', '--git-path', 'info/exclude']).split(/\r?\n/);
+    if (lines.length !== 3 || lines[2] || !lines[1] || (lines[0] && !lines[0].endsWith('/'))) {
+      throw new Error('无法确认 Git 子目录或排除文件位置');
     }
-    if (!excludePath) return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: 'git 未返回排除文件位置' };
-    if (!isAbsolute(excludePath)) excludePath = join(root, excludePath);
+    prefix = lines[0];
+    excludePath = resolve(root, lines[1]);
+  } catch (err) {
+    if (!isRepo && !isInsideGitWorkTree(root)) return { ok: true, notRepo: true, added: [], present: [], excludePath: '' };
+    return { ok: false, added: [], present: [], excludePath: '', code: 'GIT_FAILED', error: redactCredentialText(err?.message || err).slice(0, 300) };
   }
   try {
     const infoDir = dirname(excludePath);
@@ -273,8 +286,9 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     const added = [];
     const present = [];
     for (const rel of rels) {
-      const entry = `/${rel}`;
-      if (lines.has(entry) || lines.has(rel)) {
+      const literal = (prefix + rel).replace(/[\\*?\[\]]/g, '\\$&');
+      const entry = '/' + literal;
+      if (lines.has(entry) || lines.has(literal)) {
         present.push(entry);
         continue;
       }
@@ -282,8 +296,14 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     }
     if (added.length > 0) {
       const eol = textEol(existing) === '\r\n' ? '\r\n' : '\n';
-      const prefix = existing && !existing.endsWith(eol) ? eol : '';
-      appendFileSync(excludePath, `${prefix}# ${comment}${eol}${added.join(eol)}${eol}`, 'utf8');
+      const newline = existing && !existing.endsWith(eol) ? eol : '';
+      appendFileSync(excludePath, `${newline}# ${comment}${eol}${added.join(eol)}${eol}`, 'utf8');
+    }
+    const ignored = gitIgnoredPaths(root, rels);
+    const pending = rels.filter(rel => !ignored.has(rel));
+    if (pending.length) {
+      return { ok: false, code: 'EXCLUDE_INEFFECTIVE', error: 'Git 排除未生效，请检查反向规则或已跟踪的目标',
+        excludePath, added: [], present: [], pending };
     }
     return { ok: true, added, present, excludePath };
   } catch (err) {
@@ -458,89 +478,94 @@ function moveLegacyFilesLocked(absRoot) {
       const deduplicated = [];
       const conflicts = [];
       const skipped = [];
-      const toExclude = [];
+      const prepared = [];
       const realRootKey = pathKeyOf(safeRealpath(absRoot) || absRoot);
       const gitInfo = detectGitIgnored(absRoot, fresh.map((c) => `${LEGACY_DIRNAME}/${c.legacy}`));
       let excluded = [];
       let excludePending = [];
       let excludeSettled = [];
       let excludeError = null;
-      try {
-        for (const c of fresh) {
-          const legacyRel = `${LEGACY_DIRNAME}/${c.legacy}`;
-          const targetRel = REPO_REL[c.key];
-          const target = join(absRoot, targetRel);
-          if (c.isSymlink || !c.isFile) {
-            skipped.push({ from: legacyRel, to: targetRel, reason: c.isSymlink ? 'symlink' : 'not_file' });
-            continue;
-          }
-          // 逐个文件核对真实路径在仓库内：仓库外的文件不移动、不删除
-          const realSrc = safeRealpath(c.src);
-          if (!realSrc) {
-            skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: 'REALPATH_FAILED' });
-            continue;
-          }
-          if (!pathKeyOf(realSrc).startsWith(`${realRootKey}/`)) {
-            skipped.push({ from: legacyRel, to: targetRel, reason: 'outside_repo' });
-            continue;
-          }
-          const wasIgnored = gitInfo.ignored.has(legacyRel);
-          let original;
-          try {
-            original = inspectLegacyFile(absRoot, c.src);
-          } catch (err) {
-            const reason = err?.code === 'SECRET_DETECTED' ? 'secret_detected' : (err?.code ? 'error' : 'unverified');
-            skipped.push({ from: legacyRel, to: targetRel, reason, code: err?.code || 'CHECK_FAILED' });
-            continue;
-          }
-          // 单个文件失败（被占用、权限）记入跳过并继续处理其余文件，已移走的文件照样保持原有忽略状态
-          try {
-            const dest = lstatSync(target, { throwIfNoEntry: false });
-            if (dest && (dest.isSymbolicLink() || dest.nlink > 1)) {
-              skipped.push({ from: legacyRel, to: targetRel, reason: 'target_link' });
-              continue;
-            }
-            if (dest) {
-              if (dest.isFile() && dest.size === original.length && readFileSync(target).equals(original)) {
-                assertManagedFile(absRoot, c.src);
-                if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
-                unlinkSync(c.src);
-                deduplicated.push({ from: legacyRel, to: targetRel });
-                if (wasIgnored) toExclude.push(targetRel);
-              } else {
-                conflicts.push({ from: legacyRel, to: targetRel });
-              }
-              continue;
-            }
-            assertManagedFile(absRoot, c.src);
-            if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
-            assertManagedFile(absRoot, target);
-            if (existsSync(target)) throw new Error('迁移目标已被占用');
-            renameSync(c.src, target);
-          } catch (err) {
-            skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
-            continue;
-          }
-          moved.push({ from: legacyRel, to: targetRel, gitTracked: gitInfo.isRepo && !wasIgnored });
-          if (wasIgnored) toExclude.push(targetRel);
-          if (c.key === 'relayState' || c.key === 'blueprint') {
-            try {
-              rewriteMovedPathsInJson(target, original);
-            } catch {
-              // 状态文件路径改写失败不影响迁移
-            }
-          }
+      for (const c of fresh) {
+        const legacyRel = `${LEGACY_DIRNAME}/${c.legacy}`;
+        const targetRel = REPO_REL[c.key];
+        const target = join(absRoot, targetRel);
+        if (c.isSymlink || !c.isFile) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: c.isSymlink ? 'symlink' : 'not_file' });
+          continue;
         }
-      } finally {
-        // 无论循环是否中途出错，已移走的原被忽略文件都立即写入 .git/info/exclude；写不进的记为待补写（当前没有被忽略）
-        if (gitInfo.isRepo && toExclude.length > 0) {
-          const ex = appendGitInfoExclude(absRoot, toExclude, DEFAULT_EXCLUDE_COMMENT, { isRepo: true });
-          if (ex.ok) {
-            excluded = ex.added;
-            excludeSettled = toExclude.slice();
-          } else {
-            excludePending = toExclude.slice();
-            excludeError = { code: ex.code || 'ERROR', excludePath: ex.excludePath || '' };
+        // 逐个文件核对真实路径在仓库内：仓库外的文件不移动、不删除
+        const realSrc = safeRealpath(c.src);
+        if (!realSrc) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: 'REALPATH_FAILED' });
+          continue;
+        }
+        if (!pathKeyOf(realSrc).startsWith(`${realRootKey}/`)) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: 'outside_repo' });
+          continue;
+        }
+        const wasIgnored = gitInfo.ignored.has(legacyRel);
+        let original;
+        try {
+          original = inspectLegacyFile(absRoot, c.src);
+        } catch (err) {
+          const reason = err?.code === 'SECRET_DETECTED' ? 'secret_detected' : (err?.code ? 'error' : 'unverified');
+          skipped.push({ from: legacyRel, to: targetRel, reason, code: err?.code || 'CHECK_FAILED' });
+          continue;
+        }
+        // 单个文件失败（被占用、权限）记入跳过并继续处理其余文件，已移走的文件照样保持原有忽略状态
+        try {
+          const dest = lstatSync(target, { throwIfNoEntry: false });
+          if (dest && (dest.isSymbolicLink() || dest.nlink > 1)) {
+            skipped.push({ from: legacyRel, to: targetRel, reason: 'target_link' });
+            continue;
+          }
+          if (dest && (!dest.isFile() || dest.size !== original.length || !readFileSync(target).equals(original))) {
+            conflicts.push({ from: legacyRel, to: targetRel });
+            continue;
+          }
+          prepared.push({ c, legacyRel, targetRel, target, wasIgnored, original, duplicate: Boolean(dest) });
+        } catch (err) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
+        }
+      }
+      // 只为已核验、无冲突的原忽略文件追加精确排除。目标仍未忽略时保留原件，禁止先移走再补救。
+      const toExclude = prepared.filter(p => p.wasIgnored).map(p => p.targetRel);
+      if (toExclude.length > 0) {
+        const ex = appendGitInfoExclude(absRoot, toExclude, DEFAULT_EXCLUDE_COMMENT, { isRepo: true });
+        if (!ex.ok) {
+          excludePending = ex.pending || toExclude;
+          excludeError = { code: ex.code || 'ERROR', excludePath: ex.excludePath || '' };
+        }
+        excludeSettled = toExclude.filter(rel => !excludePending.includes(rel));
+        excluded = excludeSettled.map(rel => '/' + rel);
+      }
+      for (const { c, legacyRel, targetRel, target, wasIgnored, original, duplicate } of prepared) {
+        if (excludePending.includes(targetRel)) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: excludeError.code });
+          continue;
+        }
+        try {
+          assertManagedFile(absRoot, c.src);
+          if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
+          assertManagedFile(absRoot, target);
+          if (duplicate) {
+            if (!readFileSync(target).equals(original)) throw new Error('迁移目标已变化');
+            unlinkSync(c.src);
+            deduplicated.push({ from: legacyRel, to: targetRel });
+            continue;
+          }
+          if (existsSync(target)) throw new Error('迁移目标已被占用');
+          renameSync(c.src, target);
+        } catch (err) {
+          skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
+          continue;
+        }
+        moved.push({ from: legacyRel, to: targetRel, gitTracked: gitInfo.isRepo && !wasIgnored });
+        if (c.key === 'relayState' || c.key === 'blueprint') {
+          try {
+            rewriteMovedPathsInJson(target, original);
+          } catch {
+            // 状态文件路径改写失败不影响迁移
           }
         }
       }
@@ -762,7 +787,7 @@ function cachedExcludePath(root, savedPath) {
 
 /**
  * 补写一个仓库待补的排除条目：成功（含条目本来就在）后迁移记录里移到「已排除」、清掉待补；返回 { done }
- * 排除文件位置已知时只追加文件，不起 git 子进程；位置未知时（git 子进程失败过）按 EXCLUDE_GIT_RETRY_MS 限频
+ * 路径未知、有反向规则或 Git 核验失败时限频，已知排除文件的短暂写入错误允许立即重试
  */
 function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true } = {}) {
   const paths = (Array.isArray(entry?.paths) ? entry.paths : []).map((x) => String(x || '')).filter(isPendingRel);
@@ -776,11 +801,14 @@ function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true 
   // 仓库暂时不在（网络盘断开、移动盘拔出）：保留待补，回来后再补
   if (!existsSync(root)) return { done: false };
   const known = cachedExcludePath(root, entry?.excludePath);
-  if (!known && (!allowGit || nowMs - Number(entry?.lastTryAt || 0) < EXCLUDE_GIT_RETRY_MS)) return { done: false };
+  if (!known && !allowGit) return { done: false };
+  if ((!known || entry.code === 'EXCLUDE_INEFFECTIVE') && nowMs - Number(entry?.lastTryAt || 0) < EXCLUDE_GIT_RETRY_MS) {
+    return { done: false };
+  }
   const ex = appendGitInfoExclude(root, paths, DEFAULT_EXCLUDE_COMMENT, { excludePath: known, isRepo: true });
   if (!ex.ok) {
     // 位置未知时记下尝试时间限频。已知路径只在失败原因变化时更新提示。
-    if (!known || ex.code !== entry.code) {
+    if (!known || ex.code !== entry.code || entry.code === 'EXCLUDE_INEFFECTIVE') {
       if (hash) reconcileRepoMigrationRecord(hash, { excludeError: ex.code, now: nowMs }, tiangongHome);
       updateFollowUps(tiangongHome, (doc) => {
         const cur = doc.pendingExcludes[key];
@@ -793,9 +821,14 @@ function retryPendingExclude(tiangongHome, key, entry, nowMs, { allowGit = true 
     return { done: false };
   }
   if (hash) {
-    reconcileRepoMigrationRecord(hash, { settledExcludes: paths, addedExcludes: ex.added, now: nowMs }, tiangongHome);
+    reconcileRepoMigrationRecord(hash, { settledExcludes: paths, addedExcludes: paths.map(p => '/' + p), now: nowMs }, tiangongHome);
   }
-  updateFollowUps(tiangongHome, (doc) => { delete doc.pendingExcludes[key]; });
+  updateFollowUps(tiangongHome, (doc) => {
+    delete doc.pendingExcludes[key];
+    // 上次为保护原件而跳过的源文件需立即重试，即使文件时间戳未变。
+    delete doc.repos[key];
+    delete doc.retryAt[key];
+  });
   return { done: true };
 }
 
@@ -844,7 +877,7 @@ function repoIdentity(absRoot) {
 
 /**
  * 面板读取迁移状态前复核全部仓库记录（用户处理了冲突、跳过项但之后没再打开该仓库时，记录同样会更新）：
- * 移除已解决的冲突与跳过项；待补写的排除尝试补写一次（排除文件位置已知时不起 git 子进程）。返回 { changed }
+ * 移除已解决的冲突与跳过项；待补写的排除尝试补写一次（补写后经 Git 核验）。返回 { changed }
  */
 export function reconcileRepoMigrationRecords(tiangongHome, { now = Date.now(), allowGit = false } = {}) {
   const nowMs = Number(now) || Date.now();
@@ -927,7 +960,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
       return { ok: true, state: 'nothing', ...(reconciled ? { reconciled: true } : {}) };
     }
     const retryDue = retryAt > 0 && nowMs >= retryAt;
-    if (persistedStamp === probe.stamp && !retryDue) {
+    if (persistedStamp === probe.stamp && !retryDue && !(pending && !pendingLeft)) {
       if (!pendingLeft && !retryAt) rememberChecked(absRoot, probe.stamp);
       return { ok: true, state: 'nothing', unchanged: true };
     }
