@@ -35,6 +35,14 @@
 - **实机流程验证与降级风险披露护卫**：由常驻规则第 7 节（抗上下文压缩、默认开启且普通单会话静默生效）、`PreInvocation` 非默认开关实时覆写声明与 `Stop` 四档分类兜底门禁构成三层闭环——改实质业务源码/配置（含 `/swarm` 业务 worker 写入）时要求先核查本地配置与环境并优先从真实入口走通完整流程，支持识别 `send_message` 复用已有 `browser` 子代理与包管理器 `--prefix`/`-C`/`--dir` 前置参数；若修改后未运行、仅跑构建/静态检查/单元测试或仅跑临时/脑区目录的自写替身脚手架（排除 PowerShell 变量赋值、`.NET` 文件操作、here-string 与只读查询等非验证命令误判）即拟收尾，自动拦截 1 次促其升级真实入口实测，或按 4 项硬清单显眼披露替身范围、仅过编译未执行路径、具体运行时高危风险点与解锁真测条件（自动豁免子会话、定时自动化与低配额态，同一批改动最多提醒 1 次，逃生口 `#skip-verify`，可在设置中心独立开关）。
 - **Swarm 5 段全链路施工蓝图、零缺陷审改闭环与自动接力防硬扛**：将常驻规则 `rules/AGENTS.md` 瘦身为精简总纲（~10 KB）并抽离按需次级施工手册 `skills/swarm-playbook/SKILL.md`（由 `PreInvocation` 在 `/swarm` 及压缩后自动按需注入，普通单会话零负担）；提供零依赖确定性蓝图 CLI（`dist/blueprint-cli.mjs`）管理 `.tiangong/swarm-blueprint.json`（覆盖 `Freeze / Build / Review / Verify / Land` 5 段、路径重叠与 DAG 环校验、自动同步渲染 `.tiangong/execution-board.md`），无需求分叉与环境缺口时体检通过自动开干，有歧义或真机环境缺口时自动锁定 `needs_confirmation` 等待拍板；由 `PreToolUse` 执行蓝图前置门禁、Wave 0 未冻结拦截、同波 `writeScopes` 冲突前移拦截与多阶段越线防老会话硬扛硬闸（多 Phase 蓝图自动初始化/联动 `.tiangong/relay-state.json`，基于 512K 窗口的默认换棒红线为 `300K / 末项 380K / 1 次压缩 / 35 worker`，`CreateConversation` 自动携带原生 `native_swarm/SKILL.md` 必读路径），配合 `Stop` 蓝图五段闭环与未审查防偷懒门禁、`PreInvocation` 规则 10 只读巡检 `plan.json` 漂移与 `/pause` + `/resume`、`/relay`、`/handoff` 全套技能构成完整工程闭环（逃生口 `#skip-plan` / `#skip-review` / `#skip-plan-drift` / `#skip-relay`）。
 
+### 旧搜索缓存的定向维护
+
+更新脱敏规则后，可用 `evolution-cli scan-secrets --json` 只读检查旧缓存。若同一条搜索文档在内容表和全文索引中同时命中，可能只需处理一个字段。
+
+先备份并确认可恢复。只需处理一条已核实的命令或报错时，使用 `evolution-cli redact-search-cache --data-dir <插件数据目录绝对路径> --id <搜索文档编号> --expected-sha256 <原字段摘要> --json`。摘要按该条 `cmd_or_err` 字段原始 UTF-8 字节计算。只传摘要，勿把原文写入命令行。此操作不修改会话原文，也不处理其他记忆或备份。
+
+库被占用或摘要变化时先核对现状。若已提交但整理未完成，应按当前字段重新核实摘要，再完成整理和复扫。`verified` 只代表指定字段及其索引处理结果。全量命令 `redact-secrets` 会处理多个数据位置，不能用它替代定向维护。
+
 ### 本地开发服务器管理
 
 - **会话概览面板原生「服务器」区块**：在 Antigravity 会话右侧概览面板末尾挂载原生风格可折叠「服务器」区块，随当前会话工作区自动切换列表，支持一键启停、重启、端口预览（默认浏览器打开与一键复制 URL）、就地与宽浮窗实时日志查看（按错误/关键词过滤与复制）、可视化增删改表单，以及跨工作区运行中服务提示。
