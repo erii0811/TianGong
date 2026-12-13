@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { readEvents } from '../src/core/events.mjs';
 import {
-  applyExternalImportOps, getMemoryIndexPath, insertMemoryRowInTx, listProjectMemories, readMemoryIndex,
+  applyExternalImportOps, getMemoryIndexPath, insertMemoryRowInTx, listMemoryRevisions, listProjectMemories, readMemoryIndex,
   rebuildMemoryIndex, withEvolutionWriteTransaction
 } from '../src/core/evolution-store.mjs';
 import {
@@ -169,6 +169,38 @@ test('W1R4-21 旧版曾误删首个编号，页内正文额度用完时保留仍
   const visible = getMemories({ ids: [deleted, active] }, f.opts).items;
   assert.deepEqual(visible.map((m) => m.id), [active]);
   assert.match(visible[0].body, /补充发布步骤/);
+});
+
+test('W1R4-21 来源路径拼写完全相同且旧编号占用标题时，跨轮更新仍保留原编号和历史', (t) => {
+  const f = fixture(t);
+  // 所有平台都使用同一原始路径，使两条记录在 SQLite 唯一键中仅标题不同。
+  const deleted = f.first.id;
+  const active = withEvolutionWriteTransaction((db) => insertMemoryRowInTx(db, {
+    ...f.first, title: title + '旧副本', guidance: '合成历史副本', contentHash: 'old'
+  }), f.opts).value;
+  applyExternalImportOps([{ op: 'state', ids: [deleted], state: 'deleted', reason: 'source_deleted' }],
+    { ...f.opts, importer: 'claude' });
+  rebuildMemoryIndex(f.hash, f.opts);
+  const [prior] = f.rows();
+  const history = listMemoryRevisions(deleted, f.opts);
+  addNames(f.dir, 1);
+  writeFileSync(f.file, changed);
+  const head = f.sync({ maxFilesPerRound: 1 });
+  assert.equal(head.counts.deferred, 1);
+  assert.deepEqual(readMemoryIndex(f.hash, f.opts).entries.map((e) => e.id), [active]);
+  const tail = f.sync({ maxFilesPerRound: 1 });
+  assert.equal(tail.ok, true, tail.reason);
+  assert.deepEqual([tail.counts.read, tail.counts.updated, tail.counts.imported], [1, 1, 0]);
+  const [old, current] = f.rows();
+  assert.deepEqual(old, prior);
+  assert.deepEqual(listMemoryRevisions(deleted, f.opts), history);
+  assert.deepEqual(listMemoryRevisions(active, f.opts).map((r) => r.action), ['update']);
+  assert.equal(current.externalRef, prior.externalRef);
+  assert.equal(current.title, `${title}（#${active}）`);
+  const visible = getMemories({ ids: [deleted, active] }, f.opts).items;
+  assert.deepEqual(visible.map((m) => m.id), [active]);
+  assert.match(visible[0].body, /补充发布步骤/);
+  assert.deepEqual(readMemoryIndex(f.hash, f.opts).entries.map((e) => e.id), [active]);
 });
 
 test('W1R4-22 同名目录阻止导入明细落盘时如实报错，游标跨轮仍抵达千项尾页并更新原编号', (t) => {

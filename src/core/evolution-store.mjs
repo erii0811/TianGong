@@ -4298,22 +4298,35 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason, rows }) {
   const id = Number(existing.id);
   if (rec.refreshTriggers) invalidateLegacyClaudeTriggers(db, { memoryId: id });
   const before = readSnapshotInTx(db, id);
-  const prevRow = db.prepare('SELECT external_state, content_hash, workspace_hash FROM project_memories WHERE id = ?').get(id);
+  const prevRow = db.prepare('SELECT external_state, content_hash, workspace_hash, external_ref FROM project_memories WHERE id = ?').get(id);
   const contentChanged = String(prevRow?.content_hash || '') !== String(rec.contentHash || '');
+  const workspaceHash = safeIdentifier(rec.workspaceHash);
+  const baseTitle = safeTruncateChars(redactCredentials(String(rec.title || '').trim()).text.trim(), 200) || before.title;
+  let title = baseTitle;
+  if (title !== before.title || workspaceHash !== before.workspaceHash) {
+    // 同源历史行仍占用唯一键。按库内原始路径查重，只给本次更新的编号加后缀，保留旧行和修订。
+    const taken = db.prepare(
+      'SELECT 1 FROM project_memories WHERE workspace_hash = ? AND scope = ? AND title = ? AND external_ref = ? AND id <> ?'
+    );
+    for (let n = 1; taken.get(workspaceHash, before.scope, title, prevRow.external_ref, id); n++) {
+      const suffix = n === 1 ? `（#${id}）` : `（#${id}-${n}）`;
+      title = safeTruncateChars(baseTitle, 200 - suffix.length) + suffix;
+    }
+  }
   db.prepare(`
     UPDATE project_memories
     SET title = ?, guidance = ?, description = ?, why = ?, how_to_apply = ?, memory_type = ?, category = ?,
         workspace_hash = ?, external_state = 'active', content_hash = ?, source_evidence_json = ?, updated_ms = ?
     WHERE id = ?
   `).run(
-    safeTruncateChars(redactCredentials(String(rec.title || '').trim()).text.trim(), 200) || before.title,
+    title,
     redactCredentials(String(rec.body || '')).text,
     redactCredentials(String(rec.description || '')).text.trim(),
     redactCredentials(String(rec.why || '')).text.trim(),
     redactCredentials(String(rec.howToApply || '')).text.trim(),
     VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.memoryType,
     VALID_MEMORY_TYPES.has(String(rec.memoryType)) ? rec.memoryType : before.category,
-    safeIdentifier(rec.workspaceHash),
+    workspaceHash,
     safeIdentifier(rec.contentHash),
     JSON.stringify(redactCredentialsDeep(sanitizePlainObject(evidence)).value),
     nowMs,
