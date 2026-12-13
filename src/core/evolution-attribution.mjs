@@ -204,6 +204,7 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       }
       if (!DELIVERY_CHANNELS.has(e.channel)) continue;
       if (e.channel === 'dispatch_brief' && cid === e.parent_conversation_id) continue;
+      if (e.channel === 'dispatch_brief' && detail.pendingWorkers?.includes?.(dispatchCandidateKey(cid))) continue;
       if (e.is_subsession || e.channel === 'dispatch_brief' || (e.parent_conversation_id && e.parent_conversation_id !== cid)) {
         children.add(cid);
       }
@@ -235,7 +236,7 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
   // 派工早于转录。沿用回填时核对父会话、名称和首条活动后仍待判的候选。
   let byKey;
   const briefs = db.prepare(`SELECT memory_id, ts, detail_json FROM memory_events
-    WHERE conversation_id='' AND channel='dispatch_brief' AND event_type='delivered' AND ts<=?
+    WHERE channel='dispatch_brief' AND event_type='delivered' AND ts<=? AND instr(detail_json,'"pendingWorkers"')>0
       AND (workspace_hash=? OR workspace_hash='')`);
   for (const row of briefs.iterate(nowMs, wsHash)) {
     if (!(row.ts > memories.get(row.memory_id)?.adoptedMs)) continue;

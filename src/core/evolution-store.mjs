@@ -3843,7 +3843,7 @@ export function backfillDispatchBriefConversations({
   resolveChildren,
   now = Date.now(),
   skipIfLocked = true,
-  maxAgeMs = SEVEN_DAYS_MS
+  maxAgeMs = 30 * DAY_MS
 } = {}) {
   const out = { skipped: false, checked: 0, updated: 0 };
   try {
@@ -3917,16 +3917,24 @@ export function backfillDispatchBriefConversations({
               workers.find(w => !assigned.has(w.conversationId) && validDispatchStart(w, batch.ts, next));
             const owner = batch.owner || worker?.conversationId || '';
             if (owner) assigned.add(owner);
-            // 只把同父同名、尚无首条时间的候选交给归因器等待。已明确早于派工的旧 worker
-            // 不能再被另一次仅凭摘要的判断变回未决。摘要暂不可用时保留上轮未决证据。
+            // 未认领的派工等待候选的首条时间，明确早于本批的旧任务不再进入待判。
             const waiting = owner ? [] : workers.filter(w => !assigned.has(w.conversationId) &&
               !w.startedMs && (!w.modifiedMs || w.modifiedMs >= batch.ts))
               .map(w => dispatchCandidateKey(w.conversationId)).sort();
+            // 旧版仅凭摘要认领。另一同名任务符合本批时序时保留原件，两个候选都不用于
+            // 判定送达或漏送，直至原认领有时间证据可确认或推翻。复查期覆盖健康统计窗口。
+            const alternatives = batch.owner && !worker?.startedMs ? workers.filter(w =>
+              !assigned.has(w.conversationId) && w.startedMs && validDispatchStart(w, batch.ts, next)
+            ).map(w => dispatchCandidateKey(w.conversationId)) : [];
             for (const row of batch.rows) {
               const changed = owner !== row.conversation_id;
               const old = safeParseJsonObject(row.detail_json);
               const workerStartedMs = worker?.startedMs || (!changed && old.workerStartedMs) || null;
-              const pendingWorkers = !owner && !workers.length ? old.pendingWorkers : waiting.length ? waiting : null;
+              let pendingWorkers = !owner && !workers.length ? old.pendingWorkers : waiting.length ? waiting : null;
+              if (batch.owner && !workerStartedMs && (alternatives.length || old.pendingWorkers?.length)) {
+                pendingWorkers = [...new Set([dispatchCandidateKey(batch.owner), ...alternatives,
+                  ...(Array.isArray(old.pendingWorkers) ? old.pendingWorkers : [])])].sort();
+              }
               if (!changed && (old.workerStartedMs || null) === workerStartedMs &&
                   JSON.stringify(old.pendingWorkers || null) === JSON.stringify(pendingWorkers || null)) continue;
               if (stmt.run(owner, JSON.stringify({ workerStartedMs, pendingWorkers }), row.id, row.conversation_id).changes !== 1) {

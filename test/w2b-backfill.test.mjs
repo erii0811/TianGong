@@ -346,6 +346,32 @@ test('同名 worker 只有摘要时已收到失败线索，待派工核实后再
   assert.deepEqual(await f.decisions(id), [['new', 'failed']]);
 });
 
+test('升级后旧摘要认领与有实际时间的新同名任务冲突，证据到齐前不自动升档，第八天仍可更正', async t => {
+  const f = setup(t), id = f.memory('T1');
+  for (const n of [1, 2]) {
+    const parent = 'parent' + n;
+    f.summary(parent);
+    f.summary('old' + n, parent, 16, 'dev-a');
+    f.summary('new' + n, parent, 45, 'dev-a');
+    f.transcript('new' + n, [user(13, '新任务'), ...failure(27), response(31, '完成')]);
+    assert.equal(recordMemoryEvents([{
+      eventType: 'delivered', channel: 'dispatch_brief', memoryId: id, ts: at(9 + n),
+      parentConversationId: parent, conversationId: 'old' + n, workspaceHash: workspaceHash(f.ctx.workspaceRoot),
+      isSubsession: true, detail: { workerName: 'dev-a' }
+    }], f.ctx).inserted, 1);
+  }
+  f.collect();
+  assert.deepEqual(await f.decisions(id), [['new1', 'related'], ['new2', 'related']]);
+  assert.deepEqual(f.health(id), ['observing', 'T1']);
+  for (const n of [1, 2]) f.transcript('old' + n, [user(1, '早先的任务'), response(4, '完成')]);
+  f.ctx.now += 8 * 86_400_000;
+  assert.equal(f.collect().dispatchBrief, 2);
+  assert.deepEqual(f.owners(id), ['new1', 'new2']);
+  assert.deepEqual(await f.decisions(id), [['new1', 'failed'], ['new2', 'failed']]);
+  assert.deepEqual(f.health(id), ['not_holding', 'T1']);
+  assert.equal(f.collect().dispatchBrief, 0);
+});
+
 test('旧版已按摘要认领，迟到的转录证伪该批归属后，撤销旧标记并重新归因', async t => {
   const f = setup(t), id = f.memory('T1');
   f.summary('parent');
