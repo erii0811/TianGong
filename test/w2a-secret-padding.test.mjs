@@ -40,6 +40,26 @@ test('带填充的纯字母串与以斜杠起头的 Base64 也可以是口令', 
   }
 });
 
+for (const length of [31, 32, 404]) {
+  test(`相同 ${length} 字节的标准和 URL 安全 Base64 均连同填充一起遮蔽`, () => {
+    const bytes = Buffer.from(padded(length), 'base64');
+    bytes.set([0x73, 0xf8, 0xfe]); // 同时覆盖 +、/ 和对应的 -、_
+    const standard = bytes.toString('base64');
+    const safe = standard.replaceAll('+', '-').replaceAll('/', '_');
+    assert.ok(safe.includes('-') && safe.includes('_') && safe.endsWith('='));
+    assert.equal(safe.replace(/=+$/, ''), bytes.toString('base64url'));
+    for (const value of [standard, safe]) {
+      for (const prefix of ['密码：', '令牌为 ', '账号/密码：svc/', 'app /pwd:', 'app /p:']) {
+        check(prefix, value, ' 下一项');
+      }
+    }
+    for (const text of [
+      'msbuild /p:Build_Mode=Release /t:Build', 'app /p:Artifact_Id=' + safe,
+      'https://cdn.invalid/items/' + safe, '密码：https://host.invalid/path?q=' + safe
+    ]) assert.deepEqual(findCredentials(text), []);
+  });
+}
+
 for (const op of ['&&', '||']) {
   test(`明确 Shell 赋值后跟 ${op} 和下一条命令，保留操作符和命令`, () => {
     for (const prefix of ['export DB_PASS=', 'DB_PASS=', 'API_TOKEN=', '未验证。 export db_pass=', '执行 `DB_PASS=', '$env:DB_PASS=']) {

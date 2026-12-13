@@ -437,9 +437,10 @@ function hasPasswordStem(value) {
   return mixedPassword(stem) && !VERSION_WORD_RE.test(stem);
 }
 
-// 标准 Base64 末尾的一个或两个等号是填充。属性赋值里的等号不在此列。
+// 标准与 URL 安全 Base64 都可带末尾填充。分别核对两套字母表，排除属性赋值中的等号。
 function hasBase64Padding(value) {
-  return value.endsWith('=') && value.length % 4 === 0 && /^[A-Za-z0-9+/]+={1,2}$/.test(value);
+  return value.endsWith('=') && value.length % 4 === 0 &&
+    /^(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={1,2}$/.test(value);
 }
 
 // &&、|| 也能连接布尔表达式。只放宽明确的 export、PowerShell 环境变量和命令开头的大写变量赋值。
