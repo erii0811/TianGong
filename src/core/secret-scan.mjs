@@ -402,9 +402,9 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
 /**
  * 清洗一个库文件（备份副本等，没有其他进程在用）：secure_delete 下逐单元格清洗，重建记忆全文检索；之后不论改写了多少单元格，
  * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
- * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, vacuumed }（整理失败时 ok 为 false）
+ * beforeCommit 在写事务内同步核验本次清洗结果，抛错即回滚。整理失败时 ok 为 false。
  */
-export function redactDatabaseFile(dbPath, { detached = true } = {}) {
+export function redactDatabaseFile(dbPath, { detached = true, beforeCommit } = {}) {
   let db = null;
   try {
     checkDatabasePaths(dbPath);
@@ -446,6 +446,7 @@ export function redactDatabaseFile(dbPath, { detached = true } = {}) {
       }
       // 会话检索库采用外部内容表。除触发器增量维护外，重建以清除旧检索段。
       if (listContentTables(db).virtual.includes('docs_fts')) db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
+      beforeCommit?.(db);
       db.exec('COMMIT;');
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
@@ -777,6 +778,11 @@ export function redactDirectorySecrets(root, options = {}) {
   const hits = new Set(before.files.map((f) => f.file));
   for (const file of files) {
     const name = display(file);
+    // 专属归位目录仍纳入前后两次扫描。普通清洗不能先于持锁的归位流程改动暂存库及其伴随文件。
+    if (options.readOnlyDir && relative(root, file).split(/[\\/]/, 1)[0].toLowerCase() === options.readOnlyDir.toLowerCase()) {
+      if (hits.has(name)) fail(file, 'relocation_pending');
+      continue;
+    }
     if (DB_MAIN_FILE_RE.test(file)) {
       if (![name, name + '-wal', name + '-journal'].some((n) => hits.has(n))) continue;
       const res = redactDatabaseFile(file);

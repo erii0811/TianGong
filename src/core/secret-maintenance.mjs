@@ -24,6 +24,7 @@ import {
   scanEvolutionSecrets
 } from './evolution-store.mjs';
 import { getPendingSignalsPath, resolvePluginDataDir } from './friction-log.mjs';
+import { LEGACY_DB_STAGING_DIRNAME } from './legacy-db-guard.mjs';
 import { redactMemoryFileSecrets, regenerateMemoryDirIndex, scanMemoryFileSecrets } from './memory-service.mjs';
 import {
   checkDatabasePaths, redactDatabaseFile, redactDirectorySecrets, redactTextFile, requirePlainPath, scanDatabaseFamily,
@@ -236,7 +237,9 @@ export function redactAllSecrets(opts = {}) {
   }
   const hostCaches = maintainHostCaches(opts, true);
   const hostDatabases = maintainHostDatabases(dataDir, true);
-  const backups = redactDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)));
+  const backups = redactDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)), {
+    readOnlyDir: LEGACY_DB_STAGING_DIRNAME
+  });
   const evolveRuns = redactDirectorySecrets(getEvolveRunsDir(dataDir));
   const after = scanAllSecrets(opts);
   const sections = [database, memoryFiles, hostCaches, backups, evolveRuns, hostDatabases];

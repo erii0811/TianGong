@@ -8,6 +8,7 @@ import { requirePlainPath } from './secret-scan.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
 
 const MAX_MARKER_BYTES = 1024 * 1024;
+export const LEGACY_DB_STAGING_DIRNAME = '.relocating';
 const record = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const digest = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
@@ -42,6 +43,7 @@ function parseMarker(text) {
       (wm !== undefined && (!record(wm) || !validLegacyId(wm.legacyDbId) || !count(wm.id))) ||
       (v.legacySize !== undefined && !count(v.legacySize)) ||
       (v.stagedDigest !== undefined && !digest(v.stagedDigest)) ||
+      (v.stagedContentDigest !== undefined && !digest(v.stagedContentDigest)) ||
       (v.copyProof !== undefined && (!record(v.copyProof) || !digest(v.copyProof.source) || !digest(v.copyProof.copy))) ||
       (v.remigratedFrom !== undefined && !location(v.remigratedFrom)) ||
       (v.backedUpTo !== undefined && !location(v.backedUpTo)) ||
@@ -106,6 +108,25 @@ export function dbDigest(path) {
   }
 }
 
+function hashRow(hash, row) {
+  hash.update(JSON.stringify(row, (_, v) => typeof v === 'bigint' ? { integer: String(v) } : v) + '\n');
+}
+
+/**
+ * 清洗事务内和整理后分别核对。与迁移时的业务摘要不同，这里包括身份、全部新增行和线索处理标志。
+ * 只把最终摘要放进迁移标记，不复制单元格内容。按表名和行顺序读取，不依赖 VACUUM 改变的物理页面。
+ */
+export function stagedContentDigest(db, tables) {
+  const hash = createHash('sha256');
+  for (const table of tables.toSorted()) {
+    hashRow(hash, table);
+    const stmt = db.prepare('SELECT * FROM "' + table.replaceAll('"', '""') + '" ORDER BY rowid');
+    stmt.setReadBigInts(true);
+    for (const row of stmt.iterate()) hashRow(hash, row);
+  }
+  return hash.digest('hex');
+}
+
 /**
  * 只对迁移时已存在的业务行求摘要，新增编号沿用计数和线索归并逻辑。SQLite 物理页、索引、身份及线索
  * 消费标志不属于业务内容。对来源副本和归位实物使用相同算法，不比较已升级、清洗或正常写入的活动库。
@@ -122,7 +143,7 @@ export function businessDigests(db, tables, sequences) {
     stmt.setReadBigInts(true);
     for (const row of stmt.iterate(...(seq === undefined ? [] : [seq]))) {
       if (table === 'friction_signals') delete row.processed;
-      hash.update(JSON.stringify(row, (_, v) => typeof v === 'bigint' ? { integer: String(v) } : v) + '\n');
+      hashRow(hash, row);
     }
     result[table] = hash.digest('hex');
   }

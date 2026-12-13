@@ -41,7 +41,9 @@ import {
 import { insertFrictionSignals } from './evolution-store.mjs';
 import { getReviewTicketDir, LEGACY_REVIEW_TICKET_DIR } from './evolution-scan.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
-import { businessDigests, checkedMarker, dbDigest, writeMarker } from './legacy-db-guard.mjs';
+import {
+  businessDigests, checkedMarker, dbDigest, LEGACY_DB_STAGING_DIRNAME, stagedContentDigest, writeMarker
+} from './legacy-db-guard.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { getRepoMemorySyncStatePath } from './repo-memory-sync.mjs';
 import { checkDatabasePaths, redactDatabaseFile, requirePlainPath, scanDatabaseFile, scanFileBytes } from './secret-scan.mjs';
@@ -51,7 +53,7 @@ import { getTiangongBackupsDir, resolveTiangongHomeForData, unsafeMemoryPath } f
 export const LEGACY_SKILL_DRAFTS_DIRNAME = 'evolution-drafts';
 export const LEGACY_BRIDGE_STATE_FILENAME = 'bridge-state.json';
 // 旧库备份的暂存目录（<天工目录>/backups/ 下）：旧库先进这里，清洗整理后才落入时间戳目录
-export const LEGACY_DB_STAGING_DIRNAME = '.relocating';
+export { LEGACY_DB_STAGING_DIRNAME };
 const DB_SIDE_SUFFIXES = Object.freeze(['', '-wal', '-shm', '-journal']);
 const BUSY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 // 数据归位取迁移锁的等待上限：取不到就本次跳过（Sidecar 每 10 分钟重试），不让维护循环久等
@@ -412,6 +414,20 @@ function allocateBackupDir(home, nowMs) {
   return join(root, `${stamp}-${process.pid}`, 'plugin-data', 'db');
 }
 
+function matchesStagedContent(path, digest) {
+  let db;
+  try {
+    checkDatabasePaths(path);
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec('BEGIN');
+    return stagedContentDigest(db, listUserTables(db)) === digest;
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
 /**
  * 暂存里的旧库清洗、整理后落入时间戳备份目录，并在迁移标记里补记备份位置。返回归位结果
  * - 备份只保留清洗后的副本：逐单元格清洗，并且不论改写了多少单元格都整理检索段、VACUUM、截断 WAL 后改回单文件
@@ -422,8 +438,19 @@ function commitStagedBackup(ctx) {
   const { nowMs, home, stagingDir, markerPath } = ctx;
   const stagedMain = join(stagingDir, 'evolution.db');
   let redaction;
+  let contentDigest;
+  let markerBusy = false;
   try {
-    const res = redactDatabaseFile(stagedMain);
+    const res = redactDatabaseFile(stagedMain, { beforeCommit(db) {
+      // 清洗改变业务行，须在 SQLite 提交前留下可核验的结果。标记被占用时回滚整个清洗事务。
+      // 若登记后事务未提交，原库仍与迁移快照一致。不能仅凭存在登记就跳过内容比对。
+      contentDigest = stagedContentDigest(db, listUserTables(db));
+      if (!updateMarker(markerPath, { stagedContentDigest: contentDigest, stagedDigest: undefined })) {
+        markerBusy = true;
+        throw new Error('暂存库清洗摘要无法登记');
+      }
+    } });
+    if (markerBusy) return { state: 'busy', error: 'backup_marker_unavailable' };
     redaction = { ok: res.ok !== false, redacted: Number(res.redacted || 0), vacuumed: Boolean(res.vacuumed), ...(res.error ? { error: res.error } : {}) };
   } catch (err) {
     redaction = { ok: false, redacted: 0, vacuumed: false, error: String(err?.message || err) };
@@ -435,14 +462,19 @@ function commitStagedBackup(ctx) {
   const backupDir = allocateBackupDir(home, nowMs);
   const files = [];
   try {
-    // 清洗会改变业务内容。发布前登记已核验单文件的摘要，中断后只允许这一份跳过旧快照比对。
-    if (!updateMarker(markerPath, { stagedDigest: dbDigest(stagedMain) })) {
+    const stagedDigest = dbDigest(stagedMain);
+    if (!matchesStagedContent(stagedMain, contentDigest)) return { state: 'busy', error: 'staged_content_changed' };
+    // 真正发布前还需登记整理后的单文件摘要，兼容前期只登记文件摘要的暂存件。
+    if (!updateMarker(markerPath, { stagedDigest })) {
       return { state: 'busy', error: 'backup_marker_unavailable' };
     }
     requirePlainPath(backupDir, { directory: true, optional: true });
     mkdirSync(backupDir, { recursive: true });
     requirePlainPath(backupDir, { directory: true });
     checkDatabasePaths(stagedMain);
+    if (hasDataJournal(stagedMain) || stagedDigest !== dbDigest(stagedMain)) {
+      return { state: 'busy', error: 'staged_content_changed' };
+    }
     // 附属文件先落、主库最后落：主库在时间戳目录里即表示这份备份完整
     const names = readdirSync(stagingDir)
       .filter((n) => DB_SIDE_SUFFIXES.some(s => n === 'evolution.db' + s))
@@ -462,6 +494,7 @@ function commitStagedBackup(ctx) {
     backedUpFiles: files,
     backupRedacted: redaction.ok && redaction.vacuumed,
     stagedDigest: undefined,
+    stagedContentDigest: undefined,
     copyProof: undefined
   });
   if (!saved) {
@@ -553,7 +586,9 @@ function recoverStagedLegacy(ctx) {
   }
   if (!existsSync(legacyPath) && hasDataJournal(legacyPath)) return { state: 'busy', error: 'orphan_journal' };
   const marker = checkedMarker(ctx.markerPath)?.value;
-  if (marker?.stagedDigest && !hasDataJournal(stagedMain) && marker.stagedDigest === dbDigest(stagedMain) &&
+  if (marker && !hasDataJournal(stagedMain) &&
+      ((marker.stagedDigest && marker.stagedDigest === dbDigest(stagedMain)) ||
+       (marker.stagedContentDigest && matchesStagedContent(stagedMain, marker.stagedContentDigest))) &&
       quickCheckOk(ctx.homePath) && homeDbIsMigratedCopy(ctx.homePath, marker)) {
     return commitStagedBackup(ctx);
   }
