@@ -35,6 +35,7 @@ import {
   CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
 } from './claude-trigger-migration.mjs';
 import { appendEvent } from './events.mjs';
+import { publishExternalDeliveryIds, revokeExternalDeliveryIds } from './external-delivery-state.mjs';
 import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
   DEFAULT_MEMORY_TIER,
@@ -3188,7 +3189,7 @@ export function pruneEvolutionStore({
  * - 按需检索档（T0）不进送达索引；置顶优先，其余按最近用到与更新时间倒序
  * - 预算：<= 200 条、guidance <= 120 字、整体序列化 UTF-8 <= 96KB（原子落盘无 BOM）
  */
-export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now() } = {}) {
+export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now(), onPublished } = {}) {
   const wsHash = safeIdentifier(workspaceHash);
   const nowMs = normalizeNowMs(now);
   const tagSet = new Set(
@@ -3200,9 +3201,14 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
   let rows = [];
   let triggerMap = new Map();
   let db = null;
+  let revision;
+  let pending = false;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (db) {
+      // 在读取候选前记下来源版本，避免较早启动的重建覆盖较新的停送决定。
+      revision = externalRevision(db);
+      pending = Boolean(db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(EXTERNAL_PENDING_PREFIX + wsHash));
       rows = db.prepare(`
         SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, category, tier, pinned, title,
                description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, last_hit_ms, updated_ms
@@ -3221,6 +3227,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     }
   } catch {
     rows = [];
+    revision = undefined;
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
@@ -3319,9 +3326,26 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
 
   const indexPath = getMemoryIndexPath(wsHash, dataDir);
   try {
-    const checkIndex = () => assertManagedFile(resolveDataDirArg(dataDir), indexPath);
-    checkIndex();
-    atomicWriteFileSync(indexPath, jsonText, { beforeReplace: checkIndex });
+    const root = resolveDataDirArg(dataDir);
+    const checkIndex = () => assertManagedFile(root, indexPath);
+    const externalIds = payload.entries.filter(e => e.sourceType === 'external').map(e => e.id);
+    if (revision === undefined && onPublished) return payload;
+    if (pending || externalIds.length) {
+      // 与导入事务互斥。写锁内只尝试一次，索引被占用时保留待重建标记，不阻塞其他写者。
+      const published = runWriteTransaction(dataDir, (writer) => {
+        if (revision !== externalRevision(writer)) return false;
+        checkIndex();
+        atomicWriteFileSync(indexPath, jsonText, { beforeReplace: checkIndex, maxRetries: 0 });
+        publishExternalDeliveryIds(indexPath, root, externalIds);
+        if (pending) writer.prepare('DELETE FROM schema_meta WHERE key = ?').run(EXTERNAL_PENDING_PREFIX + wsHash);
+        return true;
+      });
+      if (!published) return payload;
+    } else {
+      checkIndex();
+      atomicWriteFileSync(indexPath, jsonText, { beforeReplace: checkIndex });
+    }
+    onPublished?.();
     try {
       const st = statSync(indexPath, { bigint: true });
       if (st.isFile() && st.size > 0n) {
@@ -4150,6 +4174,12 @@ export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true
 // 外部记忆导入（§2.7）：按来源文件（external_ref）幂等写入、来源状态切换、改挂工作区
 // =============================================================================
 
+const EXTERNAL_PENDING_PREFIX = 'external_pending:';
+
+function externalRevision(db) {
+  return String(db.prepare("SELECT value FROM schema_meta WHERE key = 'external_revision'").get()?.value || '');
+}
+
 function externalRefKey(ref) {
   const norm = String(ref || '').replace(/\\/g, '/');
   return /^[A-Za-z]:\//.test(norm) || process.platform === 'win32' ? norm.toLowerCase() : norm;
@@ -4185,7 +4215,7 @@ function externalRowsInDb(db, importer) {
 /** rows 按规范路径索引，allRows 包括旧版同源重复记录，converted 为已转为天工记忆的来源。 */
 export function listExternalMemoryRows({ dataDir, importer } = {}) {
   const converted = new Set();
-  const empty = { rows: new Map(), allRows: [], converted };
+  const empty = { rows: new Map(), allRows: [], converted, revision: '', pending: [] };
   let db = null;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
@@ -4193,6 +4223,10 @@ export function listExternalMemoryRows({ dataDir, importer } = {}) {
       const location = resolveEvolutionDbLocation(dataDir, { migrate: false });
       return { ...empty, ok: location.state !== 'legacy_fallback' && !existsSync(location.path) };
     }
+    const revision = externalRevision(db);
+    const pending = db.prepare("SELECT key FROM schema_meta WHERE key GLOB 'external_pending:*'")
+      .all().map(row => row.key.slice(EXTERNAL_PENDING_PREFIX.length));
+    const failures = db.prepare('SELECT value FROM schema_meta WHERE key = ?').get(`external_failures:${importer}`)?.value;
     for (const r of db.prepare(
       "SELECT source_evidence_json FROM project_memories WHERE source_type = 'native' AND source_evidence_json LIKE '%convertedFrom%'"
     ).all()) {
@@ -4203,7 +4237,7 @@ export function listExternalMemoryRows({ dataDir, importer } = {}) {
     }
     const cursor = safeParseJsonObject(db.prepare('SELECT value FROM schema_meta WHERE key = ?')
       .get(`external_cursor:${importer}`)?.value);
-    return { ...externalRowsInDb(db, importer), ok: true, converted, cursor };
+    return { ...externalRowsInDb(db, importer), ok: true, converted, cursor, revision, pending, failures };
   } catch {
     return { ...empty, ok: false };
   } finally {
@@ -4324,15 +4358,21 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason, rows }) {
  * - { op: 'state', ids, state, reason }：切换来源状态（deleted / paused / unreachable / active），记 source_state 或 source_deleted 事件
  * - { op: 'relink', ids, workspaceHash }：改挂工作区（手动关联或工作区识别变化）
  */
-export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(), skipIfLocked = true, cursor } = {}) {
+export function applyExternalImportOps(ops, {
+  dataDir, importer, now = Date.now(), skipIfLocked = true, cursor, failures, expectedRevision
+} = {}) {
   const list = (Array.isArray(ops) ? ops : []).filter((o) => o && typeof o === 'object');
-  if (list.length === 0 && !cursor) return { skipped: false, results: [], affectedWorkspaces: [] };
+  if (list.length === 0 && !cursor && !failures) return { skipped: false, results: [], affectedWorkspaces: [] };
   if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
     return { skipped: true, reason: 'exclusive_lock', results: [], affectedWorkspaces: [] };
   }
   const nowMs = normalizeNowMs(now);
-  const affected = new Set();
-  const results = runWriteTransaction(dataDir, (db) => {
+  return runWriteTransaction(dataDir, (db) => {
+    if (expectedRevision !== undefined && externalRevision(db) !== expectedRevision) {
+      return { skipped: true, reason: 'source_changed', results: [], affectedWorkspaces: [] };
+    }
+    const affected = new Set();
+    const changedIds = new Set();
     const out = [];
     // 持有写事务后再取一次映射，覆盖并发同步和本批内重复写入。
     const rows = list.some((op) => op.op === 'upsert') ? externalRowsInDb(db, importer).rows : null;
@@ -4340,6 +4380,7 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
       if (op.op === 'upsert') {
         const res = upsertExternalMemoryInTx(db, op.record || {}, { nowMs, importer, reason: op.reason, rows });
         if (res.ok) {
+          changedIds.add(res.id);
           if (res.workspaceHash) affected.add(res.workspaceHash);
           if (res.previousWorkspaceHash) affected.add(res.previousWorkspaceHash);
         }
@@ -4360,6 +4401,7 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
             detail: { state: op.state, previous: String(row.external_state || ''), reason: String(op.reason || '') }
           }, { now: nowMs });
           if (row.workspace_hash) affected.add(String(row.workspace_hash));
+          changedIds.add(id);
           changed += 1;
         }
         out.push({ op: 'state', state: op.state, changed });
@@ -4381,19 +4423,24 @@ export function applyExternalImportOps(ops, { dataDir, importer, now = Date.now(
           }, { now: nowMs });
           if (row.workspace_hash) affected.add(String(row.workspace_hash));
           if (target) affected.add(target);
+          changedIds.add(id);
           changed += 1;
         }
         out.push({ op: 'relink', changed });
       }
     }
-    // 只记翻页位置，与正文、来源状态和账本一起提交。明细缓存无法写入时下一进程仍能继续。
-    if (cursor) {
-      db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
-        .run(`external_cursor:${importer}`, JSON.stringify(cursor));
+    // 首败时间、错误去重与翻页位置独立于明细缓存。事务提交前先撤销送达；
+    // 提交失败最多暂时少送，下轮按库重新授权，不会把过期编号重新送出。
+    const meta = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
+    if (cursor) meta.run(`external_cursor:${importer}`, JSON.stringify(cursor));
+    if (failures) meta.run(`external_failures:${importer}`, JSON.stringify(failures));
+    meta.run('external_revision', randomBytes(12).toString('hex'));
+    for (const hash of affected) {
+      meta.run(EXTERNAL_PENDING_PREFIX + hash, '1');
+      revokeExternalDeliveryIds(getMemoryIndexPath(hash, dataDir), resolveDataDirArg(dataDir), changedIds);
     }
-    return out;
+    return { skipped: false, results: out, affectedWorkspaces: [...affected] };
   });
-  return { skipped: false, results, affectedWorkspaces: [...affected] };
 }
 
 function escapeLikePattern(text) {

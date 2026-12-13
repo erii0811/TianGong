@@ -13,6 +13,7 @@
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { assertManagedFile, readImportEnabledForDelivery } from '../../core/tiangong-home.mjs';
+import { externalReminderVersion, readExternalDeliveryIds } from '../../core/external-delivery-state.mjs';
 import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
 import { readFileSyncWithRetry } from '../../core/atomic-fs.mjs';
 import {
@@ -451,9 +452,10 @@ function recordDelivery({ channel, ids, conversationId = '', parentConversationI
 function loadDeliverableEntries(scope, ctx) {
   const index = readCachedIndex(scope.indexKey, { dataDir: ctx?.dataDir });
   const entries = Array.isArray(index?.entries) ? index.entries : [];
-  // 当前索引只有 Claude 一种外部来源。即使命中进程缓存，仍以导入开关为准，未知时沿用上次索引。
-  const disabled = entries.some((e) => e.sourceType === 'external') && readImportEnabledForDelivery('claude', ctx) === false;
-  return entries.filter((e) => !(disabled && e.sourceType === 'external') && e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
+  // 仅外部条目需要额外读取。即使命中旧索引缓存或开关未知，排队与即时送达仍须有最新许可。
+  const ids = entries.some(e => e.sourceType === 'external') && readImportEnabledForDelivery('claude', ctx) !== false
+    ? readExternalDeliveryIds(getMemoryIndexPathForHook(scope.indexKey, ctx), resolvePluginDataDir(ctx)) : null;
+  return entries.filter(e => (e.sourceType !== 'external' || ids?.has(e.id)) && e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
 }
 
 function computeResidency(entries, scope, ctx) {
@@ -955,14 +957,17 @@ function deliverPreInvocation(payload, ctx, opts, nowPerf, callStartedAt) {
       let available;
       if (s.pending.some(p => p.external)) {
         entries = loadDeliverableEntries(scope, ctx);
-        available = new Set(entries.filter(e => e.sourceType === 'external').map(e => String(e.id)));
+        available = new Map(entries.filter(e => e.sourceType === 'external').map(e => [String(e.id), e]));
       }
       const queued = new Set();
       const texts = [];
       for (const p of s.pending) {
         if (overBudget()) return false;
         const ids = Array.isArray(p.ids) ? p.ids : [];
-        if (p.external && (!ids.length || !ids.every(id => available.has(String(id))))) continue;
+        if (p.external) {
+          const entry = ids.length === 1 && available.get(String(ids[0]));
+          if (!entry || !p.externalVersion || externalReminderVersion(entry) !== p.externalVersion) continue;
+        }
         if (ids.some(id => queued.has(String(id)))) continue;
         for (const id of ids) queued.add(String(id));
         texts.push(p.text);
@@ -1199,7 +1204,7 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
       for (const m of nonBlocking) {
         s.pending.push({
           text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern },
-          ...(m.entry.sourceType === 'external' ? { external: true } : {})
+          ...(m.entry.sourceType === 'external' ? { external: true, externalVersion: externalReminderVersion(m.entry) } : {})
         });
       }
       s.pending = s.pending.slice(-MAX_PENDING_REMINDERS);

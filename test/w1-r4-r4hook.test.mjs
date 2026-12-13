@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { EVOLUTION_SCHEMA_VERSION } from '../src/core/evolution-contract.mjs';
+import { publishExternalDeliveryIds } from '../src/core/external-delivery-state.mjs';
 import { getPendingSignalsPath } from '../src/core/friction-log.mjs';
 import { isLikelyMutatingCommand } from '../src/core/memory-delivery-format.mjs';
 import { redactCredentialText } from '../src/core/privacy-redact.mjs';
@@ -40,6 +41,7 @@ function queued(t, { external = false } = {}) {
   const cmdHit = { id: 2, tier: 'T2', memoryType: 'project', title: '构建提醒', commands: ['npm run build'], pathGlobs: ['src/**/*.mjs'] };
   const put = entries => writeFileSync(index, JSON.stringify({ schemaVersion: EVOLUTION_SCHEMA_VERSION, workspaceHash: hash, entries }));
   put([pathHit, cmdHit, ...(external ? [{ ...cmdHit, id: 3, sourceType: 'external', title: '旧来源' }] : [])]);
+  if (external) publishExternalDeliveryIds(index, dataDir, [3]);
   const transcriptPath = join(root, 'turn.jsonl');
   const tool_calls = [{ name: 'edit_file', args: { TargetFile: join(workspace, 'src', 'core', 'demo.mjs') } }];
   writeFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls }) + '\n');

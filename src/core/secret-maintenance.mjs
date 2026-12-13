@@ -74,6 +74,8 @@ export function listHostCacheEntries(dataDir, {
   each(join(root, 'projects'), (p) => {
     if (!requirePlainPath(p, { directory: true })) return;
     file(join(p, 'memory-index.json'));
+    file(join(p, 'external-delivery.json'), true);
+    file(join(p, 'external-delivery.json.paused'), true);
     for (const name of ['policy.json', 'workspace-meta.json', 'bridge-state.json', 'repo-memory-sync.json']) file(join(p, name), true);
   });
   let n = 0;
