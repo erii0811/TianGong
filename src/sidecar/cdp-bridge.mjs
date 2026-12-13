@@ -32,6 +32,7 @@ import {
 import {
   EVOLVE_SUGGEST_THRESHOLD,
   applyInboxProposalDecision,
+  validateProposalInput,
   recentlyChangedMemoryIds,
   auditMemoryAnchors,
   formatDeterministicMiningSummary,
@@ -41,8 +42,14 @@ import {
 } from '../core/evolution-engine.mjs';
 import { orderSemanticEvolveCandidates } from '../core/evolution-scan.mjs';
 import { exportEvolveRound } from '../core/evolve-round-export.mjs';
+import { getGuardOptions, previewTierChange } from '../core/memory-tier-change.mjs';
+import { listSettingCalibrations, undoSettingCalibration } from '../core/evolution-calibration.mjs';
+import {
+  previewRulePatch, listRulePatches, undoRulePatch, cancelPendingRulePatch, applyPendingRulePatchNow
+} from '../core/rule-patch.mjs';
 import {
   checkExclusiveLockSkip,
+  createInboxProposal,
   getEvolutionSummary,
   getMemoryIndexPath,
   isExclusiveLockActive,
@@ -2643,6 +2650,78 @@ export function createCdpBridge(options = {}) {
         };
       }
 
+      case 'evolution.listCalibrations':
+        return { items: listSettingCalibrations({ dataDir }) };
+      case 'evolution.undoCalibration': {
+        const res = undoSettingCalibration({ dataDir, id: Number(params?.id), now: Date.now() });
+        if (!res.ok) throw createInvalidParamsError(res.error || '设置已经变化，无法撤销');
+        await notifySettingsChanged();
+        broadcastEvolutionUpdated({ action: 'calibrationUndone' });
+        return res;
+      }
+      case 'evolution.getGuardOptions': {
+        const result = getGuardOptions({ dataDir, memoryId: Number(params?.memoryId), patterns: params?.patterns });
+        if (!result.ok) throw createInvalidParamsError(result.error);
+        return result;
+      }
+      case 'evolution.proposeChange': {
+        const memoryId = Number(params?.memoryId);
+        const targetKind = params?.targetKind;
+        if (!Number.isSafeInteger(memoryId) || memoryId <= 0 ||
+            !['tier_change','rule_patch'].includes(targetKind) || params?.draftPayload?.memoryId !== memoryId) {
+          throw createInvalidParamsError('请为原记忆选择档位或规则补丁');
+        }
+        const mem = listProjectMemories({ dataDir, ids: [memoryId] })[0];
+        if (!mem || mem.status !== 'active' || mem.sourceType !== 'native' ||
+            !['global','project_private'].includes(mem.scope) || mem.tier === 'T4') {
+          throw createInvalidParamsError('仅支持有效的原生全局或项目私有记忆，常驻项请先撤销规则补丁');
+        }
+        const draft = params.draftPayload;
+        const patch = targetKind === 'rule_patch';
+        if (patch && (mem.tier === 'T3' || draft.target !== (mem.scope === 'global' ? 'global' : 'project'))) {
+          throw createInvalidParamsError('请核对原作用域，并在批准常驻前撤销现有命令守卫');
+        }
+        const change = patch ? '申请常驻规则' : `申请调整至 ${draft.toTier}`;
+        const checked = validateProposalInput({
+          workspaceHash: mem.workspaceHash, targetKind, title: `${change} · #${memoryId}`,
+          rationale: patch ? '从记忆台提交，按文件实际差异审批' : draft.reason,
+          evidence: { source: 'panel', memoryId }, draftPayload: draft
+        });
+        if (!checked.ok) throw createInvalidParamsError(checked.reason);
+        const res = createInboxProposal(checked.value, { dataDir });
+        if (!res.id || res.rejected || res.skipped) throw createInvalidParamsError('提案未保存，请检查收件箱或写锁');
+        broadcastEvolutionUpdated({ action: 'changeProposed', proposalId: res.id });
+        return { ok: true, proposalId: res.id, deduplicated: !!res.deduplicated };
+      }
+      case 'evolution.previewChange': {
+        const proposalId = Number(params?.proposalId);
+        const item = listInboxProposals({ dataDir, status: 'pending' }).find(p => p.id === proposalId);
+        if (!item) throw createInvalidParamsError('提案已失效，请刷新收件箱');
+        const workspaceRoot = typeof params.workspaceRoot === 'string' && params.workspaceRoot.trim()
+          ? params.workspaceRoot.trim() : resolveObservedWorkspaceRootByHash(item.workspaceHash);
+        const opts = { dataDir, appDataDir, pluginRoot, proposalId, workspaceRoot };
+        const result = item.targetKind === 'tier_change' ? previewTierChange(opts)
+          : item.targetKind === 'rule_patch' ? previewRulePatch(opts) : null;
+        if (!result?.ok) throw createInvalidParamsError(result?.error || result?.reason || '该提案不支持预览');
+        return result;
+      }
+      case 'evolution.listRulePatches':
+        return { items: listRulePatches({ dataDir, appDataDir, pluginRoot }) };
+      case 'evolution.undoRulePatch':
+      case 'evolution.cancelRulePatch':
+      case 'evolution.applyRulePatchNow': {
+        const run = method === 'evolution.undoRulePatch' ? undoRulePatch :
+          method === 'evolution.cancelRulePatch' ? cancelPendingRulePatch : applyPendingRulePatchNow;
+        const result = run({
+          dataDir, appDataDir, pluginRoot, settings: loadSettings({ dataDir }),
+          proposalId: Number(params?.proposalId), confirmProject: params?.confirmProject === true,
+          immediate: params?.immediate === true,
+          expectedStatus: params?.expectedStatus, approvalHash: params?.approvalHash
+        });
+        if (!result.ok) throw createInvalidParamsError(result.error || result.reason || '规则补丁未能处理');
+        broadcastEvolutionUpdated({ action: 'rulePatchChanged', proposalId: result.proposalId });
+        return result;
+      }
       case 'evolution.decideProposal': {
         const rawId = params?.proposalId ?? params?.id;
         const proposalId = Number(rawId);
@@ -2737,6 +2816,12 @@ export function createCdpBridge(options = {}) {
 
         const res = applyInboxProposalDecision({
           dataDir,
+          appDataDir,
+          pluginRoot,
+          settings: loadSettings({ dataDir }),
+          approvalHash: params?.approvalHash,
+          confirmProject: params?.confirmProject === true,
+          immediate: params?.immediate === true,
           proposalId: proposal.id,
           decision,
           targetMode,
@@ -2760,6 +2845,7 @@ export function createCdpBridge(options = {}) {
         if (decision === 'approved' && res.targetKind === 'skill_draft' && res.skillName) {
           res.skillSync = memoryConsoleRpc.afterSkillDraftApproved(res.skillName);
         }
+        if (decision === 'approved' && res.targetKind === 'tiangong_calibration') await notifySettingsChanged();
 
         let rebuiltWorkspaces = Array.isArray(res.rebuiltWorkspaces) ? [...res.rebuiltWorkspaces] : [];
         if (decision === 'approved' && MEMORY_INDEX_TARGET_KINDS.has(res.targetKind)) {

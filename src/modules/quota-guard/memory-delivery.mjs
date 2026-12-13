@@ -55,6 +55,7 @@ import { collectResidentCorpus, findResidentMemoryIds } from '../../core/residen
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
 import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { hasEscapeHatch } from './escape-hatch.mjs';
+import { applyCommandGuards, guardDispatchEntries } from './command-guard.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
   readInvocationTranscriptTail,
@@ -149,6 +150,7 @@ function normalizeHookEntry(raw) {
     category: String(raw.category || ''),
     // 旧版索引没有档位字段：带触发器的按情境提醒档处理，保持升级前的召回能力
     tier: typeof raw.tier === 'string' && raw.tier ? raw.tier : (hasTriggers ? 'T2' : 'T1'),
+    ...(raw.tier === 'T3' && raw.guard && { guard: raw.guard }),
     pinned: Boolean(raw.pinned),
     title: String(raw.title || ''),
     description: String(raw.description || ''),
@@ -182,6 +184,7 @@ function cloneMemoryIndex(index) {
     entries: Array.isArray(index.entries)
       ? index.entries.map((e) => ({
           ...e,
+          ...(e.guard && { guard: structuredClone(e.guard) }),
           hosts: [...e.hosts],
           pathGlobs: [...e.pathGlobs],
           errorHashes: [...e.errorHashes],
@@ -348,12 +351,15 @@ export function resolveSessionIdentity(payload, getHierarchy = null) {
   const root = String(payload?.rootConversationId || '').trim();
   if (root) return { conversationId, rootConversationId: root, isSubsession: root !== conversationId };
   let isChild = false;
+  let parent = '';
   try {
-    isChild = Boolean(typeof getHierarchy === 'function' ? getHierarchy()?.self?.isChild : false);
+    const self = typeof getHierarchy === 'function' ? getHierarchy()?.self : null;
+    isChild = Boolean(self?.isChild);
+    if (isChild) parent = String(self.rootConversationId || self.parentConversationId || '');
   } catch {
     isChild = false;
   }
-  return { conversationId, rootConversationId: isChild ? '' : conversationId, isSubsession: isChild };
+  return { conversationId, rootConversationId: isChild ? parent : conversationId, isSubsession: isChild };
 }
 
 function isDeliveryEnabled(ctx) {
@@ -1112,7 +1118,9 @@ export function computeDispatchBriefRewrite(args, visible) {
 
 function handleSwarmAddDelivery(payload, ctx, base, identity, scope) {
   // 蜂群 worker（含看门狗等系统角色）都能执行命令，派工补注是它们唯一的送达机会，每次 swarm(add) 都补
-  const entries = loadDeliverableEntries(scope, ctx);
+  const guards = guardDispatchEntries(guardEntries(scope, ctx), scope, ctx);
+  const ids = new Set(guards.map(entry => entry.id));
+  const entries = [...guards, ...loadDeliverableEntries(scope, ctx).filter(e => e.tier !== 'T3' && !ids.has(e.id))];
   if (entries.length === 0) return base;
   const residency = computeResidency(entries, scope, ctx);
   const visible = entries.filter((e) => !residency.resident.has(e.id) && !residency.indexResident.has(e.id));
@@ -1247,13 +1255,24 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
   return base;
 }
 
+// 项目尚未建立索引、重建失败或旧索引没有 T3 时，全局守卫仍取自全局索引。
+function guardEntries(scope, ctx) {
+  const read = key => {
+    const index = readCachedIndex(key, ctx);
+    return index?.workspaceHash === key ? index.entries.filter(e => e.tier === 'T3') : [];
+  };
+  const entries = read(scope.indexKey);
+  if (!scope.hasWorkspace) return entries;
+  return [...read(GLOBAL_MEMORY_INDEX_KEY).filter(e => e.scope === 'global'), ...entries];
+}
+
 /**
  * PreToolUse 送达（在额度守卫等门禁之后执行；已被拒绝或要求确认的调用原样返回）：
  * - swarm(add)：改写 brief 附派工补注（合并已有的 overwrite）
  * - invoke_subagent：记下任务文本，供子代理首轮补注精简版
  * - run_command：命令提醒（lesson / feedback / user 首次拦截，其余记为下一次调用前的非阻断提醒），改动类命令再查行为条件
  * - 编辑工具：行为条件「先回答再动手」
- * silent 为 true（临时静默期）时不拦截，命令提醒全部改为非阻断
+ * 静默与 #skip-memory 只作用于普通提醒。T3 在其他门禁放行后执行，只接受专用的单次授权。
  */
 export function applyMemoryDeliveryPreToolUse(payload, ctx, base = {}, { silent = false, getHierarchy = null } = {}) {
   try {
@@ -1262,8 +1281,9 @@ export function applyMemoryDeliveryPreToolUse(payload, ctx, base = {}, { silent 
     if (!isDeliveryEnabled(ctx)) return base;
     const identity = resolveSessionIdentity(payload, getHierarchy);
     if (!identity.conversationId) return base;
-    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory')) return base;
     const tool = String(payload?.toolCall?.name || '').trim().toLowerCase();
+    const skip = hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-memory');
+    if (skip && tool !== 'run_command') return base;
     const args = toolArgsOf(payload);
     const scope = resolveDeliveryScope(payload, ctx);
     if (tool === 'swarm' && String(args.action || '').trim().toLowerCase() === 'add') {
@@ -1274,7 +1294,9 @@ export function applyMemoryDeliveryPreToolUse(payload, ctx, base = {}, { silent 
       return base;
     }
     if (tool === 'run_command') {
-      return evaluateCommandReminder(payload, ctx, base, identity, scope, { silent });
+      // T2 与 T3 同时命中时合在一次拦截中；普通提醒仍在阻断时不能消耗 T3 的单次授权。
+      const reminder = skip ? base : evaluateCommandReminder(payload, ctx, base, identity, scope, { silent });
+      return applyCommandGuards(payload, ctx, reminder, identity, scope, () => guardEntries(scope, ctx));
     }
     if (EDIT_TOOLS.has(tool) && !silent) {
       return evaluateBehaviorReminder(payload, ctx, base, identity, scope);

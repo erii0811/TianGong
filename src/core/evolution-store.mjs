@@ -32,6 +32,9 @@ import {
 } from './atomic-fs.mjs';
 import { classifyErrorCategory, isNoiseErrorCategory } from './error-fingerprint.mjs';
 import { noiseEditSql } from './evolution-noise.mjs';
+import { normalizeApprovedGuard } from './command-guard-permit.mjs';
+import { normalizeGuardPatterns } from './command-guard.mjs';
+import { validateRulePatchDraft } from './rule-patch-files.mjs';
 import {
   CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
 } from './claude-trigger-migration.mjs';
@@ -338,6 +341,7 @@ function cloneIndexEntry(e) {
     memoryType: String(e.memoryType || 'lesson'),
     category: String(e.category || ''),
     tier: String(e.tier || DEFAULT_MEMORY_TIER),
+    ...(e.tier === 'T3' && e.guard ? { guard: normalizeApprovedGuard(e.guard) } : {}),
     health: pickEnum(e.health, VALID_MEMORY_HEALTH, 'observing'),
     rankScore: Number(e.rankScore || 0),
     lastUsedMs: Number(e.lastUsedMs ?? e.lastHitMs ?? 0),
@@ -2343,6 +2347,9 @@ export function createInboxProposal(
     // 提案证据与草案入库前统一脱敏（密钥、令牌、口令、连接串）
     const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
     const rawDraft = proposal.draftPayload ?? proposal.draft_payload ?? {};
+    if (targetKind === 'rule_patch' && !validateRulePatchDraft(rawDraft).ok) {
+      return { skipped: false, rejected: true, reason: 'invalid_rule_patch' };
+    }
     let draftPayloadJson;
     if (typeof rawDraft === 'string') {
       try {
@@ -2561,7 +2568,7 @@ export function updateMemoryStatus(id, status, { dataDir, now = Date.now(), skip
 
     const nowMs = normalizeNowMs(now);
     const updated = runWriteTransaction(dataDir, (db) => {
-      const res = db.prepare('UPDATE project_memories SET status = ?, updated_ms = ? WHERE id = ?').run(
+      const res = db.prepare("UPDATE project_memories SET status = ?, updated_ms = ? WHERE id = ? AND tier NOT IN ('T3','T4')").run(
         cleanStatus,
         nowMs,
         numId
@@ -2592,7 +2599,12 @@ export function decideInboxProposal(id, status, { dataDir, now = Date.now(), ski
     const updated = runWriteTransaction(dataDir, (db) => {
       const res = db.prepare(`
         UPDATE evolution_inbox SET status = ?, decided_ms = ?
-        WHERE id = ? AND status = 'pending' AND (target_kind <> 'stale_cleanup' OR ? = 'rejected')
+        WHERE id = ? AND status = 'pending'
+          AND (target_kind NOT IN ('stale_cleanup','tier_change','rule_patch','tiangong_calibration') OR ? = 'rejected')
+          AND (target_kind <> 'tiangong_calibration' OR NOT EXISTS (
+            SELECT 1 FROM schema_meta WHERE key='setting_calibration_intent'
+              AND CASE WHEN json_valid(value) THEN json_extract(value,'$.proposalId')=evolution_inbox.id ELSE 1 END
+          ))
       `).run(cleanStatus, nowMs, numId, cleanStatus);
       return Number(res?.changes || 0);
     });
@@ -2676,7 +2688,7 @@ export function consumeMemoryFeedbackSignals({
       `);
       const stmtGetMemMeta = db.prepare('SELECT id, scope, workspace_hash, status FROM project_memories WHERE id = ?');
       const stmtStaleMem = db.prepare(
-        "UPDATE project_memories SET status = 'stale', updated_ms = ? WHERE id = ? AND status = 'active'"
+        "UPDATE project_memories SET status = 'stale', updated_ms = ? WHERE id = ? AND status = 'active' AND tier NOT IN ('T3','T4')"
       );
 
       let processedHits = 0;
@@ -2736,6 +2748,15 @@ export function consumeMemoryFeedbackSignals({
           }
           if (Number.isFinite(Number(payload.tokens)) && Number(payload.tokens) > 0) detail.tokens = Math.trunc(Number(payload.tokens));
           if (payload.mode) detail.mode = safeIdentifier(payload.mode).slice(0, 40);
+          if (channel === 'guard' && /^[a-f0-9]{32}$/.test(payload.guardId) &&
+              /^[a-f0-9]{64}$/.test(payload.commandHash)) {
+            detail.guardId = payload.guardId;
+            detail.commandHash = payload.commandHash;
+            detail.callHash = /^[a-f0-9]{64}$/.test(payload.callHash) ? payload.callHash : '';
+            detail.patterns = normalizeGuardPatterns(payload.patterns) || [];
+            if (['once', 'retry'].includes(payload.passKind)) detail.passKind = payload.passKind;
+            if (['guard_block', 'guard_pass'].includes(payload.guardAction)) detail.guardAction = payload.guardAction;
+          }
           for (const memId of ids) {
             const inserted = insertMemoryEventInTx(db, {
               memoryId: memId,
@@ -2749,6 +2770,14 @@ export function consumeMemoryFeedbackSignals({
               detail
             }, { now: nowMs });
             if (inserted > 0) deliveryEvents += 1;
+            if (inserted && detail.guardAction) {
+              insertMemoryEventInTx(db, {
+                memoryId: memId, eventType: detail.guardAction, channel, ts: sigTs,
+                conversationId: row.conversation_id, parentConversationId: payload.parentConversationId,
+                isSubsession: payload.isSubsession === true, workspaceHash: row.workspace_hash,
+                detail: { ...detail, deliveryId: inserted }
+              }, { now: nowMs });
+            }
             if (isHit) {
               const uRes = stmtHitMem.run(sigTs, sigTs, null, memId);
               hitUpdates += Number(uRes?.changes || 0);
@@ -3261,6 +3290,12 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
           )
       `).all(wsHash, wsHash);
       triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
+      const getGuard = db.prepare('SELECT value FROM schema_meta WHERE key=?');
+      for (const row of rows) {
+        if (row.tier !== 'T3') continue;
+        const guard = normalizeApprovedGuard(safeParseJsonObject(getGuard.get('command_guard:' + row.id)?.value));
+        if (guard && guard.workspaceHash === (row.scope === 'global' ? '' : row.workspace_hash)) row.guard = guard;
+      }
     }
   } catch {
     rows = [];
@@ -3310,6 +3345,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       memoryType: pickEnum(row.memory_type, VALID_MEMORY_TYPES, 'lesson'),
       category: redactCredentials(String(row.category || '')).text,
       tier: pickEnum(row.tier, VALID_MEMORY_TIERS, DEFAULT_MEMORY_TIER),
+      ...(row.guard ? { guard: row.guard } : {}),
       health: pickEnum(row.health, VALID_MEMORY_HEALTH, 'observing'),
       rankScore: Number(row.rank_score || 0),
       lastUsedMs: Number(row.last_used_ms || 0),
@@ -3334,7 +3370,8 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     });
   }
 
-  filtered.sort(compareMemoryDeliveryPriority);
+  // 守卫与开局条目共享索引。先保留已批准的守卫，显示顺序仍由投递端按类型和置顶排序。
+  filtered.sort((a, b) => Number(Boolean(b.guard)) - Number(Boolean(a.guard)) || compareMemoryDeliveryPriority(a, b));
 
   const allEntries = filtered.slice(0, MAX_MEMORY_INDEX_ENTRIES);
 

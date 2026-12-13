@@ -34,6 +34,9 @@ import { GLOBAL_MEMORY_INDEX_KEY } from '../core/evolution-contract.mjs';
 import { collectFrictionSignalsOnce } from '../core/friction-collector.mjs';
 import { runMemoryAttribution } from '../core/memory-attribution.mjs';
 import { runMemoryHealthAdjustment } from '../core/memory-health.mjs';
+import { reviewCommandGuardResults } from '../core/command-guard-review.mjs';
+import { applyGuardCorrections } from '../core/memory-tier-change.mjs';
+import { processPendingRulePatches } from '../core/rule-patch.mjs';
 import { parseWorkspaceUri } from '../core/insights-contract.mjs';
 import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
 import { processPendingResidentRuleChange } from '../core/resident-rule-link.mjs';
@@ -579,6 +582,14 @@ function createEvolutionMaintainer({
 
   function adjustAfterAudit(attribution, now) {
     if (!attribution?.ok || attribution.skipped || stopped) return null;
+    let guardChanges = 0;
+    try {
+      const evidence = reviewCommandGuardResults({ dataDir, appDataDir, now });
+      if (evidence.ok && !evidence.skipped) {
+        const changes = applyGuardCorrections({ dataDir, now });
+        guardChanges = changes.adjustments?.length || 0;
+      }
+    } catch { /* 守卫单独降级，不影响日调。 */ }
     // 每天调度一次的水位随调整事务一起保存，进程重启、面板立即挖掘均不越过该水位。
     let result;
     try {
@@ -589,8 +600,8 @@ function createEvolutionMaintainer({
     if (result?.ok && !result.skipped) lastHealthAdjustmentAt = now;
     const adjusted = result?.adjustments?.length || 0;
     const proposals = Array.isArray(result?.proposals) ? result.proposals.length : Number(result?.proposals || 0);
-    lastMemoryCycle = { ...lastMemoryCycle, adjusted, proposals, healthOk: Boolean(result?.ok) };
-    if (adjusted || proposals || lastMemoryCycle.recorded) {
+    lastMemoryCycle = { ...lastMemoryCycle, adjusted, proposals, guardChanges, healthOk: Boolean(result?.ok) };
+    if (adjusted || proposals || guardChanges || lastMemoryCycle.recorded) {
       emitUpdated({ action: 'memoryHealth', adjusted, proposalsCreated: proposals });
     }
     return result;
@@ -937,6 +948,10 @@ function createEvolutionMaintainer({
     } catch (err) {
       rules = { ok: false, error: String(err?.message || err) };
     }
+    try {
+      const pending = processPendingRulePatches(opts);
+      if (pending.results?.length) emitUpdated({ action: 'rulePatchChanged' });
+    } catch { /* 不阻塞宿主适配。 */ }
     lastHostAdaptation = {
       at: now,
       skills: skills ? { ok: skills.ok !== false, written: skills.written || 0, removed: skills.removed || 0, deferred: skills.deferred || 0, conflicts: skills.conflicts || 0 } : null,

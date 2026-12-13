@@ -552,7 +552,10 @@ export function handlePreToolUse(payload, ctx) {
   } catch {
     silent = false;
   }
-  return applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent });
+  const getHierarchy = String(payload?.toolCall?.name || '').trim().toLowerCase() === 'run_command'
+    ? () => getConversationHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir })
+    : null;
+  return applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
 }
 
 function handlePreToolUseGates(payload, effectiveCtx) {

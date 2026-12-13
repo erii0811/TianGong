@@ -69,7 +69,12 @@ import {
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
-import { applyMemoryForget, applyMemoryPatch, materializeMemoryFile } from './memory-service.mjs';
+import {
+  applyMemoryForget, applyMemoryPatch, materializeMemoryFile, isMemoryHealthFileCurrent, flushMemoryHealthIndexes
+} from './memory-service.mjs';
+import { approveSettingCalibration, validateSettingCalibration } from './evolution-calibration.mjs';
+import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
+import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
 import { validateTriggerParams } from './memory-routing.mjs';
 import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
@@ -820,6 +825,10 @@ export function validateProposalInput(raw) {
       ...(stackTag ? { stackTag } : {}),
       ...(scopeReason ? { scopeReason } : {})
     };
+  } else if (targetKind === 'tier_change' || targetKind === 'rule_patch') {
+    const checked = targetKind === 'tier_change' ? validateTierDraft(draft) : validateRulePatchDraft(draft);
+    if (!checked.ok) return checked;
+    validatedDraft = checked.value;
   } else if (targetKind === 'memory_update') {
     const memoryId = Math.trunc(Number(draft.memoryId));
     if (!Number.isInteger(memoryId) || memoryId <= 0) {
@@ -917,21 +926,9 @@ export function validateProposalInput(raw) {
       content: draft.content
     };
   } else if (targetKind === 'tiangong_calibration') {
-    if (typeof draft.settingPath !== 'string' || !draft.settingPath.trim()) {
-      return { ok: false, reason: 'tiangong_calibration.settingPath 不能为空' };
-    }
-    if (typeof draft.reason !== 'string' || !draft.reason.trim()) {
-      return { ok: false, reason: 'tiangong_calibration.reason 不能为空' };
-    }
-    if (unsafeMemoryPath(draft.settingPath) || draft.settingPath.trim().length > 160) {
-      return { ok: false, reason: 'tiangong_calibration.settingPath 含疑似凭据或超过 160 字' };
-    }
-    validatedDraft = {
-      settingPath: draft.settingPath.trim(),
-      ...(draft.currentValue !== undefined ? { currentValue: draft.currentValue } : {}),
-      ...(draft.suggestedValue !== undefined ? { suggestedValue: draft.suggestedValue } : {}),
-      reason: redactCredentialText(draft.reason.trim()).slice(0, 400)
-    };
+    const check = validateSettingCalibration(draft);
+    if (!check.ok) return check;
+    validatedDraft = check.value;
   } else if (targetKind === 'stale_cleanup') {
     // 旧提案缺少版本和两阶段闲置证据，保留历史可驳回，禁止经提炼入口重新生成。
     return { ok: false, reason: '记忆维护提案只能由每日健康调整生成。' };
@@ -1482,9 +1479,9 @@ export function runDeterministicMining({
       {
         rowsByWs: uiNoEditByWs,
         channel: 'ui_craft',
-        title: '建议收紧 UI Craft 触发信号或切换轻量模式',
+        title: '建议关闭本机 UI Craft 自动注入',
         buildRationale: (count) =>
-          `UI Craft 注入后累计 ${count} 次未触发实际编辑（no_edit >= ${R2_MIN_SIGNALS}），可能存在非前端开发误唤醒，建议收紧触发信号或切换轻量模式。`,
+          `UI Craft 注入后累计 ${count} 次未触发实际编辑（no_edit >= ${R2_MIN_SIGNALS}），可能存在非前端开发误唤醒，建议关闭本机 UI Craft 的自动注入，仍可手动使用。`,
         buildDraftPayload: (count) => ({
           settingPath: 'uiCraft.autoInjectEnabled',
           currentValue: Boolean(currentUiAuto),
@@ -1495,15 +1492,15 @@ export function runDeterministicMining({
       {
         rowsByWs: scultaNoEditByWs,
         channel: 'sculta_3d',
-        title: '建议收窄 Sculta 3D 触发词或补充排除词',
+        title: '建议关闭本机 Sculta 3D 自动注入',
         buildRationale: (count) =>
-          `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次未发生编辑（no_edit >= ${R2_MIN_SIGNALS}），建议人工收窄触发词或补充排除词（绝不自动改正则）。`,
+          `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次未发生编辑（no_edit >= ${R2_MIN_SIGNALS}），建议关闭本机 Sculta 3D 的自动注入，仍可手动使用。`,
         buildDraftPayload: (count) => ({
           settingPath: 'sculta3d.autoInjectEnabled',
           currentValue: Boolean(currentScultaAuto),
           suggestedValue: false,
           suggestionType: 'narrow_trigger_or_add_exclusions',
-          reason: `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次无编辑（no_edit >= ${R2_MIN_SIGNALS}），建议人工收窄触发词或补充排除词`
+          reason: `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次无编辑（no_edit >= ${R2_MIN_SIGNALS}），建议关闭本机自动注入`
         })
       }
     ];
@@ -2592,6 +2589,12 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
  */
 export function applyInboxProposalDecision({
   dataDir,
+  appDataDir,
+  pluginRoot,
+  approvalHash,
+  confirmProject = false,
+  immediate = false,
+  settings,
   proposalId,
   decision,
   targetMode = '',
@@ -2695,6 +2698,20 @@ export function applyInboxProposalDecision({
   const draft = cleanStackTagOverride
     ? { ...rawDraft, stackTag: cleanStackTagOverride }
     : rawDraft;
+
+  if (effectiveKind === 'tier_change' || effectiveKind === 'rule_patch') {
+    const context = { dataDir: resolvedDataDir, proposalId: proposal.id, approvalHash, now: nowMs, skipIfLocked };
+    const result = effectiveKind === 'tier_change'
+      ? approveTierChange(context, isMemoryHealthFileCurrent)
+      : approveRulePatch({
+          // 与预览使用同一实际目录。规则服务另核对项目哈希，不能折叠 worktree 或改写目录大小写。
+          ...context, appDataDir, pluginRoot, settings, workspaceRoot,
+          confirmProject: confirmProject === true, immediate: immediate === true
+        });
+    if (!result.ok) return { ...result, error: result.error || result.message || '请重新核对提案及其生效条件' };
+    const indexPending = effectiveKind === 'tier_change' ? !flushMemoryHealthIndexes(context) : result.indexPending;
+    return { ...result, decision: 'approved', proposalId: proposal.id, targetKind: effectiveKind, indexPending: Boolean(indexPending) };
+  }
 
   if (
     effectiveKind === 'memory_private' ||
@@ -3012,27 +3029,7 @@ export function applyInboxProposalDecision({
   }
 
   if (effectiveKind === 'tiangong_calibration') {
-    appendEvent(
-      {
-        ts: nowMs,
-        event: 'Evolution',
-        rule: 'calibration_acknowledged',
-        action: 'approve',
-        target: safeTruncateChars(draft.settingPath || proposal.title, 80),
-        reason: safeTruncateChars(draft.reason || proposal.rationale || '用户已确认校准建议', 300)
-      },
-      { dataDir: resolvedDataDir }
-    );
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
-    }
-    return {
-      ok: true,
-      skipped: false,
-      proposalId: proposal.id,
-      decision: 'approved',
-      targetKind: 'tiangong_calibration'
-    };
+    return approveSettingCalibration({ dataDir: resolvedDataDir, proposalId: proposal.id, now: nowMs, skipIfLocked });
   }
 
   if (effectiveKind === 'stale_cleanup') {

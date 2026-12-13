@@ -243,7 +243,7 @@ test('缺口 2: 自动记忆开关关闭时线索照常入库，但不生成兜�
   assert.equal(on.fallbackProposals.created, 1);
 });
 
-test('缺口 4: W1 没有任何写入路径会生成 rule_patch / project_material 提案，收件箱拒收未定义类型', () => {
+test('即时记忆路由不能直接写入规则，收件箱拒收缺少目标和内容的规则补丁', () => {
   for (const type of ['user', 'feedback', 'project', 'reference', 'lesson']) {
     for (const scope of ['project', 'global', 'repo']) {
       for (const hosts of [[], ['antigravity']]) {

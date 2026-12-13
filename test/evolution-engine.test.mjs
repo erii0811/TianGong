@@ -951,19 +951,20 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(existsSync(join(dataDir, 'evolution-drafts')), false, '不再写插件私有草案目录');
   assert.equal(existsSync(join(wsRoot, 'skills')), false, 'skill_draft 绝不自动写入目标仓库 skills/');
 
-  // 6) tiangong_calibration（仅标记 approved，不改配置）
+  // 6) tiangong_calibration（提出建议时不写，用户批准后只应用指定设置）
   const pCal = createInboxProposal(
     {
       workspaceHash: wsHash,
       targetKind: 'tiangong_calibration',
       title: '建议调整阈值',
       rationale: 'r',
-      draftPayload: { settingPath: 'dailyReview.minSubstantiveFiles', suggestedValue: 5, reason: 'skip-review >= 5' }
+      draftPayload: { settingPath: 'dailyReview.minSubstantiveFiles', currentValue: 3, suggestedValue: 5, reason: 'skip-review >= 5' }
     },
     { dataDir, now }
   );
-  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pCal.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
   assert.equal(existsSync(join(dataDir, 'settings.json')), false);
+  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pCal.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8')).modules.quotaGuard.dailyReview.minSubstantiveFiles, 5);
 
   // 7) 旧版无版本证据的批量清理不再执行，保留原记录可供用户驳回
   const pStale = createInboxProposal(

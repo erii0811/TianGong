@@ -8,6 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { rollbackTierChange } from './memory-tier-change.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -669,8 +670,9 @@ export function saveMemory(input = {}, ctx = {}) {
     const outcome = withMemoryTransaction((db, defer) => {
       const filesToDelete = [];
       const existing = db.prepare(
-        "SELECT id, status FROM project_memories WHERE workspace_hash = ? AND scope = 'project_private' AND title = ? AND source_type = 'native'"
+        "SELECT id, status, tier FROM project_memories WHERE workspace_hash = ? AND scope = 'project_private' AND title = ? AND source_type = 'native'"
       ).get(wsHash, value.title);
+      if (isHardTier(existing?.tier)) return hardTierConflict();
       let memoryId;
       let action;
       let before = null;
@@ -748,7 +750,7 @@ export function saveMemory(input = {}, ctx = {}) {
       for (const oldId of value.supersedes) {
         if (oldId === memoryId) continue;
         const old = readMemorySnapshotInTx(db, oldId);
-        if (!old || old.scope !== 'project_private' || old.workspaceHash !== wsHash || old.status === 'archived') continue;
+        if (!old || isHardTier(old.tier) || old.scope !== 'project_private' || old.workspaceHash !== wsHash || old.status === 'archived') continue;
         const prior = guardMemoryEditInTx(db, oldId, tiangongHome, nowMs);
         const applied = applyMemoryPatchInTx(db, oldId, { status: 'archived', filePath: '', contentHash: '' }, { now: nowMs });
         insertMemoryRevisionInTx(db, {
@@ -860,6 +862,9 @@ function withReviewDue(db, memoryId, patch, nowMs) {
   return due ? { ...patch, reviewDueMs: due } : patch;
 }
 
+const isHardTier = tier => tier === 'T3' || tier === 'T4';
+const hardTierConflict = () => fail('CONFLICT', '请先在演进与记忆中撤销或降级硬约束，再修改这条记忆');
+
 export function applyMemoryPatch(memoryId, patch, {
   reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0, reactivation = null, approvalId = 0
 } = {}, ctx = {}) {
@@ -869,6 +874,9 @@ export function applyMemoryPatch(memoryId, patch, {
   let wsHash = '';
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
   const outcome = withMemoryTransaction((db, defer) => {
+    const currentTier = db.prepare('SELECT tier FROM project_memories WHERE id=?').get(memoryId)?.tier;
+    if (isHardTier(patch.tier) || (isHardTier(currentTier) &&
+        Object.keys(patch).some(k => !['pinned', 'duplicateOf'].includes(k)))) return hardTierConflict();
     // 改了唯一键里的字段（标题等）时先查重：撞上另一条记忆就整体不写（含撤销修订的「已撤销」标记），返回可读的冲突
     if (['title', 'scope', 'workspaceHash', 'externalRef'].some((k) => effectivePatch?.[k] !== undefined)) {
       const owner = findMemoryUniqueKeyOwnerInTx(db, {
@@ -971,6 +979,7 @@ export function applyMemoryForget(memoryId, {
     const original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs, { mustBeMissing: actor === 'file' && source === 'reconcile' });
     const before = readMemorySnapshotInTx(db, memoryId);
     if (!before) return { ok: false, code: 'NOT_FOUND' };
+    if (isHardTier(before.tier)) return hardTierConflict();
     if (rollbackOf && !markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
     deleteMemoryRowInTx(db, memoryId);
     const revisionId = insertMemoryRevisionInTx(db, {
@@ -1354,6 +1363,7 @@ export function materializeMemoryFile(id, {
       const input = upsert ? normalizeMemoryWrite(upsert) : null;
       if (upsert && !input) return fail('INVALID_PARAMS', '记忆内容不合法');
       let memoryId = input ? findMemoryUniqueKeyOwnerInTx(db, input)?.id : id;
+      if (isHardTier(input?.tier) || (memoryId && isHardTier(readMemorySnapshotInTx(db, memoryId)?.tier))) return hardTierConflict();
       const original = memoryId ? guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs) : null;
       const before = memoryId ? readMemorySnapshotInTx(db, memoryId) : null;
       if (input) {
@@ -1531,6 +1541,14 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
     if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
     if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
+    if (['tier_change', 'tier_rollback', 'guard_narrow'].includes(rev.action)) {
+      const result = rollbackTierChange(rev, ctx, isMemoryHealthFileCurrent);
+      if (!result.ok) return fail('CONFLICT', result.error);
+      return { ...result, indexPending: !flushMemoryHealthIndexes(ctx) };
+    }
+    if (['rule_patch', 'rule_patch_undo'].includes(rev.action)) {
+      return fail('RULE_PATCH', '请从规则补丁记录撤销，需同时核对文件与缓存状态');
+    }
     // 早期校正曾使用通用 update 动作，不能落入下方整条记忆的内容回滚。
     if (rev.action === 'anchor_adjust' || rev.action === 'anchor_rollback' ||
         (rev.action === 'update' && rev.actor === 'auto' &&

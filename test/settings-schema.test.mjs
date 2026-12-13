@@ -465,8 +465,11 @@ test('evolution-contract: 冻结契约常量完备且不可变', () => {
   assert.deepEqual(MEMORY_TIERS, ['T0', 'T1', 'T2', 'T3', 'T4']);
   assert.deepEqual(MEMORY_TRIGGER_KINDS, ['error_category', 'fingerprint', 'command', 'path', 'keyword', 'behavior']);
   assert.equal(Object.isFrozen(MEMORY_HEALTH_STATES), true);
-  assert.equal(INBOX_TARGET_KINDS.length, 10);
-  assert.ok(INBOX_TARGET_KINDS.includes('memory_update'));
+  assert.deepEqual(INBOX_TARGET_KINDS, [
+    'memory_private', 'memory_shared', 'memory_stack', 'memory_global', 'memory_update',
+    'tier_change', 'rule_patch', 'hygiene_rule', 'checklist_item', 'skill_draft',
+    'tiangong_calibration', 'stale_cleanup'
+  ]);
   assert.deepEqual(INBOX_STATUSES, ['pending', 'approved', 'rejected']);
   assert.deepEqual(PROJECT_PROFILES, ['heavy_engineering', 'light_mode']);
   assert.equal(REPO_POLICY_ALLOWED_KEYS.length, 10);

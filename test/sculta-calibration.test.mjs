@@ -3,7 +3,7 @@
  * 覆盖：
  * 1. sculta_3d 与 sculta3d 双通道名在 R2 门禁校准中的 <5 保留、>=5 生成提案与 pending 去重
  * 2. D6（30 分钟窗口）+ R2 完整串联（未到期延期、窗口内有编辑不触发、窗口外/无编辑累计触发）
- * 3. 提案生成与审批通过绝不自动改动 settings.json
+ * 3. 生成提案时不自动改动设置，审批后落实明确建议，等值不写
  * 4. getScultaInjectStats 与 buildCapabilitiesSnapshot({ dataDir }) 聚合统计与缺省/空库/损坏库 Fail-Open
  */
 
@@ -125,7 +125,7 @@ test('R2 Sculta 校准闭环：兼容 sculta_3d 与 sculta3d，4 条不消费保
     const proposals = listInboxProposals({ dataDir, workspaceHash: wsHash, status: 'pending' });
     assert.equal(proposals.length, 1);
     assert.equal(proposals[0].targetKind, 'tiangong_calibration');
-    assert.equal(proposals[0].title, '建议收窄 Sculta 3D 触发词或补充排除词');
+    assert.equal(proposals[0].title, '建议关闭本机 Sculta 3D 自动注入');
     assert.match(proposals[0].rationale, /30 分钟/);
     assert.match(proposals[0].rationale, /no_edit >= 5/);
     assert.equal(proposals[0].estimatedTokenTax, 0);
@@ -141,6 +141,7 @@ test('R2 Sculta 校准闭环：兼容 sculta_3d 与 sculta3d，4 条不消费保
     assert.deepEqual(proposals[0].draftPayload.settingPath, 'sculta3d.autoInjectEnabled');
     assert.equal(proposals[0].draftPayload.currentValue, true);
     assert.equal(proposals[0].draftPayload.suggestedValue, false);
+    assert.match(proposals[0].draftPayload.reason, /累计 5 次无编辑.*建议关闭本机自动注入/);
     assert.equal(proposals[0].draftPayload.suggestionType, 'narrow_trigger_or_add_exclusions');
 
     const dbDone = openEvolutionDb({ dataDir, readOnly: true });
@@ -314,7 +315,7 @@ test('D6 + R2 全链路串联：30 分钟窗口内有写操作产出 edited 不�
   assert.equal(inbox[0].evidence.count, 5);
 });
 
-test('校准提案生成与审批绝不自动改写 settings.json（空配置与预存配置均保持原状）', () => {
+test('校准提案生成时不改设置，批准后应用到本机，预存同值保持原状', () => {
   const now = Date.parse('2026-12-10T16:00:00Z');
 
   // 场景 1：dataDir 初始无 settings.json
@@ -347,9 +348,10 @@ test('校准提案生成与审批绝不自动改写 settings.json（空配置与
   });
   assert.equal(dec1.ok, true);
   assert.equal(dec1.targetKind, 'tiangong_calibration');
-  assert.equal(existsSync(join(dataDirNoCfg, 'settings.json')), false, '审批 tiangong_calibration 提案不得写入 settings.json');
+  assert.ok(dec1.revisionId);
+  assert.equal(loadSettings({ dataDir: dataDirNoCfg }).modules.quotaGuard.sculta3d.autoInjectEnabled, false);
 
-  const ackEvents = readEvents({ dataDir: dataDirNoCfg, rule: 'calibration_acknowledged' });
+  const ackEvents = readEvents({ dataDir: dataDirNoCfg, rule: 'calibration_applied' });
   assert.equal(ackEvents.length, 1);
   assert.equal(ackEvents[0].target, 'sculta3d.autoInjectEnabled');
 
@@ -388,6 +390,7 @@ test('校准提案生成与审批绝不自动改写 settings.json（空配置与
     now: now + 1000
   });
   assert.equal(dec2.ok, true);
+  assert.equal(dec2.revisionId, null);
   assert.equal(readFileSync(settingsPath, 'utf8'), beforeRaw, 'settings.json 必须保持字节级完全不变');
   assert.equal(loadSettings({ dataDir: dataDirWithCfg }).modules.quotaGuard.sculta3d.autoInjectEnabled, false);
 });
