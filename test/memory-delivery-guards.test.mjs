@@ -266,6 +266,28 @@ test('W1R2-24 先回答再动手：git 只读子命令后的重定向与输出�
   for (const c of readOnly) assert.equal(isLikelyMutatingCommand(c), false, `只读：${c}`);
 });
 
+test('W1R2-24 PowerShell 直接调用 .NET 写文件、创建流或改目录算改动，读取与脚本文字放行', () => {
+  const mutating = [
+    ...['WriteAllText', 'WriteAllLinesAsync', 'WriteAllBytes', 'AppendAllText', 'AppendText', 'AppendAllLinesAsync',
+      'Delete', 'Move', 'Copy', 'Replace', 'Create', 'CreateText', 'CreateSymbolicLink', 'OpenWrite', 'SetAttributes']
+      .map((method) => `[System.IO.File]::${method}($p, $value)`),
+    '$null=[io.file]::create($p)', 'if ($ok) { [IO.File] :: WriteAllText ($p, "x") }',
+    '[IO.Directory]::CreateDirectory($dir)', '[System.IO.Directory]::Move($a,$b)',
+    '[io.directory]::Delete($dir,$true)', '[IO.Directory]::SetLastWriteTimeUtc($dir,$now)',
+    '$s = [System.IO.StreamWriter]::new("out.txt")', '$s=New-Object -TypeName IO.StreamWriter -ArgumentList $p',
+    'New-Object System.IO.StreamWriter($p)', 'pwsh -c "[IO.File]::Delete($p)"',
+  ];
+  assert.deepEqual(mutating.filter((c) => !isLikelyMutatingCommand(c)), []);
+  const readOnly = [
+    '[IO.File]::Exists($p)', '[System.IO.File]::ReadAllText($p)', '[IO.File]::OpenRead($p)',
+    '[IO.File]::GetLastWriteTime($p)', '[IO.Directory]::EnumerateFiles($p)', '[IO.Directory]::GetFiles($p)',
+    'rg "[IO.File]::Delete(x)"', "Write-Host '[IO.StreamWriter]::new($p)'",
+    "Write-Output @'\n[IO.File]::Copy($a,$b)\n'@", '[IO.StreamWriter]::Null', '[IO.File]::Delete',
+    '# [IO.File]::Delete($p)', 'Get-ChildItem # [IO.File]::Delete($p)', 'powershell -File a.ps1', 'node script.js',
+  ];
+  assert.deepEqual(readOnly.filter(isLikelyMutatingCommand), []);
+});
+
 test('先回答再动手：以「好吗、可以吗、吧、嘛」结尾的请求句不算提问，求证式提问与真正的疑问仍算', () => {
   for (const t of ['你直接改嘛', '改一下好吗？', '把按钮换成蓝色可以吗？', '就按这个方案做吧？', '提交一下吧？', '快点改嘛', '帮我把按钮改成蓝色吗', '能不能帮我改一下？']) {
     assert.equal(isQuestionMessage(t), false, `请求：${t}`);

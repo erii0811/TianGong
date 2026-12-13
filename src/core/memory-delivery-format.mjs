@@ -885,10 +885,26 @@ function isSegmentMutating(original, masked, depth) {
   return /(?:^|[^2&>=\-])>{1,2}\s*(?!&|\$?null\b|nul\b|\/dev\/null\b)[^\s|&]/i.test(masked);
 }
 
+// PowerShell 静态调用可嵌在赋值、条件和表达式里。只看未加引号的调用，方法引用、说明文字不算。
+const PS_IO_CALL_RE = /\[\s*(?:system\.)?io\.(file|directory|streamwriter)\s*\]\s*::\s*(\w+)\s*\(/gi;
+const PS_FILE_WRITE_RE = /^(?:write\w*|append\w*|copy|replace|create(?:text|symboliclink|hardlink)?|openwrite|setattributes|encrypt|decrypt)$/i;
+const PS_PATH_WRITE_RE = /^(?:move|delete|set(?:accesscontrol|(?:creation|lastaccess|lastwrite)time(?:utc)?))$/i;
+const PS_NEW_WRITER_RE = /(?:^|[\s=({;|&])new-object\s+(?:-typename\s+)?(?:system\.)?io\.streamwriter(?=[\s(,;|)]|$)/i;
+
 function isLikelyMutatingCommandInternal(command, depth) {
   const text = String(command ?? '');
   if (!text.trim()) return false;
   const masked = maskQuotedSpans(text);
+  if (/io\.(?:file|directory|streamwriter)/i.test(masked)) {
+    const code = masked.replace(/(?:^|[ \t])#[^\r\n]*/gm, '');
+    if (PS_NEW_WRITER_RE.test(code)) return true;
+    for (const [, type, method] of code.matchAll(PS_IO_CALL_RE)) {
+      if (type.toLowerCase() === 'streamwriter') {
+        if (/^new$/i.test(method)) return true;
+      } else if (PS_PATH_WRITE_RE.test(method)) return true;
+      else if (type.toLowerCase() === 'file' ? PS_FILE_WRITE_RE.test(method) : /^create(?:directory|tempsubdirectory|symboliclink)$/i.test(method)) return true;
+    }
+  }
   const re = /\r?\n|;|&&|\|\||\||(?<![<>])&(?!&|>)/g;
   let start = 0;
   let m;
