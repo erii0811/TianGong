@@ -392,12 +392,12 @@ function credentialKeyKind(rawKey, { forParam = false } = {}) {
   return '';
 }
 
-function isReferenceOrPlaceholder(value) {
+function isReferenceOrPlaceholder(value, literalStem = false) {
   return value.startsWith(REDACTED_MARK_PREFIX) ||
     CREDENTIAL_VALUE_SKIP_RE.test(value) ||
     CREDENTIAL_REFERENCE_RE.test(value) ||
     SECRET_PLACEHOLDER_RE.test(value) ||
-    MEMBER_ACCESS_RE.test(value) ||
+    (!literalStem && MEMBER_ACCESS_RE.test(value)) ||
     COLOR_VALUE_RE.test(value) ||
     URL_VALUE_RE.test(value);
 }
@@ -410,10 +410,30 @@ function looksLikePathValue(value) {
   return /[\\/]/.test(value) && /\.[A-Za-z][A-Za-z0-9]{0,4}$/.test(value);
 }
 
-// 明确口令字面量中的混合片段。单个版本号、变量名或选项名本身不足以解除说明与表达式排除。
-function mixedPasswordPart(value) {
-  return /[a-z]/i.test(value) && (/\d.*\d/.test(value) || /\d[a-z]/i.test(value)) &&
-    ((/[a-z]/.test(value) && /[A-Z]/.test(value)) || /[!@#$%^&*+~]/.test(value));
+// 已定界口令按字符种类判断，不要求数字前后紧邻某种字母。
+const PASSWORD_SYMBOL_RE = /[!@#$%^&*+~]/;
+const VERSION_WORD_RE = /^\d*[A-Z]*[a-z]+\d*$/;
+function mixedPassword(value) {
+  return /\d/.test(value) && /[a-z]/i.test(value) &&
+    ((/[a-z]/.test(value) && /[A-Z]/.test(value)) || PASSWORD_SYMBOL_RE.test(value) ||
+      (!/\s/.test(value) && /^\D*\d+\D+\d/.test(value)));
+}
+
+// 汉字可能是字段值的一部分，也可能是说明。保留单独列举的字符、英文单词和版本号。
+function mixedChinesePassword(value) {
+  if (!/^[\t\x20-\x7e\u3400-\u4dbf\u4e00-\u9fff]+$/.test(value) || !mixedPassword(value)) return false;
+  if (PASSWORD_SYMBOL_RE.test(value)) return true;
+  const compact = value.replace(/[\s\u3400-\u4dbf\u4e00-\u9fff]/g, '');
+  return compact.length * 2 >= value.length && !VERSION_WORD_RE.test(compact);
+}
+
+// 已定界的值中，分隔符前已有完整混排口令时，后续点号、斜杠、括号属于口令。
+// 普通路径、成员名或索引表达式不能仅因扩展名、属性或下标中含数字而符合此条件。
+function hasPasswordStem(value) {
+  const end = value.search(/[.\\/[{]/);
+  if (end < 6) return false;
+  const stem = value.slice(0, end);
+  return mixedPassword(stem) && !VERSION_WORD_RE.test(stem);
 }
 
 /**
@@ -426,23 +446,22 @@ function mixedPasswordPart(value) {
 function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong = false, quoted = false } = {}) {
   const value = String(rawValue || '').trim();
   if (value.length < minLength || value.length > 512) return false;
-  if (isReferenceOrPlaceholder(value)) return false;
   const passwordLiteral = kind === 'password' && quoted;
-  // 明确的结构化口令或已定界的口令内允许汉字。要求数字与拉丁字母交错，
-  // 避免将中文说明里列举的大写、小写和数字，或单独的版本号判成取值。
-  if (CJK_CHAR_RE.test(value) && !(passwordLiteral && /^[\t\x20-\x7e\u3400-\u4dbf\u4e00-\u9fff]+$/.test(value) &&
-    /\d[a-z]/i.test(value) && mixedPasswordPart(value))) return false;
+  const literalStem = passwordLiteral && hasPasswordStem(value);
+  if (isReferenceOrPlaceholder(value, literalStem)) return false;
+  if (CJK_CHAR_RE.test(value) && !(passwordLiteral && mixedChinesePassword(value))) return false;
   if (/\s/.test(value)) {
     // 只在边界已知的字面量中接受空白。保留普通说明、变量、比较和调用表达式；
     // 不能按 ;、|、&& 切成若干段分别遮蔽，否则较短的末段会残留。
     if (!quoted || /[\r\n]|(?:^|\s)process\.env\./.test(value)) return false;
     const pieces = value.split(/\s+/);
-    // 只放行紧贴混合片段末尾的填充。独立的 == 或 === 仍是代码比较。
+    // 紧贴片段末尾的填充按整个字面量判断，独立的 == 或 === 仍是代码比较。
+    const mixed = passwordLiteral && mixedPassword(value);
     if (pieces.some((part, i) => {
-      if (/^\$[\w{]/.test(part)) return !i || !passwordLiteral || !mixedPasswordPart(pieces[i - 1]) || !mixedPasswordPart(part);
+      if (/^\$[\w{]/.test(part)) return !i || !passwordLiteral || !mixedPassword(pieces[i - 1]) || !mixedPassword(part);
       if (!/[=!<>]=/.test(part)) return false;
-      return !(part.endsWith('==') && !/[=!<>]=/.test(part.slice(0, -2)) &&
-        (i === pieces.length - 1 || (passwordLiteral && mixedPasswordPart(part))));
+      return !(part.length > 2 && part.endsWith('==') && !/[=!<>]=/.test(part.slice(0, -2)) &&
+        (i === pieces.length - 1 || mixed));
     })) return false;
     const passwordWithNumber = kind === 'password' && pieces.length === 2 && /\d{3,}/.test(value);
     if (!passwordWithNumber && !pieces.some((part) => /[a-z]/i.test(part) && /[\d!@#$%^*+~]/.test(part))) return false;
@@ -451,14 +470,14 @@ function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong
   // 但以括号开头（正则分组、元组）、函数调用形状（getPassword()）与正则量词（(a+)+$）仍按代码处理
   if (/[()]/.test(value) && (!quoted || /^\(/.test(value) || /^[A-Za-z_$][\w$.]*\(.*\)$/.test(value) || /\)[+*?{]|\(\?/.test(value))) return false;
   // 取反、选项、泛型与索引表达式仍排除；明确的口令字面量也可以从 ! 或 - 起笔。
-  if (/^</.test(value) || /[[{]/.test(value)) return false;
+  if (/^</.test(value) || (!literalStem && /[[{]/.test(value))) return false;
   if (/^[-!]/.test(value)) {
     const rest = value.slice(1);
-    if (!passwordLiteral || !mixedPasswordPart(rest) || BOOLEAN_FLAG_KEY_RE.test(rest) || isReferenceOrPlaceholder(rest)) return false;
+    if (!passwordLiteral || value.startsWith('--') || !mixedPassword(rest) || BOOLEAN_FLAG_KEY_RE.test(rest) || isReferenceOrPlaceholder(rest, literalStem)) return false;
   }
   // 属性名加等号（:disabled=）是模板属性片段，不是凭据
   if (/^[A-Za-z_][A-Za-z_-]*=$/.test(value)) return false;
-  if (looksLikePathValue(value)) return false;
+  if (!literalStem && looksLikePathValue(value)) return false;
   if (IDENTIFIER_VALUE_RE.test(value) || SEPARATED_IDENTIFIER_RE.test(value) || ALGORITHM_NAME_RE.test(value)) return false;
   if (/^[\d.,_:]+$/.test(value)) return kind === 'password' && /^\d+$/.test(value);
   if (strong) return true;
@@ -503,14 +522,23 @@ const QUOTE_SCAN_MAX = 4096;
 const ARG_QUOTE_MAX = 512;
 
 /**
- * 从 from 起在同一行、最多 max 个字符内找收尾引号 close：引号是 " 或 ' 时跳过转义的（\" 与 PowerShell 的 `"）。找不到返回 -1
+ * 有界查找同一行的闭合引号。JSON 按反斜杠层数，PowerShell 按单双引号各自的转义规则。
+ * 未知来源的命令行兼容反斜杠和反引号转义。找不到返回 -1。
  */
-function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX, escaped = 0) {
+function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX, escaped = 0, mode = 'command') {
   const end = Math.min(text.length, from + max);
   const escapable = close === '"' || close === "'";
   for (let j = from; j < end; j += 1) {
     const c = text[j];
     if (c === '\n' || c === '\r') return -1;
+    if (mode === 'powershell') {
+      if (close === '"' && c === '`' && !/[\r\n]/.test(text[j + 1])) j += 1;
+      else if (c === close) {
+        if (text[j + 1] !== close) return j;
+        j += 1;
+      }
+      continue;
+    }
     if (c !== close) continue;
     // JSON 每多包一层，n 个反斜杠加引号会变成 2n+1 个。只接受与开头同一层的
     // 引号，保留之前成对的字面反斜杠。每段反斜杠只由紧随的引号回看一次。
@@ -518,7 +546,7 @@ function findClosingQuote(text, from, close, max = ARG_QUOTE_MAX, escaped = 0) {
     let k = j;
     while (k > from && text[k - 1] === '\\') k -= 1;
     if ((j - k) % (2 * (escaped + 1)) !== escaped) continue;
-    if (escapable && k > from && text[k - 1] === '`') continue;
+    if (mode === 'command' && escapable && k > from && text[k - 1] === '`') continue;
     return j;
   }
   return -1;
@@ -644,6 +672,8 @@ function isWordChar(c) {
 // 合并短选项时仅允许无值开关排在前面。-4i 仍需要下一词，-4ifile 已给出文件名。
 const SUDO_VALUE_OPTION = /^(?:-[AbEHikKlnPSsVv]*[CDghpRTrUut]|--(?:user|group|host|prompt|chdir|chroot|role|type|close-from|command-timeout|other-user))$/;
 const SSH_VALUE_OPTION = /^-[1246AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOopQRSWw]$/;
+const COMMAND_WRAPPER_RE = /(?:^|[\\/])(?:sudo|env|ssh|docker|docker-compose|podman|nerdctl|kubectl|oc)(?:\.exe)?$/i;
+const DATA_COMMAND_RE = /(?:^|[\\/])(?:echo|printf|git|scp|sftp|psql|mkdir|tar|cat|ls|which|where|whereis)(?:\.exe)?$/i;
 const CONTAINER_VALUE_OPTION = /^(?:-[ditT]*[cefhlmnpuvwH]|--(?:config|context|host|kubeconfig|namespace|cluster|user|container|env|env-file|workdir|name|hostname|network|entrypoint|publish|volume|mount|label|platform|restart|add-host|runtime|userns|memory|project-name|file))$/;
 
 function skipCommandOptions(words, from, takesValue) {
@@ -660,14 +690,15 @@ function commandWords(segment) {
   return (segment.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((word) => word.replace(/^["']|["']$/g, ''));
 }
 
-// 先识别引号里的完整参数，再切分语句。引号内的空格、中文路径、; 和 && 都不重置命令位置。
+// 成对引号、转义空白及紧挨它们的普通字符组成同一参数。路径里的反斜杠原样保留。
+// 仅在引号外识别提示符，目录部分不能作为正在执行的程序或参数。
 function commandPrefixWords(before) {
   const words = [];
   const segment = before.replace(/\b(?:ba|da|z|k)?sh(?:\.exe)?\s+-[a-z]*c\s+["']/gi, ';');
-  const parts = /"[^"]*"|'[^']*'|[^\s"'`;|&({：]+|[^\s]/g;
+  const parts = /(?:"[^"]*"|'[^']*'|\\[ \t\\;|&"']|[^\s\\"'`;|&({：]|\\)+|\S/g;
   for (const [part] of segment.matchAll(parts)) {
     if (/^["']/.test(part) && part.length > 1) words.push(part.slice(1, -1));
-    else if (COMMAND_HEAD_CHARS.has(part) || /[:：]$/.test(part)) words.length = 0;
+    else if (COMMAND_HEAD_CHARS.has(part) || /[:：]$|^(?:.*[\\/:~][^\\/:~]*)?[$#%>]$/.test(part)) words.length = 0;
     // 保留无引号的中文文件名这个参数，同时允许「试试ssh」这类紧挨汉字的命令。
     else words.push(part.replace(/^[\u3400-\u9fff]+(?=[a-z])/i, ''));
   }
@@ -726,6 +757,8 @@ function isCommandPosition(text, start, end) {
   if (prefix) {
     if (/^-/.test(prefix) || /^\/[A-Za-z]+[:=]$/.test(prefix) || prefix.includes('://')) return false;
     if (!/[\\/=:]$/.test(prefix)) return false;
+    // 候选名称本身也可能是提示符中的最后一级目录。
+    if (/[\\/]$/.test(prefix) && /^(?:[ \t]*[$#%]|>)(?:[ \t]|$)/.test(text.slice(end, end + COMMAND_SCAN_MAX))) return false;
   }
   // 前一个词：引号开头的命令（bash -c "mysql …"、"CommandLine":"sqlcmd …"）再往前看一个词
   let j = i;
@@ -741,7 +774,9 @@ function isCommandPosition(text, start, end) {
   // 消费后位置会超过前缀词数；ssh host mysql、docker exec db mysql 则刚好到达命令位置。
   // 日志时间、提示符、英文引导词可能位于包装命令之前。优先从已知程序解析，
   // 禁止跳过 echo、git 等已知只传普通参数的程序。
-  let pos = words.findIndex((word) => /(?:^|[\\/])(?:sudo|env|ssh|docker|docker-compose|podman|nerdctl|kubectl|oc|echo|printf|git|scp|sftp|psql|mkdir|tar|cat|ls|which|where|whereis)(?:\.exe)?$/i.test(word));
+  // 形如「[级别] 模块 包装命令 ...」的日志，模块名也可能与程序同名。
+  const loggedWrapper = /^\[[^\]]+\]$/.test(words[0]) && /^[\w.-]+$/.test(words[1]) && COMMAND_WRAPPER_RE.test(words[2]);
+  let pos = loggedWrapper ? 2 : words.findIndex((word) => COMMAND_WRAPPER_RE.test(word) || DATA_COMMAND_RE.test(word));
   if (pos < 0) pos = 0;
   while (pos < words.length) {
     const word = words[pos++];
@@ -760,7 +795,7 @@ function isCommandPosition(text, start, end) {
       pos = skipCommandOptions(words, pos + 1, CONTAINER_VALUE_OPTION) + 1;
     } else {
       // 保留日志前缀、自然语言、bash -c 等语境，排除只在传普通参数的命令。
-      if (/^(?:echo|printf|git|scp|sftp|psql|mkdir|tar|cat|ls|which|where|whereis)$/.test(cmd)) return quoted && /\s/.test(text[end]);
+      if (DATA_COMMAND_RE.test(cmd)) return quoted && /\s/.test(text[end]);
       return !/^(?:--[A-Za-z]|-[hHuvlion]$)/.test(words.at(-1));
     }
   }
@@ -779,8 +814,9 @@ function* quotedCommandData(text) {
     commands.lastIndex = end;
     const args = text.slice(from, end);
     const cmd = m[1].toLowerCase();
-    const options = cmd === 'curl' ? /(?<![\w-])(?:-H|--header)(?:[ \t]+|=)?/g :
-      cmd === 'sqlcmd' ? /(?<![\w-])-[Qq][ \t]*/g : /(?<![\w-])(?:-e|--execute)(?:[ \t]+|=)?/g;
+    // 短选项可以合并，只有不取值的开关可以出现在 H 或 e 前面。
+    const options = cmd === 'curl' ? /(?<![\w-])(?:-[012346afgiIjkLlMNOpqRsSvV#]*H|--header)(?:[ \t]+|=)?/g :
+      cmd === 'sqlcmd' ? /(?<![\w-])-[Qq][ \t]*/g : /(?<![\w-])(?:-[ABcfGHiLnNqrstvVW]*e|--execute)(?:[ \t]+|=)?/g;
     for (const f of commandFlags(args, options)) {
       const i = f.index + f[0].length;
       const escaped = args[i] === '\\' ? 1 : 0;
@@ -1030,7 +1066,9 @@ export const CREDENTIAL_RULES = Object.freeze([
         let value = m[4];
         if (quoted) {
           const escaped = m[3].length - 1;
-          const close = findClosingQuote(text, start, m[3].at(-1), ARG_QUOTE_MAX + m[3].length, escaped);
+          const quote = m[3].at(-1);
+          const mode = !escaped && !m[2] && m[1].startsWith('$') && quote !== '`' ? 'powershell' : 'assignment';
+          const close = findClosingQuote(text, start, quote, ARG_QUOTE_MAX + m[3].length, escaped, mode);
           if (close < 0) continue;
           value = text.slice(start, close - escaped);
         }
@@ -1255,7 +1293,7 @@ export const CREDENTIAL_RULES = Object.freeze([
           value = run[0].replace(/[.:,?]+$/, '');
           if (value.includes('=')) continue;
         }
-        if (!value || !/^[A-Za-z0-9!@#$%^&*_+~-]/.test(value)) continue;
+        if (!value || (!/^[A-Za-z0-9!@#$%^&*_+~-]/.test(value) && !(quoted && /^[\u3400-\u4dbf\u4e00-\u9fff]/.test(value)))) continue;
         // 以斜杠结尾的是目录（.vscode/、dist/），@scope/包名是依赖包，不是取值
         if (/[\\/]$/.test(value) || /^@[a-z0-9-]+\//i.test(value)) continue;
         if (value.includes('/')) {
@@ -1343,11 +1381,19 @@ export const CREDENTIAL_RULES = Object.freeze([
         const standalone = !i || /[\r\n：]/.test(text[i - 1]);
         const tail = text.slice(start, start + ARG_QUOTE_MAX + 1);
         const line = standalone && /^((?:\\[:\\ \t]|[^\r\n:\\]){1,512})(?=[\r\n]|$)/.exec(tail);
-        // 先按完整字段识别，避免把不同片段拼成成员访问。兼容只由多个英文词组成的口令短语。
-        if (line && (looksLikeSecretValue(line[1], { kind: 'password', quoted: true }) ||
-          (/[ \t]/.test(line[1]) && looksLikeSecretValue(line[1].replace(/[ \t]/g, ''), { kind: 'password', quoted: true })))) {
-          out.push({ start, end: start + line[1].length });
-          re.lastIndex = start + line[1].length;
+        // 完整第五字段只有一个替换范围。首段已像口令时也不能回退到只遮首段，
+        // 尾段里的点号、下标和路径分隔符都是已有边界内的普通字符。
+        if (line) {
+          const value = line[1];
+          const options = { kind: 'password', quoted: true };
+          const space = value.search(/[ \t]/);
+          if (looksLikeSecretValue(value, options) || (space >= 0 && (
+            looksLikeSecretValue(value.slice(0, space), options) ||
+            looksLikeSecretValue(value.replace(/[ \t]/g, ''), options)
+          ))) {
+            out.push({ start, end: start + value.length });
+            re.lastIndex = start + value.length;
+          }
           continue;
         }
         if (single) continue;
@@ -1713,7 +1759,8 @@ function keyedCredentialLabel(key, value) {
   if (!kind) return '';
   if (quoted && (text.length > 256 || /[\r\n"'`\\]/.test(text))) {
     const trimmed = text.trim();
-    if (!trimmed || isReferenceOrPlaceholder(trimmed) || looksLikePathValue(trimmed)) return '';
+    const literalStem = kind === 'password' && hasPasswordStem(trimmed);
+    if (!trimmed || isReferenceOrPlaceholder(trimmed, literalStem) || (!literalStem && looksLikePathValue(trimmed))) return '';
     if (kind === 'secret' && /^\d+$/.test(trimmed)) return '';
     return '口令';
   }

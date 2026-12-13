@@ -3,7 +3,7 @@
  * - 凭据组：逐条识别、脱敏后不含取值原文，MCP memory_save 校验拒收；正常组：逐条不改写、不拒收（规则、深度脱敏、memory_save 校验）
  * - 按来源分组：方案 W1a 点名的写法；第 1 轮 W1R1-01 的写法与子代理补报；第 2 轮 W1R2-05、06、07、18 的验收样本
  *   （t06、t18 各组、t01 的 variant 组、t02 / t05 / t17 的同类样本）；正常写法（点名的普通命令与计数字段、W1R1-23、W1R2-16 的误报样本、
- *   t12 的补充样本、新规则的防误报样本）；第 3 轮 W1R3-31～63 新写法与方案缺样
+ *   t12 的补充样本、新规则的防误报样本）；第 3～5 轮的新增写法与方案缺样
  * - 另含：脱敏片段位置（只替换取值本体）、语句切分与命令位置、病态长输入逐条规则线性耗时
  * - 全部凭据样本为合成值（不对应任何真实账号）；前缀类令牌按片段拼接，避免源码里出现完整的令牌形状
  */
@@ -37,6 +37,9 @@ const A = 'A8xG92HkLw5';
 const B = 'q7BxN2zT9y';
 const C = 'Bp8Ua4vZq1s';
 const MIXED = 'Z6bY02m!Kx流云07';
+const LAST_DIGIT = 'kLtQwpXu9';
+const PROMPTS = [['bare', ''], ...['app', 'git', 'env'].map((dir) => [dir, 'user@host:~/' + dir + ' $ '])];
+const HEADERS = [['reference', '-H'], ['grouped', '-sH'], ['normal', '-s -H']];
 const WRAPPERS = [['shell', '$ ', ''], ['bash', 'bash -c "', '"'], ['sh', "sh -c '", "'"], ['info', '[INFO] ', '']];
 
 // =============================================================================
@@ -44,6 +47,27 @@ const WRAPPERS = [['shell', '$ ', ''], ['bash', 'bash -c "', '"'], ['sh', "sh -c
 // =============================================================================
 
 const CREDENTIAL_CORPUS = {
+  'r5-c1': [
+    ...[MIXED, 'Z6bY02m!KxKK07', 'Z6流Y02云!KxKK07', 'Z6流Y02m!Kx云K07', 'Z6流云02!mKxKK07', 'Z6bY02!mKxKK07'].map((v, i) =>
+      ['mixed_' + i, JSON.stringify({ DB_PASSWORD: v }), v])
+  ],
+  'r5-c2': [
+    ...PROMPTS.map(([key, prefix]) => ['sudo_' + key, prefix + 'sudo --non-interactive mysql -uroot -p' + A, A]),
+    ...[A + '== ' + B, LAST_DIGIT + ' ' + B, LAST_DIGIT + '== ' + B, LAST_DIGIT + '==' + B, 'kLtQwpX9u== ' + B]
+      .map((v, i) => ['assignment_' + i, 'DB_PASS="' + v + '"', v]),
+    ...['db', 'db.invalid'].flatMap((host) => ['.Abc', '.Abc[2]', '.Abc2'].map((suffix) => {
+      const v = A + ' ' + B + suffix;
+      return ['pg_' + host + suffix, host + ':5432:shop:svc:' + v, v];
+    })),
+    ...HEADERS.map(([key, flag]) => ['header_both_' + key,
+      'curl ' + flag + ' "X-Debug: --password alias42 here" --password ' + C + ' https://svc.invalid', C]),
+    ...['xyz', '`xyz', 'xyz`', 'xyz\\', '\\xyz', '"xyz', '"xyz`'].flatMap((suffix, i) => [
+      ['ps_' + i, "$env:DB_PASS = '" + C + suffix + "'", C + suffix],
+      ['json_' + i, JSON.stringify({ DB_PASS: C + suffix }), JSON.stringify(C + suffix).slice(1, -1)]
+    ]),
+    ...[LAST_DIGIT, '!' + LAST_DIGIT, '-' + LAST_DIGIT, '!kLtQwpX9u', '-kLtQwpX9u']
+      .map((v, i) => ['prefix_' + i, "DB_PASS='" + v + "'", v])
+  ],
   'r4-plan-w1a': [
     ['smb_path', '/usr/bin/smbclient //server/share -U svc%' + C, C],
     ['xml_extra', '<add value="' + C + '" enabled="true" key="DbPassword"/>', C],
@@ -335,6 +359,14 @@ const CREDENTIAL_CORPUS = {
 // =============================================================================
 
 const NORMAL_CORPUS = {
+  'r5-c2': [
+    ...PROMPTS.flatMap(([key, prefix]) => [
+      ['ssh_' + key, prefix + 'ssh mongo -p 2222'], ['safe_' + key, prefix + 'ssh server -p 2222']
+    ]),
+    ...['"my key"', 'my\\ key', 'mykey'].map((path, i) => ['ssh_key_' + i, 'ssh -i ' + path + ' mongo -p 2222']),
+    ...HEADERS.map(([key, flag]) => ['header_' + key,
+      'curl ' + flag + ' "X-Debug: --password alias42 here" https://svc.invalid'])
+  ],
   'r4-plan-w1a': [
     ['query_flag', 'sqlcmd -Q "select 1 as [-P 2222]"'],
     ['header_flag', 'curl -H "X-Debug: -u guest:example" https://svc.invalid'],
@@ -809,11 +841,15 @@ test('W1R2-19 病态长输入逐条规则线性耗时：a= 与 a:// 重复 5 万
     xml_whitespace: '<add ' + ' '.repeat(50000) + 'value="x">',
     command_host: 'ssh -i key mongo -p 2222; '.repeat(2000),
     command_combined: 'ssh -4i "密钥 文件" mongo -p 2222; '.repeat(1600),
+    command_escaped: 'user@host:~/env $ ssh -4i my\\ key mongo -p 2222; '.repeat(1050),
     command_log: '[INFO] sudo -n mysql -pAb12c; '.repeat(1700),
     header_long_flags: 'curl -H "X-Info: --password demo2026" '.repeat(1400),
+    header_grouped: 'curl -fsSH "X-Info: --password demo2026"; '.repeat(1250),
+    quoted_padding: 'DB_PASS="kLtQwpXu9== q7BxN2zT9y" '.repeat(1550),
     quoted_mixed: 'password="Ab12c\\xyz" '.repeat(2500),
     quote_escape_run: 'DB_PASS="' + '\\'.repeat(50000) + '"',
     pgpass_spaced: 'db:5432:shop:svc:Ab12c De34f.com\n'.repeat(1600),
+    pgpass_bracket: 'db:5432:shop:svc:Ab12c De34f.com[2]\n'.repeat(1450),
     command_paths: 'echo /usr/bin/curl '.repeat(2600),
     pgpass_spaces: 'db:5432:d:u:' + ' '.repeat(50000),
     pgpass_many: 'db:5432:d:u:a '.repeat(3600),
