@@ -72,6 +72,7 @@ import {
   MAX_TIMELINE_ENTRIES,
   buildCycleKey,
   checkQuotaIdentifiers,
+  quotaObservation,
   safeQuotaPayload,
   readAccountTimelineFromStore,
   readByokStateFromStore,
@@ -1605,6 +1606,7 @@ export function mergeAndSaveQuotaSamples(
     observeUsage = null,
     usageObserver = null,
     missingResponse = false,
+    startedNs = process.hrtime.bigint(),
     hotRetentionDays = HOT_RETENTION_DAYS,
     now = Date.now()
   } = {}
@@ -1613,10 +1615,16 @@ export function mergeAndSaveQuotaSamples(
   checkQuotaIdentifiers(accountEmail);
   for (const bucket of buckets) checkQuotaIdentifiers(bucket?.id, bucket?.bucketId, bucket?.window);
 
-  // Sidecar 和 MCP 可能先发后到。在写锁内核对批次时间，重置或切号也不允许旧包复活。
+  // Sidecar 和 MCP 可能先发后到。即使切号或空转清理已撤下全部窗口，
+  // 仍须在写锁内先核对请求发起顺序。同毫秒用单调时钟区分，不按返回先后排序。
   const latestAt = buckets.length ? Math.max(...buckets.map(b => Number.isSafeInteger(b?.atMs) ? b.atMs : now)) : now;
-  const superseded = records => records.some(r => r.active && /::gemini-(5h|weekly)$/.test(r.id) &&
-    (r.liveSample?.atMs ?? r.lastAt) > latestAt);
+  const observation = quotaObservation({ atMs: latestAt, startedNs: String(startedNs) });
+  const superseded = (records, last) => {
+    if (last && (last.atMs > latestAt || (last.atMs === latestAt && BigInt(last.startedNs) >= startedNs))) return true;
+    // 旧版尚无独立水位，保留对已知较新窗口的保护。
+    return records.some(r => r.active && /::gemini-(5h|weekly)$/.test(r.id) &&
+      (r.liveSample?.atMs ?? r.lastAt) > latestAt);
+  };
 
   const resolveActiveEmail = () => {
     let email = normalizeAccountEmail(accountEmail);
@@ -1639,6 +1647,7 @@ export function mergeAndSaveQuotaSamples(
       { dataDir, appDataDir, bucketIds, now, hotRetentionDays },
       ({
         workingRecords,
+        lastObservation,
         knownEmails,
         timeline: initialTimeline,
         byokState: initialByokState,
@@ -1647,7 +1656,7 @@ export function mergeAndSaveQuotaSamples(
         recordAccountSwitch: recSwitch,
         recordByokState: recByok
       }) => {
-        if (superseded(workingRecords)) return {};
+        if (superseded(workingRecords, lastObservation)) return { superseded: true };
         let timeline = initialTimeline;
         if (activeEmail) {
           knownEmails.add(activeEmail);
@@ -1660,7 +1669,7 @@ export function mergeAndSaveQuotaSamples(
           byokTimeline = byokRes.timeline;
           effectiveByokActive = Boolean(byokRes.state.active);
         }
-        return mergeBucketsIntoWorkingRecords(workingRecords, buckets, {
+        const merged = mergeBucketsIntoWorkingRecords(workingRecords, buckets, {
           activeEmail,
           timeline,
           byokTimeline,
@@ -1670,6 +1679,7 @@ export function mergeAndSaveQuotaSamples(
           usageObserver,
           now
         });
+        return { ...merged, observation };
       }
     );
   }
@@ -1677,16 +1687,14 @@ export function mergeAndSaveQuotaSamples(
   // 自定义 quotaSamplesPath 路径回退至 JSON 原子锁写入
   const targetPath = quotaSamplesPath;
   return withFileLockSync(`${targetPath}.lock`, () => {
-    let existing = [];
+    let existing;
     try {
       const raw = readFileSyncWithRetry(targetPath);
-      if (raw !== null) {
-        const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-        if (Array.isArray(parsed)) existing = parsed;
-      }
+      existing = raw === null ? [] : JSON.parse(raw.replace(/^\uFEFF/, ''));
     } catch {
-      existing = [];
+      throw new Error('无法读取已有额度采样记录。');
     }
+    if (!Array.isArray(existing)) throw new Error('无法确认已有额度采样记录。');
 
     const records = [];
     const knownEmails = new Set();
@@ -1703,7 +1711,9 @@ export function mergeAndSaveQuotaSamples(
       records.push({ ...item, cycleKey: item.cycleKey || buildCycleKey(item) });
     }
 
-    if (superseded(records) || (missingResponse && !records.length)) return { path: targetPath, records };
+    if (superseded(records, quotaObservation(existing.at(-1)?.quotaObservation))) {
+      return { path: targetPath, records, superseded: true };
+    }
     const activeEmail = resolveActiveEmail();
     if (activeEmail) knownEmails.add(activeEmail);
 
@@ -1756,7 +1766,8 @@ export function mergeAndSaveQuotaSamples(
     });
 
     bounded = safeQuotaPayload(bounded);
-    atomicWriteFileSync(targetPath, JSON.stringify(bounded, null, 2) + '\n');
+    // 保持旧数组格式。无 id 的尾项不参与历史和窗口读取，与周期在同一次替换中发布。
+    atomicWriteFileSync(targetPath, JSON.stringify([...bounded, { quotaObservation: observation }], null, 2) + '\n');
     return { path: targetPath, records: bounded };
   });
 }
@@ -1818,6 +1829,7 @@ export async function sampleQuotaOnce({
     }
   }
 
+  const startedNs = process.hrtime.bigint();
   const fetched = await fetchQuotaBucketsFromLs({
     lsAddress,
     csrfToken,
@@ -1834,13 +1846,19 @@ export async function sampleQuotaOnce({
     now
   });
 
+  // 迟到请求不能把旧身份交给采样器作为下轮回退账号，也不触发成功采样回调。
+  const supersededResult = quota => ({
+    ok: quota.available, skipped: true, reason: 'superseded', source: 'cache', quota,
+    accountEmail: quota.accountEmail || readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir }).at(-1)?.email || ''
+  });
+  let saved;
   if (!fetched.ok || fetched.buckets.length === 0) {
     // 远端已查询而两个端点都未报出余额时，不再把上次成功的两个窗口当成实时证据。
     // 未配置凭据等主动跳过的场景不改缓存，避免未接通的进程撤销其他采样器的读数。
     if (!fetched.skipped) {
       try {
-        mergeAndSaveQuotaSamples([], {
-          quotaSamplesPath, dataDir, appDataDir, accountEmail: fetched.accountEmail, missingResponse: true, now
+        saved = mergeAndSaveQuotaSamples([], {
+          quotaSamplesPath, dataDir, appDataDir, accountEmail: fetched.accountEmail, missingResponse: true, startedNs, now
         });
       } catch { /* 存储失败按原有路径返回采样失败，不阻断宿主。 */ }
     }
@@ -1851,12 +1869,13 @@ export async function sampleQuotaOnce({
       freshnessMinutes,
       now
     });
+    if (saved?.superseded) return supersededResult(fallbackSnapshot);
     return {
       ok: false,
       skipped: Boolean(fetched.skipped),
       reason: fetched.reason || 'no_buckets',
       source: '',
-      accountEmail: fallbackSnapshot.accountEmail || '',
+      accountEmail: fallbackSnapshot.accountEmail || (saved && fetched.accountEmail) || '',
       quota: fallbackSnapshot
     };
   }
@@ -1868,7 +1887,8 @@ export async function sampleQuotaOnce({
   );
 
   try {
-    mergeAndSaveQuotaSamples(fetched.buckets, {
+    saved = mergeAndSaveQuotaSamples(fetched.buckets, {
+      startedNs,
       quotaSamplesPath,
       dataDir,
       appDataDir,
@@ -1893,7 +1913,7 @@ export async function sampleQuotaOnce({
       skipped: false,
       reason: redactCredentialText(err?.message || 'save_failed').slice(0, 120),
       source: fetched.source,
-      accountEmail: fetched.accountEmail || '',
+      accountEmail: fallbackSnapshot.accountEmail || '',
       quota: fallbackSnapshot
     };
   }
@@ -1905,6 +1925,7 @@ export async function sampleQuotaOnce({
     freshnessMinutes,
     now
   });
+  if (saved?.superseded) return supersededResult(latest);
   return {
     ok: latest.available,
     skipped: false,

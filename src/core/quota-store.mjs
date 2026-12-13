@@ -277,6 +277,23 @@ function setMeta(db, key, value) {
   db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(key, String(value));
 }
 
+// 采样顺序独立于账号和窗口。只接收两个时钟值，旧 JSON 迁移时不复制其他字段。
+export function quotaObservation(value) {
+  if (value === undefined) return null;
+  if (!Number.isSafeInteger(value?.atMs) || value.atMs <= 0 ||
+      typeof value.startedNs !== 'string' || !/^\d{1,20}$/.test(value.startedNs)) {
+    throw new Error('无法确认额度采样时间。');
+  }
+  return { atMs: value.atMs, startedNs: value.startedNs };
+}
+
+function readQuotaObservation(db) {
+  const row = db.prepare("SELECT value FROM schema_meta WHERE key = 'quota_observation'").get();
+  if (!row) return null;
+  try { return quotaObservation(JSON.parse(row.value)); }
+  catch { throw new Error('无法确认已有额度采样顺序。'); }
+}
+
 function parseUsageRhythmMeta(raw) {
   if (typeof raw !== 'string' || !raw) return {};
   try {
@@ -834,6 +851,8 @@ function migrateLegacyFilesIntoOpenDb(db, opts = {}, now = Date.now(), { inTrans
       }
     }
 
+    const observation = quotaObservation(legacyCycles.at(-1)?.quotaObservation);
+    if (observation) setMeta(db, 'quota_observation', JSON.stringify(observation));
     setMeta(db, 'migrated_legacy_json', String(Math.round(now)));
     return { migrated: true, importedCycles, skippedGhosts };
   };
@@ -1208,6 +1227,7 @@ export function runQuotaSamplerTransaction(
 
       const result = updaterFn({
         workingRecords: Array.from(byKey.values()),
+        lastObservation: readQuotaObservation(db),
         knownEmails,
         timeline: initialTimeline,
         byokState: initialByokState,
@@ -1219,6 +1239,12 @@ export function runQuotaSamplerTransaction(
           recordByokStateOnOpenDb(db, Boolean(active), { source, now })
       });
 
+      if (result?.superseded) {
+        db.exec('COMMIT;');
+        return { path: hotPath, records: [], superseded: true };
+      }
+      const observation = quotaObservation(result?.observation);
+      if (observation) setMeta(db, 'quota_observation', JSON.stringify(observation));
       upserts = Array.isArray(result?.upserts) ? result.upserts : [];
       const deleteKeys = Array.isArray(result?.deleteKeys) ? result.deleteKeys : [];
       const archiveKeys = Array.isArray(result?.archiveKeys) ? result.archiveKeys : [];
