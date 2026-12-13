@@ -206,6 +206,13 @@ function resolveProposalSharedPath(
   return TARGET_KIND_META[target]?.sharedPath || '.tiangong/';
 }
 
+function isLegacyCleanup(item: EvolutionInboxItem) {
+  const draft = item.draftPayload || {};
+  return item.targetKind === 'stale_cleanup' &&
+    !(draft.reason === 'health_idle' && draft.action === 'downgrade' ||
+      draft.reason === 'health_archive' && draft.action === 'archive');
+}
+
 function getApproveButtonMeta(kind: EvolutionTargetKind, draft?: EvolutionInboxItem['draftPayload']): {
   label: string;
   action: 'approve_private' | 'approve_shared';
@@ -301,18 +308,14 @@ function buildRecommendationInfo(
       };
     }
     case 'stale_cleanup': {
-      const memIds = Array.isArray(draft.memoryIds) ? draft.memoryIds.length : 0;
+      if (isLegacyCleanup(item)) return {
+        summary: item.status === 'pending' ? '旧清理提案已失效。请驳回，天工会按当前使用情况重新评估。' : '旧版记忆清理记录',
+        reason: rawReason
+      };
       if (draft.action === 'downgrade') {
         return { summary: '改为按需检索。保留正文和编号，停止主动提醒。', reason: rawReason };
       }
-      if (draft.reason === 'health_archive') {
-        return { summary: '归档长期闲置的记忆。归档后仍可从修订记录恢复。', reason: rawReason };
-      }
-      const countText = memIds > 0 ? `归档 ${memIds} 条休眠或失效记忆` : '归档清理过期记忆';
-      return {
-        summary: `过期记忆清理（${countText} · 仅更新本机记忆库）`,
-        reason: rawReason
-      };
+      return { summary: '归档长期闲置的记忆。归档后仍可从修订记录恢复。', reason: rawReason };
     }
     default:
       return {
@@ -1268,7 +1271,8 @@ export function mountEvolutionView(
             void handleDecideProposal(item, 'reject', btnReject);
           });
 
-          actions.append(btnApprove, btnReject);
+          if (!isLegacyCleanup(item)) actions.appendChild(btnApprove);
+          actions.appendChild(btnReject);
         }
 
         metaFoot.appendChild(actions);
@@ -1428,6 +1432,10 @@ export function mountEvolutionView(
     let ok = 0;
     const failed: string[] = [];
     for (const p of plan) {
+      if (kind === 'approve' && isLegacyCleanup(p.item)) {
+        failed.push(`${p.item.title}（旧提案已失效，请驳回）`);
+        continue;
+      }
       const matchedWs = p.item.workspaceHash
         ? (observedWorkspaces.find((w) => w.workspaceHash === p.item.workspaceHash)?.workspaceRoot || p.item.workspaceRoot || '')
         : '';

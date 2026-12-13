@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import {
   acquireExclusiveLock,
   createInboxProposal,
+  decideInboxProposal,
   getEvolutionDbPath,
   getMemoryIndexPath,
   insertFrictionSignals,
@@ -47,6 +48,7 @@ import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/rep
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
 import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
+import { applyMemoryPatch } from '../src/core/memory-service.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
 import { getEvolveRulesPath, readEvolveProjectId } from '../src/core/evolve-workspace.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
@@ -463,6 +465,34 @@ test('闲置审批只处理原版，篡改理由和动作不能绕过健康调�
   const [m] = listProjectMemories({ dataDir, workspaceHash: 'ws-idle', status: 'active' });
   assert.equal(m.tier, 'T0');
   assert.equal(decide().ok, false);
+  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: item.id, decision: 'rejected', now: now + 2 }).ok, false);
+  assert.equal(decideInboxProposal(item.id, 'rejected', { dataDir, now: now + 3 }).updated, 0);
+  assert.equal(listInboxProposals({ dataDir })[0].status, 'approved');
+  const next = now + 31 * DAY_MS;
+  const [archive] = runMemoryHealthAdjustment({ dataDir, now: next }).proposals;
+  assert.equal(archive.draftPayload.action, 'archive');
+  assert.equal(decideInboxProposal(archive.id, 'approved', { dataDir, now: next + 1 }).updated, 0);
+  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: archive.id, decision: 'approved', now: next + 2 }).ok, true);
+  assert.equal(listProjectMemories({ dataDir, workspaceHash: 'ws-idle', status: 'archived' })[0].id, id);
+  assert.equal(readMemoryIndex('ws-idle', { dataDir }).entries.some(e => e.id === id), false);
+});
+
+test('编辑正文后重查仍失效的锚点，不能丢失待核实状态', () => {
+  const dataDir = makeTempDir('tg-again-data-');
+  const workspaceRoot = makeTempDir('tg-again-project-');
+  const workspaceHash = computeWorkspaceHash(workspaceRoot);
+  const now = Date.now();
+  const { id } = upsertProjectMemory({
+    workspaceHash, scope: 'project_private', title: '待核实的说明', guidance: '保留原锚点',
+    codeAnchors: [{ file: 'removed.mjs', line: 1, snippet: 'const removed = 1;' }]
+  }, { dataDir, now });
+  for (const day of [0, 1]) {
+    const at = now + day * DAY_MS;
+    if (day) assert.equal(applyMemoryPatch(id, { body: '补充说明' }, { actor: 'panel' }, { dataDir, now: at }).ok, true);
+    assert.equal(auditMemoryAnchors({ dataDir, workspaceRoot, now: at + 100, force: true }).staled, 1);
+    assert.equal(runMemoryHealthAdjustment({ dataDir, now: at + 200 }).skipped, false);
+    assert.equal(listProjectMemories({ dataDir, workspaceHash })[0].health, 'outdated');
+  }
 });
 
 test('D5 代码锚点防腐：行号自愈、失效写核验事件，待复核时保留索引并遵守节流', () => {
@@ -926,7 +956,7 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
   assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pCal.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
   assert.equal(existsSync(join(dataDir, 'settings.json')), false);
 
-  // 7) stale_cleanup（归档记忆并从索引移除）
+  // 7) 旧版无版本证据的批量清理不再执行，保留原记录可供用户驳回
   const pStale = createInboxProposal(
     {
       workspaceHash: wsHash,
@@ -937,9 +967,10 @@ test('D4 四类落盘动作：全部 7 种 targetKind 幂等落盘、targetMode 
     },
     { dataDir, now }
   );
-  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pStale.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, true);
-  assert.equal(listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'archived' }).length, 1);
-  assert.equal(readMemoryIndex(wsHash, { dataDir }).entries.some((e) => e.id === resPriv.memoryId), false);
+  assert.equal(applyInboxProposalDecision({ dataDir, proposalId: pStale.id, decision: 'approved', workspaceRoot: wsRoot, now }).ok, false);
+  assert.equal(listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'archived' }).length, 0);
+  assert.equal(readMemoryIndex(wsHash, { dataDir }).entries.some((e) => e.id === resPriv.memoryId), true);
+  assert.equal(listInboxProposals({ dataDir, status: 'pending' }).some(p => p.id === pStale.id), true);
 
   // 8) 驳回动作
   const pRej = createInboxProposal(

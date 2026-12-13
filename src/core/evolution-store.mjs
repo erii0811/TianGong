@@ -2533,7 +2533,7 @@ export function updateMemoryStatus(id, status, { dataDir, now = Date.now(), skip
 }
 
 /**
- * 决策演进收件箱提案状态（approved | rejected | pending）
+ * 待审提案只能结束一次。记忆维护在实际写入的事务内批准，这里只开放驳回。
  */
 export function decideInboxProposal(id, status, { dataDir, now = Date.now(), skipIfLocked = true } = {}) {
   try {
@@ -2542,18 +2542,16 @@ export function decideInboxProposal(id, status, { dataDir, now = Date.now(), ski
     }
     const numId = Math.trunc(Number(id));
     const cleanStatus = String(status ?? '').trim();
-    if (!Number.isInteger(numId) || numId <= 0 || !VALID_INBOX_STATUSES.has(cleanStatus)) {
+    if (!Number.isInteger(numId) || numId <= 0 || !['approved', 'rejected'].includes(cleanStatus)) {
       return { skipped: false, updated: 0 };
     }
 
     const nowMs = normalizeNowMs(now);
-    const decidedMs = cleanStatus === 'pending' ? null : nowMs;
     const updated = runWriteTransaction(dataDir, (db) => {
-      const res = db.prepare('UPDATE evolution_inbox SET status = ?, decided_ms = ? WHERE id = ?').run(
-        cleanStatus,
-        decidedMs,
-        numId
-      );
+      const res = db.prepare(`
+        UPDATE evolution_inbox SET status = ?, decided_ms = ?
+        WHERE id = ? AND status = 'pending' AND (target_kind <> 'stale_cleanup' OR ? = 'rejected')
+      `).run(cleanStatus, nowMs, numId, cleanStatus);
       return Number(res?.changes || 0);
     });
     return { skipped: false, updated };

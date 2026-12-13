@@ -99,6 +99,8 @@ export const REVISION_ACTION_LABELS: Record<string, string> = {
   restore: '恢复',
   health_adjust: '调整送达',
   health_rollback: '还原送达',
+  anchor_adjust: '校正锚点行号',
+  anchor_rollback: '还原锚点行号',
   migrate: '自动调整',
   convert: '转为天工记忆'
 };

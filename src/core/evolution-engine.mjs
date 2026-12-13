@@ -932,36 +932,8 @@ export function validateProposalInput(raw) {
       reason: redactCredentialText(draft.reason.trim()).slice(0, 400)
     };
   } else if (targetKind === 'stale_cleanup') {
-    // 每日健康调整在库内生成带版本校验的提案。外部草稿不能冒充此来源或将降级改作归档。
-    if (['health_idle', 'health_archive'].includes(draft.reason) ||
-        (draft.action !== undefined && !['archive', 'prune_anchors'].includes(draft.action))) {
-      return { ok: false, reason: '仅允许从记忆健康调整记录批准闲置提案。' };
-    }
-    if (!Array.isArray(draft.memoryIds) || draft.memoryIds.length === 0) {
-      return { ok: false, reason: 'stale_cleanup.memoryIds 必须为非空整数数组' };
-    }
-    const memoryIds = [];
-    const seenIds = new Set();
-    for (const rawId of draft.memoryIds) {
-      const id = Number(rawId);
-      if (!Number.isInteger(id) || id <= 0) {
-        return { ok: false, reason: 'stale_cleanup.memoryIds 仅允许正整数' };
-      }
-      if (!seenIds.has(id)) {
-        seenIds.add(id);
-        memoryIds.push(id);
-      }
-    }
-    const titles = Array.isArray(draft.titles)
-      ? draft.titles.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim())
-      : [];
-    const action = draft.action === 'prune_anchors' ? 'prune_anchors' : 'archive';
-    validatedDraft = {
-      memoryIds,
-      titles,
-      action,
-      reason: typeof draft.reason === 'string' && draft.reason.trim() ? draft.reason.trim() : 'stale'
-    };
+    // 旧提案缺少版本和两阶段闲置证据，保留历史可驳回，禁止经提炼入口重新生成。
+    return { ok: false, reason: '记忆维护提案只能由每日健康调整生成。' };
   }
 
   return {
@@ -2035,22 +2007,22 @@ export function auditMemoryAnchors({
         db.exec('BEGIN IMMEDIATE;');
         try {
           const previous = db.prepare(`
-            SELECT event_type, detail_json FROM memory_events
+            SELECT event_type, ts, detail_json FROM memory_events
             WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken')
               AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.anchorKey')='code' END
             ORDER BY ts DESC, id DESC LIMIT 1`);
           const current = db.prepare(`
-            SELECT code_anchors_json FROM project_memories
+            SELECT code_anchors_json, updated_ms FROM project_memories
             WHERE id=? AND status='active' AND workspace_hash=? AND source_type <> 'external'`);
-          const shift = db.prepare('UPDATE project_memories SET code_anchors_json=?,updated_ms=? WHERE id=?');
+          const shift = db.prepare('UPDATE project_memories SET code_anchors_json=? WHERE id=?');
           for (const { mem, result } of checked) {
             const row = current.get(mem.id, wsHash);
             if (!row || JSON.stringify(JSON.parse(row.code_anchors_json)) !== JSON.stringify(mem.codeAnchors)) continue;
             if (result.updatedAnchors) {
               const before = readMemorySnapshotInTx(db, mem.id);
-              shift.run(JSON.stringify(result.updatedAnchors), nowMs, mem.id);
+              shift.run(JSON.stringify(result.updatedAnchors), mem.id);
               insertMemoryRevisionInTx(db, {
-                memoryId: mem.id, action: 'update', actor: 'auto', now: nowMs, before,
+                memoryId: mem.id, action: 'anchor_adjust', actor: 'auto', now: nowMs, before,
                 after: readMemorySnapshotInTx(db, mem.id), reason: '代码片段未变，按当前位置校正锚点行号'
               });
               updatedLines++;
@@ -2060,7 +2032,7 @@ export function auditMemoryAnchors({
             // 只保存失效类型，不把文件内容或配置值复制到账本。
             const reasons = [...new Set(result.reasons.map(r => r.split(':', 1)[0]))].sort();
             const last = previous.get(mem.id);
-            if (last?.event_type === eventType &&
+            if (!result.updatedAnchors && last?.ts >= row.updated_ms && last.event_type === eventType &&
                 JSON.stringify(safeParseJsonObject(last.detail_json).reasons) === JSON.stringify(reasons)) continue;
             insertMemoryEventInTx(db, {
               memoryId: mem.id, workspaceHash: wsHash, eventType,
@@ -2619,6 +2591,16 @@ export function applyInboxProposalDecision({
     return { ok: false, skipped: false, reason: 'proposal_not_found', error: `未找到提案 #${proposalId}` };
   }
 
+  if (proposal.status !== 'pending') {
+    // 旧入口的同意重发只确认已经完成，不能再次写入共享文件或改变落地类型。
+    if (proposal.targetKind !== 'stale_cleanup' && proposal.status === cleanDecision &&
+        !targetMode && (!targetKind || targetKind === proposal.targetKind)) {
+      return { ok: true, skipped: true, reason: 'already_decided', decision: cleanDecision,
+        proposalId: proposal.id, targetKind: proposal.targetKind };
+    }
+    return { ok: false, skipped: false, reason: 'proposal_changed', error: '提案已处理，请刷新收件箱。' };
+  }
+
   if (cleanDecision === 'rejected') {
     const decRes = decideInboxProposal(proposal.id, 'rejected', {
       dataDir: resolvedDataDir,
@@ -3026,113 +3008,18 @@ export function applyInboxProposalDecision({
   }
 
   if (effectiveKind === 'stale_cleanup') {
-    // 休眠提案只能按创建时的对象和预期动作执行，禁止把未知动作回退为归档。
-    if (proposal.evidence?.source === 'memory_health' || proposal.dedupeKey.startsWith('memory_health:') ||
-        draft.reason === 'health_idle' || draft.reason === 'health_archive') {
-      if (proposal.status !== 'pending' ||
-          !['health_idle', 'health_archive'].includes(draft.reason) ||
-          draft.action !== (draft.reason === 'health_idle' ? 'downgrade' : 'archive')) {
-        return { ok: false, skipped: false, reason: 'proposal_changed', error: '提案已变化，请刷新后核实。' };
-      }
-      const res = applyMemoryHealthProposal(rawDraft, {
-        dataDir: resolvedDataDir, now: nowMs, skipIfLocked, proposalId: proposal.id
-      });
-      if (!res.ok) return { ...res, error: '记忆状态或使用记录已变化，暂未执行，请刷新后核实。' };
-      return {
-        ok: true, skipped: false, decision: 'approved', proposalId: proposal.id,
-        targetKind: effectiveKind, memoryId: res.memoryId, revisionId: res.revisionId
-      };
+    if (proposal.evidence?.source !== 'memory_health' || !proposal.dedupeKey.startsWith('memory_health:') ||
+        !['health_idle', 'health_archive'].includes(draft.reason) ||
+        draft.action !== (draft.reason === 'health_idle' ? 'downgrade' : 'archive')) {
+      return { ok: false, skipped: false, reason: 'proposal_changed', error: '旧清理提案缺少版本或闲置证据。请驳回，等待重新评估。' };
     }
-    if (draft.action && !['archive', 'prune_anchors'].includes(draft.action)) {
-      return { ok: false, skipped: false, reason: 'invalid_action', error: '不支持的清理动作。' };
-    }
-    const rawIds = Array.isArray(draft.memoryIds) ? draft.memoryIds : [];
-    const action = draft.action === 'prune_anchors' ? 'prune_anchors' : 'archive';
-    const cleanIds = [];
-    const seen = new Set();
-    for (const rawId of rawIds) {
-      const id = Math.trunc(Number(rawId));
-      if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
-        seen.add(id);
-        cleanIds.push(id);
-      }
-    }
-
-    let updatedCount = 0;
-    const affectedWorkspaces = new Set();
-    if (derivedWsHash) affectedWorkspaces.add(derivedWsHash);
-    let hasGlobalOrStack = false;
-
-    if (cleanIds.length > 0) {
-      const db = openEvolutionDb({ dataDir: resolvedDataDir });
-      try {
-        runBusyRetry(() => {
-          updatedCount = 0;
-          hasGlobalOrStack = false;
-          affectedWorkspaces.clear();
-          if (derivedWsHash) affectedWorkspaces.add(derivedWsHash);
-          db.exec('BEGIN IMMEDIATE;');
-          try {
-            const stmtMeta = db.prepare('SELECT id, scope, workspace_hash FROM project_memories WHERE id = ?');
-            const stmtUpdate = action === 'prune_anchors'
-              ? db.prepare("UPDATE project_memories SET status = 'archived', code_anchors_json = '[]', updated_ms = ? WHERE id = ?")
-              : db.prepare("UPDATE project_memories SET status = 'archived', updated_ms = ? WHERE id = ?");
-            for (const id of cleanIds) {
-              const meta = stmtMeta.get(id);
-              if (!meta) continue;
-              const res = stmtUpdate.run(nowMs, id);
-              updatedCount += Number(res?.changes || 0);
-              if (meta.scope === 'global' || meta.scope === 'stack') {
-                hasGlobalOrStack = true;
-              } else if (meta.workspace_hash) {
-                affectedWorkspaces.add(String(meta.workspace_hash));
-              }
-            }
-            db.exec('COMMIT;');
-          } catch (err) {
-            try { db.exec('ROLLBACK;'); } catch { /* noop */ }
-            throw err;
-          }
-        });
-      } finally {
-        db.close();
-      }
-    }
-
-    const rebuilt = [];
-    const rootMatchedHash = normalizedWsHash || derivedWsHash;
-    if (normalizedWsHash) affectedWorkspaces.add(normalizedWsHash);
-    for (const ws of affectedWorkspaces) {
-      if (!ws) continue;
-      rebuilt.push(...rebuildAffectedWorkspaceIndexes({
-        dataDir: resolvedDataDir,
-        workspaceHash: ws,
-        workspaceRoot: ws === normalizedWsHash ? normalizedWsRoot : '',
-        stackTags: ws === rootMatchedHash ? stackTags : null,
-        now: nowMs
-      }));
-    }
-    if (hasGlobalOrStack) {
-      for (const ws of rebuildAffectedWorkspaceIndexes({
-        dataDir: resolvedDataDir,
-        includeAllIndexed: true,
-        now: nowMs
-      })) {
-        if (!rebuilt.includes(ws)) rebuilt.push(ws);
-      }
-    }
-
-    if (!markProposalApproved(proposal.id, resolvedDataDir, nowMs)) {
-      return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
-    }
+    const res = applyMemoryHealthProposal(rawDraft, {
+      dataDir: resolvedDataDir, now: nowMs, skipIfLocked, proposalId: proposal.id
+    });
+    if (!res.ok) return { ...res, error: '记忆状态或使用记录已变化，暂未执行，请刷新后核实。' };
     return {
-      ok: true,
-      skipped: false,
-      proposalId: proposal.id,
-      decision: 'approved',
-      targetKind: 'stale_cleanup',
-      updatedMemories: updatedCount,
-      rebuiltWorkspaces: rebuilt
+      ok: true, skipped: false, decision: 'approved', proposalId: proposal.id,
+      targetKind: effectiveKind, memoryId: res.memoryId, revisionId: res.revisionId
     };
   }
 
