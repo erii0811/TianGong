@@ -38,7 +38,7 @@ import {
   sequencesCover,
   withEvolutionDbMigrationLock
 } from './evolution-db-location.mjs';
-import { insertFrictionSignals } from './evolution-store.mjs';
+import { importLegacySignalsInTx, withEvolutionWriteTransaction } from './evolution-store.mjs';
 import { getReviewTicketDir, LEGACY_REVIEW_TICKET_DIR } from './evolution-scan.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import {
@@ -210,35 +210,31 @@ function signalWatermarkOf(marker, legacyDbId, sameDb) {
  * 迁移后旧版进程（如更新时因开发服务在跑而没停的旧 Sidecar）又写进旧库的线索：只取并入水位之后的，按 uid 并入新库
  * （已在新库里的忽略）。返回 { ok, inserted, maxId }（maxId 为本次读到的最大编号，没有新线索时等于水位）
  */
-function mergeLegacySignals(legacyPath, dataDir, { afterId = 0 } = {}) {
+function mergeLegacySignals(legacyPath, dataDir, { sourceId, baseline, watermark }) {
   let db = null;
-  let rows = [];
   try {
     checkDatabasePaths(legacyPath);
     db = new DatabaseSync(legacyPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 2000; BEGIN');
-    if (afterId > Number(readTableSequences(db).friction_signals || 0)) {
+    const upper = Number(readTableSequences(db).friction_signals || 0);
+    if (watermark > upper || baseline > upper) {
       return { ok: false, error: 'signal_watermark_unverified' };
     }
-    rows = db.prepare(`
+    if (upper === baseline) return { ok: true, inserted: 0, maxId: baseline };
+    const select = db.prepare(`
       SELECT id, uid, ts, workspace_hash, conversation_id, signal_type, target, fingerprint, payload_json, processed
       FROM friction_signals WHERE id > ? ORDER BY id ASC
-    `).all(afterId);
+    `);
+    // 外部标记可能来自恢复之前的较新版本，只用于校验范围，不能决定跳过哪些行。
+    const { value } = withEvolutionWriteTransaction(active => importLegacySignalsInTx(active, {
+      sourceId, baseline, upper, readAfter: id => select.all(id)
+    }), { dataDir, skipIfLocked: false });
+    return { ok: true, ...value };
   } catch (err) {
-    if (/no such table/i.test(String(err?.message || ''))) return { ok: true, inserted: 0, maxId: afterId };
-    return { ok: false, inserted: 0, maxId: afterId, error: String(err?.code || err?.message || err) };
+    return { ok: false, inserted: 0, error: String(err?.code || 'legacy_signal_merge_failed') };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
-  if (rows.length === 0) return { ok: true, inserted: 0, maxId: afterId };
-  let maxId = afterId;
-  const signals = rows.map(({ id, ...rest }) => {
-    if (Number(id) > maxId) maxId = Number(id);
-    return rest;
-  });
-  const res = insertFrictionSignals(signals, { dataDir, skipIfLocked: false });
-  if (res.ok === false) return { ok: false, inserted: 0, maxId: afterId, error: res.error || 'insert_failed' };
-  return { ok: true, inserted: Number(res.inserted || 0), maxId };
 }
 
 /**
@@ -539,7 +535,8 @@ function inspectLegacyDb(ctx, path) {
   const ckpt = checkpointLegacyDb(path, path !== legacyPath);
   if (!ckpt.ok) return { state: 'busy', error: ckpt.error || 'wal_checkpoint_busy' };
   const watermark = signalWatermarkOf(marker, ident.id, sameDb);
-  const merged = mergeLegacySignals(path, dataDir, { afterId: watermark });
+  const baseline = sameDb ? Number(marker.sequences?.friction_signals || 0) : 0;
+  const merged = mergeLegacySignals(path, dataDir, { sourceId: ident.id, baseline, watermark });
   if (!merged.ok) return { state: 'busy', error: merged.error || 'merge_signals_failed' };
   if (merged.maxId !== watermark || marker.signalWatermark?.legacyDbId !== ident.id) {
     const saved = updateMarker(markerPath, { signalWatermark: { legacyDbId: ident.id, id: merged.maxId } });

@@ -1354,6 +1354,24 @@ function insertNormalizedSignalsInTx(db, normalizedSignals) {
   return inserted;
 }
 
+/** 旧库恢复或重建时使用接收库自己的进度。只有整批写入成功，进度才跟随事务一起提交。 */
+export function importLegacySignalsInTx(db, { sourceId, baseline, upper, readAfter }) {
+  if (!/^[0-9a-f]{24}$/.test(sourceId)) throw new Error('旧库身份异常');
+  const key = 'legacy_signal_progress:' + sourceId;
+  const record = db.prepare('SELECT value FROM schema_meta WHERE key=?').get(key);
+  const afterId = record ? Number(record.value) : baseline;
+  if (!Number.isSafeInteger(afterId) || afterId < baseline || afterId > upper) throw new Error('接收库进度异常');
+  const rows = readAfter(afterId);
+  if (!rows.length) return { inserted: 0, maxId: afterId };
+  const signals = rows.map(row => normalizeSignalRecord(row, Date.now()));
+  if (signals.some(s => !s)) throw new Error('旧库线索无法安全并入');
+  const inserted = insertNormalizedSignalsInTx(db, signals);
+  const maxId = Number(rows.at(-1).id);
+  if (!Number.isSafeInteger(maxId) || maxId <= afterId || maxId > upper) throw new Error('旧库线索编号异常');
+  db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(key, String(maxId));
+  return { inserted, maxId };
+}
+
 /**
  * 批量幂等写入摩擦信号（BEGIN IMMEDIATE + INSERT OR IGNORE 按 uid 去重）
  */
