@@ -70,7 +70,8 @@ import {
 } from '../core/models.mjs';
 import { buildPluginContextTaxReport, scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs';
-import { redactSensitiveObject } from '../core/privacy-redact.mjs';
+import { redactCredentialText, redactSensitiveObject } from '../core/privacy-redact.mjs';
+import { assertSafeServerInput, inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import {
   evaluateLightModeSuggestion,
   getPrivatePolicyPath,
@@ -1449,6 +1450,26 @@ export function createCdpBridge(options = {}) {
   }
 
   async function dispatchRpc(method, params = {}) {
+    if (!String(method).startsWith('servers.') && !String(method).startsWith('panel.devServers')) {
+      return handleRpc(method, params);
+    }
+    // 桥接器也可由页面直接调用，不一定经过 HTTP 控制面。只返回展示副本，
+    // 绝不把脱敏占位传回配置写入或启动流程，也不修改临时启动参数 env。
+    try {
+      if (method === 'servers.configure' || method === 'servers.saveGroups') {
+        assertSafeServerInput(params);
+      } else if (method === 'servers.start' || method === 'servers.startGroup' ||
+        (method === 'panel.devServersAction' && ['start', 'restart'].includes(params?.action))) {
+        assertSafeServerInput([params?.workspaceRoot, params?.name, params?.group]);
+      }
+      return inspectServerPayload(await handleRpc(method, params)).value;
+    } catch (err) {
+      const { value } = inspectServerPayload({ ...err, message: err?.message || String(err) });
+      throw createCodedError(value?.message || '服务器操作失败', value?.code, value?.status, stripDangerousKeysDeep(value));
+    }
+  }
+
+  async function handleRpc(method, params) {
     switch (method) {
       case 'servers.ping':
         return {
@@ -1485,11 +1506,11 @@ export function createCdpBridge(options = {}) {
           if (!rawName) {
             throw new Error('待删除的服务名称不能为空。');
           }
-          await supervisor.stopServer(params.workspaceRoot, rawName);
           const delRes = deleteServerConfig(params.workspaceRoot, rawName, {
             target: params.target || 'auto',
             dataDir
           });
+          if (delRes.deleted) await supervisor.stopServer(params.workspaceRoot, rawName);
           const listed = await supervisor.listWorkspace(params.workspaceRoot);
           void broadcastEvent('server-state', { workspaceRoot: listed.workspaceRoot, refresh: true });
           return {
@@ -1951,7 +1972,7 @@ export function createCdpBridge(options = {}) {
           const updateState = readUpdateState({ dataDir, currentVersion });
           return {
             updated: false,
-            error: String(err?.message || '更新失败'),
+            error: redactCredentialText(err?.message || '更新失败'),
             updateState
           };
         }
@@ -2231,7 +2252,7 @@ export function createCdpBridge(options = {}) {
           throw createInvalidParamsError('参数 active 必须为布尔值。');
         }
         const source = typeof params?.source === 'string' && params.source.trim()
-          ? params.source.trim().slice(0, 64)
+          ? redactCredentialText(params.source).trim().slice(0, 64)
           : 'host_redux';
         const now = Date.now();
         let res = null;
@@ -3392,7 +3413,7 @@ export function createCdpBridge(options = {}) {
         const silentMode = getSilentModeState({ dataDir, now });
         const recentEvents = readEvents({ dataDir, limit: 50 }).map((evt) => {
           if (!evt || typeof evt !== 'object') return evt;
-          const convId = typeof evt.conversationId === 'string' ? evt.conversationId.trim() : '';
+          const convId = typeof evt.conversationId === 'string' ? redactCredentialText(evt.conversationId).trim() : '';
           if (convId) {
             return { ...evt, conversationId: convId.length > 4 ? `${convId.slice(0, 4)}***` : '***' };
           }
@@ -3458,7 +3479,9 @@ export function createCdpBridge(options = {}) {
           currentUserName = process.env.USERNAME || process.env.USER || '';
         }
 
-        const redactPass = redactSensitiveObject(rawDiagnostics, { currentUserName });
+        // 凭据必须在路径、用户名和令牌通用遮蔽前整段识别，否则可能丢失命令名或参数边界。
+        const safeDiagnostics = inspectServerPayload(rawDiagnostics).value;
+        const redactPass = redactSensitiveObject(safeDiagnostics, { currentUserName });
         const diagnostics = scrubDiagnosticsAuthTokens(redactPass);
 
         const diagDir = join(getPluginDataDir(dataDir), 'diagnostics');
@@ -3962,7 +3985,7 @@ export function createCdpBridge(options = {}) {
     const message = {
       type: 'event',
       event: eventName,
-      payload
+      payload: String(eventName).startsWith('server-') ? inspectServerPayload(payload).value : payload
     };
     const jobs = [];
     for (const session of sessions.values()) {

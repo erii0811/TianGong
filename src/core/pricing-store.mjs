@@ -14,6 +14,7 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import {
   MODELS_DEV_PRICING_SOURCE,
   isSubscriptionPlanProvider,
@@ -75,6 +76,8 @@ function isPositiveRateNumber(v) {
 
 function sanitizeRateEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
+  // 模型、供应商和别名决定实际价格查找，命中时丢弃该项，不用占位符参与匹配。
+  if ([raw.model, raw.provider, raw.canonical, raw.source, raw.verifiedAt].some(detectCredentialLabel)) return null;
   const model = typeof raw.model === 'string' ? raw.model.trim().toLowerCase() : '';
   if (!model || UNSAFE_OBJECT_KEYS.has(model)) return null;
   const input = toValidRateNumber(raw.input);
@@ -121,7 +124,7 @@ export function parseOfficialPricingMarkdown(markdown, date = new Date().toISOSt
   const rates = [];
   for (const section of markdown.split(/^## /m).slice(1)) {
     const idMatch = section.match(/id="(gemini-[^"]+)"/i);
-    const id = idMatch ? idMatch[1].trim().toLowerCase() : '';
+    const id = idMatch && !detectCredentialLabel(idMatch[1]) ? idMatch[1].trim().toLowerCase() : '';
     if (!id || /image|live|tts|embedding|robotics/.test(id)) continue;
     const standard = section.split(/tab title="Standard"/)[1]?.split(/\{% \/tab %\}/)[0];
     if (!standard) continue;
@@ -217,6 +220,7 @@ export function parseModelsDevCatalog(jsonData, date = new Date().toISOString().
 
   const rates = [];
   for (const rawPid of Object.keys(root)) {
+    if (detectCredentialLabel(rawPid)) continue;
     const pid = rawPid.trim().toLowerCase();
     if (!pid || UNSAFE_OBJECT_KEYS.has(pid) || isSubscriptionPlanProvider(pid)) continue;
     const providerRecord = root[rawPid];
@@ -225,6 +229,7 @@ export function parseModelsDevCatalog(jsonData, date = new Date().toISOString().
     if (!modelsObj || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) continue;
 
     for (const rawMid of Object.keys(modelsObj)) {
+      if (detectCredentialLabel(rawMid)) continue;
       const mid = rawMid.trim().toLowerCase();
       if (!mid || UNSAFE_OBJECT_KEYS.has(mid) || isSubscriptionPlanProvider(mid)) continue;
       const modelRecord = modelsObj[rawMid];
@@ -238,6 +243,7 @@ export function parseModelsDevCatalog(jsonData, date = new Date().toISOString().
       const cache = toValidRateNumber(cost.cache_read) ?? input;
 
       const canonicalRaw = modelRecord.canonical_model_id;
+      if (detectCredentialLabel(canonicalRaw)) continue;
       const canonical = typeof canonicalRaw === 'string' && canonicalRaw.trim()
         ? canonicalRaw.trim().toLowerCase()
         : '';
@@ -321,9 +327,9 @@ export function readPricingCache({ dataDir } = {}) {
           return {
             path: filePath,
             status: parsed.status === 'live' ? 'live' : 'snapshot',
-            checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : SNAPSHOT_VERIFIED_AT,
+            checkedAt: typeof parsed.checkedAt === 'string' ? redactCredentialText(parsed.checkedAt) : SNAPSHOT_VERIFIED_AT,
             checkedAtMs: Number(parsed.checkedAtMs) || Date.parse(parsed.checkedAt || '') || 0,
-            source: typeof parsed.source === 'string' ? parsed.source : OFFICIAL_PRICING_SOURCE,
+            source: typeof parsed.source === 'string' && !detectCredentialLabel(parsed.source) ? parsed.source : OFFICIAL_PRICING_SOURCE,
             rates: mergeWithDefaults(parsed.rates)
           };
         }
@@ -465,7 +471,7 @@ export async function refreshPricingCache({
     return {
       ok: false,
       skipped: false,
-      reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'refresh_failed')).slice(0, 120),
+      reason: redactCredentialText(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'refresh_failed')).slice(0, 120),
       cache: current
     };
   }
@@ -523,7 +529,7 @@ export function startPricingSync({
       })
       .catch((err) => {
         lastRunAt = Date.now();
-        lastError = String(err?.message || 'unexpected_error');
+        lastError = redactCredentialText(err?.message || 'unexpected_error');
         lastSummary = `同步异常：${lastError}`;
         return { ok: false, skipped: false, reason: 'unexpected_error' };
       })

@@ -38,6 +38,7 @@ import {
 } from './insights-contract.mjs';
 import { estimateColdStartCostUsd } from './models.mjs';
 import { getPluginDataDir } from './settings.mjs';
+import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 
 export const MAX_PREFIX_FILE_BYTES = 512 * 1024;
 const DAY_MS = 24 * 3600 * 1000;
@@ -68,6 +69,21 @@ export function getPrefixFingerprintPath(dataDir) {
 
 function sha256Hex(input) {
   return createHash('sha256').update(input).digest('hex');
+}
+
+// 只用于前缀快照、变更归属与比较。真实读取仍用原路径。只替换命中段，
+// 既保留工作区层次，又避免同一目录的两份敏感文件互相覆盖。
+function fingerprintPath(path) {
+  const spans = findCredentials(path);
+  if (!spans.length) return path;
+  let out = '';
+  let start = 0;
+  for (const span of spans) {
+    const part = path.slice(span.start, span.end);
+    out += path.slice(start, span.start) + '[已脱敏-' + sha256Hex(IS_WIN32 ? part.toLowerCase() : part).slice(0, 24) + ']';
+    start = span.end;
+  }
+  return out + path.slice(start);
 }
 
 function toNonNegInt(val) {
@@ -615,6 +631,8 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
   const pushRecord = (absPath, displayPath, kind, readRes, opts) => {
     const rec = buildPrefixFileRecord(absPath, displayPath, kind, readRes, opts);
     if (!rec) return;
+    rec.path = fingerprintPath(rec.path);
+    rec.displayPath = redactCredentialText(rec.displayPath);
     const dedupKey = IS_WIN32 ? rec.path.toLowerCase() : rec.path;
     if (seenPaths.has(dedupKey)) return;
     seenPaths.add(dedupKey);
@@ -698,7 +716,7 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
     const wsKey = IS_WIN32 ? normWs.toLowerCase() : normWs;
     if (seenWs.has(wsKey)) continue;
     seenWs.add(wsKey);
-    normalizedWorkspaces.push(normWs);
+    normalizedWorkspaces.push(fingerprintPath(normWs));
     collectWorkspacePrefixFiles(normWs, pushRecord);
   }
 
@@ -1094,8 +1112,8 @@ function sanitizeStoredFileRecord(raw) {
   const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim() : '';
   if (!path || !displayPath || !kind || !sha256) return null;
   return {
-    path,
-    displayPath,
+    path: fingerprintPath(path),
+    displayPath: redactCredentialText(displayPath),
     kind,
     bytes: toNonNegInt(raw.bytes),
     estimatedTokens: toNonNegInt(raw.estimatedTokens),
@@ -1119,8 +1137,8 @@ function sanitizeStoredChangeItem(raw) {
   const deltaBytes = Number(raw.deltaBytes);
   const deltaTokens = Number(raw.deltaTokens);
   return {
-    path,
-    displayPath,
+    path: fingerprintPath(path),
+    displayPath: redactCredentialText(displayPath),
     kind,
     changeType,
     prevSha256: typeof raw.prevSha256 === 'string' ? raw.prevSha256 : '',
@@ -1502,7 +1520,7 @@ export function findHistoricalPrefixBreakdown(
         const hasWorkspaceFilter = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
         const filterIsRemote = hasWorkspaceFilter && isRemoteUri(workspaceRoot);
         const filterWsNorm = hasWorkspaceFilter && !filterIsRemote
-          ? resolveLocalWorkspacePath(workspaceRoot)
+          ? fingerprintPath(resolveLocalWorkspacePath(workspaceRoot))
           : '';
 
         const filteredFiles = [];
@@ -1552,7 +1570,7 @@ export function findPrefixChangeBetween(startMs, endMs, { dataDir, workspaceRoot
     const hasWorkspaceFilter = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
     const filterIsRemote = hasWorkspaceFilter && isRemoteUri(workspaceRoot);
     const filterWsNorm = hasWorkspaceFilter && !filterIsRemote
-      ? resolveLocalWorkspacePath(workspaceRoot)
+      ? fingerprintPath(resolveLocalWorkspacePath(workspaceRoot))
       : '';
 
     const matched = [];

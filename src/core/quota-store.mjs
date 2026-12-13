@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
+import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import {
   MAX_BYOK_TIMELINE_ENTRIES,
   collapseByokTimelineEntries,
@@ -341,7 +342,7 @@ function recordByokStateOnOpenDb(db, active, { source = '', now = Date.now() } =
   let timeline = readByokTimelineFromDb(db);
   const ts = Number.isFinite(Number(now)) && Number(now) > 0 ? Math.round(Number(now)) : Date.now();
   const boolActive = Boolean(active);
-  const cleanSource = typeof source === 'string' && source.trim() ? source.trim() : prevState.source;
+  const cleanSource = typeof source === 'string' && source.trim() ? redactCredentialText(source).trim() : prevState.source;
 
   const nextState = {
     active: boolActive,
@@ -391,7 +392,20 @@ function parseCheckpointsJson(raw) {
   }
 }
 
+// 账号、桶和周期都是跨表关联键，替换成占位会串号。发现异常由外层事务回滚，
+// 不写迁移标志、不删除原始记录。分组名称和观测说明只用作展示，可写脱敏副本。
+export function checkQuotaIdentifiers(...values) {
+  if (values.some(detectCredentialLabel)) throw new Error('额度标识含疑似凭据或无法检查，已暂停写入。');
+}
+
+export function safeQuotaPayload(value) {
+  const safe = redactCredentialsDeep(value);
+  if (safe.failed) throw new Error('额度记录无法完整检查，已暂停写入。');
+  return safe.value;
+}
+
 function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
+  checkQuotaIdentifiers(record?.id, record?.bucketRecordId, record?.cycleKey, record?.bucketId, record?.accountEmail);
   const checkpoints = Array.isArray(record?.checkpoints) ? record.checkpoints : [];
   const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
   const fraction = clampFraction(
@@ -430,7 +444,7 @@ function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
     account_email: accountEmail,
     pool_key: poolKey,
     bucket_id: bucketId,
-    group_name: String(record?.group || record?.groupName || ''),
+    group_name: redactCredentialText(record?.group || record?.groupName || ''),
     window_name: windowName,
     active: record?.active === true ? 1 : 0,
     cycle_start_ms: cycleStartMs,
@@ -462,7 +476,7 @@ function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
     burn_usd_per_hour: toFiniteOrNull(record?.burnUsdPerHour),
     estimated_hours_to_deplete: toFiniteOrNull(record?.estimatedHoursToDeplete),
     cal_version: Number(record?.calVersion || CALIBRATION_VERSION),
-    checkpoints_json: checkpoints.length > 0 ? JSON.stringify(checkpoints) : null,
+    checkpoints_json: checkpoints.length > 0 ? JSON.stringify(safeQuotaPayload(checkpoints)) : null,
     point_count: checkpoints.length,
     updated_at: Math.round(Number(now || Date.now()))
   };
@@ -656,7 +670,7 @@ function collapseTimelineEntries(entries) {
   if (!Array.isArray(entries)) return [];
   const sorted = entries
     .map((e) => ({
-      email: typeof e?.email === 'string' ? e.email.trim().toLowerCase() : '',
+      email: typeof e?.email === 'string' && !detectCredentialLabel(e.email) ? e.email.trim().toLowerCase() : '',
       sinceMs: Number(e?.sinceMs)
     }))
     .filter((e) => e.email && e.email.includes('@') && Number.isFinite(e.sinceMs) && e.sinceMs >= 0)
@@ -866,8 +880,9 @@ function rolloverColdCyclesOnOpenDb(hotDb, { dataDir, appDataDir, now = Date.now
         const stmtCycle = archDb.prepare(UPSERT_CYCLE_SQL);
         const stmtDetail = archDb.prepare(UPSERT_DETAIL_SQL);
         for (const r of rows) {
+          checkQuotaIdentifiers(r.cycle_key, r.bucket_record_id, r.account_email, r.pool_key, r.bucket_id, r.window_name, r.confidence);
           stmtCycle.run(
-            r.cycle_key, r.bucket_record_id, r.account_email, r.pool_key, r.bucket_id, r.group_name,
+            r.cycle_key, r.bucket_record_id, r.account_email, r.pool_key, r.bucket_id, redactCredentialText(r.group_name),
             r.window_name, 0, r.cycle_start_ms, r.reset_time_ms, r.last_at, r.fraction,
             r.checkpoint_count, r.has_remote_gap, r.remote_gap_locked,
             Number(r.has_byok_overlap || 0), Number(r.byok_excluded_requests || 0), toFiniteOrNull(r.byok_excluded_cost_usd),
@@ -880,7 +895,8 @@ function rolloverColdCyclesOnOpenDb(hotDb, { dataDir, appDataDir, now = Date.now
             r.estimated_hours_to_deplete, r.cal_version
           );
           if (typeof r.checkpoints_json === 'string' && r.checkpoints_json) {
-            stmtDetail.run(r.cycle_key, r.checkpoints_json, Number(r.point_count || 0), Number(r.updated_at || now));
+            const details = safeQuotaPayload(JSON.parse(r.checkpoints_json));
+            stmtDetail.run(r.cycle_key, JSON.stringify(details), Number(r.point_count || 0), Number(r.updated_at || now));
           }
           yearKeys.push(String(r.cycle_key));
         }
@@ -1025,7 +1041,7 @@ export function recordByokStateInStore(active, { source = '', dataDir, appDataDi
 }
 
 export function recordAccountSwitchInStore(email, { dataDir, appDataDir, now = Date.now(), knownAccountCount = 0 } = {}) {
-  const norm = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const norm = typeof email === 'string' && !detectCredentialLabel(email) ? email.trim().toLowerCase() : '';
   if (!norm || !norm.includes('@')) {
     return readAccountTimelineFromStore({ dataDir, appDataDir }) || [];
   }
@@ -1050,6 +1066,7 @@ export function recordAccountSwitchInStore(email, { dataDir, appDataDir, now = D
 }
 
 function recordAccountSwitchOnOpenDb(db, normEmail, { now = Date.now(), knownAccountCount = 0 } = {}) {
+  checkQuotaIdentifiers(normEmail);
   const rows = db.prepare('SELECT email, since_ms FROM account_timeline ORDER BY since_ms ASC').all();
   let timeline = collapseTimelineEntries(rows.map((r) => ({ email: r.email, sinceMs: r.since_ms })));
   const ts = Number.isFinite(Number(now)) ? Math.round(Number(now)) : Date.now();
@@ -1174,7 +1191,7 @@ export function runQuotaSamplerTransaction(
         }
       }
       if (nextUsageRhythm) {
-        setMeta(db, 'usage_rhythm_json', JSON.stringify(nextUsageRhythm));
+        setMeta(db, 'usage_rhythm_json', JSON.stringify(safeQuotaPayload(nextUsageRhythm)));
       }
       db.exec('COMMIT;');
     } catch (err) {

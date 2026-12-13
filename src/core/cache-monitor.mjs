@@ -34,9 +34,10 @@ import { appendEvent, readEvents } from './events.mjs';
 import { formatLocalDateKey, isExpectedCacheDropCause } from './insights-contract.mjs';
 import {
   estimateColdStartCostUsd,
-  formatModelLabel,
-  normalizeModelId
+  formatModelLabel
 } from './models.mjs';
+import { safeInsightKey, insightModelKey } from './model-catalog-cache.mjs';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import {
   DEFAULT_MAX_IDLE_MINUTES,
   classifyCacheDrop,
@@ -110,7 +111,7 @@ function sanitizeConversationsMap(rawConvs, now) {
   const cutoff = now - RETENTION_7D_MS;
   const kept = [];
   for (const [convId, item] of Object.entries(rawConvs)) {
-    if (!convId || !item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (!convId || detectCredentialLabel(convId) || !item || typeof item !== 'object' || Array.isArray(item)) continue;
     const lastMtimeMs = toNonNegInt(item.lastMtimeMs);
     const lastRequestMs = toNonNegInt(item.lastRequestMs);
     const touchMs = Math.max(lastMtimeMs, lastRequestMs);
@@ -120,7 +121,7 @@ function sanitizeConversationsMap(rawConvs, now) {
     if (item.models && typeof item.models === 'object' && !Array.isArray(item.models)) {
       for (const [mKey, mVal] of Object.entries(item.models)) {
         if (!mKey || !mVal || typeof mVal !== 'object' || Array.isArray(mVal)) continue;
-        cleanModels[mKey] = {
+        cleanModels[safeInsightKey(mKey)] = {
           lastRequestMs: toNonNegInt(mVal.lastRequestMs),
           lastCtxTokens: toNonNegInt(mVal.lastCtxTokens),
           lastStepIdx: Number.isInteger(mVal.lastStepIdx) ? mVal.lastStepIdx : null
@@ -134,7 +135,7 @@ function sanitizeConversationsMap(rawConvs, now) {
         lastIdx: Number.isInteger(item.lastIdx) ? item.lastIdx : -1,
         lastMtimeMs,
         lastDbFingerprint: typeof item.lastDbFingerprint === 'string' ? item.lastDbFingerprint : '',
-        lastModel: typeof item.lastModel === 'string' ? item.lastModel : '',
+        lastModel: safeInsightKey(item.lastModel),
         lastCtxTokens: toNonNegInt(item.lastCtxTokens),
         lastRequestMs,
         forkCutoffStepIdx: Number.isInteger(item.forkCutoffStepIdx) ? item.forkCutoffStepIdx : -1,
@@ -454,7 +455,7 @@ export function scanCacheTelemetryOnce({
   let publicStats = null;
 
   try {
-    const rawFiles = readdirSync(convDir).filter((name) => name.endsWith('.db'));
+    const rawFiles = readdirSync(convDir).filter(name => name.endsWith('.db') && !detectCredentialLabel(name.slice(0, -3)));
     const candidates = [];
     const activeCutoff = now - activeWindowMs;
     for (const fileName of rawFiles) {
@@ -668,7 +669,7 @@ export function scanCacheTelemetryOnce({
             newRecords += 1;
             stateChanged = true;
 
-            const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
+            const modelKey = insightModelKey(gen);
             const isPostForkFirstCall = Boolean(forkInfo.isForked && (convState.postForkCalls || 0) === 0);
             const isConversationFirstCall = !forkInfo.isForked && row.idx === 0 && Object.keys(convState.models).length === 0;
             const prevModelState = convState.models[modelKey] || null;
@@ -764,7 +765,7 @@ export function scanCacheTelemetryOnce({
                           : '未知间隔';
                         const ctxK = Math.round(totalIn / 1000);
                         const uncachedK = Math.round(uncachedTokens / 1000);
-                        const modelDisplay = formatModelLabel(gen.modelName || modelKey) || modelKey;
+                        const modelDisplay = formatModelLabel(redactCredentialText(gen.modelName) || modelKey) || modelKey;
                         const reasonText = formatUnexpectedDropReason(attribution, {
                           idleLabel,
                           hitPct,

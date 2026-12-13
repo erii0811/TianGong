@@ -10,6 +10,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { redactCredentialText } from './privacy-redact.mjs';
 import { dirname, join } from 'node:path';
 import { antigravityUserDataDir } from '../sidecar/paths.mjs';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
@@ -172,7 +173,7 @@ export function normalizeByokState(raw) {
   return {
     active: Boolean(raw.active),
     detected: Boolean(raw.detected),
-    source: typeof raw.source === 'string' ? raw.source.trim() : '',
+    source: typeof raw.source === 'string' ? redactCredentialText(raw.source).trim() : '',
     updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.round(updatedAt) : 0
   };
 }
@@ -186,7 +187,7 @@ export function collapseByokTimelineEntries(entries, maxEntries = MAX_BYOK_TIMEL
     .map((e) => ({
       active: Boolean(e?.active),
       sinceMs: Number(e?.sinceMs),
-      source: typeof e?.source === 'string' ? e.source.trim() : ''
+      source: typeof e?.source === 'string' ? redactCredentialText(e.source).trim() : ''
     }))
     .filter((e) => Number.isFinite(e.sinceMs) && e.sinceMs >= 0)
     .sort((a, b) => a.sinceMs - b.sinceMs);
@@ -283,7 +284,7 @@ export function recordByokStateJsonFile(filePath, active, { source = '', now = D
     const prev = readByokStateJsonFile(filePath);
     const ts = Number.isFinite(Number(now)) && Number(now) > 0 ? Math.round(Number(now)) : Date.now();
     const boolActive = Boolean(active);
-    const cleanSource = typeof source === 'string' ? source.trim() : '';
+    const cleanSource = typeof source === 'string' ? redactCredentialText(source).trim() : '';
     const nextState = {
       active: boolActive,
       detected: true,

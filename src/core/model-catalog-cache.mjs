@@ -6,6 +6,8 @@
  */
 
 import { statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
@@ -27,6 +29,25 @@ const MAX_MEMORY_CACHE_ENTRIES = 256;
 
 // 按规范化文件路径缓存 { stamp: `${mtimeMs}:${size}`, value }，不同 dataDir 互不干扰
 const memoryCache = new Map();
+
+// 只用于按名称聚合的统计副本。先看宿主原名，命中后用独立摘要保持分组，
+// 避免统一占位把不同模型的用量合并。执行、计费与真实模型选择不使用此键。
+const knownCleanKeys = new Set();
+export function safeInsightKey(value) {
+  if (typeof value !== 'string' || !value) return '';
+  if (knownCleanKeys.has(value)) return value;
+  if (FORBIDDEN_KEYS.has(value) || detectCredentialLabel(value)) {
+    return 'redacted-' + createHash('sha256').update(value).digest('hex').slice(0, 24);
+  }
+  if (value.length <= 128 && knownCleanKeys.size < 256) knownCleanKeys.add(value);
+  return value;
+}
+
+export function insightModelKey(gen) {
+  const raw = gen.modelName || 'unknown';
+  const safe = safeInsightKey(raw);
+  return safe !== raw ? safe : (gen.normalizedModel || raw.trim().toLowerCase() || 'unknown');
+}
 
 function setMemoryCacheEntry(filePath, entry) {
   if (!memoryCache.has(filePath) && memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
@@ -117,7 +138,7 @@ function normalizeEffortsArray(raw) {
 }
 
 function parseBaseIdAndSuffixEffort(rawId) {
-  if (typeof rawId !== 'string') return null;
+  if (typeof rawId !== 'string' || detectCredentialLabel(rawId)) return null;
   const clean = rawId.trim().toLowerCase();
   if (!clean) return null;
   const match = EFFORT_SUFFIX_RE.exec(clean);
@@ -132,8 +153,8 @@ function parseBaseIdAndSuffixEffort(rawId) {
 
 function cleanBaseLabel(rawLabel) {
   if (typeof rawLabel !== 'string') return '';
-  const stripped = rawLabel.trim().replace(LABEL_EFFORT_PAREN_RE, '').trim();
-  const text = stripped || rawLabel.trim();
+  const safe = redactCredentialText(rawLabel).trim();
+  const text = safe.replace(LABEL_EFFORT_PAREN_RE, '').trim() || safe;
   return text.length > MAX_LABEL_LENGTH ? text.slice(0, MAX_LABEL_LENGTH).trim() : text;
 }
 
@@ -343,7 +364,7 @@ export function readModelCatalogCache(opts = {}) {
 
   const fetchedAtNum = Number(parsed.fetchedAt);
   const fetchedAt = Number.isFinite(fetchedAtNum) && fetchedAtNum >= 0 ? Math.trunc(fetchedAtNum) : 0;
-  const source = typeof parsed.source === 'string' && parsed.source.trim() ? parsed.source.trim() : 'ls';
+  const source = typeof parsed.source === 'string' && parsed.source.trim() ? redactCredentialText(parsed.source).trim() : 'ls';
   const normalizedModels = normalizeModelList(parsed.models);
 
   const record = {
@@ -414,7 +435,7 @@ export function maybeUpdateModelCatalog(
     return { updated: false, count: 0 };
   }
 
-  const safeSource = typeof source === 'string' && source.trim() ? source.trim() : 'ls';
+  const safeSource = typeof source === 'string' && source.trim() ? redactCredentialText(source).trim() : 'ls';
   const existing = readModelCatalogCache({ dataDir, appDataDir });
   if (existing && existing.source === safeSource && areCatalogModelsEqual(existing.models, normalized)) {
     return { updated: false, count: normalized.length };

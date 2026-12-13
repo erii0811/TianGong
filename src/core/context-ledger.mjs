@@ -61,6 +61,8 @@ import {
 } from './models.mjs';
 import { DEFAULT_MAX_IDLE_MINUTES, classifyCacheDrop } from './prefix-fingerprint.mjs';
 import { getPluginDataDir } from './settings.mjs';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
+import { safeInsightKey, insightModelKey } from './model-catalog-cache.mjs';
 
 export const DEFAULT_LEDGER_POLL_INTERVAL_MS = 60 * 1000;
 export const DEFAULT_LEDGER_INITIAL_DELAY_MS = 5 * 1000;
@@ -175,7 +177,7 @@ function sanitizeStringArray(raw, maxLen = MAX_UNPRICED_MODELS) {
   const out = [];
   const seen = new Set();
   for (const item of raw) {
-    const clean = String(item || '').trim();
+    const clean = safeInsightKey(String(item || '')).trim();
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
@@ -214,7 +216,7 @@ function sanitizeCountMap(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   let count = 0;
   for (const [k, v] of Object.entries(raw)) {
-    const cleanKey = String(k || '').trim();
+    const cleanKey = safeInsightKey(k).trim();
     const n = toNonNegInt(v);
     if (!cleanKey || n <= 0) continue;
     out[cleanKey] = n;
@@ -236,6 +238,7 @@ function mergeCountMap(target, source) {
 }
 
 function incrementCountMap(target, key, delta = 1) {
+  key = safeInsightKey(key);
   if (!key || delta <= 0) return;
   if (Object.prototype.hasOwnProperty.call(target, key) || Object.keys(target).length < MAX_TALLY_KEYS) {
     target[key] = (target[key] || 0) + delta;
@@ -247,8 +250,9 @@ function sanitizeByModelMap(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [modelKey, val] of Object.entries(raw)) {
     if (!modelKey || !val || typeof val !== 'object' || Array.isArray(val)) continue;
-    out[modelKey] = {
-      label: typeof val.label === 'string' && val.label ? val.label : (formatModelLabel(modelKey) || modelKey),
+    const key = safeInsightKey(modelKey);
+    out[key] = {
+      label: typeof val.label === 'string' && val.label ? redactCredentialText(val.label) : (formatModelLabel(key) || key),
       calls: toNonNegInt(val.calls),
       inputTokens: toNonNegInt(val.inputTokens),
       cacheReadTokens: toNonNegInt(val.cacheReadTokens),
@@ -454,7 +458,7 @@ function sanitizeDailyBucket(dateKey, raw) {
   if (Array.isArray(raw.sessions)) {
     for (const s of raw.sessions) {
       const id = String(s || '').trim();
-      if (!id || seen.has(id)) continue;
+      if (!id || seen.has(id) || detectCredentialLabel(id)) continue;
       seen.add(id);
       if (sessions.length < MAX_DAILY_SESSION_IDS) {
         sessions.push(id);
@@ -475,7 +479,7 @@ function sanitizeModelsState(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [k, v] of Object.entries(raw)) {
     if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-    out[k] = {
+    out[safeInsightKey(k)] = {
       lastRequestMs: toNonNegInt(v.lastRequestMs),
       lastCtxTokens: toNonNegInt(v.lastCtxTokens),
       lastStepIdx: Number.isInteger(v.lastStepIdx) ? v.lastStepIdx : null
@@ -485,7 +489,7 @@ function sanitizeModelsState(raw) {
 }
 
 function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
-  if (!convId || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!convId || detectCredentialLabel(convId) || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const dailySlices = {};
   if (raw.dailySlices && typeof raw.dailySlices === 'object' && !Array.isArray(raw.dailySlices)) {
     const sliceKeys = Object.keys(raw.dailySlices)
@@ -504,19 +508,19 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
 
   return {
     conversationId: convId,
-    title: typeof raw.title === 'string' ? raw.title : '',
-    workspaceName: typeof raw.workspaceName === 'string' ? raw.workspaceName : '',
-    workspacePath: typeof raw.workspacePath === 'string' ? raw.workspacePath : '',
-    workspaceUri: typeof raw.workspaceUri === 'string' ? raw.workspaceUri : '',
-    model: typeof raw.model === 'string' ? raw.model : '',
-    modelLabel: typeof raw.modelLabel === 'string' ? raw.modelLabel : '',
-    status: typeof raw.status === 'string' ? raw.status : '',
+    title: redactCredentialText(raw.title),
+    workspaceName: redactCredentialText(raw.workspaceName),
+    workspacePath: safeLocator(raw.workspacePath),
+    workspaceUri: safeLocator(raw.workspaceUri),
+    model: safeInsightKey(raw.model),
+    modelLabel: redactCredentialText(raw.modelLabel),
+    status: redactCredentialText(raw.status),
     isRunning: Boolean(raw.isRunning),
     isChild: Boolean(raw.isChild),
-    agentName: typeof raw.agentName === 'string' ? raw.agentName : '',
-    parentConversationId: typeof raw.parentConversationId === 'string' ? raw.parentConversationId : '',
+    agentName: redactCredentialText(raw.agentName),
+    parentConversationId: safeLocator(raw.parentConversationId),
     isForked: Boolean(raw.isForked),
-    forkParentConversationId: typeof raw.forkParentConversationId === 'string' ? raw.forkParentConversationId : '',
+    forkParentConversationId: safeLocator(raw.forkParentConversationId),
     forkCutoffStepIdx: Number.isInteger(raw.forkCutoffStepIdx) ? raw.forkCutoffStepIdx : -1,
     forkMigrated: Boolean(raw.forkMigrated),
     postForkGenCount: toNonNegInt(raw.postForkGenCount),
@@ -544,7 +548,7 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     unpricedCalls: toNonNegInt(raw.unpricedCalls),
     unpricedModels: sanitizeStringArray(raw.unpricedModels),
     lastUserMessage: typeof raw.lastUserMessage === 'string'
-      ? raw.lastUserMessage.replace(/\s+/g, ' ').trim().slice(0, MAX_USER_MESSAGE_PREVIEW)
+      ? redactCredentialText(raw.lastUserMessage).replace(/\s+/g, ' ').trim().slice(0, MAX_USER_MESSAGE_PREVIEW)
       : '',
     archived: Boolean(raw.archived),
     activeDurationMs: toNonNegFloat(raw.activeDurationMs, 3),
@@ -594,7 +598,7 @@ function sanitizeWatermarksMap(raw, { minMtimeMs = 0, maxWatermarks = MAX_STORED
     : 0;
   const kept = [];
   for (const [convId, w] of Object.entries(raw)) {
-    if (!convId || !w || typeof w !== 'object' || Array.isArray(w)) continue;
+    if (!convId || detectCredentialLabel(convId) || !w || typeof w !== 'object' || Array.isArray(w)) continue;
     const m = toNonNegInt(w.m);
     if (m > 0 && safeMinMtime > 0 && m < safeMinMtime) continue;
     kept.push([
@@ -758,7 +762,7 @@ function stripLineRangeSuffix(rawSpec) {
 function extractSkillFromPath(rawPath) {
   const unwrapped = unwrapJsonString(rawPath);
   if (typeof unwrapped !== 'string' || !unwrapped) return '';
-  const clean = stripLineRangeSuffix(unwrapped);
+  const clean = stripLineRangeSuffix(redactCredentialText(unwrapped));
   const match = /(?:^|[/\\])([^/\\]+)[/\\]SKILL\.md$/i.exec(clean);
   if (!match) return '';
   const candidate = match[1].trim();
@@ -798,11 +802,13 @@ function extractSkillsFromToolCall(toolName, args) {
   return Array.from(found);
 }
 
-function extractLastUserMessagePreview(entry) {
-  if (!entry || typeof entry !== 'object') return '';
-  const raw = [entry.content, entry.user_input, entry.text]
+function safeUserText(entry) {
+  return redactCredentialText([entry.content, entry.user_input, entry.text]
     .filter((v) => typeof v === 'string' && v.trim())
-    .join('\n');
+    .join('\n'));
+}
+
+function extractLastUserMessagePreview(raw) {
   if (!raw) return '';
 
   const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
@@ -892,7 +898,7 @@ function extractProgramsFromToolCall(toolName, args) {
     lowerTool === 'shell'
   ) {
     const rawCmd = args.CommandLine ?? args.commandLine ?? args.command ?? args.cmd ?? args.script ?? '';
-    const prog = extractCommandProgram(rawCmd);
+    const prog = extractCommandProgram(redactCredentialText(rawCmd));
     if (prog) programs.push(prog);
     return programs;
   }
@@ -902,11 +908,11 @@ function extractProgramsFromToolCall(toolName, args) {
     if (Array.isArray(rawList)) {
       for (const item of rawList) {
         const cmdStr = typeof item === 'string' ? item : item?.command;
-        const prog = extractCommandProgram(cmdStr);
+        const prog = extractCommandProgram(redactCredentialText(cmdStr));
         if (prog) programs.push(prog);
       }
     } else if (typeof rawList === 'string') {
-      const prog = extractCommandProgram(rawList);
+      const prog = extractCommandProgram(redactCredentialText(rawList));
       if (prog) programs.push(prog);
     }
   }
@@ -1384,10 +1390,8 @@ function scanTranscriptIncremental(
       if (bucket) bucket.turnsCount += 1;
       if (sliceEntry) sliceEntry.turnsCount += 1;
 
-      const userText = [entry.content, entry.user_input, entry.text]
-        .filter((v) => typeof v === 'string' && v)
-        .join('\n');
-      const msgPreview = extractLastUserMessagePreview(entry);
+      const userText = safeUserText(entry);
+      const msgPreview = extractLastUserMessagePreview(userText);
       if (msgPreview) {
         convState.lastUserMessage = msgPreview;
       }
@@ -1431,10 +1435,15 @@ function scanTranscriptIncremental(
   return { changed, records };
 }
 
+// 定位字段不能用占位文本回查宿主、访问文件或跳转会话。
+function safeLocator(value) {
+  return typeof value === 'string' && !detectCredentialLabel(value) ? value : '';
+}
+
 function syncSummaryIntoConv(convState, summary, childCount) {
   if (!summary) return false;
   let changed = false;
-  const nextTitle = summary.title || summary.preview || convState.title;
+  const nextTitle = redactCredentialText(summary.title || summary.preview || convState.title);
   if (nextTitle !== convState.title) {
     convState.title = nextTitle;
     changed = true;
@@ -1443,24 +1452,28 @@ function syncSummaryIntoConv(convState, summary, childCount) {
     ? summary.workspaces[0]
     : null;
   if (firstWs) {
-    if (firstWs.name && firstWs.name !== convState.workspaceName) {
-      convState.workspaceName = firstWs.name;
+    const name = redactCredentialText(firstWs.name);
+    const path = safeLocator(firstWs.path);
+    if (firstWs.name && name !== convState.workspaceName) {
+      convState.workspaceName = name;
       changed = true;
     }
-    if (firstWs.path && firstWs.path !== convState.workspacePath) {
-      convState.workspacePath = firstWs.path;
+    if (firstWs.path && path !== convState.workspacePath) {
+      convState.workspacePath = path;
       changed = true;
     }
   }
   const firstUri = Array.isArray(summary.workspaceUris) && summary.workspaceUris.length > 0
     ? String(summary.workspaceUris[0] || '').trim()
     : '';
-  if (firstUri && firstUri !== convState.workspaceUri) {
-    convState.workspaceUri = firstUri;
+  const uri = firstWs?.path && !convState.workspacePath ? '' : safeLocator(firstUri);
+  if (firstUri && uri !== convState.workspaceUri) {
+    convState.workspaceUri = uri;
     changed = true;
   }
-  if (summary.status !== convState.status) {
-    convState.status = summary.status;
+  const status = redactCredentialText(summary.status);
+  if (status !== convState.status) {
+    convState.status = status;
     changed = true;
   }
   if (Boolean(summary.isRunning) !== convState.isRunning) {
@@ -1472,20 +1485,23 @@ function syncSummaryIntoConv(convState, summary, childCount) {
     convState.isChild = isChild;
     changed = true;
   }
-  if (summary.agentName !== convState.agentName) {
-    convState.agentName = summary.agentName;
+  const agentName = redactCredentialText(summary.agentName);
+  if (agentName !== convState.agentName) {
+    convState.agentName = agentName;
     changed = true;
   }
-  if (summary.parentConversationId !== convState.parentConversationId) {
-    convState.parentConversationId = summary.parentConversationId;
+  const parentId = safeLocator(summary.parentConversationId);
+  if (parentId !== convState.parentConversationId) {
+    convState.parentConversationId = parentId;
     changed = true;
   }
   if (summary.isForked && !convState.isForked) {
     convState.isForked = true;
     changed = true;
   }
-  if (summary.forkParentConversationId && summary.forkParentConversationId !== convState.forkParentConversationId) {
-    convState.forkParentConversationId = summary.forkParentConversationId;
+  const forkParentId = safeLocator(summary.forkParentConversationId);
+  if (summary.forkParentConversationId && forkParentId !== convState.forkParentConversationId) {
+    convState.forkParentConversationId = forkParentId;
     changed = true;
   }
   if (childCount !== convState.childCount) {
@@ -1598,7 +1614,7 @@ export function scanContextLedgerOnce({
   let finalUpdatedAt = 0;
 
   try {
-    const rawFiles = readdirSync(convDir).filter((name) => name.endsWith('.db'));
+    const rawFiles = readdirSync(convDir).filter(name => name.endsWith('.db') && !detectCredentialLabel(name.slice(0, -3)));
     const safeWindow = Number.isFinite(Number(activeWindowMs)) && Number(activeWindowMs) > 0
       ? Number(activeWindowMs)
       : DEFAULT_ACTIVE_WINDOW_MS;
@@ -1749,8 +1765,9 @@ export function scanContextLedgerOnce({
             convState.isForked = true;
             stateChanged = true;
           }
-          if (forkInfo.forkParentConversationId && forkInfo.forkParentConversationId !== convState.forkParentConversationId) {
-            convState.forkParentConversationId = forkInfo.forkParentConversationId;
+          const forkParentId = safeLocator(forkInfo.forkParentConversationId);
+          if (forkInfo.forkParentConversationId && forkParentId !== convState.forkParentConversationId) {
+            convState.forkParentConversationId = forkParentId;
             stateChanged = true;
           }
           if (forkInfo.inheritedCutoffStepIdx >= 0 && forkInfo.inheritedCutoffStepIdx !== convState.forkCutoffStepIdx) {
@@ -1897,12 +1914,8 @@ export function scanContextLedgerOnce({
             }
             rowTs = toNonNegInt(rowTs) || convState.lastActiveMs || item.mtimeMs || now;
 
-            const modelKey =
-              gen.normalizedModel ||
-              normalizeModelId(gen.modelName) ||
-              String(gen.modelName || 'unknown').trim().toLowerCase() ||
-              'unknown';
-            const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+            const modelKey = insightModelKey(gen);
+            const modelDisplay = formatModelLabel(safeInsightKey(gen.modelName) || modelKey) || modelKey;
 
             // 分叉前原样复制自父会话的历史调用：仅刷新上下文水位/模型显示，绝不重复记账或计入日桶
             if (forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs })) {
@@ -2360,7 +2373,7 @@ function computeBackfillProgress(state, appDataDir, now) {
     return { totalFiles: 0, scannedFiles: 0, ready: true, percent: 100 };
   }
   try {
-    const rawFiles = readdirSync(convDir).filter((name) => name.endsWith('.db'));
+    const rawFiles = readdirSync(convDir).filter(name => name.endsWith('.db') && !detectCredentialLabel(name.slice(0, -3)));
     const activeCutoff = now - DEFAULT_ACTIVE_WINDOW_MS;
     let totalFiles = 0;
     let scannedFiles = 0;
@@ -2776,12 +2789,8 @@ function sliceConversationOnBoundaryDay(
   let postForkSliceIdx = 0;
   for (const rec of genRecords) {
     const { gen, rowTs, dk, stepIdx, hasStepDur, totalIn, uncachedIn, cacheRead, outputTok, thinkingTok, answerTok } = rec;
-    const modelKey =
-      gen.normalizedModel ||
-      normalizeModelId(gen.modelName) ||
-      String(gen.modelName || 'unknown').trim().toLowerCase() ||
-      'unknown';
-    const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+    const modelKey = insightModelKey(gen);
+    const modelDisplay = formatModelLabel(safeInsightKey(gen.modelName) || modelKey) || modelKey;
     const prevModelState = modelsState[modelKey] || null;
     const isPostForkFirst = Boolean(forkInfo.isForked && postForkSliceIdx === 0);
     const isConvFirst = !forkInfo.isForked && gen.idx === 0 && Object.keys(modelsState).length === 0;
@@ -2933,9 +2942,7 @@ function sliceConversationOnBoundaryDay(
           const typeUpper = String(entry.type || '').toUpperCase();
           if (typeUpper === 'USER_INPUT') {
             out.turnsCount += 1;
-            const userText = [entry.content, entry.user_input, entry.text]
-              .filter((v) => typeof v === 'string' && v)
-              .join('\n');
+            const userText = safeUserText(entry);
             for (const skillName of extractSkillsFromUserInput(userText)) {
               incrementCountMap(out.skills, skillName, 1);
             }

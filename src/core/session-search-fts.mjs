@@ -456,6 +456,11 @@ function sanitizeIndexText(raw) {
   return text.trim();
 }
 
+// 路径和会话 ID 可能会被用于跳转，不能返回改写后的伪定位符。
+function indexLocator(raw) {
+  return typeof raw === 'string' && raw && redactIndexSecrets(raw) === raw ? raw : '';
+}
+
 function toComparisonKey(rawPath) {
   let formatted = String(rawPath || '').replace(/\\/g, '/');
   if (/^[A-Za-z]:/.test(formatted)) {
@@ -571,16 +576,16 @@ function extractPathsFromArgObj(rawArgs) {
   const out = [];
   for (const key of ['TargetFile', 'Path', 'path', 'AbsolutePath', 'absolute_path', 'filePath', 'file_path', 'cwd', 'Cwd']) {
     const s = unwrapString(args[key]);
-    if (s) out.push(s.replace(/\\/g, '/'));
+    if (s) out.push(s);
   }
   const pathsVal = unwrapJsonMaybe(args.paths);
   if (Array.isArray(pathsVal)) {
     for (const item of pathsVal) {
       if (typeof item === 'string' && item.trim()) {
-        out.push(item.trim().replace(/\\/g, '/'));
+        out.push(item.trim());
       } else if (item && typeof item === 'object') {
         const s = unwrapString(item.path ?? item.Path ?? item.filePath ?? item.file_path);
-        if (s) out.push(s.replace(/\\/g, '/'));
+        if (s) out.push(s);
       }
     }
   }
@@ -589,7 +594,7 @@ function extractPathsFromArgObj(rawArgs) {
     for (const item of editsVal) {
       if (item && typeof item === 'object') {
         const s = unwrapString(item.path ?? item.Path ?? item.filePath ?? item.file_path);
-        if (s) out.push(s.replace(/\\/g, '/'));
+        if (s) out.push(s);
       }
     }
   } else if (typeof args.edits === 'string') {
@@ -598,7 +603,7 @@ function extractPathsFromArgObj(rawArgs) {
     while ((m = re.exec(args.edits)) !== null) {
       try {
         const p = JSON.parse(`"${m[1]}"`);
-        if (p) out.push(String(p).replace(/\\/g, '/'));
+        if (p) out.push(String(p));
       } catch {
         // 忽略截断转义片段
       }
@@ -661,7 +666,7 @@ function createTurnDocAccumulator({
   const addFilePaths = (paths) => {
     if (!Array.isArray(paths) || paths.length === 0) return;
     for (const rawPath of paths) {
-      const clean = sanitizeIndexText(String(rawPath || '').replace(/\\/g, '/'));
+      const clean = sanitizeIndexText(rawPath).replace(/\\/g, '/');
       if (!clean || seenPathsInTurn.has(clean)) continue;
       seenPathsInTurn.add(clean);
       pendingPaths.push(clean);
@@ -808,6 +813,13 @@ function createTurnDocAccumulator({
   };
 }
 
+function indexErrorText(error) {
+  if (typeof error === 'string') return error;
+  if (!error || typeof error !== 'object') return '';
+  // 与工具输出合并前先保留 JSON 的字段边界，避免转义或换行使口令与键名脱离。
+  return redactIndexSecrets(typeof error.message === 'string' && error.message ? error.message : JSON.stringify(error));
+}
+
 function extractAntigravityDocs(entries, accOpts) {
   const acc = createTurnDocAccumulator(accOpts);
   let lastTs = accOpts.fallbackTs || 0;
@@ -874,9 +886,7 @@ function extractAntigravityDocs(entries, accOpts) {
     if (typeUpper === 'GENERIC') {
       const contentStr = typeof entry.content === 'string' ? entry.content : '';
       const statusUpper = String(entry.status || '').trim().toUpperCase();
-      const errFieldStr = typeof entry.error === 'string'
-        ? entry.error
-        : (entry.error && typeof entry.error === 'object' ? (entry.error.message || JSON.stringify(entry.error)) : '');
+      const errFieldStr = indexErrorText(entry.error);
       const hasExplicitError = Boolean(entry.error) || statusUpper === 'ERROR' || statusUpper === 'FAILED';
       const isNonErrorDump = !hasExplicitError && (FILE_READ_DUMP_RE.test(contentStr) || EXIT_ZERO_RE.test(contentStr));
       if (hasExplicitError || (!isNonErrorDump && ERROR_SIGNAL_RE.test(contentStr))) {
@@ -889,9 +899,7 @@ function extractAntigravityDocs(entries, accOpts) {
     }
 
     if (typeUpper === 'ERROR_MESSAGE') {
-      const errFieldStr = typeof entry.error === 'string'
-        ? entry.error
-        : (entry.error && typeof entry.error === 'object' ? (entry.error.message || JSON.stringify(entry.error)) : '');
+      const errFieldStr = indexErrorText(entry.error);
       const contentStr = typeof entry.content === 'string' ? entry.content : '';
       const combined = [errFieldStr, contentStr].filter((v) => typeof v === 'string' && v.trim()).join('\n');
       if (combined) {
@@ -1236,7 +1244,7 @@ function discoverIndexCandidateFiles({ appDataDir, claudeConfigDir, indexClaudeH
 
   // 按最新修改时间倒序排列，冷启动优先追赶近期会话
   files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
-  return files;
+  return files.filter(file => indexLocator(file.conversationId) && indexLocator(file.path));
 }
 
 function recordSearchIndexErrorAudit(file, errMsg, { dataDir, appDataDir, nowMs }) {
@@ -1272,7 +1280,7 @@ function recordSearchIndexErrorAudit(file, errMsg, { dataDir, appDataDir, nowMs 
         action: 'warn',
         conversationId: file.conversationId || '',
         target: file.path,
-        reason: String(errMsg || '会话全文索引文件读取或解析异常').slice(0, 600)
+        reason: redactIndexSecrets(errMsg || '会话全文索引文件读取或解析异常').slice(0, 600)
       },
       { dataDir: baseDir }
     );
@@ -1575,7 +1583,7 @@ export async function indexSessionsBatch({
             deleteConvDocsStmt.run(file.source, file.conversationId);
           }
           if (!truncated && startOffset > 0) {
-            if (wsBackfillNeeded && finalWsPath) {
+            if (wsBackfillNeeded && indexLocator(finalWsPath)) {
               backfillWsStmt.run(finalWsPath, finalWsHash, file.source, file.conversationId);
             }
             if (extracted.titleUpdated && extracted.sessionTitle) {
@@ -1595,7 +1603,7 @@ export async function indexSessionsBatch({
               d.part,
               d.ts,
               d.workspace_hash,
-              d.workspace_path,
+              indexLocator(d.workspace_path),
               d.role,
               d.title,
               d.body,
@@ -1623,12 +1631,12 @@ export async function indexSessionsBatch({
         if (isSqliteCorruptionError(fileErr)) {
           throw fileErr;
         }
-        const errMsg = fileErr?.message || String(fileErr);
+        const errMsg = redactIndexSecrets(fileErr?.message || String(fileErr));
         errors.push(`${file.path}: ${errMsg}`);
         recordSearchIndexErrorAudit(file, errMsg, { dataDir, appDataDir, nowMs });
         if (typeof onError === 'function') {
           try {
-            onError({ source: file.source, path: file.path, error: fileErr });
+            onError({ source: file.source, path: file.path, error: new Error(errMsg) });
           } catch {
             // 忽略用户回调异常
           }
@@ -1681,10 +1689,10 @@ export async function indexSessionsBatch({
           lastIndexMs: nowMs
         };
       } catch (rebuildErr) {
-        errors.push(rebuildErr?.message || String(rebuildErr));
+        errors.push(redactIndexSecrets(rebuildErr?.message || String(rebuildErr)));
       }
     } else {
-      errors.push(err?.message || String(err));
+      errors.push(redactIndexSecrets(err?.message || String(err)));
     }
     return {
       ok: false,
@@ -1858,7 +1866,7 @@ export function pruneSearchFtsDb({
     return {
       ok: false,
       skipped: false,
-      error: err?.message || String(err),
+      error: redactIndexSecrets(err?.message || String(err)),
       deletedExpired: 0,
       deletedOverflow: 0,
       reclaimedPages: false,
@@ -1943,7 +1951,7 @@ export function getSearchIndexStatus({
       lastIndexMs: Number(meta.get('last_index_ms') || 0),
       lastPruneMs: Number(meta.get('last_prune_ms') || 0),
       dbBytes: getFileSizeSafe(dbPath) + getFileSizeSafe(`${dbPath}-wal`),
-      workspaces: wsRows.map((r) => String(r.workspace_path)).filter(Boolean)
+      workspaces: wsRows.map((r) => indexLocator(r.workspace_path)).filter(Boolean)
     };
   } catch {
     return {
@@ -2062,6 +2070,27 @@ function splitFilePathsField(rawFilePaths) {
     .filter((s) => s && s !== '…');
 }
 
+function sanitizeSearchRow(row) {
+  // 兼容尚未完成清洗的老库。原列命中时，SQLite 提供的片段已经截断并插入高亮符，
+  // 不能再从该片段判断有无凭据，改用安全全文重算。
+  for (const field of ['body', 'title', 'cmd_or_err']) {
+    const text = redactIndexSecrets(row[field]);
+    if (text !== row[field]) {
+      row[field] = text;
+      row.snip_body = row.snip_title = row.snip_cmd = '';
+    }
+  }
+  row.file_paths = redactIndexSecrets(row.file_paths);
+  row.workspace_path = indexLocator(row.workspace_path);
+  row.conversation_id = indexLocator(row.conversation_id);
+}
+
+function localMatchText(row, query) {
+  const re = new RegExp(escapeRegexChars(query), 'i');
+  return [row.body, row.title, row.cmd_or_err].find(text => text && re.test(text)) ||
+    row.body || row.title || row.cmd_or_err || '';
+}
+
 function buildSourcePathResolver(db, sources) {
   const agMap = new Map();
   const claudeList = [];
@@ -2089,12 +2118,12 @@ function buildSourcePathResolver(db, sources) {
 
   return (source, conversationId) => {
     if (source === 'antigravity') {
-      return agMap.get(conversationId) || '';
+      return indexLocator(agMap.get(conversationId));
     }
     if (source === 'claude') {
       const suffix = `/${conversationId}.jsonl`;
       for (const item of claudeList) {
-        if (item.norm.endsWith(suffix)) return item.raw;
+        if (item.norm.endsWith(suffix)) return indexLocator(item.raw);
       }
     }
     return '';
@@ -2259,6 +2288,7 @@ export function searchSessions(
       `;
       const rows = db.prepare(dataSql).all(ftsExpr, ...filterBindings, limit, offset);
       const items = rows.map((r) => {
+        sanitizeSearchRow(r);
         let snippet = '';
         let highlight = [];
         let matchedFieldText = '';
@@ -2275,7 +2305,7 @@ export function searchSessions(
           matchedFieldText = r.cmd_or_err || '';
           highlight = extractHighlightsFromMarkedSnippet(snippet);
         } else {
-          const fallbackTarget = r.body || r.title || r.cmd_or_err || '';
+          const fallbackTarget = localMatchText(r, query);
           const built = buildLocalSnippet(fallbackTarget, query);
           snippet = built.snippet;
           highlight = built.highlight;
@@ -2342,12 +2372,8 @@ export function searchSessions(
     const paged = candidates.slice(offset, offset + limit);
 
     const items = paged.map((r) => {
-      const matchRe = new RegExp(escapeRegexChars(query), 'i');
-      let targetText = '';
-      if (r.body && matchRe.test(r.body)) targetText = r.body;
-      else if (r.title && matchRe.test(r.title)) targetText = r.title;
-      else if (r.cmd_or_err && matchRe.test(r.cmd_or_err)) targetText = r.cmd_or_err;
-      else targetText = r.body || r.title || r.cmd_or_err || '';
+      sanitizeSearchRow(r);
+      const targetText = localMatchText(r, query);
 
       const { snippet, highlight } = buildLocalSnippet(targetText, query);
       return {
@@ -2533,7 +2559,7 @@ export function startSessionSearchIndexer({
         readBytes: 0,
         indexedDocs: 0,
         hasMoreWork: false,
-        errors: [err?.message || String(err)],
+        errors: [redactIndexSecrets(err?.message || String(err))],
         rebuiltFromCorruption: false,
         elapsedMs: 0,
         lastIndexMs: 0

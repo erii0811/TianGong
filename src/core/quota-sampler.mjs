@@ -11,6 +11,7 @@
 
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -70,6 +71,8 @@ import {
   HOT_RETENTION_MS,
   MAX_TIMELINE_ENTRIES,
   buildCycleKey,
+  checkQuotaIdentifiers,
+  safeQuotaPayload,
   readAccountTimelineFromStore,
   readByokStateFromStore,
   readByokTimelineFromStore,
@@ -195,7 +198,7 @@ async function finalizeCatalogExtractionObservation({
 }
 
 export function normalizeAccountEmail(raw) {
-  if (typeof raw !== 'string') return '';
+  if (typeof raw !== 'string' || detectCredentialLabel(raw)) return '';
   const cleaned = raw.trim().toLowerCase();
   if (!cleaned || /\s/.test(cleaned)) return '';
   const atIdx = cleaned.indexOf('@');
@@ -204,6 +207,7 @@ export function normalizeAccountEmail(raw) {
 }
 
 function normalizeAccountScope(raw) {
+  if (detectCredentialLabel(raw)) return '';
   const email = normalizeAccountEmail(raw);
   if (email) return email;
   const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -447,6 +451,7 @@ export function parseQuotaSummaryResponse(body, { now = Date.now(), accountEmail
   if (groups.length === 0) return [];
 
   const scope = normalizeAccountScope(accountEmail);
+  if (!scope) return [];
   const byKey = new Map();
   for (const group of groups) {
     if (!group || typeof group !== 'object') continue;
@@ -465,7 +470,7 @@ export function parseQuotaSummaryResponse(body, { now = Date.now(), accountEmail
       const nextItem = {
         id: `${scope}::${bucketKey}`,
         bucketId: bucketKey,
-        group: groupName || (bucketKey.startsWith('gemini-') ? 'Gemini Models' : 'Third-Party Models'),
+        group: redactCredentialText(groupName) || (bucketKey.startsWith('gemini-') ? 'Gemini Models' : 'Third-Party Models'),
         window: windowName,
         fraction,
         resetTimeMs,
@@ -555,6 +560,7 @@ export function parseUserStatusFallbackResponse(body, { now = Date.now(), accoun
   if (!Array.isArray(configs) || configs.length === 0) return [];
 
   const scope = normalizeAccountScope(accountEmail);
+  if (!scope) return [];
   let worstExplicit5h = null;
   let worstInferred5h = null;
   let worstExplicitWeekly = null;
@@ -775,7 +781,7 @@ export async function fetchQuotaBucketsFromLs({
       result = {
         ok: false,
         skipped: false,
-        reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
+        reason: redactCredentialText(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
         source: '',
         accountEmail: '',
         byokDetected: false,
@@ -1437,7 +1443,7 @@ function mergeBucketsIntoWorkingRecords(
       id: nextBucket.id,
       active: true,
       bucketId: nextBucket.bucketId,
-      group: nextBucket.group,
+      group: redactCredentialText(nextBucket.group),
       window: nextBucket.window,
       cycleStartMs,
       lastAt: sampleAt,
@@ -1565,6 +1571,8 @@ export function mergeAndSaveQuotaSamples(
   } = {}
 ) {
   if (!Array.isArray(buckets) || buckets.length === 0) return null;
+  checkQuotaIdentifiers(accountEmail);
+  for (const bucket of buckets) checkQuotaIdentifiers(bucket?.id, bucket?.bucketId, bucket?.window);
 
   const resolveActiveEmail = () => {
     let email = normalizeAccountEmail(accountEmail);
@@ -1639,6 +1647,7 @@ export function mergeAndSaveQuotaSamples(
     const knownEmails = new Set();
     for (const item of existing) {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) continue;
+      checkQuotaIdentifiers(item.id, item.bucketId, item.cycleKey, item.accountEmail);
       if (item.active !== true && isIdleQuotaCycle(item)) continue;
       const lastAt = Number(item.lastAt || 0);
       const resetAt = Number(item.resetTimeMs || 0);
@@ -1700,6 +1709,7 @@ export function mergeAndSaveQuotaSamples(
       return Number(b.lastAt || 0) - Number(a.lastAt || 0);
     });
 
+    bounded = safeQuotaPayload(bounded);
     atomicWriteFileSync(targetPath, JSON.stringify(bounded, null, 2) + '\n');
     return { path: targetPath, records: bounded };
   });
@@ -1826,7 +1836,7 @@ export async function sampleQuotaOnce({
     return {
       ok: false,
       skipped: false,
-      reason: String(err?.message || 'save_failed').slice(0, 120),
+      reason: redactCredentialText(err?.message || 'save_failed').slice(0, 120),
       source: fetched.source,
       accountEmail: fetched.accountEmail || '',
       quota: fallbackSnapshot
@@ -1971,7 +1981,7 @@ export function startQuotaSampler({
       })
       .catch((err) => {
         lastRunAt = Date.now();
-        lastError = String(err?.message || 'unexpected_error');
+        lastError = redactCredentialText(err?.message || 'unexpected_error');
         lastSummary = `采样异常：${lastError}`;
         return { ok: false, skipped: false, reason: 'unexpected_error', quota: null };
       })

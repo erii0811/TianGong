@@ -17,6 +17,7 @@ import {
 } from './atomic-fs.mjs';
 import { getPluginDataDir, loadSettings } from './settings.mjs';
 import { appendEvent } from './events.mjs';
+import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { hasRunningConversations } from './antigravity-db.mjs';
 import {
   applyBundleToPluginDir,
@@ -76,6 +77,7 @@ export function compareVersions(a, b) {
 }
 
 export function parseRepositorySlug(repo) {
+  if (detectCredentialLabel(repo)) return null;
   const match = String(repo || '').trim().match(REPO_SLUG_REGEX);
   if (!match) return null;
   return { owner: match[1], repo: match[2].replace(/\.git$/i, '') };
@@ -121,7 +123,7 @@ function normalizePendingReleaseNotes(raw) {
     updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
     source,
     releaseUrl: typeof raw.releaseUrl === 'string' ? raw.releaseUrl : '',
-    notes: typeof raw.notes === 'string' ? raw.notes.slice(0, 6000) : '',
+    notes: typeof raw.notes === 'string' ? redactCredentialText(raw.notes).slice(0, 6000) : '',
     sidecarNotice: typeof raw.sidecarNotice === 'string' ? raw.sidecarNotice : '',
     needsManualRefresh: Boolean(raw.needsManualRefresh)
   };
@@ -151,8 +153,8 @@ export function parseChangelogEntries(rawMarkdown, { maxEntries = DEFAULT_RECENT
     entries.push({
       version: active.version,
       tag: `v${active.version}`,
-      date: active.date,
-      body: active.lines.join('\n').trim()
+      date: redactCredentialText(active.date),
+      body: redactCredentialText(active.lines.join('\n')).trim()
     });
     active = null;
   };
@@ -214,7 +216,8 @@ function readChangelogHeadText(pluginRoot) {
       const bytesRead = readSync(fd, buf, 0, MAX_CHANGELOG_READ_BYTES, 0);
       const text = buf.subarray(0, bytesRead).toString('utf8');
       const lastNewline = text.lastIndexOf('\n');
-      return lastNewline > 0 ? text.slice(0, lastNewline) : text;
+      // 未读完的长行可能只留下凭据前半截，不进入展示或持久化。
+      return lastNewline > 0 ? text.slice(0, lastNewline) : '';
     } finally {
       closeSync(fd);
     }
@@ -269,7 +272,7 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
   if (raw === null) return empty;
 
   try {
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    const parsed = redactCredentialsDeep(JSON.parse(raw.replace(/^\uFEFF/, ''))).value;
     const state = {
       ...empty,
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
@@ -829,8 +832,8 @@ export async function checkForRelease({
     currentVersion,
     latestVersion,
     releaseUrl: `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}/releases/tag/${encodeURIComponent(tag)}`,
-    publishedAt: String(release?.published_at || ''),
-    notes: typeof release?.body === 'string' ? release.body.slice(0, 6000) : '',
+    publishedAt: redactCredentialText(release?.published_at || ''),
+    notes: typeof release?.body === 'string' ? redactCredentialText(release.body).slice(0, 6000) : '',
     canInstall: Boolean(asset && (asset.sha256 || asset.checksumUrl)),
     asset
   };
@@ -863,7 +866,7 @@ export async function triggerMcpRestart({
     );
     return { restarted: Boolean(response.ok), status: response.status };
   } catch (err) {
-    return { restarted: false, reason: String(err?.message || 'rpc_error') };
+    return { restarted: false, reason: redactCredentialText(err?.message || 'rpc_error') };
   }
 }
 
@@ -963,7 +966,7 @@ export async function runUpdateCheck({
         state: takenOver
       };
     }
-    const error = String(err?.message || '检查更新失败').slice(0, 240);
+    const error = redactCredentialText(err?.message || '检查更新失败').slice(0, 240);
     const state = writeUpdateState(dataDir, {
       status: 'failed',
       currentVersion: version,
@@ -1197,7 +1200,7 @@ export async function runUpdateInstall({
       }
     };
   } catch (err) {
-    const errorMsg = String(err?.message || '自动更新失败').slice(0, 240);
+    const errorMsg = redactCredentialText(err?.message || '自动更新失败').slice(0, 240);
     const status = err?.rolledBack ? 'rolled-back' : 'failed';
     const isIncompatible = Boolean(targetVersion && INCOMPATIBLE_BUNDLE_ERR_RE.test(errorMsg));
     writeUpdateState(dataDir, {
@@ -1217,6 +1220,9 @@ export async function runUpdateInstall({
       reason: errorMsg,
       estimatedSavedUsd: 0
     }, { dataDir });
+    if (err?.message && detectCredentialLabel(err.message)) {
+      throw Object.assign(new Error(errorMsg), { rolledBack: Boolean(err.rolledBack) });
+    }
     throw err;
   } finally {
     if (lockNonce) releaseUpdateLock(dataDir, lockNonce);
@@ -1301,7 +1307,7 @@ export async function runBackgroundPollOnce({
         now
       });
     } catch (err) {
-      return { skipped: false, updated: false, checkedNow, status: 'failed', error: String(err?.message || err) };
+      return { skipped: false, updated: false, checkedNow, status: 'failed', error: redactCredentialText(err?.message || err) };
     }
   }
 
