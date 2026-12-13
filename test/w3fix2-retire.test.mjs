@@ -36,7 +36,14 @@ function fixture(t, { approveGuard = true } = {}) {
     assert.ok(res.ok, res.message);
     return res.id;
   };
-  const id = add('原命令提醒', { commands: ['node -e :escaped_quote'] });
+  const id = add('原提示');
+  assert.equal(getProjectMemoryById(id, ctx).tier, 'T1');
+  // T1 用于核实退役所需的连续保护。另保留同根因的真实 T2，停用期间仍要提醒。
+  function addCommandReminder() {
+    const commandId = add('原命令提醒', { commands: ['node -e :escaped_quote'] });
+    assert.equal(getProjectMemoryById(commandId, ctx).tier, 'T2');
+    return commandId;
+  }
   const guardId = add('同根因守卫');
   const permit = join(ctx.dataDir, 'command-guards', guardId + '.json');
   const reminder = () => getProjectMemoryById(id, ctx);
@@ -54,10 +61,10 @@ function fixture(t, { approveGuard = true } = {}) {
     return res.revisionId;
   };
   const first = approveGuard && tier('T3', now - 31 * DAY);
-  const offered = at => {
+  const offered = (at, memoryId = id) => {
     const review = reviewMemories({ ...ctx, now: at });
     assert.ok(review.ok, review.error);
-    return review.topics.some(topic => topic.snapshot.memory.id === id && topic.snapshot.operations.includes('retire'));
+    return review.topics.some(topic => topic.snapshot.memory.id === memoryId && topic.snapshot.operations.includes('retire'));
   };
   function prepare({ omitProof = false } = {}) {
     const round = exportEvolveRound({ ...ctx, kind: 'review' });
@@ -99,8 +106,9 @@ function fixture(t, { approveGuard = true } = {}) {
     }, { ...ctx, now: at });
     assert.equal(action.decision, 'deny');
     assert.equal(action.reason.includes('天工命令守卫'), hard);
+    if (!hard) assert.match(action.reason, /天工记忆提醒·执行前/);
   }
-  return { ctx, id, hash, guardId, first, permit, reminder, inbox, tier, offered, prepare, request, approve, keep, checkHook };
+  return { ctx, id, hash, guardId, first, permit, reminder, inbox, tier, offered, prepare, request, approve, keep, checkHook, addCommandReminder };
 }
 
 test('仅伪造 T3 数据库档位及升档时间，不具备退役所需的执行许可', t => {
@@ -115,6 +123,7 @@ for (const action of ['撤销原批准', '降档后撤销', '降档后重批', '
   test(action + '从恢复实际生效开始重新计算三十天，不能追溯停用期', t => {
     const f = fixture(t);
     const proposal = f.request();
+    const commandId = f.addCommandReminder();
     f.checkHook('before', now, true);
     const restored = now + 10 * DAY;
     const missing = action === '遗失后补签';
@@ -135,6 +144,7 @@ for (const action of ['撤销原批准', '降档后撤销', '降档后重批', '
     f.keep(proposal, restored + 2);
     assert.equal(f.offered(restored + month - 1), false);
     assert.equal(f.offered(restored + month), true);
+    assert.equal(f.offered(restored + month, commandId), false);
   });
 }
 
@@ -142,6 +152,7 @@ for (const fault of ['许可缺失', '许可破损', '签发时刻被改', '送�
   test(fault + '时复审不再出题，待审退役保留原件和审核记录', t => {
     const f = fixture(t);
     const proposal = f.request();
+    f.addCommandReminder();
     const raw = JSON.parse(readFileSync(f.permit, 'utf8'));
     if (fault === '许可缺失') unlinkSync(f.permit);
     if (fault === '许可破损') writeFileSync(f.permit, '{"malformed":true}');

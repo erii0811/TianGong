@@ -277,21 +277,10 @@ function memorySummary(m) {
   };
 }
 
-// 退役会一起撤下所有命令提醒。只认同一份已核对的许可，不能拼接多条守卫。
-function coversReminder(guard, reminder) {
-  const commands = reminder.triggers.filter(t => t.kind === 'command');
-  if (!commands.length) return true;
-  // 误拦收窄只留命令上下文摘要，不能证明排除项与原提醒无关。单次放行不改许可。
-  if (guard.excluded?.length) return false;
-  return commands.every(({ value }) => {
-    // T2 与守卫共用的参数约束只有 :escaped_quote。宽触发、通配符和守卫专用结构名均不能推断覆盖。
-    const pattern = value.toLowerCase().replace(/\s+/g, ' ').replace(/^(\S+)\.exe /, '$1 ');
-    return pattern.endsWith(' :escaped_quote') && guard.patterns.includes(pattern);
-  });
-}
-
 function establishedGuard(db, m, reminder, context, { dataDir, now }) {
-  if (m.tier !== 'T3') return 0;
+  // T2 和 T3 对命令分句、参数引号的处理不同，同名模式也无法证明完整替代。
+  // 出题、导入和批准均检查当前完整触发器，旧回合的摘要可能缺项或已过期。
+  if (m.tier !== 'T3' || reminder.triggers.some(t => t.kind === 'command')) return 0;
   const { revisions, undone, local, contentMs } = context(m);
   // 撤销降档确实恢复了守卫，但不能抹去停用期。重批和收窄也须用当前执行版本的证据。
   const latest = revisions.findLast(r => ['tier_change', 'tier_rollback', 'guard_narrow'].includes(r.action));
@@ -300,7 +289,7 @@ function establishedGuard(db, m, reminder, context, { dataDir, now }) {
       local.some(e => e.ts >= now - MONTH && e.eventType === 'failed')) return 0;
   const issuedMs = activeGuardIssuedMsInTx(db, m, latest, { dataDir });
   if (!issuedMs || issuedMs > now - MONTH) return 0;
-  return coversReminder(json(latest.evidence_json).afterGuard, reminder) ? latest.id : 0;
+  return latest.id;
 }
 
 /** 审批时重读原提案依赖的守卫，后到的反例和撤销不能被提案生成时的快照掩盖。 */
