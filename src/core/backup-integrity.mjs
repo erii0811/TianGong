@@ -22,7 +22,7 @@ function readAt(fd, buffer, offset) {
  * 只认同一代、以完整提交结束的 WAL。不能让 SQLite 在读写打开时自行忽略截断帧、
  * 损坏帧或混杂的旧日志，再把无法恢复的原件当成已清洗。
  */
-function checkWal(path, size, pageSize, mainFd, mainSize) {
+function checkWal(path, size, pageSize, mainFd, mainSize, onCommit = null) {
   const frame = Buffer.allocUnsafe(pageSize + 24);
   verify(size > 32 && (size - 32) % frame.length === 0);
   const fd = openSync(path, 'r');
@@ -46,7 +46,7 @@ function checkWal(path, size, pageSize, mainFd, mainSize) {
     const length = pages * pageSize;
     verify(pages > 0 && length <= mainSize + (size - 32) / frame.length * pageSize);
     // 较旧的 Node 没有反序列化接口。大库同样只登记待整理，逻辑核验推迟到独占事务内。
-    const image = typeof DatabaseSync.prototype.deserialize === 'function' && length <= MAX_MEMORY_IMAGE
+    const image = !onCommit && typeof DatabaseSync.prototype.deserialize === 'function' && length <= MAX_MEMORY_IMAGE
       ? Buffer.alloc(length) : null;
     if (image) readAt(mainFd, image.subarray(0, mainSize), 0);
     for (let offset = 32; offset < size; offset += frame.length) {
@@ -56,11 +56,70 @@ function checkWal(path, size, pageSize, mainFd, mainSize) {
       sum(frame, 0, 8);
       sum(frame, 24, frame.length);
       verify(frame.readUInt32BE(16) === a && frame.readUInt32BE(20) === b);
+      if (onCommit && frame.readUInt32BE(4)) onCommit(offset + frame.length);
       if (image && page <= pages) frame.copy(image, (page - 1) * pageSize, 24);
     }
     verify(frame.readUInt32BE(4) === pages);
     return image;
   } finally { closeSync(fd); }
+}
+
+/** 只验宿主的单代完整 WAL，不加载逻辑镜像，不通过可写连接接管日志。 */
+export function verifyHostWal(path, { main, wal }) {
+  const fd = openSync(path, 'r');
+  try {
+    const current = fstatSync(fd);
+    verify(current.dev === main.dev && current.ino === main.ino && current.size === main.size);
+    const header = readAt(fd, Buffer.alloc(100), 0);
+    verify(header.subarray(0, 16).equals(Buffer.from('SQLite format 3\0')));
+    const size = header.readUInt16BE(16);
+    const pageSize = size === 1 ? 65536 : size;
+    verify(pageSize >= 512 && (pageSize & (pageSize - 1)) === 0 && main.size % pageSize === 0);
+    verify(header[18] === 2 && header[19] === 2 && wal?.size > 0);
+    let commitCount = 0;
+    const ends = [];
+    checkWal(path + '-wal', wal.size, pageSize, fd, main.size, end => {
+      if (++commitCount <= 8) ends.push(end);
+    });
+    return { commitCount, ends };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 老版本在提交后没有留下整理标记。逻辑视图已脱敏时，旧值仍可能只在主件或 WAL 的中途提交。
+ * 用已校验的历史镜像读取，不对活动库使用 immutable，不创建落盘副本。预算不足时保留待整理状态。
+ */
+export function hostWalNeedsCleanup(path, { main, wal }, scan) {
+  const { commitCount, ends } = verifyHostWal(path, { main, wal });
+  if (typeof DatabaseSync.prototype.deserialize !== 'function' || commitCount > ends.length ||
+      (main.size + wal.size) * commitCount > MAX_MEMORY_IMAGE) return true;
+  const fd = openSync(path, 'r');
+  try {
+    const source = readAt(fd, Buffer.allocUnsafe(main.size), 0);
+    source[18] = source[19] = 1;
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.deserialize(source);
+      db.exec('PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF');
+      requireIntegrity(db);
+      const prior = scan(db);
+      verify(prior.ok);
+      if (prior.total) return true;
+    } finally { db.close(); }
+  } finally { closeSync(fd); }
+  // 最新一次提交由活动库的只读扫描覆盖。此前每个完整提交单独检查。
+  for (const size of ends.slice(0, -1)) {
+    const { logical } = inspectBackup(path, { main, wal: { size } }, db => {
+      db.exec('PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF');
+      return scan(db);
+    });
+    if (!logical) return true;
+    verify(logical.ok);
+    if (logical.total) return true;
+  }
+  return false;
 }
 
 export function requireIntegrity(db) {

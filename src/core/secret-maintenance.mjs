@@ -10,8 +10,12 @@
  * - 零第三方依赖、全链路 Fail-Open
  */
 
-import { readdirSync } from 'node:fs';
+import { readdirSync, lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { readCleanupState } from './host-cleanup-state.mjs';
+import { hostWalNeedsCleanup } from './backup-integrity.mjs';
 import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, getLegacyMigrationMarkerPath, LEGACY_DB_CLAIM_NAME, MIGRATING_DB_NAME } from './evolution-db-location.mjs';
 import { redactCredentials } from './privacy-redact.mjs';
 import { LEGACY_REPO_FILE_MOVES, REPO_FILE_NAMES } from './repo-tiangong.mjs';
@@ -27,7 +31,7 @@ import { getPendingSignalsPath, resolvePluginDataDir } from './friction-log.mjs'
 import { LEGACY_DB_STAGING_DIRNAME } from './legacy-db-guard.mjs';
 import { redactMemoryFileSecrets, regenerateMemoryDirIndex, scanMemoryFileSecrets } from './memory-service.mjs';
 import {
-  checkDatabasePaths, redactDatabaseFile, redactDirectorySecrets, redactTextFile, requirePlainPath, scanDatabaseFamily,
+  checkDatabasePaths, redactDatabaseFile, redactDirectorySecrets, redactTextFile, requirePlainPath, scanDatabaseFamily, scanDatabaseSecrets,
   scanDirectorySecrets, scanTextFile, walkFiles
 } from './secret-scan.mjs';
 import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -142,6 +146,35 @@ function databaseCount(scan) {
   return scan.total || scan.residue?.count || 0;
 }
 
+function hostStamp(path) {
+  const main = checkDatabasePaths(path);
+  const wal = requirePlainPath(path + '-wal', { optional: true });
+  if (requirePlainPath(path + '-journal', { optional: true })?.size) throw new Error('宿主日志待恢复');
+  const stamp = file => {
+    const st = lstatSync(file, { bigint: true });
+    return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('/');
+  };
+  return { main, wal, version: stamp(path) + ':' + (wal?.size ? stamp(path + '-wal') : '') };
+}
+
+function inspectHost(path) {
+  const family = hostStamp(path);
+  const db = new DatabaseSync(pathToFileURL(path).href + '?mode=ro', { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF; BEGIN');
+    const state = readCleanupState(db);
+    const check = scanDatabaseFamily(path);
+    let pending = state?.kind;
+    if (!pending && check.ok && !databaseCount(check) && family.wal?.size &&
+        hostWalNeedsCleanup(path, family, view => scanDatabaseSecrets(view, { maxFindings: 0, includeVirtual: false }))) {
+      pending = 'history';
+    }
+    // 除了保护读视图还要检查主库和日志是否被并发检查点或写者改变。
+    if (hostStamp(path).version !== family.version) throw new Error('宿主库已变化');
+    return { check, pending };
+  } finally { db.close(); }
+}
+
 /** 仅按既有文件检查宿主的会话检索与额度库，不初始化服务、不改变活动库日志模式。 */
 function maintainHostDatabases(dataDir, write) {
   const out = { ok: true, total: 0, redacted: 0, files: [] };
@@ -175,11 +208,22 @@ function maintainHostDatabases(dataDir, write) {
       .map((n) => n.replace(/-(?:wal|journal|shm)$/, '')));
     for (const name of names) {
       const path = join(dir, name);
-      const check = scanDatabaseFamily(path);
+      let status;
+      try {
+        status = inspectHost(path);
+      } catch {
+        out.ok = false;
+        out.files.push({ file: name, ok: false, total: 0, reason: 'host_database_unverified' });
+        continue;
+      }
+      const { check, pending } = status;
       const total = databaseCount(check);
-      if (!total && check.ok) continue;
+      if (!total && !pending && check.ok) continue;
       const entry = { file: name, total, ok: check.ok, byTable: check.byTable, residue: check.residue };
-      if (write && check.ok) {
+      if (pending && (!write || pending === 'search')) {
+        entry.ok = false;
+        entry.reason = pending === 'search' ? 'search_cleanup_pending' : 'host_cleanup_pending';
+      } else if (write && check.ok) {
         const res = redactDatabaseFile(path, { detached: false });
         entry.ok = res.ok;
         if (res.reason) entry.reason = res.reason;

@@ -4,7 +4,7 @@
  * - 清洗只改写含凭据的单元格：含凭据的触发器整行删除（凭据片段不作为触发器；单独看不出、连同所属记忆的标题与正文才认得出的同样删除）；
  *   记忆标题脱敏后撞唯一键时加编号后缀
  * - 清洗连接开启 secure_delete，清洗后整理全文检索段并 VACUUM、截断 WAL，避免原文留在空闲页或日志里；备份等库文件一律整理，
- *   在用的库在改写了单元格或字节级扫描有命中时整理
+ *   在用的库在改写了单元格、字节级扫描有命中或上次待整理时处理
  * - 字节级扫描：直接按字节扫描数据库文件（含 -wal），发现逻辑清洗后仍残留在空闲页里的原文
  * - 文件：文本文件（记忆、备份里的技能与草案、宿主侧缓存）按文本扫描与清洗；只报位置、条数与类别，不回显凭据原文
  * - 零第三方依赖、全链路 Fail-Open
@@ -12,6 +12,7 @@
 
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, fstatSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { countLegacyClaudeTriggers, invalidateLegacyClaudeTriggers } from './claude-trigger-migration.mjs';
 import { inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
@@ -19,7 +20,8 @@ import { checkJsonSource } from './checked-json.mjs';
 import { unsafeToBackupBytes } from './tiangong-home.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
-import { backupContents, inspectBackup, requireIntegrity } from './backup-integrity.mjs';
+import { backupContents, inspectBackup, requireIntegrity, verifyHostWal } from './backup-integrity.mjs';
+import { clearCleanupState, readCleanupState, setCleanupState } from './host-cleanup-state.mjs';
 import {
   STRUCTURAL_CREDENTIAL_RULE_IDS,
   REDACTION_ERROR_ID,
@@ -344,10 +346,14 @@ export function redactDatabaseSecrets(db, { stopOnWriteError = false } = {}) {
   return out;
 }
 
+function truncated(row) {
+  return row?.busy === 0 && row.log === 0 && row.checkpointed === 0;
+}
+
 /**
  * 整理库文件：VACUUM 重建（去掉空闲页里的旧内容）后截断 WAL。返回 { vacuumed, checkpointed, error? }
  */
-export function compactDatabase(db) {
+export function compactDatabase(db, { strictWal = false } = {}) {
   const out = { vacuumed: false, checkpointed: false };
   try {
     db.exec('VACUUM;');
@@ -357,7 +363,7 @@ export function compactDatabase(db) {
   }
   try {
     const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-    out.checkpointed = Number(row?.busy ?? 0) === 0;
+    out.checkpointed = strictWal ? truncated(row) : Number(row?.busy ?? 0) === 0;
   } catch {
     out.checkpointed = false;
   }
@@ -402,6 +408,79 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
   return main;
 }
 
+const FULL_CLEANUP = { kind: 'full' };
+const CHECK_DOCS_FTS = "INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)";
+
+function hostCleanupPlan(db) {
+  const pending = readCleanupState(db);
+  if (pending && pending.kind !== 'full') throw new Error('尚有其他范围的清洗待整理');
+  const wal = db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal';
+  const mark = tableHasColumn(db, 'schema_meta', 'key');
+  // 旧的非 WAL 检索库可在原模式下清洗。无处记录中断的 WAL 库不得开始写入。
+  if (wal && !mark) throw new Error('宿主库无法记录待整理状态');
+  return { wal, mark, pending: Boolean(pending) };
+}
+
+// 可写连接即使只回滚并关闭，也可能替其他命令把 WAL 写回主库。先只读核实范围和提交边界。
+function inspectHostWal(path, main) {
+  if (requirePlainPath(path + '-journal', { optional: true })?.size) throw new Error('宿主日志待恢复');
+  const wal = requirePlainPath(path + '-wal', { optional: true });
+  if (!wal?.size) return { wal };
+  verifyHostWal(path, { main, wal });
+  const db = new DatabaseSync(pathToFileURL(path).href + '?mode=ro', { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN');
+    const plan = hostCleanupPlan(db);
+    if (!plan.wal) throw new Error('宿主日志模式不符');
+    requireIntegrity(db);
+    return { wal, pending: plan.pending };
+  } finally { db.close(); }
+}
+
+function checkHostFiles(path, initial, beforeWrite) {
+  const main = checkDatabasePaths(path);
+  if (main.dev !== initial.dev || main.ino !== initial.ino) throw new Error('宿主库已变化');
+  const wal = requirePlainPath(path + '-wal', { optional: true });
+  if (beforeWrite) {
+    const old = beforeWrite.wal;
+    if (main.size !== initial.size || main.mtimeMs !== initial.mtimeMs ||
+        (wal?.size ?? 0) !== (old?.size ?? 0) ||
+        (old?.size && (old.dev !== wal.dev || old.ino !== wal.ino || old.mtimeMs !== wal.mtimeMs))) {
+      throw new Error('宿主日志已变化');
+    }
+  }
+  return wal;
+}
+
+function databaseBytesClear(path) {
+  return ['', '-wal', '-journal'].every((suffix) => {
+    if (suffix && !requirePlainPath(path + suffix, { optional: true })) return true;
+    const bytes = scanFileBytes(path + suffix);
+    return bytes.ok && bytes.count === 0;
+  });
+}
+
+// 在同一连接的独占锁内核验整理和截断。零命中的重试也必须走完这段。
+function finishHostCleanup(db, path, initial, wal, docsFts) {
+  if (checkHostFiles(path, initial)?.size) throw new Error('宿主库尚未整理完成');
+  requireIntegrity(db);
+  if (docsFts) db.exec(CHECK_DOCS_FTS);
+  const scan = scanDatabaseSecrets(db, { maxFindings: 0 });
+  if (!scan.ok || scan.total || !databaseBytesClear(path)) throw new Error('宿主库整理后未通过复查');
+  clearCleanupState(db, FULL_CLEANUP);
+  try {
+    if ((wal && !truncated(db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get())) ||
+        checkHostFiles(path, initial)?.size || readCleanupState(db)) throw new Error('宿主日志截断未完成');
+  } catch (err) {
+    // 最后一次截断失败时仍持有独占锁。尽力恢复标记，禁止普通复扫把失败当成成功。
+    checkHostFiles(path, initial);
+    db.exec('BEGIN EXCLUSIVE');
+    setCleanupState(db, FULL_CLEANUP);
+    db.exec('COMMIT');
+    throw err;
+  }
+}
+
 /**
  * 在 secure_delete 下逐单元格清洗，重建全文检索，整理检索段、VACUUM 并截断 WAL。
  * 备份副本改回单文件日志模式。宿主库（detached=false）保持原日志模式，占用时保留原件待重试。
@@ -409,10 +488,13 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
  */
 export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, archive } = {}) {
   let db = null;
+  let committed, compact;
   try {
     const initial = checkDatabasePaths(dbPath);
     archive?.verify();
-    db = new DatabaseSync(dbPath);
+    const prior = !detached && inspectHostWal(dbPath, initial);
+    if (prior) checkHostFiles(dbPath, initial, prior);
+    db = new DatabaseSync(detached ? dbPath : pathToFileURL(dbPath).href + '?mode=rw');
     // WAL 下单独 BEGIN EXCLUSIVE 仍允许读者持旧快照，提交后才发现无法截断就已来不及回滚。
     // 首次访问前设置连接级独占，持锁到 VACUUM 和检查点结束。
     const exclusive = archive || !detached;
@@ -420,13 +502,19 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
     if (exclusive && db.prepare('PRAGMA locking_mode=EXCLUSIVE').get()?.locking_mode !== 'exclusive') {
       throw new Error('无法独占数据库');
     }
+    if (!detached) db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;');
     db.exec('PRAGMA secure_delete = ON;');
     db.exec(exclusive ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;');
-    let res, expected, allowTriggerGaps = false;
+    let res, expected, host, docsFts, allowTriggerGaps = false;
     try {
       if (!detached) {
-        const locked = checkDatabasePaths(dbPath);
-        if (initial.dev !== locked.dev || initial.ino !== locked.ino) throw new Error('宿主库已变化');
+        const wal = checkHostFiles(dbPath, initial, prior);
+        host = hostCleanupPlan(db);
+        if (wal?.size) {
+          if (prior.pending !== host.pending || !host.wal) throw new Error('宿主日志已变化');
+          verifyHostWal(dbPath, { main: initial, wal });
+        }
+        if (!host.wal) db.exec('PRAGMA journal_size_limit=0');
       }
       if (archive) {
         archive.verify(true);
@@ -468,9 +556,10 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
         }
       }
       // 会话检索库采用外部内容表。除触发器增量维护外，重建以清除旧检索段。
-      if (listContentTables(db).virtual.includes('docs_fts')) {
+      docsFts = listContentTables(db).virtual.includes('docs_fts');
+      if (docsFts) {
         db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
-        if (!detached) db.exec("INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)");
+        if (!detached) db.exec(CHECK_DOCS_FTS);
       }
       beforeCommit?.(db);
       if (exclusive) {
@@ -481,13 +570,20 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
         allowTriggerGaps &&= res.droppedTriggers > 0;
         expected = backupContents(db, listContentTables(db), allowTriggerGaps);
       }
+      if (host?.mark) setCleanupState(db, FULL_CLEANUP);
+      if (host) checkHostFiles(dbPath, initial);
       db.exec('COMMIT;');
+      if (!detached) committed = res;
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
       throw err;
     }
     optimizeFtsTable(db);
-    const compact = compactDatabase(db);
+    compact = compactDatabase(db, { strictWal: host?.wal });
+    if (host?.mark) {
+      if (!compact.vacuumed || !compact.checkpointed) throw new Error('宿主库尚未整理完成');
+      finishHostCleanup(db, dbPath, initial, host.wal, docsFts);
+    }
     const singleFile = !detached || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode === 'delete';
     if (archive) {
       requireIntegrity(db);
@@ -496,11 +592,7 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
     db.close();
     db = null;
     const check = scanDatabaseFile(dbPath);
-    const clear = ['', '-wal', '-journal'].every((suffix) => {
-      if (suffix && !requirePlainPath(dbPath + suffix, { optional: true })) return true;
-      const bytes = scanFileBytes(dbPath + suffix);
-      return bytes.ok && bytes.count === 0;
-    });
+    const clear = databaseBytesClear(dbPath);
     return {
       ok: res.failed.length === 0 && compact.vacuumed && compact.checkpointed && singleFile && check.ok && check.total === 0 && clear,
       ...res,
@@ -508,7 +600,9 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
       ...(compact.error ? { error: `整理失败：${compact.error}` } : {})
     };
   } catch (err) {
-    const busy = !detached && (err?.errcode === 5 || err?.errcode === 6);
+    if (committed) return { ...committed, ok: false, vacuumed: Boolean(compact?.vacuumed),
+      reason: 'cleanup_failed', error: '宿主库整理未完成，请稍后重试' };
+    const busy = !detached && [5, 6].includes(err?.errcode & 0xff);
     return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [],
       ...(busy ? { reason: 'database_busy', error: '宿主库占用中，请稍后重试' } : { error: '数据库读写或整理失败' }) };
   } finally {
