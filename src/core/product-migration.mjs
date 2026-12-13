@@ -21,7 +21,6 @@ import {
   openEvolutionDb,
   readEvolutionMeta,
   readWorkspaceMeta,
-  rebuildAllMemoryIndexes,
   recordWorkspaceMeta,
   redactEvolutionSecrets,
   updateMemoryContent,
@@ -29,10 +28,13 @@ import {
 } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { HOST_SHELL_CATEGORY_RE } from './memory-delivery-format.mjs';
-import { applyMemoryForget, materializeMemoryFile, redactMemoryFileSecrets, regenerateMemoryDirIndex } from './memory-service.mjs';
+import { applyMemoryForget, materializeMemoryFile } from './memory-service.mjs';
+import { backupLegacyEvolutionDb, LEGACY_DB_STAGING_DIRNAME } from './data-relocation.mjs';
+import { redactAllSecrets } from './secret-maintenance.mjs';
+import { checkDatabasePaths, requirePlainPath, scanDatabaseFamily, scanTextFile } from './secret-scan.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
-import { ensureTiangongHome, resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { ensureTiangongHome, getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 export const PRODUCT_MIGRATION_KEY = 'product_migration';
 export const PRODUCT_MIGRATION_VERSION = '1';
@@ -70,11 +72,19 @@ export function migrateWorkspaceMetas({ dataDir, now = Date.now() } = {}) {
   try {
     entries = readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
   } catch {
+    out.failed += 1;
     return out;
   }
   for (const entry of entries) {
     const legacyPath = join(projectsDir, entry.name, 'workspace-meta.json');
     if (!existsSync(legacyPath)) continue;
+    // 定位信息若无法完整读取或包含凭据，不得以空路径替代并删除旧件。
+    const scan = scanTextFile(legacyPath, { maxBytes: MAX_WORKSPACE_META_BYTES });
+    if (!scan.ok || scan.count) {
+      out.failed += 1;
+      continue;
+    }
+    const before = readFileSync(legacyPath);
     const meta = readJsonFileSafe(legacyPath, MAX_WORKSPACE_META_BYTES);
     const wsHash = String(meta?.workspaceHash || entry.name).trim();
     const root = String(meta?.workspaceRoot || '').trim();
@@ -90,11 +100,13 @@ export function migrateWorkspaceMetas({ dataDir, now = Date.now() } = {}) {
       now
     });
     if (ok) {
-      out.migrated += 1;
       try {
+        requirePlainPath(legacyPath);
+        if (!readFileSync(legacyPath).equals(before)) throw new Error('旧文件已变化');
         unlinkSync(legacyPath);
+        out.migrated += 1;
       } catch {
-        // 旧文件删除失败不影响结果
+        out.failed += 1;
       }
     } else {
       out.failed += 1;
@@ -133,7 +145,8 @@ export function runProductMigration({ dataDir, now = Date.now(), force = false }
 
 function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   const legacyDbPath = getLegacyEvolutionDbPath(dataDir);
-  const hadLegacyDb = existsSync(legacyDbPath);
+  checkDatabasePaths(getHomeEvolutionDbPath(dataDir), { optional: true });
+  const hadLegacyDb = Boolean(checkDatabasePaths(legacyDbPath, { optional: true }));
   const dbPath = getEvolutionDbPath(dataDir);
   if (resolveEvolutionDbLocation(dataDir).state === 'legacy_fallback') {
     // 旧库还没迁进天工目录（迁移失败、冷却中）：不在旧库原地升级库结构、退役记忆，等新库就位后再执行
@@ -151,6 +164,9 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
     return { ok: false, state: 'failed', error: String(err?.message || err) };
   }
 
+  if (force && !writeEvolutionMeta(PRODUCT_MIGRATION_KEY, 'pending', { dataDir, now: nowMs })) {
+    return { ok: false, state: 'failed', error: '无法登记重新迁移' };
+  }
   const report = {
     status: 'done',
     at: nowMs,
@@ -279,33 +295,40 @@ function runLocked({ dataDir, tiangongHome, nowMs, force }) {
   report.errorCategoriesFromSignals = Number(categories.added || 0);
   report.errorCategoriesByMemory = categories.byMemory || {};
 
-  // 此前写出的记忆文件（旧版本迁移、手工写入）里的凭据一并清洗
-  const fileRedaction = redactMemoryFileSecrets({ dataDir, tiangongHome, now: nowMs });
-  report.memoryFileRedaction = { files: fileRedaction.files, redacted: fileRedaction.redacted, failed: Number(fileRedaction.failed || 0) };
-
-  try {
-    regenerateMemoryDirIndex({ scope: 'global' }, { dataDir, tiangongHome });
-    const projectHashes = new Set(listProjectMemories({ dataDir, scope: 'project_private', sourceType: 'native' }).map((m) => m.workspaceHash));
-    for (const wsHash of projectHashes) {
-      if (wsHash) regenerateMemoryDirIndex({ scope: 'project_private', workspaceHash: wsHash }, { dataDir, tiangongHome });
-    }
-  } catch {
-    // 目录索引重写失败不影响迁移结论
+  // 仍含凭据的旧库走归位的完整性、身份、水位和占用核对，绝不原地清洗旧版可能还在写的库。
+  // 上一轮留下的唯一暂存副本同样先收尾，不能把失败当作已完成。
+  const legacy = scanDatabaseFamily(legacyDbPath);
+  const staged = join(getTiangongBackupsDir(tiangongHome), LEGACY_DB_STAGING_DIRNAME);
+  if ((legacy.ok && (legacy.total || legacy.residue?.count)) || existsSync(staged)) {
+    report.legacyBackup = backupLegacyEvolutionDb({ dataDir, now: nowMs });
   }
-  try {
-    // 送达索引按清洗、退役与转换后的内容重建（Sidecar 未运行、由 MCP 或命令行执行迁移时同样生效）
-    rebuildAllMemoryIndexes({ dataDir, now: nowMs });
-  } catch {
-    // 送达索引重建失败不影响迁移结论（Sidecar 维护循环会再重建）
+  const maintenance = redactAllSecrets({ dataDir, now: nowMs, skipIfLocked: true });
+  report.memoryFileRedaction = maintenance.memoryFiles;
+  report.verification = maintenance.verification;
+  report.otherRedactions = {
+    caches: maintenance.hostCaches.redacted, hostDatabases: maintenance.hostDatabases.redacted,
+    backups: maintenance.backups.redacted, evolveRuns: maintenance.evolveRuns.redacted
+  };
+  if (!legacy.ok || !maintenance.ok || (report.legacyBackup && !['moved', 'nothing'].includes(report.legacyBackup.state))) {
+    report.status = 'failed';
+    report.error = '存量仍有待检查或清洗的位置，保留原件，下次重试';
+    setMigrationSection('product', report, tiangongHome);
+    return { ok: false, state: 'redaction_failed', report };
   }
 
+  if (report.memories.failed > 0 || report.workspaceMetas.failed > 0) {
+    report.status = 'partial';
+    report.error = '部分记忆或工作区元信息未能迁移，下次重试';
+    setMigrationSection('product', report, tiangongHome);
+    return { ok: false, state: 'partial', report };
+  }
   if (!writeEvolutionMeta(PRODUCT_MIGRATION_KEY, PRODUCT_MIGRATION_VERSION, { dataDir, now: nowMs })) {
     report.status = 'failed';
     report.error = '完成标记写入失败，下次重试';
     setMigrationSection('product', report, tiangongHome);
     return { ok: false, state: 'failed', report };
   }
-  report.status = report.memories.failed > 0 ? 'partial' : 'done';
+  report.status = 'done';
   setMigrationSection('product', report, tiangongHome);
   return { ok: true, state: 'migrated', report };
 }

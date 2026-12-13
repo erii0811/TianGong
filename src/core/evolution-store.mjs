@@ -35,7 +35,7 @@ import {
   CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
 } from './claude-trigger-migration.mjs';
 import { appendEvent } from './events.mjs';
-import { resolveEvolutionDbLocation } from './evolution-db-location.mjs';
+import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
   DEFAULT_MEMORY_TIER,
   EVOLUTION_DB_SCHEMA_VERSION,
@@ -77,7 +77,8 @@ import {
   dropContextualTriggerRows,
   optimizeFtsTable,
   redactDatabaseSecrets,
-  scanDatabaseFile,
+  checkDatabasePaths,
+  scanDatabaseFamily,
   scanFileBytes
 } from './secret-scan.mjs';
 import { getRepoTiangongPath } from './repo-tiangong.mjs';
@@ -4484,30 +4485,28 @@ export function writeEvolutionMeta(key, value, { dataDir, skipIfLocked = true, n
  * 返回 { dbExists, total, byTable: { 表.列: 数量 }, findings: [{ table, column, id, count, labels }], residue? }
  */
 export function scanEvolutionSecrets({ dataDir, maxFindings = 200, residue = false } = {}) {
-  const result = { dbExists: false, total: 0, byTable: {}, findings: [] };
   try {
-    const dbPath = resolveEvolutionDbLocation(dataDir, { migrate: false }).path;
-    if (!dbPath || !existsSync(dbPath)) return result;
-    result.dbExists = true;
-    const scan = scanDatabaseFile(dbPath, { maxFindings });
-    if (!scan.ok) return { ...result, error: scan.error };
-    result.total = scan.total;
-    result.byTable = scan.byTable;
-    result.findings = scan.findings.map((f) => ({ table: f.table, column: f.column, id: f.rowid, count: f.count, labels: f.labels }));
-    if (residue) {
-      const labels = new Set();
-      let count = 0;
-      for (const p of [dbPath, `${dbPath}-wal`]) {
-        if (!existsSync(p)) continue;
-        const res = scanFileBytes(p);
-        count += res.count;
-        for (const l of res.labels) labels.add(l);
-      }
-      result.residue = { count, labels: [...labels] };
-    }
-    return result;
-  } catch (err) {
-    return { ...result, error: String(err?.message || err) };
+    const home = getHomeEvolutionDbPath(dataDir);
+    const old = getLegacyEvolutionDbPath(dataDir);
+    const inspect = (path) => {
+      const result = scanDatabaseFamily(path, { maxFindings, residue });
+      result.findings = result.findings.map(({ rowid, ...f }) => ({ ...f, id: rowid }));
+      return result;
+    };
+    const current = inspect(home);
+    if (old === home) return current;
+    const legacy = inspect(old);
+    if (!legacy.dbExists && legacy.ok) return current;
+    if (!current.dbExists && current.ok) return { ...legacy, location: 'legacy' };
+    // 两个库均存在时保持来源分离，旧路径只读。即使旧库未迁入或已分歧，也不会遗漏。
+    const activeTotal = current.total;
+    current.total += legacy.total;
+    current.activeTotal = activeTotal;
+    current.legacy = legacy;
+    if (!legacy.ok) Object.assign(current, { ok: false, error: '旧库未完整检查' });
+    return current;
+  } catch {
+    return { dbExists: false, total: 0, byTable: {}, findings: [], ok: false, error: '数据库未完整检查' };
   }
 }
 
@@ -4525,11 +4524,20 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { ok: false, skipped: true, reason: 'exclusive_lock', redacted: 0, byTable: {} };
     }
-    const dbPath = getEvolutionDbPath(dataDir);
-    if (!existsSync(dbPath)) return { ok: true, redacted: 0, byTable: {} };
-    const residueBefore = compact
-      ? [dbPath, `${dbPath}-wal`].reduce((n, p) => n + (existsSync(p) ? scanFileBytes(p).count : 0), 0)
-      : 0;
+    checkDatabasePaths(getHomeEvolutionDbPath(dataDir), { optional: true });
+    checkDatabasePaths(getLegacyEvolutionDbPath(dataDir), { optional: true });
+    const location = resolveEvolutionDbLocation(dataDir);
+    if (location.state === 'legacy_fallback') return { ok: false, redacted: 0, byTable: {}, reason: 'legacy_fallback' };
+    const dbPath = location.path;
+    if (!checkDatabasePaths(dbPath, { optional: true })) return { ok: true, redacted: 0, byTable: {} };
+    let residueBefore = 0;
+    for (const suffix of compact ? ['', '-wal', '-journal'] : []) {
+      const file = dbPath + suffix;
+      if (!existsSync(file)) continue;
+      const bytes = scanFileBytes(file);
+      if (!bytes.ok) return { ok: false, redacted: 0, byTable: {}, reason: 'incomplete' };
+      residueBefore += bytes.count;
+    }
     db = openEvolutionDb({ dataDir });
     db.exec('PRAGMA secure_delete = ON;');
     const outcome = runWithBusyRetry(() => {
@@ -4552,12 +4560,17 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
       }
     });
     let compacted = { vacuumed: false, checkpointed: false };
-    if (compact && (outcome.redacted > 0 || outcome.droppedTriggers > 0 || residueBefore > 0)) {
+    const needsCompact = compact && (outcome.redacted > 0 || outcome.droppedTriggers > 0 || residueBefore > 0);
+    if (needsCompact) {
       if (tableExists(db, 'memories_fts')) optimizeFtsTable(db, 'memories_fts');
       compacted = compactDatabase(db);
     }
+    db.close();
+    db = null;
+    const after = scanDatabaseFamily(dbPath, { residue: compact });
     return {
-      ok: outcome.failed.length === 0 && (residueBefore === 0 || compacted.vacuumed),
+      ok: outcome.failed.length === 0 && (!needsCompact || (compacted.vacuumed && compacted.checkpointed)) &&
+        after.ok && after.dbExists && !after.total && !after.residue?.count,
       redacted: outcome.redacted,
       byTable: outcome.byTable,
       droppedTriggers: outcome.droppedTriggers,
@@ -4569,7 +4582,7 @@ export function redactEvolutionSecrets({ dataDir, skipIfLocked = true, now = Dat
       ...(compacted.error ? { compactError: compacted.error } : {})
     };
   } catch (err) {
-    return { ok: false, redacted: 0, byTable: {}, error: String(err?.message || err) };
+    return { ok: false, redacted: 0, byTable: {}, error: '数据库清洗失败' };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }

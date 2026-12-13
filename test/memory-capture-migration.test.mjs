@@ -340,7 +340,10 @@ test('产品迁移（§2.6，通用规则）：天工经验转成记忆文件、
   assert.equal(readEvolutionMeta('product_migration', { dataDir }), '1');
   assert.equal(readMigrationStatus(home).product.status, 'done');
   assert.equal(runProductMigration({ dataDir }).state, 'already', '幂等');
-  assert.equal(existsSync(join(dataDir, 'db', 'evolution.db')), true, '旧库保留为备份');
+  assert.equal(res.report.legacyBackup.state, 'moved');
+  assert.equal(res.report.legacyBackup.redaction.ok, true);
+  assert.equal(existsSync(join(res.report.legacyBackup.backupDir, 'evolution.db')), true, '旧库清洗后保留为备份');
+  assert.equal(existsSync(join(dataDir, 'db', 'evolution.db')), false, '旧位置不留原文');
 });
 
 async function connectMcp(dataDir) {

@@ -329,6 +329,9 @@ const POLICY_PRIORITY_KEYS = [
 
 const SENSITIVE_DIAG_KEY_RE = /^(?:authorization|cookie|set-cookie|password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|x-api-key|client[_-]?secret|private[_-]?key)$/i;
 const DIAG_EXTRA_REDACT_RULES = [
+  // 事件读取端已经统一脱敏，导出时沿用诊断包的既有占位符。
+  [/(\b(?:Bearer|Basic)\s+)\[已脱敏:令牌\]/gi, '$1<REDACTED>'],
+  [/\[已脱敏:(?:密钥|令牌)\]/g, '<REDACTED_SECRET>'],
   [/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1<REDACTED>'],
   [/(\b(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|cookie)\s*[:=]\s*["']?)[^\s"',;}\]]{8,}/gi, '$1<REDACTED>'],
   [/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1<REDACTED>@'],

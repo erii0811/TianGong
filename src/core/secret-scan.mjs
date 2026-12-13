@@ -12,11 +12,13 @@
 
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, fstatSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
+import { countLegacyClaudeTriggers, invalidateLegacyClaudeTriggers } from './claude-trigger-migration.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import {
   STRUCTURAL_CREDENTIAL_RULE_IDS,
+  REDACTION_ERROR_ID,
   findContextualTriggerCredentials,
   findCredentials,
   redactCredentials,
@@ -118,7 +120,7 @@ export function countCellSecrets(raw, { strict = false } = {}) {
     }
   }
   const found = findCredentials(text);
-  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.failed) };
+  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.id === REDACTION_ERROR_ID) };
 }
 
 export function redactCell(raw, { strict = false, preserveLayout = false } = {}) {
@@ -247,6 +249,13 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = tr
       result.findings.push({ table: 'memory_triggers', column: 'value', rowid: hit.rowid, count: hit.count, labels: hit.labels });
     }
   }
+  try {
+    const legacy = countLegacyClaudeTriggers(db);
+    if (legacy > 0) {
+      result.total += legacy;
+      result.byTable['memory_triggers.legacy_claude'] = legacy;
+    }
+  } catch { result.ok = false; }
   if (!result.ok) result.error = '部分表或字段无法完整检查';
   return result;
 }
@@ -428,7 +437,7 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
  * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
  * 返回 { ok, redacted, byTable, droppedTriggers, renamedTitles, failed, vacuumed }（整理失败时 ok 为 false）
  */
-export function redactDatabaseFile(dbPath) {
+export function redactDatabaseFile(dbPath, { detached = true } = {}) {
   let db = null;
   try {
     checkDatabasePaths(dbPath);
@@ -439,6 +448,10 @@ export function redactDatabaseFile(dbPath) {
     let res;
     try {
       res = redactDatabaseSecrets(db);
+      const legacy = invalidateLegacyClaudeTriggers(db);
+      res.redacted += legacy.droppedTriggers + legacy.cleanedSnapshots;
+      res.droppedTriggers += legacy.droppedTriggers;
+      res.touchedMemoryIds = [...new Set([...res.touchedMemoryIds, ...legacy.touchedMemoryIds])];
       const hasFts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE name = ?").get(FTS_TABLE));
       if (hasFts && res.redacted > 0 && tableHasColumn(db, 'project_memories', 'guidance')) {
         // 只替换受影响行。旧库未必有完整的附加字段，能从正文和触发器取回的都保留。
@@ -456,6 +469,8 @@ export function redactDatabaseFile(dbPath) {
           put.run(id, row.title || '', row.guidance || '', extra);
         }
       }
+      // 会话检索库采用外部内容表。除触发器增量维护外，重建以清除旧检索段。
+      if (listContentTables(db).virtual.includes('docs_fts')) db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
       db.exec('COMMIT;');
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* noop */ }
@@ -463,7 +478,7 @@ export function redactDatabaseFile(dbPath) {
     }
     optimizeFtsTable(db);
     const compact = compactDatabase(db);
-    const singleFile = db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode === 'delete';
+    const singleFile = !detached || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode === 'delete';
     db.close();
     db = null;
     const check = scanDatabaseFile(dbPath);
@@ -500,6 +515,31 @@ export function scanDatabaseFile(dbPath, { maxFindings = 200 } = {}) {
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
+}
+
+/** 同时检查主库和日志。没有主库时，孤立日志保留并报告，不能触发 SQLite 建库。 */
+export function scanDatabaseFamily(path, { maxFindings = 200, residue = true } = {}) {
+  const out = { ok: true, dbExists: false, total: 0, byTable: {}, findings: [] };
+  try {
+    out.dbExists = Boolean(requirePlainPath(path, { optional: true }));
+    if (out.dbExists) Object.assign(out, scanDatabaseFile(path, { maxFindings }));
+    const labels = new Set();
+    let count = 0;
+    for (const suffix of ['', '-wal', '-journal', '-shm']) {
+      const file = path + suffix;
+      if (!requirePlainPath(file, { optional: true })) continue;
+      if (!out.dbExists) Object.assign(out, { ok: false, error: '缺少主库，保留孤立日志等待恢复' });
+      if (!residue || suffix === '-shm') continue;
+      const bytes = scanFileBytes(file);
+      if (!bytes.ok) Object.assign(out, { ok: false, error: '库文件或日志未能完整读取' });
+      count += bytes.count;
+      for (const label of bytes.labels) labels.add(label);
+    }
+    if (residue) out.residue = { count, labels: [...labels] };
+  } catch {
+    Object.assign(out, { ok: false, error: '无法检查数据库或日志文件' });
+  }
+  return out;
 }
 
 /**
@@ -576,7 +616,7 @@ function countTextSecrets(text, jsonKind) {
     return { count, labels: [...labels], failed };
   }
   const found = findCredentials(text);
-  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.failed) };
+  return { count: found.length, labels: [...new Set(found.map((f) => f.label))], failed: found.some((f) => f.id === REDACTION_ERROR_ID) };
 }
 
 /** 保留缩进、换行风格与首尾空白。 */

@@ -344,6 +344,15 @@ test('存量清洗没完成时产品迁移不写完成标记，下次重试成�
   const db = openEvolutionDb({ dataDir });
   db.exec('DROP TRIGGER block_signal_update;');
   db.close();
+  // 新库修复后，旧库备份仍受同一个触发器阻止，不能提前宣告迁移完成。
+  const blocked = runProductMigration({ dataDir, now: 1800000030000 });
+  assert.equal(blocked.state, 'redaction_failed');
+  assert.notEqual(readEvolutionMeta('product_migration', { dataDir }), '1');
+  const staged = join(resolveTiangongHomeForData(dataDir), 'backups', '.relocating', 'evolution.db');
+  assert.equal(existsSync(staged), true);
+  const retry = new DatabaseSync(staged);
+  retry.exec('DROP TRIGGER block_signal_update;');
+  retry.close();
   const second = runProductMigration({ dataDir, now: 1800000060000 });
   assert.equal(second.state, 'migrated');
   assert.equal(readEvolutionMeta('product_migration', { dataDir }), '1');
@@ -354,11 +363,13 @@ test('数据归位：旧库移入备份时只保留清洗后的副本（字节�
   resetEvolutionDbLocationCache();
   const dataDir = join(makeTempDir('tg-redact-reloc-'), 'plugin-data');
   seedLegacyPluginData(dataDir);
-  assert.equal(runProductMigration({ dataDir, now: 1800000000000 }).state, 'migrated');
+  const migrated = runProductMigration({ dataDir, now: 1800000000000 });
+  assert.equal(migrated.state, 'migrated');
+  assert.equal(migrated.report.legacyBackup.state, 'moved');
+  assert.equal(migrated.report.legacyBackup.redaction.ok, true);
   const reloc = relocateTiangongData({ dataDir, now: 1800000100000 });
-  assert.equal(reloc.report.evolutionDb.state, 'moved');
-  assert.equal(reloc.report.evolutionDb.redaction.ok, true);
-  const backupDb = join(reloc.report.evolutionDb.backupDir, 'evolution.db');
+  assert.equal(reloc.report.evolutionDb.state, 'nothing', '含凭据的旧库在迁移完成前已核验并归位');
+  const backupDb = join(migrated.report.legacyBackup.backupDir, 'evolution.db');
   assert.ok(existsSync(backupDb));
   for (const p of [backupDb, `${backupDb}-wal`, `${backupDb}-journal`]) {
     for (const secret of [GH, GH2, PW, DIGITS]) assert.equal(fileContains(p, secret), false, `备份字节里不得残留原文：${p}`);

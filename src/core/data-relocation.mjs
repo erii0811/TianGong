@@ -38,7 +38,7 @@ import { getReviewTicketDir, LEGACY_REVIEW_TICKET_DIR } from './evolution-scan.m
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { readMigrationStatus, setMigrationSection } from './migration-status.mjs';
 import { getRepoMemorySyncStatePath } from './repo-memory-sync.mjs';
-import { redactDatabaseFile, scanDatabaseFile, scanFileBytes } from './secret-scan.mjs';
+import { checkDatabasePaths, redactDatabaseFile, requirePlainPath, scanDatabaseFile, scanFileBytes } from './secret-scan.mjs';
 import { migrateLegacySkillDrafts } from './skill-library.mjs';
 import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
 
@@ -131,12 +131,15 @@ function removeEmptyDir(dir) {
 /**
  * 暂存目录可用：不存在（用时新建），或是普通目录（不是符号链接、目录联接或文件），不跟随链接写到天工目录之外
  */
-function stagingDirUsable(stagingDir) {
+function stagingDirUsable(stagingDir, legacyPath, homePath) {
   try {
-    const st = lstatSync(stagingDir);
-    return st.isDirectory() && !st.isSymbolicLink();
-  } catch (err) {
-    return err?.code === 'ENOENT';
+    requirePlainPath(stagingDir, { directory: true, optional: true });
+    for (const file of [legacyPath, homePath, join(stagingDir, 'evolution.db')]) {
+      for (const suffix of DB_SIDE_SUFFIXES) requirePlainPath(file + suffix, { optional: true });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -358,15 +361,24 @@ function commitStagedBackup(ctx) {
   } catch (err) {
     redaction = { ok: false, redacted: 0, vacuumed: false, error: String(err?.message || err) };
   }
+  if (!redaction.ok || !redaction.vacuumed) {
+    // 源库可能已移走，暂存件是唯一副本。保留原位重试，不能发布不完整备份。
+    return { state: 'failed', error: 'backup_redaction_failed', redaction };
+  }
   const backupDir = allocateBackupDir(home, nowMs);
   const files = [];
   try {
+    requirePlainPath(backupDir, { directory: true, optional: true });
     mkdirSync(backupDir, { recursive: true });
+    requirePlainPath(backupDir, { directory: true });
+    checkDatabasePaths(stagedMain);
     // 附属文件先落、主库最后落：主库在时间戳目录里即表示这份备份完整
     const names = safeReaddir(stagingDir)
       .filter((n) => n.startsWith('evolution.db') && !n.endsWith('.copying'))
       .sort((a, b) => Number(a === 'evolution.db') - Number(b === 'evolution.db'));
     for (const name of names) {
+      requirePlainPath(join(stagingDir, name));
+      if (lstatSync(join(backupDir, name), { throwIfNoEntry: false })) throw new Error('备份目标已占用');
       renameSync(join(stagingDir, name), join(backupDir, name));
       files.push(name);
     }
@@ -398,7 +410,10 @@ function recoverStagedLegacy(ctx) {
   }
   const stagedMain = join(stagingDir, 'evolution.db');
   if (!existsSync(stagedMain)) {
-    // 只剩附属文件（主库已落入备份）：删掉
+    // 非空日志可能仍含尚未恢复的数据，保留原件。
+    if (['-wal', '-journal'].some((suffix) => lstatSync(stagedMain + suffix, { throwIfNoEntry: false })?.size > 0)) {
+      return { state: 'busy', error: 'orphan_journal' };
+    }
     for (const name of safeReaddir(stagingDir)) safeUnlink(join(stagingDir, name));
     removeEmptyDir(stagingDir);
     return { state: 'none' };
@@ -419,6 +434,7 @@ function recoverStagedLegacy(ctx) {
 function backupLegacyEvolutionDbLocked(ctx) {
   const recovered = recoverStagedLegacy(ctx);
   if (recovered.state === 'busy') return { state: 'busy', error: recovered.error };
+  if (recovered.state === 'committed' && recovered.result.state !== 'moved') return recovered.result;
   const result = processLegacyDbLocked(ctx);
   if (recovered.state !== 'committed') return result;
   // 上一轮留下的旧库本轮已落入备份：旧位置没有要处理的库时以它为本次结果，否则附在结果里
@@ -445,8 +461,11 @@ function processLegacyDbLocked(ctx) {
   if (location.state !== 'home' || !existsSync(homePath) || !quickCheckOk(homePath)) return { state: 'unverified' };
   if (!homeDbIsMigratedCopy(homePath, marker)) return { state: 'unverified', reason: 'home_db_not_migrated_copy' };
   if (!present.includes('')) {
-    // 主库已经移走、只剩 -wal / -shm：归位前做过合并，这些是空的残留，直接删掉，不再拆到另一个备份目录
-    const removed = present.filter((suf) => safeUnlink(`${legacyPath}${suf}`)).map((suf) => `evolution.db${suf}`);
+    // 只要日志仍可能有未并入内容，就不能把它当作已完成归位的空残留。
+    if (present.some((suf) => suf !== '-shm' && lstatSync(legacyPath + suf).size > 0)) {
+      return { state: 'unverified', reason: 'orphan_journal' };
+    }
+    const removed = present.filter((suf) => safeUnlink(legacyPath + suf)).map((suf) => 'evolution.db' + suf);
     return { state: removed.length === present.length ? 'nothing' : 'busy', removedLeftovers: removed };
   }
   // 旧库身份：迁移时写下的记号与标记一致才是迁移时那个库；没有记号的（旧库移走后旧版进程重建的）现在写一个，用来记它的并入水位
@@ -517,7 +536,7 @@ export function backupLegacyEvolutionDb({ dataDir, now } = {}) {
   const stagingDir = join(getTiangongBackupsDir(home), LEGACY_DB_STAGING_DIRNAME);
   if (!DB_SIDE_SUFFIXES.some((suf) => existsSync(`${legacyPath}${suf}`)) && !existsSync(stagingDir)) return { state: 'nothing' };
   const ctx = { dataDir, nowMs, legacyPath, homePath, home, stagingDir, markerPath: getLegacyMigrationMarkerPath({ dataDir }) };
-  if (!stagingDirUsable(stagingDir)) {
+  if (!stagingDirUsable(stagingDir, legacyPath, homePath)) {
     // 暂存目录被换成了链接或文件：不跟随、不动它，留给人工处理
     return { state: 'failed', error: 'staging_dir_not_plain', stagingDir };
   }

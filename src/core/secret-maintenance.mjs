@@ -10,8 +10,11 @@
  * - 零第三方依赖、全链路 Fail-Open
  */
 
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath } from './evolution-db-location.mjs';
+import { redactCredentials } from './privacy-redact.mjs';
+import { LEGACY_REPO_FILE_MOVES, REPO_FILE_NAMES } from './repo-tiangong.mjs';
 import { EVOLVE_RUNS_DIRNAME } from './evolution-contract.mjs';
 import {
   listProjectMemories,
@@ -22,112 +25,161 @@ import {
 } from './evolution-store.mjs';
 import { getPendingSignalsPath, resolvePluginDataDir } from './friction-log.mjs';
 import { redactMemoryFileSecrets, regenerateMemoryDirIndex, scanMemoryFileSecrets } from './memory-service.mjs';
-import { redactDirectorySecrets, redactTextFile, scanDirectorySecrets, scanTextFile } from './secret-scan.mjs';
+import {
+  checkDatabasePaths, redactDatabaseFile, redactDirectorySecrets, redactTextFile, requirePlainPath, scanDatabaseFamily,
+  scanDirectorySecrets, scanTextFile, walkFiles
+} from './secret-scan.mjs';
 import { getTiangongBackupsDir, resolveTiangongHomeForData } from './tiangong-home.mjs';
 
 const MAX_STATE_FILES_SCANNED = 2000;
+const CACHE_NAMES = [
+  'friction-collector-state.json', 'events.jsonl', 'context-ledger.json', 'cache-stats.json', 'update-state.json',
+  'prefix-fingerprints.json', 'model-catalog-cache.json', 'pricing-cache.json', 'quota-samples.json', 'account-timeline.json'
+];
 
-/**
- * 插件数据目录里可能带凭据原文的宿主缓存文件（只列已存在的普通文件；符号链接与链接目录一律跳过，不越出插件数据目录）：
- * 待归并线索队列、采集状态、各工作区送达索引、拦截事件日志、Hook 会话状态（含子代理任务文本队列与待注入提醒）
- * 返回 [{ file, lockPath }]：lockPath 为写入方使用的文件锁（清洗时在锁内改写），没有则为空串
- */
-export function listHostCacheEntries(dataDir) {
+function reportPath(path) {
+  return redactCredentials(path).text;
+}
+
+/** 只枚举明确归天工管理的目录，工作区由调用方显式提供，不依据索引里的任意路径访问仓库。 */
+export function listHostCacheEntries(dataDir, {
+  workspaceRoot = '', maxStateFiles = MAX_STATE_FILES_SCANNED, onFailure = () => {}
+} = {}) {
   const root = resolvePluginDataDir(dataDir);
-  const entries = [
-    { file: getPendingSignalsPath(dataDir), lockPath: '' },
-    { file: join(root, 'friction-collector-state.json'), lockPath: '' }
-  ];
-  try {
-    const projectsDir = join(root, 'projects');
-    if (isPlainDirectory(projectsDir)) {
-      for (const ent of readdirSync(projectsDir, { withFileTypes: true })) {
-        if (ent.isDirectory()) entries.push({ file: join(projectsDir, ent.name, 'memory-index.json'), lockPath: '' });
-      }
+  const home = resolveTiangongHomeForData(dataDir);
+  const entries = [];
+  const file = (path, readOnly = false) => {
+    try {
+      if (!requirePlainPath(path, { optional: true })) return;
+      if (reportPath(path) !== path) return onFailure(path, 'sensitive_path');
+      entries.push({ file: path, lockPath: readOnly ? '' : path + '.lock', readOnly });
+    } catch {
+      onFailure(path, 'unsafe_or_unreadable');
     }
-  } catch {
-    // 没有 projects 目录
-  }
-  const eventsPath = join(root, 'events.jsonl');
-  entries.push({ file: eventsPath, lockPath: `${eventsPath}.lock` });
-  try {
-    const stateDir = join(root, 'state');
-    if (isPlainDirectory(stateDir)) {
-      let n = 0;
-      for (const ent of readdirSync(stateDir, { withFileTypes: true })) {
-        if (n >= MAX_STATE_FILES_SCANNED) break;
-        if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
-        const file = join(stateDir, ent.name);
-        entries.push({ file, lockPath: `${file}.lock` });
-        n += 1;
-      }
+  };
+  const each = (dir, fn) => {
+    try {
+      if (!requirePlainPath(dir, { directory: true, optional: true })) return;
+      for (const name of readdirSync(dir)) if (fn(join(dir, name), name) === false) break;
+    } catch {
+      onFailure(dir, 'read_failed');
     }
-  } catch {
-    // 没有 state 目录
+  };
+  file(getPendingSignalsPath(dataDir));
+  for (const name of CACHE_NAMES) file(join(root, name));
+  file(join(root, 'settings.json'), true);
+  file(join(home, 'config.json'), true);
+  each(join(root, 'projects'), (p) => {
+    if (!requirePlainPath(p, { directory: true })) return;
+    file(join(p, 'memory-index.json'));
+    for (const name of ['policy.json', 'workspace-meta.json', 'bridge-state.json']) file(join(p, name), true);
+  });
+  let n = 0;
+  each(join(root, 'state'), (p, name) => {
+    if (!name.endsWith('.json')) return;
+    if (++n > maxStateFiles) {
+      onFailure(p, 'state_limit');
+      return false;
+    }
+    file(p);
+  });
+  const tree = (dir, readOnly, accept = () => true) => {
+    for (const p of walkFiles(dir, { onFailure })) if (accept(p)) file(p, readOnly);
+  };
+  tree(join(root, 'diagnostics'), false, (p) => /\.jsonl?$/i.test(p));
+  tree(join(root, 'servers'), true);
+  tree(join(root, 'evolution-drafts'), true);
+  tree(join(home, 'skills'), true);
+  tree(join(home, 'state'), true, (p) => /\.jsonl?$/i.test(p));
+  if (workspaceRoot) {
+    for (const name of Object.values(REPO_FILE_NAMES)) file(join(workspaceRoot, '.tiangong', name), true);
+    for (const { legacy } of LEGACY_REPO_FILE_MOVES) file(join(workspaceRoot, '.claude', legacy), true);
+    file(join(workspaceRoot, '.claude', 'launch.json'), true);
   }
-  return entries.filter((e) => isPlainFile(e.file));
+  return entries;
 }
 
-function isPlainDirectory(p) {
-  try {
-    const st = lstatSync(p);
-    return st.isDirectory() && !st.isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-function isPlainFile(p) {
-  try {
-    const st = lstatSync(p);
-    return st.isFile() && !st.isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 宿主缓存文件路径（只列已存在的）
- */
 export function listHostCacheFiles(dataDir) {
   return listHostCacheEntries(dataDir).map((e) => e.file);
 }
 
-/**
- * 「天工演进」本轮目录根：<天工目录>/evolve-runs
- */
 function getEvolveRunsDir(dataDir) {
   return join(resolveTiangongHomeForData(dataDir), EVOLVE_RUNS_DIRNAME);
 }
 
-function scanHostCaches(dataDir) {
-  const out = { total: 0, files: [] };
-  for (const file of listHostCacheFiles(dataDir)) {
-    const res = scanTextFile(file);
-    if (res.count > 0) {
-      out.total += res.count;
-      out.files.push({ file, count: res.count, labels: res.labels });
+function maintainHostCaches(opts, write) {
+  const out = { ok: true, total: 0, files: write ? 0 : [], redacted: 0, failed: 0, failures: [] };
+  const onFailure = (file, reason) => {
+    out.ok = false;
+    out.failed++;
+    if (out.failures.length < 200) out.failures.push({ file: reportPath(file), reason });
+  };
+  for (const { file, lockPath, readOnly } of listHostCacheEntries(opts.dataDir, { ...opts, onFailure })) {
+    if (write && !readOnly) {
+      const res = redactTextFile(file, { lockPath });
+      if (res.changed) {
+        out.files++;
+        out.redacted += res.count;
+      } else if (res.error) onFailure(file, res.reason);
+      continue;
     }
+    const res = scanTextFile(file);
+    if (!res.ok) onFailure(file, res.reason);
+    if (!res.count) continue;
+    out.total += res.count;
+    if (write) onFailure(file, 'manual_review');
+    else out.files.push({ file, count: res.count, labels: res.labels, readOnly });
   }
   return out;
 }
 
-/**
- * 只读扫描全部存量：返回 { ok, clean, total, database, memoryFiles, backups, evolveRuns, hostCaches }
- * total 含数据库逻辑扫描、文件扫描与（逻辑扫描为 0 时）库文件字节级残留
- */
-export function scanAllSecrets({ dataDir } = {}) {
+function databaseCount(scan) {
+  return scan.total || scan.residue?.count || 0;
+}
+
+/** 仅按既有文件检查宿主的会话检索与额度库，不初始化服务、不改变活动库日志模式。 */
+function maintainHostDatabases(dataDir, write) {
+  const out = { ok: true, total: 0, redacted: 0, files: [] };
+  const dir = join(resolvePluginDataDir(dataDir), 'db');
+  try {
+    if (!requirePlainPath(dir, { directory: true, optional: true })) return out;
+    const names = new Set(readdirSync(dir)
+      .filter((n) => /^(?:search-fts|quota(?:-archive-\d{4})?)\.db(?:-wal|-journal|-shm)?$/.test(n))
+      .map((n) => n.replace(/-(?:wal|journal|shm)$/, '')));
+    for (const name of names) {
+      const path = join(dir, name);
+      const check = scanDatabaseFamily(path);
+      const total = databaseCount(check);
+      if (!check.ok) out.ok = false;
+      if (!total && check.ok) continue;
+      if (write && check.ok) {
+        const res = redactDatabaseFile(path, { detached: false });
+        if (!res.ok) out.ok = false;
+        out.redacted += res.redacted;
+      }
+      out.total += total;
+      out.files.push({ file: name, total, ok: check.ok, byTable: check.byTable, residue: check.residue });
+    }
+  } catch {
+    out.ok = false;
+    out.error = '宿主库未完整检查';
+  }
+  return out;
+}
+
+export function scanAllSecrets(opts = {}) {
+  const { dataDir } = opts;
   const database = scanEvolutionSecrets({ dataDir, residue: true });
   const memoryFiles = scanMemoryFileSecrets({ dataDir });
-  const backupsDir = getTiangongBackupsDir(resolveTiangongHomeForData(dataDir));
-  const backups = existsSync(backupsDir) ? scanDirectorySecrets(backupsDir) : { total: 0, files: [] };
-  const evolveRunsDir = getEvolveRunsDir(dataDir);
-  const evolveRuns = existsSync(evolveRunsDir) ? scanDirectorySecrets(evolveRunsDir) : { total: 0, files: [] };
-  const hostCaches = scanHostCaches(dataDir);
-  const residue = Number(database.total || 0) === 0 ? Number(database.residue?.count || 0) : 0;
-  const total = Number(database.total || 0) + residue + Number(memoryFiles.total || 0) + Number(backups.total || 0) +
-    Number(evolveRuns.total || 0) + Number(hostCaches.total || 0);
-  return { ok: true, clean: total === 0, total, database, memoryFiles, backups, evolveRuns, hostCaches };
+  const backups = scanDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)));
+  const evolveRuns = scanDirectorySecrets(getEvolveRunsDir(dataDir));
+  const hostCaches = maintainHostCaches(opts, false);
+  const hostDatabases = maintainHostDatabases(dataDir, false);
+  const sections = [memoryFiles, backups, evolveRuns, hostCaches, hostDatabases];
+  const total = ((database.activeTotal ?? database.total) || database.residue?.count || 0) + (database.legacy ? databaseCount(database.legacy) : 0)
+    + sections.reduce((sum, section) => sum + Number(section.total || 0), 0);
+  const ok = database.ok && sections.every((s) => s.ok !== false && !s.error && !Number(s.failed));
+  return { ok, clean: ok && total === 0, total, database, memoryFiles, backups, evolveRuns, hostCaches, hostDatabases };
 }
 
 function regenerateAllDirIndexes(dataDir) {
@@ -142,51 +194,51 @@ function regenerateAllDirIndexes(dataDir) {
   }
 }
 
-/**
- * 清洗全部存量（调用方负责持有 CLI 独占锁）：返回 { ok, redacted, database, memoryFiles, hostCaches, backups, evolveRuns, pending }
- */
-export function redactAllSecrets({ dataDir, now = Date.now(), skipIfLocked = false } = {}) {
-  // 1. 待归并队列先归并入库（入库时脱敏）；整份消费完后截断，队列文件里不再留旧版本写下的原文
-  const pending = mergePendingSignalsFile({ dataDir, now, skipIfLocked, truncateThresholdBytes: 1 });
-  // 2. 数据库：secure_delete 下清洗，整理检索段，VACUUM 并截断 WAL
-  const database = redactEvolutionSecrets({ dataDir, now, skipIfLocked });
-  // 3. 记忆文件
-  const memoryFiles = redactMemoryFileSecrets({ dataDir, now, skipIfLocked });
-  // 4. 目录索引与送达索引按清洗后的内容重建
-  regenerateAllDirIndexes(dataDir);
+/** 清洗后独立复扫。校验未完成和确认有残留都禁止写入迁移完成标记。 */
+export function redactAllSecrets(opts = {}) {
+  const { dataDir, now = Date.now(), skipIfLocked = false } = opts;
+  let usable = false;
   try {
-    rebuildAllMemoryIndexes({ dataDir, now });
-  } catch {
-    // 送达索引重建失败时由 Sidecar 维护循环再重建
-  }
-  // 5. 剩余的宿主缓存（采集状态、没能截断的队列、旧的送达索引、事件日志、会话状态）按文本清洗；
-  //    事件日志与会话状态在写入方的文件锁内改写
-  const hostCaches = { files: 0, redacted: 0, failed: 0 };
-  for (const { file, lockPath } of listHostCacheEntries(dataDir)) {
-    const res = redactTextFile(file, { lockPath });
-    if (res.changed) {
-      hostCaches.files += 1;
-      hostCaches.redacted += res.count;
-    } else if (res.error) {
-      hostCaches.failed += 1;
+    checkDatabasePaths(getHomeEvolutionDbPath({ dataDir }), { optional: true });
+    checkDatabasePaths(getLegacyEvolutionDbPath({ dataDir }), { optional: true });
+    usable = true;
+  } catch { /* 缺主库的日志和链接留在原位，由复扫报告 */ }
+  let pending = {};
+  let database = { ok: false, redacted: 0, reason: 'database_unavailable' };
+  let memoryFiles = { ok: false, files: 0, redacted: 0, failed: 0 };
+  if (usable) {
+    try {
+      const queue = getPendingSignalsPath(dataDir);
+      if (requirePlainPath(queue, { optional: true }) && scanTextFile(queue).ok) {
+        pending = mergePendingSignalsFile({ dataDir, now, skipIfLocked, truncateThresholdBytes: 1 });
+      }
+    } catch {
+      pending = { failed: true };
+    }
+    database = redactEvolutionSecrets({ dataDir, now, skipIfLocked });
+    if (database.ok || Array.isArray(database.failed)) {
+      memoryFiles = redactMemoryFileSecrets({ dataDir, now, skipIfLocked });
+    }
+    if (database.ok) {
+      regenerateAllDirIndexes(dataDir);
+      try { rebuildAllMemoryIndexes({ dataDir, now }); } catch { /* 重建失败可由维护循环重试，以下按实际磁盘复核 */ }
     }
   }
-  // 6. 天工目录 backups/：旧库备份按库清洗（secure_delete + VACUUM），技能与草案等文本按文本清洗
-  const backupsDir = getTiangongBackupsDir(resolveTiangongHomeForData(dataDir));
-  const backups = existsSync(backupsDir) ? redactDirectorySecrets(backupsDir) : { ok: true, databases: [], textFiles: [], redacted: 0 };
-  // 7. 天工目录 evolve-runs/：本轮导出的 scan / evidence 与提炼会话写回的 proposals.json
-  const evolveRunsDir = getEvolveRunsDir(dataDir);
-  const evolveRuns = existsSync(evolveRunsDir) ? redactDirectorySecrets(evolveRunsDir) : { ok: true, databases: [], textFiles: [], redacted: 0 };
-  const redacted = Number(database.redacted || 0) + Number(memoryFiles.redacted || 0) + hostCaches.redacted +
-    Number(backups.redacted || 0) + Number(evolveRuns.redacted || 0);
+  const hostCaches = maintainHostCaches(opts, true);
+  const hostDatabases = maintainHostDatabases(dataDir, true);
+  const backups = redactDirectorySecrets(getTiangongBackupsDir(resolveTiangongHomeForData(dataDir)));
+  const evolveRuns = redactDirectorySecrets(getEvolveRunsDir(dataDir));
+  const after = scanAllSecrets(opts);
+  const sections = [database, memoryFiles, hostCaches, backups, evolveRuns, hostDatabases];
+  const redacted = sections.reduce((sum, res) => sum + Number(res.redacted || 0), 0);
   return {
-    ok: database.ok !== false && backups.ok !== false && evolveRuns.ok !== false && hostCaches.failed === 0 && !(Number(memoryFiles.failed) > 0),
-    redacted,
-    database,
-    memoryFiles: { files: memoryFiles.files, redacted: memoryFiles.redacted, failed: Number(memoryFiles.failed || 0) },
-    hostCaches,
-    backups,
-    evolveRuns,
+    ok: after.clean && !pending?.failed && sections.every((res) => res.ok !== false) && !(Number(memoryFiles.failed) > 0),
+    redacted, database,
+    memoryFiles: { files: memoryFiles.files, redacted: memoryFiles.redacted, failed: Number(memoryFiles.failed || 0),
+      failures: memoryFiles.failures || [] },
+    hostCaches, hostDatabases, backups, evolveRuns,
+    verification: { ok: after.ok, clean: after.clean, total: after.total,
+      legacy: after.database.legacy ? databaseCount(after.database.legacy) : 0 },
     pending: { inserted: Number(pending?.inserted || 0), truncated: Boolean(pending?.truncated) }
   };
 }
