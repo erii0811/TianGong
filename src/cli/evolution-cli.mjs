@@ -78,6 +78,7 @@ const VALUE_FLAGS = new Set([
   'signal-id',
   'limit',
   'until-id',
+  'batch-id',
   'cutoff-ts',
   'source',
   'project',
@@ -235,7 +236,7 @@ function emitUsage(writeOut) {
     '  scan              --workspace <abs> [--since-days 7] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  evidence          --workspace <abs> --cluster <聚类键> [--signal-id <线索编号>] [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  import-proposals  --workspace <abs> --file <proposals.json> [--data-dir <dir>] [--json]',
-    '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--data-dir <dir>] [--json]',
+    '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
     '  migrate           [--force] [--data-dir <dir>] [--json]        执行产品迁移（天工目录、记忆文件、存量脱敏）',
@@ -385,7 +386,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const review = scanRes.review
         ? {
             ...scanRes.review,
-            command: `node "${cliPath}" mark-reviewed --workspace "${scanRes.workspaceRoot}" --until-id ${scanRes.review.untilId} --cutoff-ts ${scanRes.review.cutoffTs}${dataDirArg} --json`
+            command: `node "${cliPath}" mark-reviewed --workspace "${scanRes.workspaceRoot}" --until-id ${scanRes.review.untilId} --cutoff-ts ${scanRes.review.cutoffTs} --batch-id ${scanRes.review.batchId}${dataDirArg} --json`
           }
         : null;
       emitJsonCompactArrays(
@@ -442,6 +443,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
           workspaceRoot: normRoot,
           untilId,
           cutoffTs,
+          batchId: flags['batch-id'],
           now: nowMs
         }),
         { dataDir, now: nowMs }

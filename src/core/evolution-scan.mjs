@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, sleepSyncMs } from './atomic-fs.mjs';
-import { getAntigravityRoot } from './antigravity-db.mjs';
+import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
 import {
   SHELL_LEVEL_ERROR_CATEGORIES,
   classifyErrorCategory,
@@ -34,6 +34,7 @@ import {
   extractCommandOutcome,
   extractToolCallsFromEntry,
   isAgentScratchPath,
+  readConversationWorkspaceScopes,
   transcriptEntryHash
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
@@ -587,8 +588,27 @@ export function getReviewTicketDir(dataDir) {
   return join(resolveTiangongHomeForData(dataDir), 'state', REVIEW_TICKET_DIR);
 }
 
-function getReviewTicketPath(dataDir, wsHash, untilId, cutoffTs) {
-  return join(getReviewTicketDir(dataDir), `${wsHash}-${untilId}-${cutoffTs}.json`);
+const BATCH_ID = /^[1-9]\d{0,15}-[a-f0-9]{32}$/;
+
+function reviewTicket(wsHash, untilId, cutoffTs, createdMs, selection, expiredIds) {
+  const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
+  return {
+    schemaVersion: 1, workspaceHash: wsHash, untilId, cutoffTs, createdMs,
+    presentedIds: presented.flatMap(c => c.ids),
+    noiseIds: selection.noiseIds, expiredIds,
+    truncatedClusters: selection.clusters.length - presented.length
+  };
+}
+
+// 同一毫秒内工作区回填、编辑升级或上一轮确认都可能改变选取结果。只用扫描水位
+// 无法区分这几批，故命令和文件名都带本批摘要。首轮缺票时还可据此核对重算结果。
+function reviewBatchId(ticket) {
+  const digest = createHash('sha256').update(JSON.stringify(ticket)).digest('hex').slice(0, 32);
+  return ticket.createdMs + '-' + digest;
+}
+
+function receiptPrefix(wsHash, untilId, cutoffTs) {
+  return `evolve_review_acked:${wsHash}:${untilId}:${cutoffTs}:`;
 }
 
 function pruneReviewTickets(dataDir, nowMs) {
@@ -612,38 +632,44 @@ function pruneReviewTickets(dataDir, nowMs) {
 /**
  * 记录本轮实际呈现给提炼会话的线索 ID，mark-reviewed 据此精确标记，避免审阅期间后台回填或新线索导致误标
  */
-function writeReviewTicket(dataDir, ticket, nowMs) {
+function writeReviewTicket(dataDir, ticket, batchId) {
   try {
-    pruneReviewTickets(dataDir, nowMs);
-    atomicWriteFileSync(
-      getReviewTicketPath(dataDir, ticket.workspaceHash, ticket.untilId, ticket.cutoffTs),
-      `${JSON.stringify(ticket)}\n`
-    );
+    const path = join(getReviewTicketDir(dataDir),
+      `${ticket.workspaceHash}-${ticket.untilId}-${ticket.cutoffTs}-${batchId}.json`);
+    const check = () => assertManagedFile(resolveTiangongHomeForData(dataDir), path);
+    check();
+    pruneReviewTickets(dataDir, ticket.createdMs);
+    atomicWriteFileSync(path, `${JSON.stringify(ticket)}\n`, { beforeReplace: check });
     return true;
   } catch {
     return false;
   }
 }
 
-function readReviewTicket(dataDir, wsHash, untilId, cutoffTs) {
-  const p = getReviewTicketPath(dataDir, wsHash, untilId, cutoffTs);
-  try {
-    if (!existsSync(p) || statSync(p).size > MAX_REVIEW_TICKET_BYTES) return null;
-    const raw = readFileSyncWithRetry(p);
-    if (typeof raw !== 'string' || raw.charCodeAt(0) === 0xfeff) return null;
-    const t = JSON.parse(raw);
-    if (!t || t.workspaceHash !== wsHash || t.untilId !== untilId || t.cutoffTs !== cutoffTs) return null;
-    const toIds = (arr) => (Array.isArray(arr) ? arr.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n <= untilId) : []);
-    return {
-      path: p,
-      presentedIds: toIds(t.presentedIds),
-      noiseIds: toIds(t.noiseIds),
-      expiredIds: toIds(t.expiredIds),
-      truncatedClusters: Number(t.truncatedClusters || 0)
-    };
-  } catch {
-    return null;
+function readReviewTicket(dataDir, wsHash, untilId, cutoffTs, batchId) {
+  const dir = getReviewTicketDir(dataDir);
+  const base = `${wsHash}-${untilId}-${cutoffTs}`;
+  let path = join(dir, base + '.json');
+  const home = resolveTiangongHomeForData(dataDir);
+  // 老命令优先读 W1 票据。仅有一张新票据时也可沿用旧参数，多批同水位则无法安全选择。
+  if (!batchId && !assertManagedFile(home, path) && existsSync(dir)) {
+    const candidates = readdirSync(dir).filter(name => name.startsWith(base + '-') && name.endsWith('.json') &&
+      BATCH_ID.test(name.slice(base.length + 1, -5)));
+    if (candidates.length > 1) throw new Error('同一水位有多批审阅票据，请按 scan 返回的完整命令确认');
+    if (candidates.length) batchId = candidates[0].slice(base.length + 1, -5);
   }
+  if (batchId) path = join(dir, base + '-' + batchId + '.json');
+  const st = assertManagedFile(home, path);
+  if (!st) return null;
+  const invalid = new Error('无法核对审阅票据，请重新扫描');
+  if (st.size > MAX_REVIEW_TICKET_BYTES) throw invalid;
+  const t = safeParseObject(readFileSyncWithRetry(path));
+  if (t.schemaVersion !== 1 || t.workspaceHash !== wsHash || t.untilId !== untilId || t.cutoffTs !== cutoffTs ||
+    ![t.createdMs, t.truncatedClusters].every(n => Number.isSafeInteger(n) && n >= 0) ||
+    ![t.presentedIds, t.noiseIds, t.expiredIds].every(arr =>
+      Array.isArray(arr) && arr.every(id => Number.isSafeInteger(id) && id > 0 && id <= untilId)) ||
+    (batchId && batchId !== reviewBatchId(t))) throw invalid;
+  return { ...t, path, batchId };
 }
 
 function isSqliteBusyError(err) {
@@ -748,18 +774,12 @@ export function scanWorkspaceEvolution({
     }
     result.coverage = loadCoverage(db, wsHash, memories);
     db.exec('COMMIT');
-    result.review = { untilId, cutoffTs };
-    writeReviewTicket(resolvedDataDir, {
-      schemaVersion: 1,
-      workspaceHash: wsHash,
-      untilId,
-      cutoffTs,
-      createdMs: nowMs,
-      presentedIds: presented.flatMap((c) => c.ids),
-      noiseIds: selection.noiseIds,
-      expiredIds,
-      truncatedClusters: result.totals.truncatedClusters
-    }, nowMs);
+    const ticket = reviewTicket(wsHash, untilId, cutoffTs, nowMs, selection, expiredIds);
+    const batchId = reviewBatchId(ticket);
+    result.review = { untilId, cutoffTs, batchId };
+    if (!db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(receiptPrefix(wsHash, untilId, cutoffTs) + batchId)) {
+      writeReviewTicket(resolvedDataDir, ticket, batchId);
+    }
 
     const absRoot = resolve(normRoot);
     const pkgDepsCache = { value: undefined };
@@ -810,17 +830,22 @@ export function markWorkspaceEvolveReviewed({
   workspaceRoot,
   untilId,
   cutoffTs,
+  batchId = '',
   now = Date.now()
 } = {}) {
   const safeUntilId = Number(untilId);
   const safeCutoffTs = Number(cutoffTs);
-  if (!Number.isInteger(safeUntilId) || safeUntilId < 0) {
+  if (!Number.isSafeInteger(safeUntilId) || safeUntilId < 0) {
     throw new Error(`--until-id 必须为非负整数，收到：${String(untilId)}`);
   }
-  if (!Number.isInteger(safeCutoffTs) || safeCutoffTs <= 0) {
+  if (!Number.isSafeInteger(safeCutoffTs) || safeCutoffTs <= 0) {
     throw new Error(`--cutoff-ts 必须为正整数毫秒时间戳，收到：${String(cutoffTs)}`);
   }
 
+  const scannedMs = batchId ? Number(String(batchId).split('-')[0]) : 0;
+  if (batchId !== '' && (typeof batchId !== 'string' || !BATCH_ID.test(batchId) || !Number.isSafeInteger(scannedMs))) {
+    throw new Error('--batch-id 无效，请原样执行 scan 输出的 review.command');
+  }
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
   const nowMs = normalizeNowMs(now);
   const resolvedDataDir = resolvePluginDataDir(dataDir);
@@ -835,36 +860,47 @@ export function markWorkspaceEvolveReviewed({
   };
 
   if (existsSync(getEvolutionDbPath(resolvedDataDir))) {
-    const ticket = readReviewTicket(resolvedDataDir, wsHash, safeUntilId, safeCutoffTs);
+    const prefix = receiptPrefix(wsHash, safeUntilId, safeCutoffTs);
+    let ticket;
     const db = openEvolutionDb({ dataDir: resolvedDataDir });
     try {
       runBusyRetry(() => {
         db.exec('BEGIN IMMEDIATE;');
         try {
-          let presentedIds;
-          let noiseIds;
-          let expiredIds;
-          let truncatedClusters;
-          if (ticket) {
-            ({ presentedIds, noiseIds, expiredIds, truncatedClusters } = ticket);
-            // 采集器可在同一行补记后续失败交替，另一会话也可能刚编辑了同一文件。
-            // 持有写事务后重验本轮噪声，不消费 scan 当时没展示过的有效证据。
-            if (noiseIds.length) {
-              const current = db.prepare(`SELECT signal_type, fingerprint, target, payload_json
-                FROM friction_signals WHERE id = ? AND signal_type = 'repeat_file_edit'
-                  AND ${noiseEditSql({ cutoffTs: safeCutoffTs, untilTs: nowMs })} = 0`);
-              noiseIds = noiseIds.filter(id => {
-                const row = current.get(id);
-                return !row || deriveSignalCluster(row).noise;
-              });
+          // 清理票据后也必须识别重发。无批次号的旧命令只能证明水位相同，不能
+          // 证明自己指向后续某一批。只要已有确认就保守返回，不重算剩余行。
+          const completed = batchId
+            ? db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(prefix + batchId)
+            : db.prepare('SELECT 1 FROM schema_meta WHERE key GLOB ? LIMIT 1').get(prefix + '*');
+          if (completed) {
+            db.exec('COMMIT;');
+            summary.source = 'replay';
+            return;
+          }
+          ticket = readReviewTicket(resolvedDataDir, wsHash, safeUntilId, safeCutoffTs, batchId);
+          let selected = ticket;
+          if (!selected) {
+            const selection = loadEvolveSelection(db, {
+              wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId, nowMs: scannedMs || nowMs
+            });
+            const expired = loadExpiredIds(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId });
+            selected = reviewTicket(wsHash, safeUntilId, safeCutoffTs, scannedMs || nowMs, selection, expired);
+            if (batchId && reviewBatchId(selected) !== batchId) {
+              throw new Error('审阅票据缺失，当前线索已变化，请重新扫描');
             }
-          } else {
-            const selection = loadEvolveSelection(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId, nowMs });
-            const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
-            presentedIds = presented.flatMap((c) => c.ids);
-            noiseIds = selection.noiseIds;
-            expiredIds = loadExpiredIds(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId });
-            truncatedClusters = Math.max(0, selection.clusters.length - presented.length);
+          }
+          const { presentedIds, expiredIds, truncatedClusters } = selected;
+          let { noiseIds } = selected;
+          // 采集器可在同一行补记后续失败交替，另一会话也可能刚编辑了同一文件。
+          // 持有写事务后重验原票据及重算得到的噪声，不消费 scan 当时没展示过的有效证据。
+          if (noiseIds.length) {
+            const current = db.prepare(`SELECT signal_type, fingerprint, target, payload_json
+              FROM friction_signals WHERE id = ? AND signal_type = 'repeat_file_edit'
+                AND ${noiseEditSql({ cutoffTs: safeCutoffTs, untilTs: nowMs })} = 0`);
+            noiseIds = noiseIds.filter(id => {
+              const row = current.get(id);
+              return !row || deriveSignalCluster(row).noise;
+            });
           }
           const ids = [...presentedIds, ...noiseIds, ...expiredIds];
           let marked = 0;
@@ -876,6 +912,9 @@ export function markWorkspaceEvolveReviewed({
             ).run(wsHash, ...chunk);
             marked += Number(res?.changes || 0);
           }
+          db.prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)').run(
+            prefix + (ticket?.batchId || batchId || 'legacy'), JSON.stringify({ at: nowMs, marked })
+          );
           db.exec('COMMIT;');
           summary.marked = marked;
           summary.presentedSignals = presentedIds.length;
@@ -891,6 +930,7 @@ export function markWorkspaceEvolveReviewed({
     } finally {
       db.close();
     }
+    if (summary.source === 'replay') return summary;
     if (ticket) {
       try { unlinkSync(ticket.path); } catch { /* 票据清理失败不影响结果，过期后由 scan 清理 */ }
     }
@@ -1136,7 +1176,28 @@ function addDialogue(item, entries, type, payload, signalTs) {
   }
 }
 
-function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, normRoot) {
+// 旧版门禁可能只由命令 cwd 推定项目。事件自身可展示；相邻对话须另核对归属。
+// 当前摘要明确指向其他工作区或项目之外时，不沿用旧的采集时确认。
+function gateTranscriptAllowed(root, conv, wsHash, payload) {
+  try {
+    const file = join(root, 'conversation_summaries.db');
+    const summary = assertManagedFile(root, file)
+      ? readConversationSummaries({ appDataDir: root, conversationIds: [conv] })[0] : null;
+    if (summary?.workspaceUris?.length) {
+      return summary.workspaces.some(ws => ws.path && computeWorkspaceHash(ws.path, { requireExists: false }) === wsHash);
+    }
+    if (summary?.parentConversationId) {
+      const scope = readConversationWorkspaceScopes([conv], { appDataDir: root }).get(conv);
+      return Boolean(!scope?.pending && scope?.workspaceHash === wsHash);
+    }
+    if (summary && (!summary.projectId || summary.projectId === 'outside-of-project')) return false;
+    return Boolean(wsHash && payload.verifiedWorkspaceHash === wsHash);
+  } catch {
+    return false;
+  }
+}
+
+function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, normRoot, wsHash) {
   const conv = String(row.conversation_id || '').trim();
   const signalTs = Number(row.ts) || 0;
   const item = {
@@ -1144,6 +1205,7 @@ function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, nor
     transcriptFound: false
   };
   if (row.skipTranscript || !conv || !isSafeConversationId(conv)) return item;
+  if (cluster.type === 'gate_intercept' && !gateTranscriptAllowed(root, conv, wsHash, payload)) return item;
 
   if (!transcriptCache.has(conv)) {
     const transcriptPath = join(root, 'brain', conv, '.system_generated', 'logs', 'transcript.jsonl');
@@ -1188,8 +1250,9 @@ function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, nor
 function evidenceItems(cluster, appDataDir, normRoot, limit) {
   const root = getAntigravityRoot(appDataDir);
   const transcriptCache = new Map();
+  const wsHash = cluster.type === 'gate_intercept' ? computeWorkspaceHash(normRoot, { requireExists: false }) : '';
   return pickSampleRows(cluster.rows, limit)
-    .map(item => buildEvidenceItem(item, cluster, root, transcriptCache, normRoot));
+    .map(item => buildEvidenceItem(item, cluster, root, transcriptCache, normRoot, wsHash));
 }
 
 /**

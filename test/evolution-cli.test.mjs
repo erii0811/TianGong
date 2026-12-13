@@ -143,7 +143,8 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
   assert.equal(populatedScan.json.clusters[0].count, 2);
   assert.equal(populatedScan.json.clusters[0].sessions, 2);
   assert.equal(populatedScan.json.totals.expiredSignals, 1);
-  assert.match(populatedScan.json.review.command, /mark-reviewed --workspace ".+" --until-id \d+ --cutoff-ts \d+ --data-dir ".+" --json$/);
+  assert.match(populatedScan.json.review.command, /mark-reviewed --workspace ".+" --until-id \d+ --cutoff-ts \d+ --batch-id \d+-[a-f0-9]{32} --data-dir ".+" --json$/);
+  assert.ok(populatedScan.json.review.command.includes('--batch-id ' + populatedScan.json.review.batchId));
   assert.match(populatedScan.json.evidenceCommand, /evidence --workspace ".+" --since-days 7 --cluster "<聚类键>" --data-dir ".+" --json$/);
   assert.ok(
     populatedScan.stdout.split('\n').every((line) => Buffer.byteLength(line, 'utf8') < 8192),

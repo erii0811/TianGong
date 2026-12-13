@@ -3672,7 +3672,7 @@ export async function triggerSemanticEvolveSession({
           workspaceRoot: absRoot,
           sinceDays,
           now: nowMs,
-          reviewCommandFor: (scan) => `node "${cliPath}" mark-reviewed --workspace "${scan.workspaceRoot}" --until-id ${scan.review.untilId} --cutoff-ts ${scan.review.cutoffTs} --data-dir "${dataDirArg}" --json`
+          reviewCommandFor: (scan) => `node "${cliPath}" mark-reviewed --workspace "${scan.workspaceRoot}" --until-id ${scan.review.untilId} --cutoff-ts ${scan.review.cutoffTs} --batch-id ${scan.review.batchId} --data-dir "${dataDirArg}" --json`
         })
       : { ok: false, error: '缺少本轮证据导出器' };
     if (!round?.ok) {
