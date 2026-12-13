@@ -17,6 +17,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
 import { appendEvent } from '../src/core/events.mjs';
@@ -3195,12 +3196,29 @@ test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费�
       }
     });
 
+    // 工具的 cwd 不证明会话归属。没有宿主摘要时先看到待判记录，再模拟摘要到达。
+    await waitFor(() => {
+      if (!existsSync(getEvolutionDbPath(dataDir))) return false;
+      const db = openEvolutionDb({ dataDir, readOnly: true });
+      try {
+        if (!db?.prepare("SELECT 1 FROM sqlite_master WHERE name='evolve_pending_signals'").get()) return false;
+        return !!db.prepare("SELECT 1 FROM evolve_pending_signals WHERE conversation_id='conv-evo-1'").get();
+      } finally { db?.close(); }
+    }, 6000, 25);
+    assert.equal(getEvolutionSummary({ dataDir }).signalsTotal, 0);
+    const summaries = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+    try {
+      summaries.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, workspace_uris TEXT)');
+      summaries.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
+        .run('conv-evo-1', 'project-evo', pathToFileURL(wsDir).href);
+    } finally { summaries.close(); }
     await waitFor(() => {
       const mems = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
       const idx = readMemoryIndex(wsHash, { dataDir });
       const sum = getEvolutionSummary({ dataDir });
       return mems.length >= 3 && idx && idx.entries.length >= 4 && sum.signalsTotal >= 1;
     }, 6000, 25);
+    assert.equal(getEvolutionSummary({ dataDir, workspaceHash: wsHash }).signalsTotal, 1);
 
     const bridgedMems = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
     assert.ok(bridgedMems.some((m) => m.sourceType === 'external'), '开启导入后 Claude 项目记忆应以外部记忆只读导入');
