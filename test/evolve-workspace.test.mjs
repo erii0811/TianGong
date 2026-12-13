@@ -88,9 +88,9 @@ function startFakeLanguageServer({ failRead = false, readMode = null } = {}) {
 test('toAgFolderUri: 与 AG 项目配置同构（盘符小写、冒号编码为 %3A、非 ASCII 逐段编码）', () => {
   assert.equal(toAgFolderUri('C:\\Users\\demo\\.tiangong'), 'file:///c%3A/Users/demo/.tiangong');
   assert.equal(toAgFolderUri('d:/work/项目演示'), `file:///d%3A/work/${encodeURIComponent('项目演示')}`);
-  if (process.platform !== 'win32') {
-    assert.equal(toAgFolderUri('/home/u/.tiangong'), 'file:///home/u/.tiangong');
-  }
+  assert.equal(toAgFolderUri('/home/u/.tiangong'), 'file:///home/u/.tiangong');
+  assert.equal(toAgFolderUri('C:/demo/work/../项目 A/#1%'), 'file:///c%3A/demo/%E9%A1%B9%E7%9B%AE%20A/%231%25');
+  assert.equal(toAgFolderUri('/home/demo/./项目 A/../#1%'), 'file:///home/demo/%231%25');
 });
 
 test('ensureEvolveProject: 首次生成编号先写 config.json 再 CreateProject；再次调用按编号 ReadProjects 查重复用；项目被删后用同一编号重建', async () => {

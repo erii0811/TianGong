@@ -12,7 +12,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import {
@@ -82,7 +82,12 @@ export function getEvolveRunsRoot(opts = {}) {
  * 本机绝对路径转 AG 项目配置里的 folderUri（与 AG 自己写出的格式一致：盘符小写、冒号编码为 %3A）
  */
 export function toAgFolderUri(absPath) {
-  const norm = resolve(String(absPath || '')).replace(/\\/g, '/');
+  // 先识别输入路径的语法，避免宿主的当前目录或盘符污染另一平台的绝对路径。
+  const value = String(absPath || '');
+  let norm;
+  if (/^[A-Za-z]:[\\/]/.test(value)) norm = win32.resolve(value).replace(/\\/g, '/');
+  else if (value.startsWith('/') && !value.startsWith('//')) norm = posix.resolve(value);
+  else norm = resolve(value).replace(/\\/g, '/');
   const drive = /^([A-Za-z]):\/?(.*)$/.exec(norm);
   if (drive) {
     const rest = drive[2] ? drive[2].split('/').map((seg) => encodeURIComponent(seg)).join('/') : '';
