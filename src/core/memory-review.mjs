@@ -9,6 +9,7 @@ import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { openEvolutionDb, readEvolveDeliveryConversationsInTx, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { guardCalibration } from './guard-calibration.mjs';
 import { evaluateMemoryHealth, readMemoryHealthWindow } from './memory-health.mjs';
+import { activeGuardIssuedMsInTx } from './memory-tier-change.mjs';
 import { redactCredentialsDeep, redactCredentialText, redactSensitiveText } from './privacy-redact.mjs';
 import { validateRulePatchDraft } from './rule-patch-files.mjs';
 import { readImportEnabledForDelivery } from './tiangong-home.mjs';
@@ -276,28 +277,36 @@ function memorySummary(m) {
   };
 }
 
-function establishedGuard(m, context, now) {
-  if (m.tier !== 'T3') return false;
-  const { revisions, undone, local } = context(m);
-  const start = revisions.findLast(r => !undone.has(r.id) && r.action === 'tier_change' && json(r.after_json).tier === 'T3');
-  return Boolean(start && start.ts <= now - MONTH && !local.some(e => e.ts >= now - MONTH && e.eventType === 'failed'));
+function establishedGuard(db, m, context, { dataDir, now }) {
+  if (m.tier !== 'T3') return 0;
+  const { revisions, undone, local, contentMs } = context(m);
+  // 撤销降档确实恢复了守卫，但不能抹去停用期。重批和收窄也须用当前执行版本的证据。
+  const latest = revisions.findLast(r => ['tier_change', 'tier_rollback', 'guard_narrow'].includes(r.action));
+  if (!latest || undone.has(latest.id) || json(latest.after_json).tier !== 'T3' ||
+      contentMs > now - MONTH || latest.ts > now - MONTH ||
+      local.some(e => e.ts >= now - MONTH && e.eventType === 'failed')) return 0;
+  const issuedMs = activeGuardIssuedMsInTx(db, m, latest, { dataDir });
+  return issuedMs && issuedMs <= now - MONTH ? latest.id : 0;
 }
 
 /** 审批时重读原提案依赖的守卫，后到的反例和撤销不能被提案生成时的快照掩盖。 */
-export function canRetireInTx(db, memoryId, guardingIds, now) {
-  if (!validId(now) || !Array.isArray(guardingIds) || !guardingIds.length || !guardingIds.every(validId)) return false;
+export function canRetireInTx(db, memoryId, snapshot, { dataDir, now }) {
+  const { guardingIds, guardingRevisionIds } = snapshot;
+  if (!validId(now) || !Array.isArray(guardingIds) || !guardingIds.length || !guardingIds.every(validId) ||
+      !Array.isArray(guardingRevisionIds) || guardingIds.length !== guardingRevisionIds.length ||
+      !guardingRevisionIds.every(validId)) return false;
   const current = readMemorySnapshotInTx(db, memoryId);
   if (!native(current, now) || !soft(current)) return false;
   const context = projections(db, now);
   if (context(current).local.some(e => counter(e) && e.ts >= now - MONTH)) return false;
-  return guardingIds.some(id => {
+  return guardingIds.some((id, i) => {
     const guard = readMemorySnapshotInTx(db, id);
     return native(guard, now) && sameScope(guard, current) && cause(guard) === cause(current) &&
-      establishedGuard(guard, context, now);
+      establishedGuard(db, guard, context, { dataDir, now }) === guardingRevisionIds[i];
   });
 }
 
-function reviewTopic(m, peers, duplicates, context, now) {
+function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
   const ctx = context(m);
   const { contentMs, local, decision } = ctx;
   const { conditions, counts } = decision;
@@ -315,7 +324,7 @@ function reviewTopic(m, peers, duplicates, context, now) {
   const expansion = expansionFor(m, peers, context).slice(-64);
   if (expansion.length) operations.push('expand_scope');
   // 退役针对同一根因的软提醒。不能连同仍在执行的守卫一起删除。
-  const guards = localPeers.filter(p => establishedGuard(p, context, now));
+  const guards = localPeers.map(p => ({ id: p.id, revision: guardRevision(p) })).filter(g => g.revision);
   if (guards.length && !examples.some(e => e.ts >= now - MONTH)) operations.push('retire');
   if (!operations.length) return null;
   const promotion = promotionFor(m, ctx);
@@ -328,7 +337,8 @@ function reviewTopic(m, peers, duplicates, context, now) {
     memory: memorySummary(m), contentMs, operations, conditions, counts, promotion,
     events: evidence.slice(-32).map(eventSummary), eventCount: related.length,
     merge: merge.map(memorySummary), externalDuplicateIds: duplicates,
-    expansion: expansionMeta(expansion), guardingIds: guards.map(g => g.id), calibration, candidates
+    expansion: expansionMeta(expansion), guardingIds: guards.map(g => g.id),
+    ...(guards.length && { guardingRevisionIds: guards.map(g => g.revision) }), calibration, candidates
   };
   return {
     topicKey: 'memory:' + m.id, workspaceHash: m.workspaceHash, signalIds: [],
@@ -369,10 +379,11 @@ export function reviewMemories({
     }
     const topics = [];
     const version = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?');
+    const guardRevision = m => establishedGuard(db, m, contexts, { dataDir, now });
     for (const m of visible) {
       const duplicates = external.filter(o => sameScope(m, o) && normalized(m.body) === normalized(o.body) &&
         m.duplicateOf?.memoryId !== o.id).slice(0, 10).map(o => o.id);
-      const topic = reviewTopic(m, groups.get(cause(m)), duplicates, contexts, now);
+      const topic = reviewTopic(m, groups.get(cause(m)), duplicates, contexts, now, guardRevision);
       if (topic) {
         topic.snapshot.revisionIds = topic.memoryIds.map(id => version.get(id).id);
         topics.push(topic);

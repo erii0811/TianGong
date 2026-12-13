@@ -8,6 +8,7 @@ import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { attachEvolutionRun, importEvolutionReport, startEvolutionRun } from '../src/core/evolution-reports.mjs';
 import { getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
 import { reviewMemories } from '../src/core/memory-review.mjs';
+import { previewTierChange } from '../src/core/memory-tier-change.mjs';
 import {
   createInboxProposal, getMemoryRevision, getProjectMemoryById, listInboxProposals, listMemoryEvents,
   listMemoryRevisions, listProjectMemories, recordMemoryEvents, recordMemoryHits, upsertProjectMemory, withEvolutionWriteTransaction
@@ -19,7 +20,7 @@ import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/ti
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { spyFsPaths } from './helpers/fs-spy.mjs';
 
-function fixture(t) {
+function fixture(t, { withGuard = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-review-actions-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dataDir = mkdirSync(join(dir, 'data'), { recursive: true });
@@ -29,18 +30,34 @@ function fixture(t) {
   const hash = workspaceHash(workspaceRoot);
   const home = resolveTiangongHomeForData(dataDir);
   const add = (title, body = '原有内容') => {
-    const result = saveMemory({ title, body, workspaceRoot, type: 'project', why: '需要复核', howToApply: '测试时' },
-      { ...ctx, now: now - 500 });
+    const type = withGuard ? 'lesson' : 'project';
+    const result = saveMemory({ title, body, workspaceRoot, type, why: '需要复核', howToApply: '测试时' },
+      { ...ctx, now: now - (withGuard ? 40 * 86_400_000 : 500) });
     assert.equal(result.ok, true, result.message);
     return result;
   };
   const memory = add('项目约定');
   const { id, filePath } = memory;
+  if (withGuard) {
+    const memoryId = add('同根因守卫').id;
+    const params = { ...ctx, now: now - 31 * 86_400_000 };
+    const { id: proposalId } = createInboxProposal({
+      targetKind: 'tier_change', workspaceHash: hash, title: '脚本守卫',
+      draftPayload: { memoryId, toTier: 'T3', reason: '约束脚本', guard: { mode: 'warn', patterns: ['node -e :escaped_quote'] } }
+    }, params);
+    const { approvalHash } = previewTierChange({ ...params, proposalId });
+    const res = applyInboxProposalDecision({ ...params, proposalId, approvalHash, decision: 'approved' });
+    assert.ok(res.ok && !res.permitPending && !res.indexPending, res.error);
+  }
   const row = (key = id) => getProjectMemoryById(key, ctx);
   const revisions = (key = id) => listMemoryRevisions(key, ctx);
   const inbox = key => listInboxProposals(ctx).find(item => item.id === key);
   let n = 0;
   function proposal(operation, patch = {}, extra = {}, snapshot = {}, target = id, grant) {
+    if (operation === 'retire') {
+      grant = reviewMemories(ctx).topics.find(topic => topic.snapshot.memory.id === target);
+      assert.ok(grant?.snapshot.operations.includes('retire'));
+    }
     const runDir = join(getEvolveRunsRoot(ctx), 'review-' + ++n);
     mkdirSync(runDir, { recursive: true });
     const topicKey = grant?.topicKey || 'review-' + target;
@@ -99,7 +116,7 @@ test('复审只修改明确提议的触发类别，保留精确指纹、未列�
 
 for (const operation of ['rewrite', 'supersede', 'verify', 'retire']) {
   test('复审处置、批准、双向审计与撤销 ' + operation, t => {
-    const f = fixture(t);
+    const f = fixture(t, { withGuard: operation === 'retire' });
     const original = f.row();
     const patch = operation === 'verify' ? { reviewDueMs: f.now + 5000 } : operation === 'retire' ? {} :
       { body: '更正后的内容', triggers: [{ kind: 'keyword', value: '复核' }] };
@@ -241,7 +258,7 @@ test('外部重复仅标注本项目原生记录，审批时复核开关，原�
 });
 
 test('普通收件箱条目伪造复审动作、回合许可丢失、同一毫秒内同文重存均不能批准', t => {
-  const f = fixture(t);
+  const f = fixture(t, { withGuard: true });
   const fake = createInboxProposal({
     targetKind: 'memory_update', workspaceHash: f.hash, title: '伪造动作',
     draftPayload: { operation: 'retire', memoryId: f.id, action: 'forget', patch: {}, reason: '无权操作' }

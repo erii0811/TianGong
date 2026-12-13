@@ -286,7 +286,7 @@ const TARGET_SCOPES = new Map([
   ['memory_private', 'project_private'], ['memory_global', 'global'], ['memory_shared', 'project_shared']
 ]);
 
-function checkTarget(db, kind, { targetKind, draftPayload: draft }, row) {
+function checkTarget(db, kind, { targetKind, draftPayload: draft }, row, ctx) {
   const { topic, live } = row;
   const ws = topic.workspaceHash;
   scope(topic.allowedTargets.includes(targetKind) && !['memory_stack', 'stale_cleanup'].includes(targetKind));
@@ -324,6 +324,10 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row) {
         if (draft.operation === 'expand_scope') {
           scope(mem.scope === 'project_private' && !Object.keys(draft.patch).length && ids(topic.snapshot?.expansion?.eventIds).length);
         }
+        if (draft.operation === 'retire') {
+          check(canRetireInTx(db, draft.memoryId, topic.snapshot, ctx),
+            'insufficient_evidence', '原守卫已变化或出现新反例，保留原提醒，请重新复审。');
+        }
       }
     } else scope(!draft.operation);
     if (targetKind === 'rule_patch') scope(draft.target === (mem.scope === 'global' ? 'global' : 'project'));
@@ -352,7 +356,7 @@ function linkEvidence(run, refs) {
   };
 }
 
-function validateProposal(db, run, raw, refs) {
+function validateProposal(db, run, raw, refs, ctx) {
   const ws = refs[0].topic.workspaceHash;
   scope(only(raw, ['workspaceHash', 'targetKind', 'title', 'rationale', 'draftPayload', 'evidence']) &&
     (raw.workspaceHash === undefined || raw.workspaceHash === ws) && refs.every(r => r.topic.workspaceHash === ws) &&
@@ -368,7 +372,7 @@ function validateProposal(db, run, raw, refs) {
   if (review) scope(['memory_update', 'tier_change', 'rule_patch'].includes(proposal.targetKind) && validId(draft.memoryId));
   scope(!draft.memoryId || draft.memoryId === raw.draftPayload.memoryId);
   scope(raw.draftPayload.supersedes === undefined || isDeepStrictEqual(raw.draftPayload.supersedes, draft.supersedes));
-  for (const ref of refs) checkTarget(db, run.summary.sourceKind, proposal, ref);
+  for (const ref of refs) checkTarget(db, run.summary.sourceKind, proposal, ref, ctx);
   const evidence = linkEvidence(run, refs);
   if (review && draft.operation === 'expand_scope') {
     scope(refs.length === 1);
@@ -378,7 +382,7 @@ function validateProposal(db, run, raw, refs) {
 }
 
 /** 在审批的写事务内重新核实提案原件、判断及授权。相同标题或相同毫秒时间均不足以认定未发生变化。 */
-export function checkReviewGrantInTx(db, proposalId, { now = Date.now() } = {}) {
+export function checkReviewGrantInTx(db, proposalId, { dataDir, now = Date.now() } = {}) {
   try {
     scope(db?.isTransaction && validId(proposalId));
     const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND target_kind='memory_update' AND status='pending'").get(proposalId);
@@ -395,11 +399,7 @@ export function checkReviewGrantInTx(db, proposalId, { now = Date.now() } = {}) 
       scope(topic.workspaceHash === item.workspace_hash);
       const live = liveEvidence(db, topic, 'review');
       evidence(live.digest === digest);
-      checkTarget(db, 'review', { targetKind: 'memory_update', draftPayload }, { topic, live });
-      if (draftPayload.operation === 'retire' && topic.snapshot.guardingIds !== undefined) {
-        check(canRetireInTx(db, draftPayload.memoryId, topic.snapshot.guardingIds, now),
-          'insufficient_evidence', '原守卫已变化或出现新反例，保留原提醒，请重新复审。');
-      }
+      checkTarget(db, 'review', { targetKind: 'memory_update', draftPayload }, { topic, live }, { dataDir, now });
       if (draftPayload.operation === 'expand_scope') {
         scope(isDeepStrictEqual(topic.snapshot.expansion.eventIds, proof.expansionEventIds));
       }
@@ -441,7 +441,8 @@ function submit(db, opts, run, record) {
   running(run);
   check(run.conversation_id, 'not_attached', '强模型会话尚未绑定，不能提交。');
   const { rows, owners } = bindDecisions(db, run, input);
-  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i]));
+  const now = nowMs(opts);
+  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], { dataDir: opts.dataDir, now }));
   for (const row of rows) {
     if (row.memoryId && row.proposalIndexes.length) {
       decision(row.proposalIndexes.some(index => {
@@ -450,7 +451,6 @@ function submit(db, opts, run, record) {
       }));
     }
   }
-  const now = nowMs(opts);
   const inserted = proposals.map(proposal => {
     const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now });
     check(!result.rejected && validId(result.id), result.reason || 'insert_failed', '提案无法入库，本轮判断与提案已全部回滚。');

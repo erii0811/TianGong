@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
+import { previewTierChange } from '../src/core/memory-tier-change.mjs';
 import {
-  getProjectMemoryById, insertFrictionSignals, listInboxProposals, listMemoryEvents, listMemoryRevisions,
+  createInboxProposal, getProjectMemoryById, insertFrictionSignals, listInboxProposals, listMemoryEvents, listMemoryRevisions,
   openEvolutionDb, recordMemoryEvents, updateMemoryContent, upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
 import {
@@ -239,12 +241,23 @@ test('截断命令只按相同归因来源、工作区、时间、会话和前�
   assert.deepEqual(snapshot.revisionIds, [null]);
 });
 
+function changeTier(memoryId, toTier, ctx) {
+  const draftPayload = { memoryId, toTier, reason: '核对工具参数' };
+  if (toTier === 'T3') draftPayload.guard = { mode: 'warn', patterns: ['node -e :escaped_quote'] };
+  const { id: proposalId } = createInboxProposal({
+    targetKind: 'tier_change', workspaceHash: workspaceHash(ctx.workspaceRoot), title: '调整档位', draftPayload
+  }, ctx);
+  const { approvalHash } = previewTierChange({ ...ctx, proposalId });
+  const res = applyInboxProposalDecision({ ...ctx, proposalId, approvalHash, decision: 'approved' });
+  assert.ok(res.ok && !res.permitPending && !res.indexPending, res.error);
+}
+
 test('复审只在同根因守卫实际升档满三十天且无失守时建议退役旧软提醒', t => {
   const { ctx, memory, event, topic } = fixture(t);
   const guidance = '复核工具参数';
   const reminder = memory({ guidance }, now - 40 * DAY);
   const guard = memory({ guidance }, now - 40 * DAY);
-  assert.ok(updateMemoryContent(guard, { tier: 'T3' }, { ...ctx, now: now - 30 * DAY, action: 'tier_change' }).ok);
+  changeTier(guard, 'T3', { ...ctx, now: now - 30 * DAY });
   assert.equal(topic(reminder, { now: now - 1 }), undefined);
   const current = topic(reminder);
   assert.deepEqual(current.snapshot.operations, ['retire']);
@@ -255,13 +268,12 @@ test('复审只在同根因守卫实际升档满三十天且无失守时建议�
 });
 
 for (const mode of ['still_valid', 'guard_removed', 'guard_failed', 'reminder_missed']) {
-  test('退役审批在写事务内重查原守卫与反例 ' + mode, async t => {
+  test('退役审批在写事务内重查原守卫与反例 ' + mode, t => {
     const { ctx, memory, event } = fixture(t);
-    const { applyInboxProposalDecision } = await import('../src/core/evolution-engine.mjs');
     const guidance = '构建前核对参数';
     const id = memory({ guidance }, now - 40 * DAY);
     const guard = memory({ guidance }, now - 40 * DAY);
-    assert.ok(updateMemoryContent(guard, { tier: 'T3' }, { ...ctx, now: now - 31 * DAY, action: 'tier_change' }).ok);
+    changeTier(guard, 'T3', { ...ctx, now: now - 31 * DAY });
     const round = exportEvolveRound({ ...ctx, kind: 'review' });
     assert.equal(round.topics.length, 1);
     const original = round.topics[0];
@@ -276,14 +288,13 @@ for (const mode of ['still_valid', 'guard_removed', 'guard_failed', 'reminder_mi
       } }]
     }));
     assert.ok(importEvolutionReport({ ...ctx, runId, file }).ok);
-    if (mode === 'guard_removed') {
-      assert.ok(updateMemoryContent(guard, { tier: 'T1' }, { ...ctx, now: now + 1, action: 'tier_change' }).ok);
-    }
+    const retire = () => listInboxProposals({ ...ctx, targetKind: 'memory_update' })[0];
+    if (mode === 'guard_removed') changeTier(guard, 'T1', { ...ctx, now: now + 1 });
     if (mode === 'guard_failed') event(guard, 'failed', { ts: now + 1 }, { reportedExitCode: 1 });
     if (mode === 'reminder_missed') event(id, 'missed', { ts: now + 1 }, { reportedExitCode: 1 });
-    const approved = applyInboxProposalDecision({ ...ctx, now: now + 10, proposalId: listInboxProposals(ctx)[0].id, decision: 'approved' });
+    const approved = applyInboxProposalDecision({ ...ctx, now: now + 10, proposalId: retire().id, decision: 'approved' });
     assert.equal(approved.ok, mode === 'still_valid', approved.error);
-    assert.equal(listInboxProposals(ctx)[0].status, mode === 'still_valid' ? 'approved' : 'pending');
+    assert.equal(retire().status, mode === 'still_valid' ? 'approved' : 'pending');
     assert.equal(getProjectMemoryById(id, ctx).status, mode === 'still_valid' ? 'archived' : 'active');
   });
 }

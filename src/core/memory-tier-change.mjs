@@ -9,12 +9,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { calibratedGuardPatterns, guardCalibration, guardGroupCalibration, guardModeAllowed } from './guard-calibration.mjs';
 import { normalizeGuardPatterns, narrowCommandGuard } from './command-guard.mjs';
 import {
-  guardPermitBatch, guardPermitHash, hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit
+  guardPermitBatch, guardPermitHash, guardPermitIssuedMs, hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit
 } from './command-guard-permit.mjs';
+import { GLOBAL_MEMORY_INDEX_KEY } from './evolution-contract.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, markRevisionRolledBackInTx, openEvolutionDb,
-  readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
+  readMemoryIndex, readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
 } from './evolution-store.mjs';
+import { hostAllows } from './memory-delivery-format.mjs';
 import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 import { isInsideMemoryDir, readMemoryFile } from './memory-files.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -116,7 +118,7 @@ function unsafeWarnScopes(rows) {
   return unsafe;
 }
 
-// 只有签发新许可时才读正文。旧版纯数据库记忆没有文件，已经绑定文件的记忆必须仍为同一原件。
+// 旧版纯数据库记忆没有文件，已经绑定文件的记忆必须仍为同一原件。
 function canPublishGuard(db, id, ctx) {
   const m = readMemorySnapshotInTx(db, id);
   if (!m || m.memoryType !== 'lesson' || m.health === 'conflicted' || !m.body.trim() ||
@@ -127,6 +129,24 @@ function canPublishGuard(db, id, ctx) {
   return file && !file.encodingBlocked && !file.invalidId && (!file.id || file.id === id) &&
     file.contentHash === m.contentHash && file.title === m.title &&
     file.body === m.body.replace(/\r\n?/g, '\n').trim();
+}
+
+/** 退役会撤掉另一条提醒，须同时核对生效修订、当前配置、实际送达索引和许可。只读，不在复审时修复。 */
+export function activeGuardIssuedMsInTx(db, memory, revision, ctx) {
+  try {
+    const { id, workspaceHash } = memory;
+    const guard = readGuard(db, id);
+    const approved = normalizeApprovedGuard(json(revision.evidence_json)?.afterGuard);
+    if (!guard || guard.workspaceHash !== workspaceHash || !isDeepStrictEqual(guard, approved)) return 0;
+    const issuedMs = guardPermitIssuedMs(id, guard, ctx);
+    if (!issuedMs || issuedMs < revision.ts || !canPublishGuard(db, id, ctx)) return 0;
+    const index = readMemoryIndex(workspaceHash || GLOBAL_MEMORY_INDEX_KEY, ctx);
+    const entry = index?.entries.find(e => e.id === id);
+    if (entry?.tier !== 'T3' || entry.scope !== memory.scope || entry.sourceType !== 'native' ||
+        entry.memoryType !== 'lesson' || !hostAllows(entry) || !isDeepStrictEqual(entry.guard, guard)) return 0;
+    if (guard.mode === 'warn' && unsafeWarnScopes(guardRows(db)).has(workspaceHash)) return 0;
+    return issuedMs;
+  } catch { return 0; }
 }
 
 function matchesTierScope(db, m, item, proof) {
@@ -239,7 +259,7 @@ export function syncGuardPermits(ctx) {
         if (!canPublishGuard(db, id, ctx)) {
           revokeGuardPermit(id, ctx);
           pending++;
-        } else if (!publishGuardPermit(id, guard, ctx)) pending++;
+        } else if (!publishGuardPermit(id, guard, { ...ctx, onlyMissing: true })) pending++;
       }
       return pending + unsafe.size;
     }, ctx);
