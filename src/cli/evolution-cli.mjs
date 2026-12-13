@@ -9,7 +9,7 @@
  */
 
 import { existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
 import { INBOX_STATUSES } from '../core/evolution-contract.mjs';
@@ -34,6 +34,7 @@ import {
   reconcileMemoryFiles
 } from '../core/memory-service.mjs';
 import { redactAllSecrets, scanAllSecrets } from '../core/secret-maintenance.mjs';
+import { redactSearchCacheEntry } from '../core/search-cache-maintenance.mjs';
 import { redactCredentialsDeep, redactCredentialText } from '../core/privacy-redact.mjs';
 import { unsafeMemoryPath } from '../core/tiangong-home.mjs';
 import {
@@ -76,6 +77,7 @@ const VALUE_FLAGS = new Set([
   'app-data-dir',
   'cluster',
   'signal-id',
+  'expected-sha256',
   'limit',
   'until-id',
   'batch-id',
@@ -132,6 +134,9 @@ function parseCliArgs(argv) {
     const hasInline = eqIdx > 2;
     const key = hasInline ? token.slice(2, eqIdx) : token.slice(2);
     const inlineVal = hasInline ? token.slice(eqIdx + 1) : '';
+    if ((command === 'redact-search-cache' || command === 'redact-secrets') && Object.hasOwn(flags, key)) {
+      return { error: '清洗参数不能重复', command, flags };
+    }
 
     if (BOOL_FLAGS.has(key)) {
       if (hasInline) {
@@ -244,6 +249,8 @@ function emitUsage(writeOut) {
     '  relocate          [--data-dir <dir>] [--json]                  数据归位：旧库与旧技能草案移入天工目录备份（migrate 已包含）',
     '  scan-secrets      [--workspace <abs>] [--data-dir <dir>] [--json] 只读扫描存量库、记忆文件、备份、宿主缓存和显式指定的仓库（未扫全退出码 1，有命中退出码 2）',
     '  redact-secrets    [--workspace <abs>] [--data-dir <dir>] [--json] 清洗凭据并重建索引（独占锁），指定仓库的文件仅报告',
+    '  redact-search-cache --data-dir <abs> --id <正整数> --expected-sha256 <原字段摘要> [--json]',
+    '                    只清洗指定搜索文档的命令或报错字段并同步全文索引。操作前请备份，校验摘要须与原字段的 UTF-8 字节一致。',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
     '  import-status     [--source claude] [--data-dir <dir>] [--json]  外部来源导入状态（已导入、已跳过、未关联、读取失败）',
     '  import-enable     [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  开启导入并立即同步一轮',
@@ -347,7 +354,8 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     return EVOLUTION_CLI_EXIT_CODES.OK;
   }
   if (error) {
-    emitJson(writeOut, { ok: false, command: command || '', error });
+    const cleaning = command === 'redact-search-cache' || command === 'redact-secrets';
+    emitJson(writeOut, { ok: false, command: command || '', error: cleaning ? '清洗参数无效，请核对命令帮助' : error });
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
   if (!command) {
@@ -606,7 +614,26 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       return res.clean && res.total === 0 ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.PARTIAL;
     }
 
+    if (command === 'redact-search-cache') {
+      // 不走全局锁和维护入口。单库的路径、内容版本及排他锁由维护函数核实。
+      const id = Number(flags.id);
+      const expectedSha256 = String(flags['expected-sha256'] || '').toLowerCase();
+      if (Object.keys(flags).some(k => !['data-dir', 'id', 'expected-sha256', 'json'].includes(k)) ||
+          !isAbsolute(flags['data-dir'] || '') || !/^[1-9]\d*$/.test(flags.id || '') ||
+          !Number.isSafeInteger(id) || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
+        emitJson(writeOut, { ok: false, error: '需指定数据目录绝对路径、文档编号和原字段的 SHA-256 摘要' });
+        return EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
+      const res = redactSearchCacheEntry({ dataDir: flags['data-dir'], id, expectedSha256 });
+      emitJson(writeOut, res);
+      return res.ok && res.verified ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
     if (command === 'redact-secrets') {
+      if (Object.keys(flags).some(k => !['data-dir', 'workspace', 'json'].includes(k))) {
+        emitJson(writeOut, { ok: false, error: '全量清洗不支持指定范围。未执行清洗，请核对命令帮助。' });
+        return EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
       const workspaceRoot = flags.workspace === undefined ? '' : resolveRequiredWorkspace(flags).normRoot;
       const res = withExclusiveLock(
         () => redactAllSecrets({ dataDir, workspaceRoot, skipIfLocked: false, now: nowMs }),
