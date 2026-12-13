@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNoiseErrorCategory } from './error-fingerprint.mjs';
 import { MAX_MEMORY_TRIGGER_VALUE_CHARS } from './evolution-contract.mjs';
+import { normalizeEvolutionPolicy, readEvolutionPolicyInTx } from './evolution-policy.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, normalizeTriggerInputs, queueMemoryHealthIndexInTx,
   readEvolveDeliveryConversationsInTx, readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
@@ -110,7 +111,7 @@ function broadTriggers(memory, reminders, wrong) {
  * 同时满足多个条件时保留全部，纠正优先暂停，守不住不妨碍修复其他会话的漏送。
  */
 export function evaluateMemoryHealth(memory, evidence, {
-  now = Date.now(), automatic = false, contentMs = 0, idleStartMs = 0, idleSinceMs = 0, isDismissed
+  now = Date.now(), automatic = false, contentMs = 0, idleStartMs = 0, idleSinceMs = 0, isDismissed, policy
 } = {}) {
   const created = Number(memory.createdMs) || now;
   const since = Math.max(created, contentMs);
@@ -158,8 +159,9 @@ export function evaluateMemoryHealth(memory, evidence, {
     used: used.size, held: held.size, failed: failed.size, missed: missed.size,
     reminders: reminders.size, misdelivered: wrong.size
   };
-  const under = missed.size >= 2;
-  const over = reminders.size >= 5 && wrong.size * 2 > reminders.size;
+  const { missedSessions, reminderCount } = normalizeEvolutionPolicy(policy);
+  const under = missed.size >= missedSessions;
+  const over = reminders.size >= reminderCount && wrong.size * 2 > reminders.size;
   const outdated = (memory.reviewDueMs > 0 && memory.reviewDueMs <= now) ||
     [...anchors.values()].includes('anchor_broken');
   const idle = !memory.pinned && !corrected && now - Math.max(since, idleSinceMs, lastUsedMs) >= WINDOW;
@@ -218,7 +220,7 @@ function adjustmentEvidence(decision, events) {
 }
 
 // 自动治理需要同一条 memory_save 的创建修订和创建事件。旧快照、手工导入或仅有 auto 字段均走审批。
-function readContext(db, memory, now, excluded = readEvolveDeliveryConversationsInTx(db)) {
+function readContext(db, memory, now, excluded = readEvolveDeliveryConversationsInTx(db), policy = readEvolutionPolicyInTx(db)) {
   const { revisions, undone, adoptedMs, contentMs, idleStartMs, idleSinceMs, isDismissed } = readMemoryHealthWindow(db, memory, now);
   const events = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
@@ -235,13 +237,38 @@ function readContext(db, memory, now, excluded = readEvolveDeliveryConversations
     json(origin.after_json).governance === 'auto' &&
     events.some(e => e.eventType === 'created' && e.channel === 'memory_save' && e.detail.revisionId === origin.id) &&
     !revisions.some(r => r.actor === 'approval' && r.action !== 'health_adjust');
-  const decision = evaluateMemoryHealth(memory, events, { now, automatic, contentMs, idleStartMs, idleSinceMs, isDismissed });
+  const decision = evaluateMemoryHealth(memory, events, { now, automatic, contentMs, idleStartMs, idleSinceMs, isDismissed, policy });
   return { decision, automatic, latestRevisionId: revisions.at(-1)?.id || 0, events };
 }
 
 function changed(memory, decision) {
   return ['health', 'tier', 'rankScore', 'status'].some(k => memory[k] !== decision[k]) ||
     decision.addedTriggers.length > 0 || decision.removedTriggers.length > 0;
+}
+
+// 主状态仅一项，问题清单可同时命中。先用索引和语义门槛粗筛，再沿用日调对正文版本、
+// 证据撤销和提炼会话的排除规则；只读，不补触发器、不写修订。
+export function readHealthIssuesInTx(db, { now, policy, workspaceHash }) {
+  const { missedSessions } = normalizeEvolutionPolicy(policy);
+  const rows = db.prepare(`
+    SELECT e.memory_id FROM memory_events e JOIN project_memories m ON m.id=e.memory_id
+    WHERE m.status='active' AND m.source_type='native' AND (? IS NULL OR m.workspace_hash=?)
+      AND e.ts <= ? AND (e.event_type='failed' OR (e.event_type='missed' AND e.ts >= ?))
+    GROUP BY e.memory_id,e.event_type
+    HAVING COUNT(DISTINCT e.conversation_id) >= CASE WHEN e.event_type='failed' THEN 2 ELSE ? END
+  `).all(workspaceHash, workspaceHash, now, now - WINDOW, missedSessions);
+  const excluded = readEvolveDeliveryConversationsInTx(db);
+  const issues = new Map();
+  for (const { memory_id: id } of rows) {
+    if (issues.has(id)) continue;
+    try {
+      const memory = readMemorySnapshotInTx(db, id);
+      issues.set(id, readContext(db, memory, now, excluded, policy).decision.conditions);
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+    }
+  }
+  return issues;
 }
 
 function adjust(db, before, decision, events, now, proposalId = 0) {
@@ -312,6 +339,7 @@ function daily(db, ctx) {
   if (last && now - last < DAY) return { ...result, skipped: true, reason: 'daily_limit' };
   const indexedThrough = Number(readMeta.get(LAST_EVENT)?.value || 0);
   const excluded = readEvolveDeliveryConversationsInTx(db);
+  const policy = readEvolutionPolicyInTx(db);
   const memories = db.prepare(`
     SELECT id FROM project_memories
     WHERE status = 'active' AND source_type = 'native' AND created_ms <= ? ORDER BY id
@@ -320,7 +348,7 @@ function daily(db, ctx) {
     const memory = readMemorySnapshotInTx(db, id);
     let context;
     try {
-      context = readContext(db, memory, now, excluded);
+      context = readContext(db, memory, now, excluded, policy);
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err;
       result.deferred.push({ memoryId: id, reason: 'invalid_evidence' });

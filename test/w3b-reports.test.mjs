@@ -14,6 +14,7 @@ import {
   recordMemoryEvents, releaseExclusiveLock, upsertProjectMemory, withEvolutionWriteTransaction
 } from '../src/core/evolution-store.mjs';
 import { calibratedGuardPatterns } from '../src/core/guard-calibration.mjs';
+import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
 function fixture(t) {
@@ -117,6 +118,32 @@ test('旧提案不能伪造回合身份或覆盖已绑定的报告证据', t => 
   assert.equal(createInboxProposal({ ...other, title: '伪造来源', evidence: before.evidence }, ctx).reason, 'invalid_source');
   assert.equal(inbox().length, 1);
 });
+
+for (const variant of ['workspace', 'kind', 'collision']) {
+  test('提炼入箱后不能越过登记范围或覆盖后写记忆 ' + variant, t => {
+    const { start, ctx, inbox, workspace, ws } = fixture(t);
+    const run = start();
+    assert.ok(run.attach().ok && run.submit().ok);
+    const item = inbox()[0];
+    if (variant === 'collision') {
+      const other = upsertProjectMemory({ workspaceHash: ws, scope: 'project_private', sourceType: 'native',
+        title: item.draftPayload.title, guidance: '事后重新确认的内容', category: 'lesson' }, ctx);
+      assert.ok(other.id);
+    }
+    const decision = applyInboxProposalDecision({
+      ...ctx, proposalId: item.id, decision: 'approved',
+      workspaceRoot: variant === 'workspace' ? join(workspace, '..') : workspace,
+      ...(variant === 'kind' ? { targetKind: 'memory_global' } : {})
+    });
+    assert.equal(decision.ok, false);
+    assert.equal(inbox()[0].status, 'pending');
+    const db = openEvolutionDb({ ...ctx, readOnly: true });
+    try {
+      const rows = db.prepare('SELECT guidance FROM project_memories').all();
+      assert.deepEqual(rows.map(row => row.guidance), variant === 'collision' ? ['事后重新确认的内容'] : []);
+    } finally { db.close(); }
+  });
+}
 
 test('旧申请无事务时不得直写，事务内去重校验项目、目标和草稿', t => {
   const { ctx, proposal, ws, other, inbox } = fixture(t);

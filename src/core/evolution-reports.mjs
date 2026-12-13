@@ -115,10 +115,15 @@ function liveEvidence(db, topic, kind) {
     'FROM friction_signals WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(JSON.stringify(signalIds));
   const events = db.prepare('SELECT * FROM memory_events WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id')
     .all(JSON.stringify(eventIds));
-  const memories = db.prepare('SELECT id,scope,workspace_hash,source_type,title,guidance,content_hash,created_ms,tier,memory_type,health ' +
+  const memories = db.prepare('SELECT id,scope,workspace_hash,source_type,title,guidance,content_hash,created_ms,tier,memory_type,health, ' +
+    '(SELECT MAX(r.id) FROM memory_revisions r WHERE r.memory_id=project_memories.id) AS revision ' +
     "FROM project_memories WHERE status='active' AND id IN (SELECT value FROM json_each(?)) ORDER BY id")
     .all(JSON.stringify(memoryIds));
   evidence(signals.length === signalIds.length && events.length === eventIds.length && memories.length === memoryIds.length);
+  if (kind === 'review' && topic.snapshot.revisionIds !== undefined) {
+    const revisions = new Map(memories.map(m => [m.id, m.revision]));
+    evidence(isDeepStrictEqual(topic.snapshot.revisionIds, memoryIds.map(id => revisions.get(id))));
+  }
   for (const signal of signals) {
     scope(kind === 'global' || signal.workspace_hash === workspaceHash);
     evidence(deriveSignalCluster(signal).key === topic.topicKey);
@@ -294,6 +299,32 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row) {
   if (draft.memoryId) {
     const mem = live.memories.find(m => m.id === draft.memoryId);
     scope(mem && mem.source_type === 'native' && ['project_private', 'global'].includes(mem.scope));
+    if (kind === 'review') {
+      const primary = topic.snapshot?.memory?.id ?? topic.memoryIds[0];
+      scope(mem.id === primary);
+      if (targetKind === 'tier_change' && topic.snapshot?.promotion) {
+        const expected = topic.snapshot.candidates?.find(item => item.targetKind === 'tier_change')?.draftPayload;
+        scope(expected && expected.toTier === draft.toTier && expected.fromTier === draft.fromTier &&
+          expected.guard?.mode === draft.guard?.mode &&
+          isDeepStrictEqual([...expected.guard.patterns].sort(), [...draft.guard.patterns].sort()));
+      }
+      if (targetKind === 'memory_update') {
+        const allowed = topic.snapshot?.operations;
+        scope(!Array.isArray(allowed) || allowed.includes(draft.operation));
+        const duplicate = draft.patch?.duplicateOf?.memoryId;
+        if (duplicate) {
+          scope(topic.snapshot.externalDuplicateIds?.includes(duplicate) &&
+            live.memories.some(m => m.id === duplicate && m.source_type === 'external' && m.scope === mem.scope));
+        }
+        for (const mergeId of draft.mergeIds || []) {
+          scope(topic.snapshot.merge?.some(m => m.id === mergeId) &&
+            live.memories.some(m => m.id === mergeId && m.source_type === 'native' && m.scope === mem.scope));
+        }
+        if (draft.operation === 'expand_scope') {
+          scope(mem.scope === 'project_private' && ids(topic.snapshot?.expansion?.eventIds).length);
+        }
+      }
+    } else scope(!draft.operation);
     if (targetKind === 'rule_patch') scope(draft.target === (mem.scope === 'global' ? 'global' : 'project'));
     if (targetKind === 'tier_change') {
       scope(mem.tier !== 'T4' && (!draft.fromTier || draft.fromTier === mem.tier) &&
@@ -304,9 +335,8 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row) {
     const targetScope = TARGET_SCOPES.get(targetKind);
     const workspaceHash = targetScope === 'global' ? '' : ws;
     scope(!findMemoryUniqueKeyOwnerInTx(db, { workspaceHash, scope: targetScope, title: draft.title }));
-    for (const id of draft.supersedes || []) {
-      scope(live.memories.some(m => m.id === id && m.source_type === 'native' && m.scope === targetScope));
-    }
+    // 有原件要取代时使用带版本校验的复审修订，新增提案不能顺带归档其他记忆。
+    scope(!draft.supersedes?.length);
   }
 }
 
@@ -315,7 +345,7 @@ function linkEvidence(run, refs) {
   const signalIds = union('signalIds');
   const eventIds = union('eventIds');
   return {
-    source: 'evolve_report', runId: run.id, topicKeys: refs.map(r => r.topic.topicKey),
+    source: 'evolve_report', runId: run.id, sourceKind: run.summary.sourceKind, topicKeys: refs.map(r => r.topic.topicKey),
     memoryIds: union('memoryIds'), signalIds, eventIds, count: signalIds.length + eventIds.length || 1,
     sessions: [...new Set(refs.flatMap(r => r.live.sessions))]
   };
@@ -326,14 +356,51 @@ function validateProposal(db, run, raw, refs) {
   scope(only(raw, ['workspaceHash', 'targetKind', 'title', 'rationale', 'draftPayload', 'evidence']) &&
     (raw.workspaceHash === undefined || raw.workspaceHash === ws) && refs.every(r => r.topic.workspaceHash === ws) &&
     (raw.evidence === undefined || only(raw.evidence, [])));
-  const result = validateProposalInput(raw);
+  const review = run.summary.sourceKind === 'review';
+  const normalized = review && raw.targetKind === 'memory_update' && raw.draftPayload?.operation === undefined
+    ? { ...raw, draftPayload: { ...raw.draftPayload, operation: raw.draftPayload?.action === 'forget' ? 'retire' : 'rewrite' } }
+    : raw;
+  const result = validateProposalInput(normalized);
   check(result.ok, 'invalid_proposal', '本轮包含无效提案，请核对目标类型、草案字段和守卫校准要求。');
   const proposal = result.value;
   const draft = proposal.draftPayload;
+  if (review) scope(['memory_update', 'tier_change', 'rule_patch'].includes(proposal.targetKind) && validId(draft.memoryId));
   scope(!draft.memoryId || draft.memoryId === raw.draftPayload.memoryId);
   scope(raw.draftPayload.supersedes === undefined || isDeepStrictEqual(raw.draftPayload.supersedes, draft.supersedes));
   for (const ref of refs) checkTarget(db, run.summary.sourceKind, proposal, ref);
-  return { ...proposal, workspaceHash: ws, evidence: linkEvidence(run, refs) };
+  const evidence = linkEvidence(run, refs);
+  if (review && draft.operation === 'expand_scope') {
+    scope(refs.length === 1);
+    evidence.expansionEventIds = ids(refs[0].topic.snapshot.expansion.eventIds);
+  }
+  return { ...proposal, workspaceHash: ws, evidence };
+}
+
+/** 在审批的写事务内重新核实提案原件、判断及授权。相同标题或相同毫秒时间均不足以认定未发生变化。 */
+export function checkReviewGrantInTx(db, proposalId) {
+  try {
+    scope(db?.isTransaction && validId(proposalId));
+    const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND target_kind='memory_update' AND status='pending'").get(proposalId);
+    scope(item);
+    const proof = JSON.parse(item.evidence_json);
+    const draftPayload = JSON.parse(item.draft_payload_json);
+    scope(proof.source === 'evolve_report' && proof.sourceKind === 'review' && draftPayload.operation);
+    const run = loadRun(db, proof.runId);
+    scope(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === 'review');
+    const records = db.prepare("SELECT evidence_json FROM evolve_decisions WHERE run_id=? AND verdict IN ('accepted','merged') AND overturned_ms IS NULL")
+      .all(run.id).map(d => JSON.parse(d.evidence_json)).filter(d => d.proposalIds?.includes(proposalId));
+    scope(records.length > 0);
+    for (const { topic, digest } of records) {
+      scope(topic.workspaceHash === item.workspace_hash);
+      const live = liveEvidence(db, topic, 'review');
+      evidence(live.digest === digest);
+      checkTarget(db, 'review', { targetKind: 'memory_update', draftPayload }, { topic, live });
+      if (draftPayload.operation === 'expand_scope') {
+        scope(isDeepStrictEqual(topic.snapshot.expansion.eventIds, proof.expansionEventIds));
+      }
+    }
+    return { ok: true };
+  } catch (err) { return failure(err); }
 }
 
 function persistDecisions(db, run, rows, proposals, now) {

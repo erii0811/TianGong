@@ -2390,7 +2390,7 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
 
       if (existing) {
         const prior = safeParseJsonObject(existing.evidence_json);
-        if ((prior.source === 'evolve_report') !== fromReport ||
+        if ((prior.source === 'evolve_report') !== fromReport || (fromReport && prior.sourceKind !== inEvidence.sourceKind) ||
             dbInTx && (existing.workspace_hash !== workspaceHash || existing.target_kind !== targetKind ||
             existing.draft_payload_json !== draftPayloadJson)) {
           return { rejected: true, reason: 'dedupe_conflict' };
@@ -2401,6 +2401,7 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
           for (const key of ['memoryIds', 'signalIds', 'eventIds']) {
             mergedEvidence[key] = [...new Set([...(prior[key] || []), ...inEvidence[key]])].slice(-4096);
           }
+          if (inEvidence.expansionEventIds) mergedEvidence.expansionEventIds = inEvidence.expansionEventIds;
         }
         db.prepare('UPDATE evolution_inbox SET evidence_json = ? WHERE id = ?').run(
           JSON.stringify(redactCredentialsDeep(mergedEvidence).value),

@@ -262,9 +262,10 @@ test('本轮证据导出与启动提示: 导出 scan.json / evidence.json 到天
   const scan = JSON.parse(readFileSync(round.scanFile, 'utf8'));
   assert.equal(scan.workspaceRoot.replace(/\\/g, '/').toLowerCase(), ws.replace(/\\/g, '/').toLowerCase());
   assert.ok(round.runDir.startsWith(resolveTiangongHomeForData(dataDir)));
-  const prompt = buildEvolveRoundPrompt({ workspaceRoot: ws, runDir: round.runDir, cliPath: 'C:/p/dist/evolution-cli.mjs', dataDir: 'C:/d', sinceDays: 7, rulesPath: getEvolveRulesPath({ dataDir }) });
+  const prompt = buildEvolveRoundPrompt({ workspaceRoot: ws, runId: 5, runDir: round.runDir, cliPath: 'C:/p/dist/evolution-cli.mjs', dataDir: 'C:/d', sinceDays: 7, rulesPath: getEvolveRulesPath({ dataDir }) });
   assert.match(prompt, /本轮目录：.+（scan\.json、evidence\.json；提案写入 proposals\.json）/);
-  assert.match(prompt, /import-proposals --workspace ".+" --file ".+\/proposals\.json" --data-dir "C:\/d" --json/);
+  assert.match(prompt, /import-proposals --workspace ".+" --run-id 5 --file ".+\/proposals\.json" --data-dir "C:\/d" --json/);
+  assert.equal(buildEvolveRoundPrompt({ workspaceRoot: ws, runDir: round.runDir, cliPath: 'C:/p/dist/evolution-cli.mjs' }), '');
   assert.equal(/ scan --workspace| evidence --workspace/.test(prompt), false);
   assert.ok(prompt.split('\n').length <= 10, '启动提示只有本轮参数');
 
@@ -297,7 +298,12 @@ test('SB-13 提炼目录只清理自己的轮次，跳过并报告联接，不�
   assert.ok(existsSync(join(root, '000-user')));
   assert.ok(!existsSync(first.runDir));
   symlinkSync(outside, first.runDir, 'junction');
-  assert.equal(exportEvolveRound(opts).ok, false);
+  // 每次独占新目录。即使旧目录名被联接占用，也不能写入或清掉该联接。
+  const next = exportEvolveRound(opts);
+  assert.equal(next.ok, true);
+  assert.notEqual(next.runDir, first.runDir);
+  assert.equal(next.skippedLinks, 2);
+  assert.ok(existsSync(first.runDir));
   rmSync(root, { recursive: true });
   symlinkSync(outside, root, 'junction');
   assert.equal(exportEvolveRound(opts).ok, false);

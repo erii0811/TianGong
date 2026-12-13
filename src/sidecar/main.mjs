@@ -16,8 +16,12 @@ import {
   DEFAULT_ANCHOR_THROTTLE_MS,
   auditMemoryAnchors,
   formatDeterministicMiningSummary,
-  runDeterministicMining
+  runDeterministicMining,
+  triggerSemanticEvolveSession
 } from '../core/evolution-engine.mjs';
+import { exportEvolveRound } from '../core/evolve-round-export.mjs';
+import { runEvolutionSchedule } from '../core/evolution-scheduler.mjs';
+import { reviewMemories } from '../core/memory-review.mjs';
 import {
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
@@ -161,6 +165,9 @@ function isFrictionCollectionEnabledFromSettings(settings) {
 function createEvolutionMaintainer({
   dataDir,
   appDataDir,
+  quotaSamplesPath,
+  env,
+  fetchImpl,
   claudeConfigDir,
   workspaceRoots: initialWorkspaceRoots,
   workspaceRoot: initialWorkspaceRoot,
@@ -200,6 +207,7 @@ function createEvolutionMaintainer({
   let lastOkAt = 0;
   let lastMergeAt = 0;
   let lastCollectAt = 0;
+  let lastScheduleAt = 0;
   let lastAttributionAt = 0;
   let lastHealthAdjustmentAt = 0;
   let lastMemoryCycle = null;
@@ -740,6 +748,20 @@ function createEvolutionMaintainer({
     }
 
     const health = adjustAfterAudit(attribution, now);
+    // 复用维护串行队列，停机后不再创建会话。收集关闭也须调度每周复审与策略校准。
+    if (!stopped && (!lastScheduleAt || now - lastScheduleAt >= DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS)) {
+      lastScheduleAt = now;
+      try {
+        const schedule = await runEvolutionSchedule({
+          dataDir, appDataDir, quotaSamplesPath, reviewMemories,
+          launch: request => triggerSemanticEvolveSession({
+            ...request, dataDir, appDataDir, quotaSamplesPath, env, fetchImpl, exportRound: exportEvolveRound,
+            recheck: info => stopped ? { ok: false, reason: 'stopped' } : request.recheck(info)
+          })
+        });
+        if (schedule?.runId) emitUpdated({ action: 'evolveRun', runId: schedule.runId });
+      } catch { /* 自动提炼故障不阻断已有的维护、开关和采集。 */ }
+    }
     const miningCreated =
       Number(mining?.r1?.proposalsCreated || 0) +
       Number(mining?.r2?.proposalsCreated || 0);
@@ -1696,6 +1718,9 @@ export async function startSidecar(options = {}) {
     evolutionMaintainer = createEvolutionMaintainer({
       dataDir,
       appDataDir: effectiveEvolutionAppDataDir,
+      quotaSamplesPath: options.quotaSamplesPath,
+      env: options.env || process.env,
+      fetchImpl: options.fetchImpl || globalThis.fetch,
       claudeConfigDir: options.claudeConfigDir,
       workspaceRoots: options.workspaceRoots,
       workspaceRoot: options.workspaceRoot,

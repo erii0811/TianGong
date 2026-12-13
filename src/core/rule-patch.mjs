@@ -234,6 +234,13 @@ export function approveRulePatch(opts = {}) {
       const plan = makePlan(db, opts);
       const hash = hashOf(plan);
       check(hash === opts.approvalHash, 'preview_changed', '目标、差异或关联记忆已变化，请重新预览后批准。');
+      if (plan.memoryId) {
+        const proof = parseCheckedJson(db.prepare('SELECT evidence_json FROM evolution_inbox WHERE id=?').get(plan.proposalId).evidence_json);
+        if (proof?.source === 'evolve_report' && proof.sourceKind === 'review') {
+          const gate = opts.checkReviewPromotionInTx?.(db, plan.memoryId, opts);
+          check(gate?.eligible, 'promotion_not_ready', gate?.reason || '改写后的失守证据不足');
+        }
+      }
       confirm(plan, opts);
       assertVacant(db, plan);
       const ts = nowOf(opts);

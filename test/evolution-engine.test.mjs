@@ -1417,7 +1417,7 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
   assert.equal(failMsg, '演进挖掘失败（disk_io_error）');
 });
 
-test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash 会话、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {
+test('triggerSemanticEvolveSession: 归入「天工演进」项目启动强模型、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {
   const dataDir = makeTempDir('tg-sem-evo-data-');
   const wsDir = makeTempDir('tg-sem-evo-ws-');
   const now = Date.parse('2026-12-10T22:00:00Z');
@@ -1507,7 +1507,7 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   assert.equal(calledFetch, 0);
 
   // 4) 正常拉起：先 ListConversations；首次创建「天工演进」项目（CreateProject）并写工作区规则，导出本轮证据，
-  //    再以 projectId 调用 CreateConversation（固定 flash，启动提示只保留本轮参数）
+  //    再以 projectId 调用 CreateConversation（主会话强模型，启动提示只保留本轮参数）
   const requests = [];
   let runningConvs = [];
   const knownProjects = new Set();
@@ -1534,7 +1534,8 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
       return {
         ok: true,
         status: 200,
-        text: async () => JSON.stringify({ conversation: { id: 'conv-evolve-12345678' } })
+        text: async () => JSON.stringify({ conversation: { id: requests.filter(r => r.url.endsWith('/CreateConversation')).length === 1
+          ? 'conv-evolve-12345678' : 'conv-evolve-another' } })
       };
     }
     return { ok: false, status: 404, text: async () => 'not found' };
@@ -1542,6 +1543,10 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
 
   const summariesDir = makeTempDir('tg-summaries-dir-');
   openEvolutionDb({ dataDir }).close();
+  insertFrictionSignals([{
+    uid: 'round-a', ts: now - 10, signalType: 'cmd_fail', workspaceHash: computeWorkspaceHash(wsDir),
+    payload: { command: 'node --wrong-arg', category: 'unknown_cli_option', errorSummary: 'bad option' }
+  }], { dataDir, now });
   const launchRes = await triggerSemanticEvolveSession({
     workspaceRoot: wsDir,
     workspaceName: 'DemoRepo',
@@ -1556,14 +1561,15 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   assert.equal(launchRes.ok, true, launchRes.summary);
   assert.equal(launchRes.alreadyRunning, false);
   assert.equal(launchRes.conversationId, 'conv-evolve-12345678');
-  assert.equal(launchRes.model, 'flash');
+  assert.equal(launchRes.model, 'gemini-4-neon-xhigh');
+  assert.ok(launchRes.runId > 0);
   assert.match(launchRes.summary, /DemoRepo/);
-  assert.match(launchRes.summary, /flash/);
+  assert.match(launchRes.summary, /gemini-4-neon-xhigh/);
 
   const createCall = requests.find((r) => r.url.endsWith('/CreateConversation'));
   assert.ok(createCall, '应调用 CreateConversation');
   assert.equal(createCall.headers['x-antigravity-csrf-token'], 'secret-csrf');
-  assert.equal(createCall.body.model, 'flash');
+  assert.equal(createCall.body.model, 'gemini-4-neon-xhigh');
   assert.ok(createCall.body.tags.includes('tiangong-evolve'));
   const projectId = readEvolveProjectId({ dataDir }).projectId;
   assert.ok(projectId, '项目编号先写入天工目录 config.json');
@@ -1587,6 +1593,7 @@ test('triggerSemanticEvolveSession: 归入「天工演进」项目拉起 flash �
   const promptText = createCall.body.prompt?.[0]?.text || '';
   assert.match(promptText, /tiangong-evolve\.md/);
   assert.match(promptText, /dist\/evolution-cli\.mjs" import-proposals --workspace/);
+  assert.ok(promptText.includes('--run-id ' + launchRes.runId));
   assert.ok(promptText.includes(launchRes.runDir.replace(/\\/g, '/')), '启动提示给出本轮目录');
   assert.equal(/ evidence --workspace| scan --workspace/.test(promptText), false, '启动提示不再要求会话自己运行 scan / evidence');
   assert.equal(createCall.body.title, '天工语义提炼：DemoRepo');

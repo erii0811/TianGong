@@ -18,6 +18,8 @@ import {
   getEvolutionDecision, getEvolutionReport, importEvolutionReport, listEvolutionReports
 } from '../core/evolution-reports.mjs';
 import { getEvolveRunsRoot } from '../core/evolve-workspace.mjs';
+import { reviewMemories } from '../core/memory-review.mjs';
+import { readEvolutionPolicy } from '../core/evolution-policy.mjs';
 import { requirePlainPath } from '../core/secret-scan.mjs';
 import {
   collectClusterEvidence,
@@ -257,6 +259,7 @@ function emitUsage(writeOut) {
     '                    verdict 为 accepted、merged 或 discarded。提案下标从 0 开始，证据由天工核对并补入。',
     '  report            [--workspace <abs>] [--before-id <回合编号>] [--limit 30] [--data-dir <dir>] [--json]',
     '  report            (--run-id <回合编号> | --decision-id <判断编号>) [--data-dir <dir>] [--json]',
+    '  review-memories   [--workspace <abs>] [--data-dir <dir>] [--json]  只读复审线索与建议，不发起会话或写入提案',
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
@@ -485,6 +488,14 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       return EVOLUTION_CLI_EXIT_CODES.OK;
     }
 
+    if (command === 'review-memories') {
+      const result = reviewMemories({
+        dataDir, now: nowMs, policy: readEvolutionPolicy({ dataDir }),
+        workspaceHash: flags.workspace ? resolveRequiredWorkspace(flags).wsHash : undefined
+      });
+      emitJson(writeOut, result);
+      return result.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
     if (command === 'report') {
       const runId = flags['run-id'];
       const decisionId = flags['decision-id'];

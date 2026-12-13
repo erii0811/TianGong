@@ -116,6 +116,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
 
   assert.deepEqual(DEFAULT_SETTINGS.modules.quotaGuard.evolution, {
     enabled: true,
+    autoEvolveEnabled: true,
     frictionCollectionEnabled: true,
     instantMemoryEnabled: true,
     memoryRecallEnabled: true,

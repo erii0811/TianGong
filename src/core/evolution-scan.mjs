@@ -789,6 +789,7 @@ export function scanWorkspaceEvolution({
   workspaceRoot,
   sinceDays = 7,
   evidenceLimit = 0,
+  issueTicket = true,
   now = Date.now()
 } = {}) {
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
@@ -865,11 +866,13 @@ export function scanWorkspaceEvolution({
     }
     result.coverage = loadCoverage(db, wsHash, memories);
     db.exec('COMMIT');
-    const ticket = reviewTicket(wsHash, untilId, cutoffTs, nowMs, selection, expiredIds);
-    const batchId = reviewBatchId(ticket);
-    result.review = { untilId, cutoffTs, batchId };
-    if (!db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(receiptPrefix(wsHash, untilId, cutoffTs) + batchId)) {
-      writeReviewTicket(resolvedDataDir, ticket, batchId);
+    if (issueTicket) {
+      const ticket = reviewTicket(wsHash, untilId, cutoffTs, nowMs, selection, expiredIds);
+      const batchId = reviewBatchId(ticket);
+      result.review = { untilId, cutoffTs, batchId };
+      if (!db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(receiptPrefix(wsHash, untilId, cutoffTs) + batchId)) {
+        writeReviewTicket(resolvedDataDir, ticket, batchId);
+      }
     }
 
     const absRoot = resolve(normRoot);

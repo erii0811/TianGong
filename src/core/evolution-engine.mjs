@@ -70,8 +70,12 @@ import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import {
-  applyMemoryForget, applyMemoryPatch, materializeMemoryFile, isMemoryHealthFileCurrent, flushMemoryHealthIndexes
+  attachEvolutionRun, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun
+} from './evolution-reports.mjs';
+import {
+  applyMemoryForget, applyMemoryPatch, applyReviewOperation, materializeMemoryFile, isMemoryHealthFileCurrent, flushMemoryHealthIndexes
 } from './memory-service.mjs';
+import { checkReviewDuplicateInTx, checkReviewExpansionInTx, checkReviewPromotionInTx } from './memory-review.mjs';
 import { approveSettingCalibration, validateSettingCalibration } from './evolution-calibration.mjs';
 import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
 import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
@@ -90,6 +94,7 @@ import {
 } from './workspace-key.mjs';
 
 export const EVOLVE_CONVERSATION_TAG = 'tiangong-evolve';
+export const EVOLVE_MODEL = 'gemini-4-neon-xhigh';
 export const EVOLVE_SUGGEST_THRESHOLD = 20;
 const SEMANTIC_EVOLVE_COOLDOWN_MS = 60 * 1000;
 const SEMANTIC_EVOLVE_LIST_TIMEOUT_MS = 4000;
@@ -647,7 +652,7 @@ function validateMemoryDraftExtras(draft) {
 /**
  * 校验记忆修订提案的补丁（字段白名单 + 长度上限）
  */
-function validateMemoryUpdatePatch(rawPatch) {
+function validateMemoryUpdatePatch(rawPatch, operation) {
   if (!isPlainObject(rawPatch)) return { ok: false, reason: 'memory_update.patch 必须为对象' };
   const out = {};
   for (const [key, limit] of Object.entries(MEMORY_PATCH_STRING_FIELDS)) {
@@ -656,6 +661,7 @@ function validateMemoryUpdatePatch(rawPatch) {
     const value = rawPatch[key].trim();
     if (value.length > limit) return { ok: false, reason: `memory_update.patch.${key} 超过 ${limit} 字上限` };
     if (key === 'title' && !value) return { ok: false, reason: 'memory_update.patch.title 不能为空' };
+    if (operation && key === 'body' && !value) return { ok: false, reason: '复审不能清空记忆正文' };
     out[key] = value;
   }
   if (rawPatch.memoryType !== undefined) {
@@ -687,10 +693,58 @@ function validateMemoryUpdatePatch(rawPatch) {
         .filter((k) => ['error_category', 'command', 'path', 'keyword', 'behavior'].includes(k));
     }
   }
-  if (Object.keys(out).length === 0) return { ok: false, reason: 'memory_update.patch 至少包含一项修订' };
+  if (operation === 'verify') {
+    if (!Number.isSafeInteger(rawPatch.reviewDueMs) || rawPatch.reviewDueMs <= 0) {
+      return { ok: false, reason: '核实后请给出下次复核的毫秒时间戳' };
+    }
+    out.reviewDueMs = rawPatch.reviewDueMs;
+  }
+  if (operation === 'merge' && rawPatch.duplicateOf !== undefined) {
+    const ref = rawPatch.duplicateOf;
+    if (!isPlainObject(ref) || !Number.isSafeInteger(ref.memoryId) || ref.memoryId < 1 ||
+        Object.keys(rawPatch).length !== 1 || Object.keys(ref).length !== 1) {
+      return { ok: false, reason: '外部重复标注只能引用一条已核实的原件' };
+    }
+    out.duplicateOf = { memoryId: ref.memoryId };
+  }
+  if (operation && Object.keys(rawPatch).some(k => !Object.hasOwn(out, k))) {
+    return { ok: false, reason: '复审补丁含不支持的字段，请核对修订范围' };
+  }
+  if (!Object.keys(out).length && operation !== 'expand_scope') return { ok: false, reason: 'memory_update.patch 至少包含一项修订' };
   return { ok: true, value: out };
 }
 
+function reviewFields(draft, patch) {
+  const { operation, action, memoryId, mergeIds, parts } = draft;
+  if (operation === undefined && mergeIds === undefined && parts === undefined) return { ok: true, value: {} };
+  const invalid = { ok: false, reason: '复审动作、原记忆、合并编号或拆分字段不合法' };
+  if (!['rewrite', 'merge', 'split', 'supersede', 'verify', 'retire', 'expand_scope'].includes(operation) ||
+      (operation === 'retire') !== (action === 'forget') || !Number.isSafeInteger(memoryId) ||
+      Object.keys(draft).some(k => !['memoryId', 'action', 'reason', 'patch', 'operation', 'mergeIds', 'parts'].includes(k)) ||
+      (operation !== 'merge' && mergeIds !== undefined) || (operation !== 'split' && parts !== undefined) ||
+      (operation === 'retire' && Object.keys(draft.patch || {}).length)) return invalid;
+  const value = { operation };
+  if (operation === 'merge') {
+    if (patch.duplicateOf) return mergeIds === undefined ? { ok: true, value } : invalid;
+    if (!Array.isArray(mergeIds) || !mergeIds.length || mergeIds.length > 10 ||
+        new Set(mergeIds).size !== mergeIds.length ||
+        !mergeIds.every(id => Number.isSafeInteger(id) && id > 0 && id !== memoryId)) return invalid;
+    value.mergeIds = [...mergeIds];
+  }
+  if (operation === 'split') {
+    if (!Array.isArray(parts) || !parts.length || parts.length > 10 || !patch.body) return invalid;
+    value.parts = [];
+    for (const part of parts) {
+      if (!isPlainObject(part) || Object.keys(part).some(k =>
+        !['title', 'guidance', 'why', 'howToApply', 'memoryType', 'description', 'triggers'].includes(k))) return invalid;
+      const extra = validateMemoryDraftExtras(part);
+      if (!extra.ok || typeof part.title !== 'string' || !part.title.trim() || part.title.length > MAX_MEMORY_TITLE_CHARS ||
+          typeof part.guidance !== 'string' || !part.guidance.trim() || part.guidance.length > MAX_MEMORY_BODY_CHARS) return invalid;
+      value.parts.push({ title: part.title.trim(), guidance: part.guidance.trim(), ...extra.value });
+    }
+  }
+  return { ok: true, value };
+}
 export function validateProposalInput(raw) {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: '提案必须为 JSON 对象' };
@@ -842,11 +896,14 @@ export function validateProposalInput(raw) {
     if (!reasonText) {
       return { ok: false, reason: 'memory_update.reason 不能为空' };
     }
-    const patchCheck = action === 'update' ? validateMemoryUpdatePatch(draft.patch) : { ok: true, value: {} };
+    const patchCheck = action === 'update' ? validateMemoryUpdatePatch(draft.patch, draft.operation) : { ok: true, value: {} };
     if (!patchCheck.ok) return patchCheck;
+    const review = reviewFields(draft, patchCheck.value);
+    if (!review.ok) return review;
     validatedDraft = {
       memoryId,
       action,
+      ...review.value,
       reason: safeTruncateChars(reasonText, MAX_PROPOSAL_RATIONALE_CHARS),
       patch: patchCheck.value
     };
@@ -2556,6 +2613,14 @@ function applyMemoryUpdateProposal({ proposal, draft, workspaceRoot, normalizedW
     return { ok: false, skipped: false, reason: 'invalid_proposal', error: validation.reason };
   }
   const vd = validation.value.draftPayload;
+  if (vd.operation) {
+    const res = applyReviewOperation({
+      dataDir: resolvedDataDir, proposalId: proposal.id, workspaceRoot: workspaceRoot || normalizedWsRoot || '',
+      now: nowMs, validatedDraft: vd, checkReviewGrantInTx, checkReviewExpansionInTx, checkReviewDuplicateInTx
+    });
+    if (!res.ok) return { ...res, error: res.error || res.message || '复审内容已变化，请重新核对差异' };
+    return { ...res, decision: 'approved', targetKind: 'memory_update', proposalId: proposal.id };
+  }
   const res = applyMemoryChangeDirect({
     dataDir: resolvedDataDir,
     memoryId: vd.memoryId,
@@ -2695,12 +2760,19 @@ export function applyInboxProposalDecision({
 
   const rawDraft = proposal.draftPayload || {};
   const cleanStackTagOverride = typeof stackTag === 'string' ? stackTag.trim() : '';
+  const fromReport = proposal.evidence?.source === 'evolve_report';
+  if (fromReport && (effectiveKind !== proposal.targetKind || cleanStackTagOverride ||
+      (proposal.workspaceHash && workspaceRoot && normalizedWsHash !== proposal.workspaceHash))) {
+    return { ok: false, reason: 'scope_mismatch', error: '提炼报告绑定了原项目和写入范围，请按原提案审批。' };
+  }
   const draft = cleanStackTagOverride
     ? { ...rawDraft, stackTag: cleanStackTagOverride }
     : rawDraft;
 
   if (effectiveKind === 'tier_change' || effectiveKind === 'rule_patch') {
-    const context = { dataDir: resolvedDataDir, proposalId: proposal.id, approvalHash, now: nowMs, skipIfLocked };
+    const context = {
+      dataDir: resolvedDataDir, proposalId: proposal.id, approvalHash, now: nowMs, skipIfLocked, checkReviewPromotionInTx
+    };
     const result = effectiveKind === 'tier_change'
       ? approveTierChange(context, isMemoryHealthFileCurrent)
       : approveRulePatch({
@@ -2745,6 +2817,7 @@ export function applyInboxProposalDecision({
 
     const upsertRes = materializeMemoryFile(null, {
       proposalId: proposal.id,
+      createOnly: fromReport,
       workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : '',
       upsert: {
         workspaceHash: memWsHash,
@@ -3052,7 +3125,7 @@ export function applyInboxProposalDecision({
 }
 
 // =============================================================================
-// 6. 一键语义提炼（经本机 ConversationService 拉起隔离轻量 /evolve 会话）
+// 6. 手动与自动提炼（经本机 ConversationService 创建强模型会话）
 // =============================================================================
 
 /**
@@ -3159,7 +3232,7 @@ export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
 }
 
 /**
- * 通过本机 Antigravity ConversationService 拉起隔离轻量（flash）语义提炼会话
+ * 通过本机 Antigravity ConversationService 拉起独立的强模型提炼、复审或定点改判会话
  * - 三重护栏：独占锁检查 + 同工作区运行态防并发 + 非 BYOK 低配额保护
  * - 会话归入「天工演进」专用工作区（§7.5）：首次自动创建 AG 项目并写工作区规则（提炼协议），
  *   本轮证据由 exportRound 预先导出到天工目录下的本轮目录，启动提示只保留本轮参数
@@ -3168,6 +3241,11 @@ export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
 export async function triggerSemanticEvolveSession({
   workspaceRoot = '',
   workspaceName = '',
+  kind = 'semantic',
+  decisionId = null,
+  automatic = false,
+  recheck = null,
+  policy = null,
   sinceDays = 7,
   dataDir,
   appDataDir,
@@ -3199,8 +3277,19 @@ export async function triggerSemanticEvolveSession({
     };
   }
 
-  const rawRoot = String(workspaceRoot || '').trim();
-  if (!rawRoot) {
+  if (!['semantic', 'global', 'review', 'reconsider'].includes(kind) ||
+      (kind !== 'reconsider' && decisionId !== null) ||
+      automatic && (kind === 'reconsider' || typeof recheck !== 'function' ||
+        effectiveSettings?.modules?.quotaGuard?.evolution?.autoEvolveEnabled === false)) {
+    return { ok: false, skipped: true, code: 'INVALID_REQUEST', summary: '提炼参数或自动触发条件不完整。' };
+  }
+  const decision = kind === 'reconsider' ? getEvolutionDecision({ dataDir: resolvedDataDir, decisionId }) : null;
+  if (decision && !decision.decision?.canReconsider) {
+    return { ok: false, skipped: true, code: 'RECONSIDER_UNAVAILABLE',
+      summary: decision.error || '该主题已有改判回合，或原证据已变化。请刷新报告。' };
+  }
+  const rawRoot = kind === 'semantic' ? String(workspaceRoot || '').trim() : '';
+  if (kind === 'semantic' && !rawRoot) {
     return {
       ok: false,
       skipped: false,
@@ -3209,11 +3298,13 @@ export async function triggerSemanticEvolveSession({
     };
   }
 
-  let absRoot;
-  let wsHash;
+  let absRoot = '';
+  let wsHash = decision?.topic.workspaceHash || '';
   try {
-    absRoot = normalizeWorkspaceRoot(rawRoot, { collapseWorktree: true, requireExists: true });
-    wsHash = computeWorkspaceHash(absRoot, { requireExists: false });
+    if (rawRoot) {
+      absRoot = normalizeWorkspaceRoot(rawRoot, { collapseWorktree: true, requireExists: true });
+      wsHash = computeWorkspaceHash(absRoot, { requireExists: false });
+    }
   } catch {
     return {
       ok: false,
@@ -3227,10 +3318,12 @@ export async function triggerSemanticEvolveSession({
   const rulesPath = getEvolveRulesPath({ dataDir: resolvedDataDir, tiangongHome });
   const unsafeLaunch = { ok: false, skipped: true, code: 'SECRET_DETECTED', summary: '提炼参数含疑似凭据，已取消启动，请检查目录与名称' };
   if ([rawRoot, absRoot, workspaceName, resolvedDataDir, appDataDir, pluginRoot, rulesPath].some(unsafeMemoryPath)) return unsafeLaunch;
-  const wsLabel = String(workspaceName || '').trim() || basename(absRoot) || wsHash.slice(0, 8);
-  const wsTag = `ws:${wsHash.slice(0, 12)}`;
+  const label = { global: '全局提炼', review: '记忆复审', reconsider: '定点改判 #' + decisionId }[kind];
+  const wsLabel = label || String(workspaceName || '').trim() || basename(absRoot) || wsHash.slice(0, 8);
+  const key = kind === 'semantic' ? wsHash : kind === 'reconsider' ? 'reconsider-' + decisionId : kind;
+  const wsTag = 'ws:' + (kind === 'semantic' ? key.slice(0, 12) : key);
 
-  if (semanticEvolveLaunchingWorkspaces.has(wsHash)) {
+  if (semanticEvolveLaunchingWorkspaces.has(key)) {
     return {
       ok: false,
       skipped: true,
@@ -3302,7 +3395,10 @@ export async function triggerSemanticEvolveSession({
     };
   }
 
-  semanticEvolveLaunchingWorkspaces.add(wsHash);
+  semanticEvolveLaunchingWorkspaces.add(key);
+  const run = { dataDir: resolvedDataDir, now: nowMs, tiangongHome };
+  let pendingRun = null;
+  let failure = 'launch_failed';
   try {
     // 1) 通过本地 ListConversations 检测同工作区是否已有正在运行的语义提炼会话（含客户端 tags 二次核验）
     const listRes = await callLocalConversationService(
@@ -3347,14 +3443,14 @@ export async function triggerSemanticEvolveSession({
           workspaceRoot: absRoot,
           workspaceHash: wsHash,
           workspaceName: wsLabel,
-          model: 'flash',
+          model: EVOLVE_MODEL,
           summary: `「${wsLabel}」已有语义提炼会话正在运行（${shortId}），完成后待审提案将自动同步到收件箱。`
         };
       }
     }
 
     // 无论 ListConversations 是否返回 200，只要 60s 冷却期内刚拉起过且未确认完成/取消，均防连点重拉（防刚创建尚未进入 RUN_STATE_RUNNING 的索引延迟窗）
-    const recent = recentSemanticEvolveLaunches.get(wsHash);
+    const recent = recentSemanticEvolveLaunches.get(key);
     if (recent && Math.abs(nowMs - recent.startedAt) < SEMANTIC_EVOLVE_COOLDOWN_MS) {
       const matchedRecent = listedConvs && recent.conversationId
         ? listedConvs.find((c) => String(c?.id || '') === recent.conversationId)
@@ -3375,7 +3471,7 @@ export async function triggerSemanticEvolveSession({
           workspaceRoot: absRoot,
           workspaceHash: wsHash,
           workspaceName: wsLabel,
-          model: 'flash',
+          model: EVOLVE_MODEL,
           summary: `刚刚已为「${wsLabel}」拉起语义提炼会话（${shortId || '进行中'}），请稍候查看收件箱结果。`
         };
       }
@@ -3415,6 +3511,7 @@ export async function triggerSemanticEvolveSession({
           dataDir: resolvedDataDir,
           appDataDir,
           tiangongHome,
+          kind, decision, policy,
           workspaceRoot: absRoot,
           sinceDays,
           now: nowMs,
@@ -3433,8 +3530,21 @@ export async function triggerSemanticEvolveSession({
       };
     }
 
-    // 4) 启动提示只保留本轮参数，调用 CreateConversation（固定轻量模型 flash，绝不走贵模型/3P 池）
+    if (!round.topics?.length) {
+      return { ok: false, skipped: true, code: 'NO_TOPICS', summary: '没有符合条件且可核实的主题，未启动会话。' };
+    }
+    // 只允许回填这次导出的主题。先登记许可，创建成功后绑定会话，导入时再核验一次。
+    const registered = startEvolutionRun({
+      ...run, kind, decisionId, workspaceHash: wsHash, automatic, runDir: round.runDir,
+      model: EVOLVE_MODEL, topics: round.topics
+    });
+    if (!registered.ok) {
+      return { ok: false, skipped: true, code: 'RUN_REGISTRATION_FAILED', reason: registered.reason,
+        summary: registered.error || '提炼证据登记失败，未启动会话。' };
+    }
+    const runId = pendingRun = registered.runId;
     const promptText = buildEvolveRoundPrompt({
+      kind, runId,
       workspaceRoot: absRoot,
       runDir: round.runDir,
       cliPath,
@@ -3445,12 +3555,20 @@ export async function triggerSemanticEvolveSession({
     if (!promptText) return unsafeLaunch;
     const createBody = {
       title: `${EVOLVE_CONVERSATION_TITLE_PREFIX}${wsLabel}`,
-      model: 'flash',
+      model: EVOLVE_MODEL,
       tags: [EVOLVE_CONVERSATION_TAG, wsTag],
       prompt: [{ text: promptText }],
       projectId: project.projectId
     };
 
+    if (automatic) {
+      const gate = recheck({ runId });
+      if (!gate?.ok) {
+        failure = gate?.reason || 'auto_paused';
+        return { ok: false, skipped: true, runId, code: 'AUTO_PAUSED', reason: failure,
+          summary: '启动条件已变化，本次未发起自动提炼。' };
+      }
+    }
     const createRes = await callLocalConversationService(
       origin,
       token,
@@ -3461,7 +3579,8 @@ export async function triggerSemanticEvolveSession({
 
     const newConvId = String(createRes.json?.conversation?.id || '').trim();
     if (!createRes.ok || !newConvId) {
-      const detail = createRes.status ? `HTTP ${createRes.status}` : (createRes.text || '连接失败');
+      failure = 'create_failed';
+      const detail = createRes.status ? `HTTP ${createRes.status}` : '连接失败';
       return {
         ok: false,
         skipped: false,
@@ -3473,12 +3592,19 @@ export async function triggerSemanticEvolveSession({
       };
     }
 
-    recentSemanticEvolveLaunches.set(wsHash, { conversationId: newConvId, startedAt: nowMs });
+    recentSemanticEvolveLaunches.set(key, { conversationId: newConvId, startedAt: nowMs });
     if (recentSemanticEvolveLaunches.size > 64) {
       const oldestKey = recentSemanticEvolveLaunches.keys().next().value;
       if (oldestKey !== undefined) recentSemanticEvolveLaunches.delete(oldestKey);
     }
 
+    const attached = attachEvolutionRun({ ...run, runId, conversationId: newConvId });
+    if (!attached.ok) {
+      failure = 'attach_failed';
+      return { ok: false, skipped: false, runId, code: 'ATTACH_FAILED', launched: true,
+        summary: '会话已经创建，绑定报告失败。请核对提炼记录，本轮不会自动重试。' };
+    }
+    pendingRun = null;
     try {
       appendEvent(
         {
@@ -3488,7 +3614,7 @@ export async function triggerSemanticEvolveSession({
           action: 'launch',
           conversationId: newConvId,
           target: wsLabel,
-          reason: `已通过面板触发隔离轻量（flash）语义提炼会话（工作区 ${wsLabel}）`
+          reason: `${automatic ? '自动' : '手动'}启动强模型提炼 #${runId}（${EVOLVE_MODEL}）`
         },
         { dataDir: resolvedDataDir }
       );
@@ -3502,16 +3628,18 @@ export async function triggerSemanticEvolveSession({
       skipped: false,
       alreadyRunning: false,
       code: 'LAUNCHED',
+      kind, runId,
       conversationId: newConvId,
       projectId: project.projectId,
       runDir: round.runDir,
       workspaceRoot: absRoot,
       workspaceHash: wsHash,
       workspaceName: wsLabel,
-      model: 'flash',
-      summary: `已为「${wsLabel}」拉起轻量语义提炼会话（flash · ${shortId}），完成后待审提案将自动同步到收件箱。`
+      model: EVOLVE_MODEL,
+      summary: `已为「${wsLabel}」启动强模型提炼（${EVOLVE_MODEL} · ${shortId}），可在提炼报告查看第 ${runId} 轮进度。`
     };
   } finally {
-    semanticEvolveLaunchingWorkspaces.delete(wsHash);
+    if (pendingRun) failEvolutionRun({ ...run, runId: pendingRun, reason: failure });
+    semanticEvolveLaunchingWorkspaces.delete(key);
   }
 }

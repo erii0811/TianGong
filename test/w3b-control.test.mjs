@@ -1,0 +1,133 @@
+import './helpers/isolate-tiangong-home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
+import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
+import { resetSemanticEvolveLaunchState, triggerSemanticEvolveSession } from '../src/core/evolution-engine.mjs';
+import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
+import { importEvolutionReport } from '../src/core/evolution-reports.mjs';
+import { getProjectMemoryById, insertFrictionSignals, recordMemoryEvents, upsertProjectMemory } from '../src/core/evolution-store.mjs';
+import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
+
+function fixture(t) {
+  resetSemanticEvolveLaunchState();
+  const dir = mkdtempSync(join(tmpdir(), 'tg-strong-'));
+  const dataDir = join(dir, 'data');
+  const requests = [];
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:54321', ANTIGRAVITY_CSRF_TOKEN: 'test-only' };
+  const projects = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const reply = payload => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+    if (url.endsWith('/ReadProjects')) return reply({ projects });
+    if (url.endsWith('/CreateProject')) {
+      projects.push(body.project);
+      return reply({});
+    }
+    if (url.endsWith('/ListConversations')) return reply({ conversations: [] });
+    assert.ok(url.endsWith('/CreateConversation'));
+    requests.push(body);
+    return reply({ conversation: { id: 'strong-' + requests.length } });
+  };
+  const opts = { dataDir, appDataDir: join(dir, 'app'), pluginRoot: join(dir, 'plugin'), portFile: join(dir, 'none'), env, fetchImpl };
+  const supervisor = createServerSupervisor({ dataDir });
+  const bridge = createCdpBridge({ ...opts, supervisor });
+  const rpc = (method, params = {}) => bridge.dispatchRpc('evolution.' + method, params);
+  t.after(async () => {
+    await bridge.stop();
+    await supervisor.stopAll();
+    resetSemanticEvolveLaunchState();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  function submit({ runDir, runId }, proposals, verdict = 'accepted') {
+    const { topics } = JSON.parse(readFileSync(join(runDir, 'scan.json'), 'utf8'));
+    assert.equal(topics.length, 1);
+    const decisions = [{ topicKey: topics[0].topicKey, verdict, reason: '综合证据', proposalIndexes: proposals.map((_, i) => i) }];
+    const file = join(runDir, 'proposals.json');
+    writeFileSync(file, JSON.stringify({ runId, decisions, proposals }));
+    return importEvolutionReport({ dataDir, runId, file });
+  }
+  return { opts, requests, rpc, submit };
+}
+
+test('全局发起、报告、定点改判只回看原主题，创建前暂停不会创建会话或留下运行中报告', async t => {
+  const { opts, requests, rpc, submit } = fixture(t);
+  insertFrictionSignals([{ uid: 'initial', ts: Date.now() - 100, signalType: 'user_feedback',
+    payload: { quote: '先回答问题', category: 'instruction' } }], opts);
+  const paused = await triggerSemanticEvolveSession({
+    ...opts, kind: 'global', automatic: true, exportRound: exportEvolveRound, recheck: ({ runId }) => {
+      assert.ok(runId > 0);
+      return { ok: false, reason: 'host_busy' };
+    }
+  });
+  assert.equal(paused.reason, 'host_busy');
+  assert.equal(requests.length, 0);
+  assert.equal((await rpc('getReport', { runId: paused.runId })).report.status, 'failed');
+  const launch = await rpc('runSemanticEvolveNow', { kind: 'global' });
+  assert.equal(launch.ok, true, launch.summary);
+  assert.ok(submit(launch, [], 'discarded').ok);
+  const detail = await rpc('getReport', { runId: launch.runId });
+  assert.ok(detail.decisions[0].canReconsider);
+  insertFrictionSignals([{ uid: 'later', ts: Date.now() - 10, signalType: 'user_feedback',
+    payload: { quote: '另一个问题', category: 'other' } }], opts);
+  const decisionId = detail.decisions[0].id;
+  const again = await rpc('reconsider', { decisionId });
+  assert.equal(again.ok, true, again.summary);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(r => r.projectId === launch.projectId && r.model === 'gemini-4-neon-xhigh'));
+  assert.ok(requests[1].prompt[0].text.includes('--run-id ' + again.runId));
+  assert.ok(!readFileSync(join(again.runDir, 'scan.json'), 'utf8').includes('另一个问题'));
+  const result = submit(again, [{ targetKind: 'memory_global', title: '回答提问', draftPayload: { guidance: '先给结论' } }]);
+  assert.equal(result.ok, true, result.error);
+  assert.equal((await rpc('listReports')).reports.length, 3);
+  assert.equal((await rpc('reconsider', { decisionId })).ok, false);
+  assert.equal(requests.length, 2);
+  assert.ok((await rpc('getDashboard')).ok);
+});
+
+test('复审双提案从导出走到报告与审批，改写前后都不能把旧失守用于强制升档', async t => {
+  const { opts, requests, rpc, submit } = fixture(t);
+  const now = Date.now();
+  const { id } = upsertProjectMemory({
+    scope: 'global', title: '脚本参数处理', guidance: '请先检查引号', memoryType: 'lesson'
+  }, { ...opts, now: now - 5000 });
+  function failures(prefix, ts) {
+    return recordMemoryEvents([0, 1].map(i => ({
+      memoryId: id, eventType: 'failed', conversationId: prefix + i, ts: ts + i,
+      detail: { command: 'python -c "print(\\"x\\")"', signalType: 'cmd_fail', reportedExitCode: 1,
+        category: 'pwsh_parser_error', source: 'attribution' }
+    })), { ...opts, now: ts + 2 });
+  }
+  assert.equal(failures('early-', now - 1000).inserted, 2);
+  const suggestions = await rpc('reviewMemories');
+  assert.equal(suggestions.candidates.length, 2);
+  let output = '';
+  const code = await runEvolutionCli(['review-memories', '--data-dir', opts.dataDir, '--json'], {
+    stdout: text => { output += text; }
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(output).candidates, suggestions.candidates);
+  assert.equal((await rpc('listReports')).reports.length, 0);
+  const launch = await rpc('runSemanticEvolveNow', { kind: 'review' });
+  assert.equal(launch.ok, true, launch.summary);
+  assert.equal(requests[0].model, 'gemini-4-neon-xhigh');
+  const result = submit(launch, suggestions.candidates);
+  assert.equal(result.ok, true, result.error);
+  const report = await rpc('getReport', { runId: launch.runId });
+  const [rewrite, guard] = report.decisions[0].proposalIds;
+  const approve = async () => {
+    const preview = await rpc('previewChange', { proposalId: guard });
+    return rpc('decideProposal', { proposalId: guard, action: 'approve_private', approvalHash: preview.approvalHash });
+  };
+  await assert.rejects(approve(), /改写|失守/);
+  const changed = await rpc('decideProposal', { proposalId: rewrite, action: 'approve_private' });
+  assert.equal(changed.ok, true);
+  await assert.rejects(approve(), /失守|改写/);
+  assert.equal(failures('later-', Date.now() + 1).inserted, 2);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((await approve()).ok, true);
+  assert.equal(getProjectMemoryById(id, opts).tier, 'T3');
+});

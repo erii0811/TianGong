@@ -3,6 +3,7 @@
  * node scripts/replay-memory-evolution.mjs --snapshot <旧库单文件副本> --samples <复发清单>
  *   --app-data-dir <会话摘要及转录副本> --out <新目录> [--pool <匿名命令投影>] [--phases]
  * --phases 单列 24 个 UTC 整点。--forward 穷举首次部署边界，之后仍每 24 小时调整。
+ * --review 在撤销验证之前，用该时点的真实账本导出复审候选，独立列示，不模拟模型判断或用户审批。
  * 两项试验均单列，不改变固定日程的判据与退出码。
  * 只接受独立的 v1 快照。按目标全局记忆核验，不从宿主目录加载个人配置或其他记忆。
  * 退出 0 表示固定日程达到三项指标，1 表示证据不足或指标未达，2 表示无法完整回放。
@@ -504,6 +505,25 @@ async function replay(root, source, { observed = false, fromStart = false, adjus
   report.indexVerified = Boolean(after.tier === 'T2' && published?.tier === after.tier &&
     ['commands', 'errorCategories'].every(k => isDeepStrictEqual(after[k], published[k])) &&
     isDeepStrictEqual(after.errorSignatures, published.errorHashes));
+  if (source.review) {
+    const { exportEvolveRound } = await import('../src/core/evolve-round-export.mjs');
+    const { validateProposalInput } = await import('../src/core/evolution-engine.mjs');
+    const round = exportEvolveRound({ ...ctx, kind: 'review', now: timeline.at(-1).ts });
+    requireFact(round.ok, '复审证据预导出失败');
+    const topic = round.topics.find(item => item.snapshot.memory.id === source.id);
+    const snapshot = topic?.snapshot;
+    const candidates = (snapshot?.candidates || []).map(candidate => ({
+      kind: candidate.targetKind, operation: candidate.draftPayload.operation,
+      validated: topic.allowedTargets.includes(candidate.targetKind) && candidate.draftPayload.memoryId === source.id &&
+        validateProposalInput(candidate).ok
+    }));
+    report.review = {
+      evidenceDigest: digest(readBytes(round.evidenceFile)), events: snapshot?.eventCount || 0,
+      eligible: snapshot?.promotion?.eligible === true, candidates,
+      rewrite: candidates.some(c => c.validated && c.operation === 'rewrite'),
+      promotion: candidates.some(c => c.validated && ['tier_change', 'rule_patch'].includes(c.kind))
+    };
+  }
   const audit = auditAdjustments(source, ctx, timeline, events);
   const history = events.filter(e => e.event_type === 'health_adjusted');
   report.auditComplete = history.length === audit.length && audit.every(a => a.logged && a.visible && a.rolledBack && a.restored);
@@ -713,13 +733,14 @@ async function forwardDeployment(out, source) {
 async function main() {
   const required = ['snapshot', 'samples', 'app-data-dir', 'out'];
   const options = Object.fromEntries([...required, 'pool'].map(k => [k, { type: 'string' }]));
-  const { values } = parseArgs({ options: { ...options, phases: { type: 'boolean' }, forward: { type: 'boolean' } } });
-  const { phases = false, forward = false, ...paths } = values;
+  const { values } = parseArgs({ options: { ...options, phases: { type: 'boolean' }, forward: { type: 'boolean' }, review: { type: 'boolean' } } });
+  const { phases = false, forward = false, review = false, ...paths } = values;
   requireFact(required.every(k => paths[k]?.trim()), '请显式指定 --snapshot、--samples、--app-data-dir 和 --out');
   const args = Object.fromEntries(Object.entries(paths).map(([k, v]) => [k, resolve(v)]));
   requireFact(!lstatSync(args.out, { throwIfNoEntry: false }), '输出目录须为新目录');
   mkdirSync(args.out, { mode: 0o700 });
   const source = prepareSource(args);
+  source.review = review;
   const { adopted, end, events, hashes } = source;
   const actual = await replay(join(args.out, 'observed'), source, { observed: true });
   const firstTick = adopted + DAY;

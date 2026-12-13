@@ -43,6 +43,10 @@ import {
 } from '../core/evolution-engine.mjs';
 import { orderSemanticEvolveCandidates } from '../core/evolution-scan.mjs';
 import { exportEvolveRound } from '../core/evolve-round-export.mjs';
+import { getEvolutionReport, listEvolutionReports } from '../core/evolution-reports.mjs';
+import { getEvolutionDashboard } from '../core/evolution-scheduler.mjs';
+import { readEvolutionPolicy } from '../core/evolution-policy.mjs';
+import { reviewMemories } from '../core/memory-review.mjs';
 import { getGuardOptions, previewTierChange } from '../core/memory-tier-change.mjs';
 import { listSettingCalibrations, undoSettingCalibration } from '../core/evolution-calibration.mjs';
 import {
@@ -3259,10 +3263,25 @@ export function createCdpBridge(options = {}) {
         return res;
       }
 
-      case 'evolution.runSemanticEvolveNow': {
+      case 'evolution.listReports':
+        return listEvolutionReports({
+          dataDir, workspaceHash: params?.workspaceHash, beforeId: params?.beforeId, limit: params?.limit
+        });
+      case 'evolution.getReport':
+        return getEvolutionReport({ dataDir, runId: params?.runId });
+      case 'evolution.getDashboard':
+        return getEvolutionDashboard({ dataDir, workspaceHash: params?.workspaceHash });
+      case 'evolution.reviewMemories':
+        return reviewMemories({ dataDir, workspaceHash: params?.workspaceHash, policy: readEvolutionPolicy({ dataDir }) });
+      case 'evolution.runSemanticEvolveNow':
+      case 'evolution.reconsider': {
         const now = Date.now();
-        const observedWorkspaces = collectKnownWorkspaces();
-        const explicitWsRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+        const reconsider = method === 'evolution.reconsider';
+        const kind = reconsider ? 'reconsider' : params?.kind ?? 'semantic';
+        if (reconsider ? !Number.isSafeInteger(params?.decisionId) || params.decisionId <= 0 :
+          !['semantic', 'global', 'review'].includes(kind)) throw createInvalidParamsError('请选择提炼范围，或在报告中选择剔除项');
+        const observedWorkspaces = kind === 'semantic' ? collectKnownWorkspaces() : [];
+        const explicitWsRoot = kind === 'semantic' && typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
         let targetWsRoot = explicitWsRoot;
         let targetWsName = '';
         let autoSelected = false;
@@ -3270,7 +3289,7 @@ export function createCdpBridge(options = {}) {
         if (explicitWsRoot) {
           const match = observedWorkspaces.find((w) => w.workspaceRoot === explicitWsRoot);
           targetWsName = match?.name || '';
-        } else {
+        } else if (kind === 'semantic') {
           const topWs = resolveTopEvolveWorkspace(observedWorkspaces);
           if (topWs) {
             targetWsRoot = topWs.workspaceRoot;
@@ -3287,18 +3306,22 @@ export function createCdpBridge(options = {}) {
         const sinceDays = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(30, Math.trunc(rawDays)) : 7;
 
         const evolveRes = await triggerSemanticEvolveSession({
+          kind,
+          decisionId: reconsider ? params.decisionId : null,
+          policy: readEvolutionPolicy({ dataDir }),
           workspaceRoot: targetWsRoot,
           workspaceName: targetWsName,
           sinceDays,
           dataDir,
           appDataDir,
           quotaSamplesPath,
-          settings: getSettings(),
+          settings: loadSettings({ dataDir }),
           env: options.env || process.env,
           fetchImpl: options.fetchImpl || globalThis.fetch,
           exportRound: exportEvolveRound,
           now
         });
+        if (evolveRes.runId) broadcastEvolutionUpdated({ action: 'evolveRun', runId: evolveRes.runId });
         return {
           ...evolveRes,
           autoSelectedWorkspace: autoSelected

@@ -274,13 +274,20 @@ function tierSource(db, m, tier, ctx, isCurrent) {
   return null;
 }
 
-export function approveTierChange({ dataDir, proposalId, approvalHash, now = Date.now(), skipIfLocked = true }, isCurrent) {
+export function approveTierChange({ dataDir, proposalId, approvalHash, now = Date.now(), skipIfLocked = true, checkReviewPromotionInTx }, isCurrent) {
   const ctx = { dataDir, now, skipIfLocked };
   return change(ctx, (db, io) => {
     const check = inspect(db, proposalId);
     if (!check.ok) return check;
     const { memory: m, draft, preview } = check;
     if (approvalHash !== preview.approvalHash) return conflict();
+    if (draft.guard) {
+      const proof = json(db.prepare('SELECT evidence_json FROM evolution_inbox WHERE id=?').get(proposalId).evidence_json);
+      if (proof?.source === 'evolve_report' && proof.sourceKind === 'review') {
+        const gate = checkReviewPromotionInTx?.(db, m.id, ctx);
+        if (!gate?.eligible) return failed('promotion_not_ready', gate?.reason || '改写后的失守证据不足');
+      }
+    }
     const source = tierSource(db, m, draft.toTier, ctx, isCurrent);
     if (!source) return conflict();
     const next = draft.guard ? normalizeApprovedGuard({
