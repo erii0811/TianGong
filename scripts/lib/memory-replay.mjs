@@ -16,14 +16,15 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readConversationSummaries } from '../../src/core/antigravity-db.mjs';
-import { listInboxProposals } from '../../src/core/evolution-store.mjs';
-import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, pendingToolBatch } from '../../src/core/friction-collector.mjs';
+import { listInboxProposals, listRecordedWorkspaceMetas } from '../../src/core/evolution-store.mjs';
+import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, pendingToolBatch, readConversationWorkspaceScopes } from '../../src/core/friction-collector.mjs';
 import { getPendingSignalsPath } from '../../src/core/friction-log.mjs';
-import { unwrapJsonString } from '../../src/core/insights-contract.mjs';
+import { isSafeConversationId, unwrapJsonString } from '../../src/core/insights-contract.mjs';
 import { estimateInjectionTokens } from '../../src/core/memory-delivery-format.mjs';
 import { buildIntentProposal, cleanUserInputText, intentTurnKey, quoteForEvidence } from '../../src/core/memory-intent.mjs';
 import { MEMORY_ROUTES, routeMemorySaveInput, validateMemoryPatch, validateMemorySaveInput } from '../../src/core/memory-routing.mjs';
 import { redactCredentialsDeep } from '../../src/core/privacy-redact.mjs';
+import { isManagedHomePath } from '../../src/core/tiangong-home.mjs';
 import { workspaceHash as computeWorkspaceHash } from '../../src/core/workspace-key.mjs';
 import {
   applyMemoryDeliveryPreToolUse,
@@ -534,27 +535,20 @@ export function alignIntentSignals(intents, signals, { toleranceMs = INTENT_ALIG
 export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.now() }) {
   if (!dataDir) throw new Error('replayMemoryIntents 需要临时插件数据目录 dataDir（兜底提案写进它的收件箱）');
   const intents = Array.isArray(sample?.intents) ? sample.intents : [];
-  const summaries = new Map(readConversationSummaries({
-    appDataDir,
-    conversationIds: Array.from(new Set(intents.map((i) => i.conversationId)))
-  }).map((s) => [s.conversationId, s]));
   const byConv = new Map();
   intents.forEach((intent, index) => {
     if (!byConv.has(intent.conversationId)) byConv.set(intent.conversationId, []);
     byConv.get(intent.conversationId).push({ intent, index });
   });
+  const scopes = readConversationWorkspaceScopes([...byConv.keys()], { appDataDir });
+  const knownWorkspaces = listRecordedWorkspaceMetas({ dataDir });
   const results = new Array(intents.length);
   for (const [conversationId, items] of byConv.entries()) {
     const paths = transcriptPaths(appDataDir, conversationId);
-    const entries = readJsonl(paths.plain).length > 0 ? readJsonl(paths.plain) : readJsonl(paths.full);
-    // 与采集器一致：会话所属工作区取会话摘要库记录（无工作区会话为空，兜底提案进全局）
-    const wsRoot = resolveWorkspaceRootFor(summaries.get(conversationId), '');
-    let wsHash = '';
-    try {
-      wsHash = wsRoot ? computeWorkspaceHash(wsRoot, { requireExists: false }) : '';
-    } catch {
-      wsHash = '';
-    }
+    const read = (file) => isSafeConversationId(conversationId) && isManagedHomePath(appDataDir, file) ? readJsonl(file) : [];
+    const plain = read(paths.plain);
+    const entries = plain.length ? plain : read(paths.full);
+    const { workspaceRoot: wsRoot, workspaceHash: wsHash, pending } = scopes.get(conversationId);
     const writeTrace = new Map();
     const signals = extractTranscriptFrictionSignals(entries, freshCollectorState(), { conversationId, workspaceHash: wsHash, now, writeTrace });
     const aligned = alignIntentSignals(items.map((x) => x.intent), signals);
@@ -563,11 +557,17 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
       const row = { conversationId, at: intent.at, detected: Boolean(hit), signalTs: hit ? Number(hit.ts) : 0, saved: false, destination: '', inbox: '', pass: false };
       if (hit) {
         row.saved = hit.payload.saved === true;
+        if (pending) {
+          row.review = '会话工作区尚未确认';
+          results[index] = row;
+          return;
+        }
         // 原话按兜底补记的同一套规则归入的 §2.5 类别（本轮写入落点 + 语气与内容），供人工对照去向
         const inferred = buildIntentProposal({
           conversationId,
-          workspaceHash: wsHash,
+          workspaceHash: hit.workspaceHash,
           workspaceRoot: wsRoot,
+          knownWorkspaces,
           ts: Number(hit.ts) || 0,
           turn: hit.payload.turn,
           quote: String(hit.payload.quote || ''),
@@ -591,6 +591,8 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
           row.proposalId = proposal?.id || 0;
           row.destination = proposal ? `inbox:${proposal.targetKind}` : '';
           row.proposalRoute = String(proposal?.evidence?.route || '');
+          if (proposal && (proposal.targetKind !== inferred.targetKind || proposal.workspaceHash !== inferred.workspaceHash ||
+            row.proposalRoute !== quoteRoute)) row.review = '收件箱提案与本轮补记去向不符';
           // 无回执或超时：真实兜底入库仍须保留，但不能把未确认的写入自动判为验收通过。
           if (writes.some((w) => w.status === 'unknown')) row.review = '写入结果未确认';
           row.pass = Boolean(proposal) && !row.review;
