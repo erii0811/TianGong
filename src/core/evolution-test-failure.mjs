@@ -6,7 +6,7 @@ const TEST_FILE = /(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.(?:go|py|dart|rb)|(?:
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|go|cs|java|kt|php|rb|dart|ps1)$/i;
 const FAIL_LINE = /^(?:test at\s|fail(?:ed)?\s|not ok\s|✖\s|×\s|location:\s|error\s+collecting\s)/i;
 
-function fileOf(value, explicit = false) {
+function fileOf(value, explicit = false, selected = []) {
   if (!value || value.length > 1024) return '';
   let path = value.replace(/\\/g, '/').replace(/^['"(]+|['"),;]+$/g, '')
     .replace(/::.*$/, '').replace(/:\d+(?::\d+)?$/, '')
@@ -14,7 +14,11 @@ function fileOf(value, explicit = false) {
   if (path.startsWith('-') || /[*?<>|]/.test(path) || !SCRIPT_FILE.test(path)) return '';
   const dir = /(?:^|\/)(?:__tests__|tests?|spec)\//i.exec(path);
   if (!dir && !explicit && !TEST_FILE.test(path)) return '';
-  if (dir && /^(?:\/|[a-z]:\/)/i.test(path)) path = path.slice(dir.index + 1);
+  if (dir && /^(?:\/|[a-z]:\/)/i.test(path)) {
+    // 失败行给绝对路径、命令给唯一相对路径时，保留测试目录之前的子包路径。
+    if (selected.length === 1 && path.endsWith('/' + selected[0])) return selected[0];
+    path = path.slice(dir.index + 1);
+  }
   return path.slice(0, 320);
 }
 
@@ -73,7 +77,7 @@ export function failedTestFile(command, output, category = '') {
     if (!line || /^(?:✔|✓|pass\b|ok\s+\d+\b)/i.test(line)) continue;
     const failure = FAIL_LINE.test(line);
     for (const word of line.split(/\s+/)) {
-      const path = fileOf(word, failure);
+      const path = fileOf(word, failure, selected);
       if (!path) continue;
       if (failure) return path;
       fromBody ||= path;

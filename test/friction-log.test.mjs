@@ -417,6 +417,27 @@ test('friction-collector: 忽略超 24h 旧会话、遵守 maxSessions 上限且
   const bigPath = writeTranscriptLines(appDataDir, 'conv-big', bigLines);
   assert.ok(statSync(bigPath).size > 600 * 1024);
 
+  // 同一份长转录先按缺摘要采集，只能在待判区看到尾部命令。另一个独立数据目录
+  // 按已有摘要验证首次直接入库，保留原有窗口、计数与目标断言。
+  const pendingData = makeTempDir('tg-fc-cap-pending-');
+  const late = (delta) => collectFrictionSignalsOnce({ dataDir: pendingData, appDataDir, now: now + delta, maxSessions: 20 });
+  const missing = late(0);
+  assert.deepEqual([missing.scannedSessions, missing.inserted, missing.heldSignals], [1, 0, 1]);
+  const pendingDb = openEvolutionDb({ dataDir: pendingData, readOnly: true });
+  try {
+    const staged = pendingDb.prepare('SELECT signal_json FROM evolve_pending_signals').all();
+    assert.deepEqual(staged.map(row => JSON.parse(row.signal_json).target), ['tail-cmd']);
+    assert.equal(pendingDb.prepare('SELECT count(*) n FROM friction_signals').get().n, 0);
+  } finally { pendingDb.close(); }
+  writeSummaryRows(appDataDir, [{ id: 'conv-big', projectId: 'outside-of-project' }]);
+  const released = late(70_000);
+  assert.deepEqual([released.inserted, released.heldSignals, late(140_000).inserted], [1, 0, 0]);
+  const releasedDb = openEvolutionDb({ dataDir: pendingData, readOnly: true });
+  try {
+    const rows = releasedDb.prepare('SELECT conversation_id,workspace_hash,target FROM friction_signals').all();
+    assert.deepEqual(rows.map(r => [r.conversation_id, r.workspace_hash, r.target]), [['conv-big', '', 'tail-cmd']]);
+  } finally { releasedDb.close(); }
+
   const res = collectFrictionSignalsOnce({
     dataDir,
     appDataDir,

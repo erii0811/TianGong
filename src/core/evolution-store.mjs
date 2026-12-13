@@ -2985,7 +2985,7 @@ export function listConversationsMissingWorkspace({ dataDir, limit = 20 } = {}) 
  * 为缺失工作区归属的会话信号批量回填 workspace_hash（仅更新原本为空的行，遇独占锁跳过，Fail-Open）
  * @param {Map<string,string>|Record<string,string>} mapping 会话 ID -> 工作区哈希
  */
-export function backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked = true, now = Date.now(), inferredGates = null } = {}) {
   try {
     const entries = mapping instanceof Map ? [...mapping.entries()] : Object.entries(mapping || {});
     const clean = entries
@@ -2998,9 +2998,12 @@ export function backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked = true
     if (!existsSync(getEvolutionDbPath(dataDir))) return { skipped: false, updated: 0 };
     const updated = runWriteTransaction(dataDir, (db) => {
       const stmt = db.prepare("UPDATE friction_signals SET workspace_hash = ? WHERE workspace_hash = '' AND conversation_id = ?");
+      // 旧门禁沿用推断口径。单次工具 cwd 或 Git 根从来不能证明用户原话、收尾或 Stop 的归属。
+      const gate = db.prepare(`UPDATE friction_signals SET workspace_hash = ?
+        WHERE workspace_hash = '' AND conversation_id = ? AND signal_type = 'gate_intercept'`);
       let changed = 0;
       for (const [cid, ws] of clean) {
-        changed += Number(stmt.run(ws, cid)?.changes || 0);
+        changed += Number((inferredGates?.has(cid) ? gate : stmt).run(ws, cid)?.changes || 0);
       }
       return changed;
     });

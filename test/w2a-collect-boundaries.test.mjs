@@ -99,6 +99,7 @@ test('无工作区只接受同号完整父链；断链、异项目、成环、�
 test('旧版事件进度回读一次，Stop 上文选事件发生前的最近一条，写库失败可重试', (t) => {
   const first = '已复查第一组';
   const f = makeFixture(t, [reply(now - 10, first), reply(now - 1, '更晚的结束语')]);
+  summaries(f, [[cid, 'outside-of-project']]);
   appendEvent({ ts: now - 5, event: 'Stop', rule: 'stop_require_daily_review', action: 'continue',
     conversationId: cid, reason: '还需要独立审查' }, f);
   writeFileSync(f.statePath, JSON.stringify({ version: 3, eventsOffset: readFileSync(join(f.dataDir, 'events.jsonl')).length }));
@@ -133,6 +134,7 @@ test('混合命令里前置构建或 Shell 先失败时，不能仅凭后段出�
 
 test('超过 2 KiB 的事件首行等长轮转也重读，长口令在入库和保存进度前清理', (t) => {
   const f = makeFixture(t, [user(now - 10, '准备核验')]);
+  summaries(f, [[cid, 'outside-of-project']]);
   const marker = 'SecretSample012'.repeat(80);
   const event = n => ({
     event: 'Stop', ts: now, conversationId: cid, id: 'roll-' + n, action: 'continue',

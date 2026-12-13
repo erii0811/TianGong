@@ -1029,14 +1029,6 @@ export function extractTranscriptFrictionSignals(
           }
           continue;
         }
-        if (!workspaceHash && call.cwd) {
-          try {
-            const derived = computeWorkspaceHash(call.cwd, { requireExists: false });
-            if (derived) workspaceHash = derived;
-          } catch {
-            // 忽略非法路径
-          }
-        }
         if (call.editPaths.length > 0) {
           for (const p of call.editPaths) {
             recordFileEdit(p, entryTs, call.toolName, entry);
@@ -1994,11 +1986,83 @@ function readHeldSignals(dataDir) {
   }
 }
 
+function ensureHeldTable(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS evolve_pending_signals (
+    uid TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, signal_json TEXT NOT NULL, checked_ms INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
+}
+
+/**
+ * 早期采集器可能把临时工具目录当成会话工作区。仅复核有自动采集特征的语义证据。
+ * 没有原始转录定位的 W1 记录遇摘要不可用时保留原归属，手工来源、蓝图和外部桥接不移动。
+ * 投递错误的历史行原编号与已审状态随内容暂存；待判表不按时间淘汰。
+ */
+function recheckHistoricalRoutes(ctx, { dataDir, appDataDir, skipIfLocked, now }) {
+  const key = 'semantic_signal_routing_v1';
+  const reader = openEvolutionDb({ dataDir, readOnly: true });
+  if (!reader) return;
+  let cids;
+  const query = `FROM friction_signals WHERE conversation_id <> ''
+    AND signal_type IN ('degrade_event','user_feedback','memory_intent')
+    AND CASE WHEN json_valid(payload_json) THEN
+      json_type(payload_json,'$.verifiedWorkspaceHash') IS NULL AND (
+        (signal_type='degrade_event' AND json_extract(payload_json,'$.source') IN ('stop','transcript'))
+        OR (signal_type IN ('user_feedback','memory_intent')
+          AND COALESCE(json_extract(payload_json,'$.source'),'transcript')='transcript'
+          AND json_type(payload_json,'$.quote')='text' AND json_type(payload_json,'$.saved') IN ('true','false'))
+      ) END`;
+  try {
+    if (reader.prepare('SELECT 1 FROM schema_meta WHERE key=?').get(key)) return;
+    cids = reader.prepare('SELECT DISTINCT conversation_id ' + query).all().map(r => r.conversation_id);
+  } finally { reader.close(); }
+
+  prefetchSummaries(ctx.summaryById, cids, appDataDir);
+  const routes = new Map();
+  for (const cid of cids) {
+    if (!isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
+    const scope = ctx.scopeFor(cid);
+    const known = !scope.pending && evolveVerdictOf(cid, ctx).value === false;
+    routes.set(cid, known ? scope.workspaceHash : null);
+  }
+  return withEvolutionWriteTransaction((db) => {
+    if (db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get(key)) return;
+    const move = db.prepare('UPDATE friction_signals SET workspace_hash=? WHERE id=?');
+    const remove = db.prepare('DELETE FROM friction_signals WHERE id=?');
+    let hold;
+    // 在锁内重取行内容和审阅状态，不能把复查期间刚标记的记录恢复成未审。
+    for (const row of db.prepare('SELECT * ' + query).all()) {
+      const cid = row.conversation_id;
+      if (!routes.has(cid)) continue;
+      const workspace = routes.get(cid);
+      if (workspace !== null) {
+        if (workspace !== row.workspace_hash) move.run(workspace, row.id);
+        continue;
+      }
+      const payload = JSON.parse(row.payload_json);
+      if (row.signal_type !== 'degrade_event' && !payload.entryHash && row.workspace_hash) continue;
+      const archived = redactCredentialsDeep({
+        uid: row.uid, ts: row.ts, signalType: row.signal_type, conversationId: cid,
+        target: row.target, fingerprint: row.fingerprint, payload,
+        original: { id: row.id, processed: row.processed, workspaceHash: row.workspace_hash }
+      });
+      if (archived.failed || archived.value.uid !== row.uid) throw new Error('历史线索无法安全暂存');
+      if (!hold) {
+        ensureHeldTable(db);
+        hold = db.prepare('INSERT INTO evolve_pending_signals VALUES (?, ?, ?, ?)');
+      }
+      hold.run(row.uid, cid, JSON.stringify(archived.value), now);
+      if (remove.run(row.id).changes !== 1) throw new Error('历史线索归属复核未提交');
+    }
+    db.prepare('INSERT INTO schema_meta(key,value) VALUES (?,?)').run(key, '1');
+  }, { dataDir, skipIfLocked, now });
+}
+
 /**
  * 正式写入失败时不执行本事务、不推进水位。落盘中断后重读按 uid 幂等。
  * 待判区只在实际出现待判数据时建立，不给正常采集增加写事务。
  */
-function updateHeldSignals({ held, reviewed, nowMs, dataDir, skipIfLocked }) {
+function updateHeldSignals({ held, reviewed, restore, nowMs, dataDir, skipIfLocked }) {
   if (!held.length && !reviewed.size) return { skipped: false, value: 0 };
   const safe = held.map((sig) => {
     const uid = sig.uid || computeSignalUid({ ...sig, target: (sig.ids || []).join(',') });
@@ -2007,10 +2071,20 @@ function updateHeldSignals({ held, reviewed, nowMs, dataDir, skipIfLocked }) {
     return { uid: clean.uid, cid: clean.conversationId, json: JSON.stringify(clean) };
   });
   return withEvolutionWriteTransaction((db) => {
-    db.exec(`CREATE TABLE IF NOT EXISTS evolve_pending_signals (
-      uid TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, signal_json TEXT NOT NULL, checked_ms INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
+    ensureHeldTable(db);
+    if (restore.length) {
+      // 不借用普通新增通道，避免历史证据改号、重复补记或触发二次提案。
+      const put = db.prepare(`INSERT INTO friction_signals
+        (id,uid,ts,workspace_hash,conversation_id,signal_type,target,fingerprint,payload_json,processed)
+        SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM evolve_pending_signals WHERE uid=? AND signal_json=?)
+        ON CONFLICT DO NOTHING`);
+      for (const { sig, json } of restore) {
+        const result = put.run(sig.original.id, sig.uid, sig.ts, sig.workspaceHash, sig.conversationId,
+          sig.signalType, sig.target, sig.fingerprint, JSON.stringify(sig.payload), sig.original.processed, sig.uid, json);
+        // 旧编号或 uid 已被占用时不覆盖、不换号，原始证据继续留待复核。
+        if (result.changes !== 1) reviewed.set(sig.uid, false);
+      }
+    }
     const add = db.prepare(`
       INSERT INTO evolve_pending_signals VALUES (?, ?, ?, ?)
       ON CONFLICT(uid) DO UPDATE SET signal_json=json_set(evolve_pending_signals.signal_json,'$.payload.interleavedFailure',json('true'))
@@ -2043,41 +2117,35 @@ function findGitRoot(startPath) {
 }
 
 /**
- * 从 transcript 开头的工具调用 cwd / 编辑路径推断会话所属工作区（优先匹配已登记工作区，其次回退 Git 根目录）
+ * 仅为旧版单命令门禁保留目录提示。多命令、无目录或路径超出本次读取范围时不推断。
  */
-function deriveWorkspaceFromTranscript(transcriptPath, knownRoots) {
+function deriveGateWorkspace(transcriptPath, knownRoots) {
   const chunk = readTranscriptIncrementalChunk(transcriptPath, 0, BACKFILL_SCAN_BYTES);
-  const candidates = [];
+  if (chunk.fileSize > BACKFILL_SCAN_BYTES || chunk.catchingUp) return '';
+  let cwd = null;
   for (const entry of chunk.entries) {
     for (const call of extractToolCallsFromEntry(entry)) {
-      if (call.cwd) candidates.push(call.cwd);
-      for (const p of call.editPaths) candidates.push(p);
-    }
-    if (candidates.length >= 40) break;
-  }
-  for (const raw of candidates) {
-    const p = String(raw || '').trim().replace(/\\/g, '/').toLowerCase();
-    if (!/^(?:[a-z]:)?\//.test(p)) continue;
-    let best = null;
-    for (const known of knownRoots) {
-      if ((p === known.root || p.startsWith(`${known.root}/`)) && (!best || known.root.length > best.root.length)) {
-        best = known;
-      }
-    }
-    if (best) return best.workspaceHash;
-  }
-  for (const raw of candidates) {
-    const p = String(raw || '').trim().replace(/\\/g, '/');
-    if (!/^(?:[A-Za-z]:)?\//.test(p) || isAgentScratchPath(p)) continue;
-    const gitRoot = findGitRoot(p);
-    if (!gitRoot) continue;
-    try {
-      return computeWorkspaceHash(gitRoot, { requireExists: false });
-    } catch {
-      // 忽略无法归一化的路径
+      if (call.kind !== 'command') continue;
+      if (cwd !== null) return '';
+      cwd = call.cwd;
     }
   }
-  return '';
+  if (!cwd || !isAbsolute(cwd) || /^[/\\]{2}/.test(cwd) || cwd !== safeSignalIdentifier(cwd)) return '';
+  const p = canonicalPathKeyOf(cwd);
+  let best = null;
+  for (const known of knownRoots) {
+    if ((p === known.root || p.startsWith(`${known.root}/`)) && (!best || known.root.length > best.root.length)) {
+      best = known;
+    }
+  }
+  if (best) return best.workspaceHash;
+  if (isAgentScratchPath(cwd)) return '';
+  const gitRoot = findGitRoot(cwd);
+  try {
+    return gitRoot ? computeWorkspaceHash(gitRoot, { requireExists: false }) : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -2101,6 +2169,7 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
   if (candidates.length === 0) return { updated: 0, changed };
 
   const mapping = new Map();
+  const inferredGates = new Set();
   const scopes = readConversationWorkspaceScopes(candidates, { appDataDir });
   for (const [cid, scope] of scopes) {
     if (scope.workspaceHash) mapping.set(cid, scope.workspaceHash);
@@ -2109,18 +2178,21 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
   const knownRoots = listRecordedWorkspaceMetas({ dataDir })
     .filter((m) => m.workspaceRoot && m.workspaceHash)
     .map((m) => ({
-      root: String(m.workspaceRoot).trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(),
+      root: canonicalPathKeyOf(m.workspaceRoot),
       workspaceHash: m.workspaceHash
     }));
   for (const cid of candidates) {
     // 摘要已确认无项目时，工具工作目录不能覆盖它。
     if (!mapping.has(cid) && scopes.get(cid).pending) {
       const file = transcriptPathFor(brainDir, cid);
-      const ws = isManagedHomePath(dirname(brainDir), file) && deriveWorkspaceFromTranscript(file, knownRoots);
-      if (ws) mapping.set(cid, ws);
+      const ws = isManagedHomePath(dirname(brainDir), file) && deriveGateWorkspace(file, knownRoots);
+      if (ws) {
+        mapping.set(cid, ws);
+        inferredGates.add(cid);
+      }
     }
   }
-  const res = backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked, now: nowMs });
+  const res = backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked, now: nowMs, inferredGates });
   if (res.skipped) {
     // 遇独占锁让步未写库：不记入冷却，下一轮立即重试
     return { updated: 0, changed };
@@ -2366,7 +2438,7 @@ export function collectFrictionSignalsOnce({
       const directProject = summary?.projectId;
       const { workspaceHash: workspace, pending } = scopeFor(item.convId);
       const outside = directProject === OUTSIDE_PROJECT_ID && !pending && !workspace;
-      // 未创建提炼项目时普通命令等仍可采集；摘要缺行时仅把依赖归属的记忆和纠正暂存。
+      // 尚未创建提炼项目时，缺少摘要不阻塞转录解析。归属未明的线索分别入待判区。
       const missingSummaryOnly = !summary && !evolveCtx.evolveProjectId && !evolveCtx.evolveProjectUnknown;
       const waitingForWorkspace = !workspace && !outside && ((pending && !missingSummaryOnly) || prev.evolvePending?.reason === 'workspace_gap' ||
         (prev.evolvePending && evolveCtx.evolveProjectId));
@@ -2406,15 +2478,15 @@ export function collectFrictionSignalsOnce({
         continue;
       }
 
-      const wsHash = outside ? '' : workspace || prev.workspaceHash || '';
-      if (workspace && workspace !== prev.workspaceHash) {
+      // 旧进度里的工作区可能是一次临时工具目录。不能用它为整轮对话推定归属。
+      if (workspace !== prev.workspaceHash) {
         prev.workspaceHash = workspace;
         stateDirty = true;
       }
-      const output = prev.evolveChecked ? collectedSignals : held;
+      const output = prev.evolveChecked && !pending ? collectedSignals : held;
       const finishIdle = () => {
         if (prev.openIntent && nowMs - Number(prev.openIntent.lastActivityTs || 0) >= INTENT_FINALIZE_IDLE_MS) {
-          finalizeOpenIntent(prev, pending ? held : output, { conversationId: item.convId, workspaceHash: workspace });
+          finalizeOpenIntent(prev, output, { conversationId: item.convId, workspaceHash: workspace });
           stateDirty = true;
         }
       };
@@ -2447,7 +2519,6 @@ export function collectFrictionSignalsOnce({
       prev.catchingUp = chunk.catchingUp;
       prev.lastMtimeMs = item.mtimeMs;
       prev.lastSeenMs = nowMs;
-      if (wsHash) prev.workspaceHash = wsHash;
 
       if (chunk.entries.length > 0) {
         scannedSessions += 1;
@@ -2456,20 +2527,12 @@ export function collectFrictionSignalsOnce({
         replies.set(item.convId, timeline);
         const extracted = extractTranscriptFrictionSignals(chunk.entries, prev, {
           conversationId: item.convId,
-          workspaceHash: wsHash,
+          workspaceHash: workspace,
           onAssistantSummary: (ts, summary) => timeline.push({ ts, summary }),
           finalizeIdle: false,
           now: nowMs
         });
-        if (outside) prev.workspaceHash = '';
-        for (const sig of extracted) {
-          if (outside) sig.workspaceHash = '';
-          if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback') {
-            // 命令 cwd 与上次采集的工作区都不能证明本轮提案的去向。
-            sig.workspaceHash = workspace;
-            (pending ? held : output).push(sig);
-          } else output.push(sig);
-        }
+        for (const sig of extracted) output.push(sig);
       }
 
       if (!chunk.catchingUp) finishIdle();
@@ -2492,8 +2555,16 @@ export function collectFrictionSignalsOnce({
       if (sig.uid && !pendingEvents.has(sig.uid)) pendingEvents.set(sig.uid, sig);
     }
     const hadDeferred = state.deferredEvents.length > 0;
+    try {
+      const historical = recheckHistoricalRoutes(evolveCtx, { dataDir, appDataDir, skipIfLocked, now: nowMs });
+      if (historical?.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
+    } catch {
+      return { ...baseResult, ok: false, reason: 'route_recheck_failed', mergedPending };
+    }
     const waiting = readHeldSignals(dataDir);
     const reviewed = new Map();
+    const restore = [];
+    const archivedUids = new Set();
     const ids = [...pendingEvents.values()].map((sig) => sig.conversationId).concat(waiting.map((row) => row.conversation_id));
     prefetchSummaries(summaryById, ids, appDataDir);
     const verdictFor = (cid) => {
@@ -2504,35 +2575,41 @@ export function collectFrictionSignalsOnce({
       }
       return resolveOutsideEvolveVerdict(cid, evolveCtx, nowMs);
     };
+    const routeEvent = (sig) => {
+      // 蓝图已绑定自己的工作区，Stop 和转录都必须等同一套会话归属。
+      if (sig.signalType === 'degrade_event' && sig.payload?.source === 'blueprint' && sig.workspaceHash) return true;
+      const cid = sig.conversationId;
+      const scope = scopeFor(cid);
+      if (sig.signalType === 'gate_intercept' || sig.signalType === 'escape_hatch') {
+        sig.workspaceHash ||= scope.workspaceHash;
+        if (sig.payload && scope.workspaceHash && scope.workspaceHash === sig.workspaceHash) {
+          sig.payload.verifiedWorkspaceHash = sig.workspaceHash;
+        }
+        return true;
+      }
+      sig.workspaceHash = scope.workspaceHash;
+      return !cid || (!scope.pending && (Boolean(scope.workspaceHash) || !evolveCtx.evolveProjectId ||
+        summaryById.get(cid)?.projectId === OUTSIDE_PROJECT_ID));
+    };
     for (const row of waiting) {
       const cid = row.conversation_id;
       const excluded = verdictFor(cid);
-      reviewed.set(row.uid, excluded !== null);
       pendingEvents.delete(row.uid);
-      if (excluded !== false) continue;
       const sig = redactCredentialsDeepSafe(JSON.parse(row.signal_json));
       if (sig.uid !== row.uid || sig.conversationId !== cid) throw new Error('待判线索标识不一致');
-      const { workspaceHash: workspace, pending } = scopeFor(cid);
-      if (sig.signalType === 'gate_intercept' || sig.signalType === 'escape_hatch' ||
-          (sig.signalType === 'degrade_event' && sig.payload?.source !== 'transcript')) {
-        sig.workspaceHash ||= workspace;
-      } else {
-        // 待判期间的命令目录只是推断。明确是普通项目但工作区尚未补齐时，保留待判，避免误投全局。
-        if (!workspace && (pending || (evolveCtx.evolveProjectId && summaryById.get(cid)?.projectId !== OUTSIDE_PROJECT_ID))) {
-          reviewed.set(row.uid, false);
-          continue;
-        }
-        sig.workspaceHash = workspace;
-      }
-      collectedSignals.push(sig);
+      if (sig.original) archivedUids.add(row.uid);
+      const accepted = excluded === false && routeEvent(sig);
+      reviewed.set(row.uid, accepted || (excluded === true && !sig.original));
+      if (!accepted) continue;
+      if (sig.original) restore.push({ sig, json: row.signal_json });
+      else collectedSignals.push(sig);
     }
     const stillDeferred = [];
     for (const sig of pendingEvents.values()) {
       const cid = String(sig.conversationId || '').trim();
       const excluded = verdictFor(cid);
       if (excluded === false) {
-        sig.workspaceHash ||= scopeFor(cid).workspaceHash;
-        collectedSignals.push(sig);
+        (routeEvent(sig) ? collectedSignals : held).push(sig);
       } else if (excluded === null) {
         if (evolveCtx.expired.has(cid) || stillDeferred.length >= MAX_DEFERRED_EVENT_SIGNALS) held.push(sig);
         else stillDeferred.push(sig);
@@ -2552,7 +2629,9 @@ export function collectFrictionSignalsOnce({
     // memory_get 调用不入线索库，只用于回填 MCP 送达事件的会话编号（§6.6）
     const memoryGetCalls = [];
     for (let i = collectedSignals.length - 1; i >= 0; i -= 1) {
-      if (collectedSignals[i]?.signalType === 'memory_get_call') {
+      if (archivedUids.has(collectedSignals[i]?.uid)) {
+        collectedSignals.splice(i, 1);
+      } else if (collectedSignals[i]?.signalType === 'memory_get_call') {
         memoryGetCalls.push(collectedSignals[i]);
         collectedSignals.splice(i, 1);
       }
@@ -2572,6 +2651,9 @@ export function collectFrictionSignalsOnce({
       for (const sig of collectedSignals) {
         const cid = sig.conversationId;
         if (!sig.payload || !isSafeConversationId(cid)) continue;
+        if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback' || sig.signalType === 'degrade_event') {
+          sig.payload.verifiedWorkspaceHash = sig.workspaceHash;
+        }
         const parent = summaryById.get(cid)?.parentConversationId || senderOf(evolveCtx, cid);
         if (isSafeConversationId(parent) && parent !== cid) {
           sig.payload.isChild = true;
@@ -2677,7 +2759,7 @@ export function collectFrictionSignalsOnce({
       }
     }
 
-    const heldResult = updateHeldSignals({ held, reviewed, dataDir, nowMs, skipIfLocked });
+    const heldResult = updateHeldSignals({ held, reviewed, restore, dataDir, nowMs, skipIfLocked });
     if (heldResult.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
     if (stateDirty) {
       state.updatedAt = nowMs;
