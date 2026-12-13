@@ -441,13 +441,23 @@ export function isQuestionMessage(text) {
 }
 
 /**
- * 把引号里的内容替换成同长度的占位（引号里的 =>、->、>、;、rename 等不再被当成重定向、语句分隔或命令词）
+ * 同步剔除行尾注释，返回原文和把引号内容替换成等长占位的副本，便于按同一位置切分两者。
  */
-function maskQuotedSpans(command) {
+function maskQuotedSpans(command, hashComments) {
   let out = '';
+  let text = '';
+  let start = 0;
   let quote = '';
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
+    // 注释内的引号不参与配对，不能吞掉下一行。参数中间的 #（如 HEAD:a#b）是正文。
+    if (hashComments && !quote && ch === '#' && (i === 0 || /[\s;|&]/.test(command[i - 1]))) {
+      text += command.slice(start, i);
+      while (i < command.length && command[i] !== '\r' && command[i] !== '\n') i += 1;
+      start = i;
+      i -= 1;
+      continue;
+    }
     // PowerShell here-string（@' … '@、@" … "@）：整段是字符串，里面的引号不参与配对
     if (!quote && ch === '@' && (command[i + 1] === "'" || command[i + 1] === '"') && /^\r?\n/.test(command.slice(i + 2, i + 4))) {
       const q = command[i + 1];
@@ -463,7 +473,7 @@ function maskQuotedSpans(command) {
       if (ch === quote) {
         quote = '';
         out += ch;
-      } else if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+      } else if ((ch === '\\' || ch === '`') && quote === '"' && i + 1 < command.length) {
         out += '__';
         i += 1;
       } else {
@@ -474,7 +484,7 @@ function maskQuotedSpans(command) {
     if (ch === '"' || ch === "'") quote = ch;
     out += ch;
   }
-  return out;
+  return { text: text + command.slice(start), masked: out };
 }
 
 /**
@@ -760,6 +770,29 @@ function gitWritesOutputFile(sub, rest) {
   return sub === 'format-patch' && !rest.includes('--stdout');
 }
 
+// 新版 config 的 get/list 是查询。旧式按键名后的值判断，取值选项不占位置，-- 后允许值以 - 开头。
+function isGitConfigMutating(rest) {
+  let options = true;
+  let query = false;
+  let count = 0;
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (options && arg.startsWith('-')) {
+      if (arg === '--') options = false;
+      else if (/^(?:-f|--file|--blob|--type|--default|--comment|--value|--url)$/.test(arg)) i += 1;
+      else if (/^(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)$/.test(arg)) return true;
+      else if (/^(?:--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|--list|-l)$/.test(arg)) query = true;
+      continue;
+    }
+    if (count === 0 && options && !query) {
+      if (arg === 'get' || arg === 'list') return false;
+      if (/^(?:set|unset|rename-section|remove-section|edit)$/.test(arg)) return true;
+    }
+    count += 1;
+  }
+  return !query && count >= 2;
+}
+
 function isGitMutating(args) {
   let i = 0;
   while (i < args.length) {
@@ -807,12 +840,32 @@ function isGitMutating(args) {
   if (sub === 'remote') return ['add', 'remove', 'rm', 'rename', 'set-url', 'set-head', 'prune'].includes(String(positional[0] || '').toLowerCase());
   if (sub === 'submodule') return ['add', 'update', 'deinit', 'sync', 'init', 'set-url', 'set-branch'].includes(String(positional[0] || '').toLowerCase());
   if (sub === 'worktree') return ['add', 'remove', 'move', 'prune', 'repair', 'lock', 'unlock'].includes(String(positional[0] || '').toLowerCase());
-  if (sub === 'config') {
-    if (flags.some((f) => /^(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)$/.test(f))) return true;
-    if (flags.some((f) => /^(?:--get|--get-all|--get-regexp|--list|-l)$/.test(f))) return false;
-    return positional.length >= 2;
-  }
+  if (sub === 'config') return isGitConfigMutating(rest);
   return false;
+}
+
+// 遇到文件输出立即返回 null。合并流和空设备的重定向从命令中剔除，以免被当成 Git 参数。
+function stripOutputRedirects(original, masked) {
+  let text = '';
+  let start = 0;
+  // 引号内的空白已被占位。遇到下一个重定向或表达式结束符就停，例如 @(git diff 2>$null)。
+  for (const match of masked.matchAll(/(?<![=>-])>>?[ \t]*(\S[^\s<>)}]*)/g)) {
+    const end = match.index + match[0].length;
+    const target = original.slice(end - match[1].length, end);
+    const device = /^(["']).*\1$/.test(target) ? target.slice(1, -1) : target;
+    const discard = NULL_DEVICE_RE.test(device) && !target.startsWith("'$");
+    if (!/^&(?:\d+-?|-)$/.test(target) && !discard) return null;
+    let pos = match.index;
+    if (masked[pos - 1] === '&') pos -= 1;
+    else {
+      // 独立的 2>、*> 是流编号，HEAD~2> 中的 2 属于参数。
+      while (pos > start && /[0-9*]/.test(masked[pos - 1])) pos -= 1;
+      if (pos > start && !/\s/.test(masked[pos - 1])) pos = match.index;
+    }
+    text += original.slice(start, pos) + ' ';
+    start = end;
+  }
+  return text + original.slice(start);
 }
 
 /**
@@ -820,7 +873,9 @@ function isGitMutating(args) {
  * 各类写法逐条判断，任何一条判为改动即算改动（git 只读子命令之后照样看重定向与输出参数）
  */
 function isSegmentMutating(original, masked, depth) {
-  const tokens = tokenizeShellWords(original);
+  const command = stripOutputRedirects(original, masked);
+  if (command === null) return true;
+  const tokens = tokenizeShellWords(command);
   let i = 0;
   let evalPrefix = false;
   while (i < tokens.length && (COMMAND_PREFIX_WORDS.has(tokens[i].toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) {
@@ -840,7 +895,8 @@ function isSegmentMutating(original, masked, depth) {
   // 包了一层的 Shell 与 Start-Process：取出里面的命令再判断一次
   if (depth < 2) {
     const script = wrappedScriptOf(word, args, lowerArgs);
-    if (script && isLikelyMutatingCommandInternal(script, depth + 1)) return true;
+    // cmd /c 内的 # 是普通参数，不能吞掉后面的重定向。
+    if (script && isLikelyMutatingCommandInternal(script, depth + 1, word !== 'cmd')) return true;
     if (word === 'start-process' || word === 'saps') {
       const inner = startProcessCommandOf(args);
       if (inner && isLikelyMutatingCommandInternal(inner, depth + 1)) return true;
@@ -881,8 +937,7 @@ function isSegmentMutating(original, masked, depth) {
   if (['7z', '7za', '7zr'].includes(word) && ['a', 'x', 'e', 'u', 'd', 'rn'].includes(lowerArgs.find((a) => !a.startsWith('-')) || '')) return true;
   if (lowerArgs.some((a) => OUTPUT_FILE_FLAGS.has(a.split('=')[0]))) return true;
   if ((word === 'tee-object' || word === 'tee') && args.some((a) => !a.startsWith('-'))) return true;
-  // 重定向写文件（> / >>；2> 与 >&、到空设备的不算）
-  return /(?:^|[^2&>=\-])>{1,2}\s*(?!&|\$?null\b|nul\b|\/dev\/null\b)[^\s|&]/i.test(masked);
+  return false;
 }
 
 // PowerShell 静态调用可嵌在赋值、条件和表达式里。只看未加引号的调用，方法引用、说明文字不算。
@@ -891,14 +946,12 @@ const PS_FILE_WRITE_RE = /^(?:write\w*|append\w*|copy|replace|create(?:text|symb
 const PS_PATH_WRITE_RE = /^(?:move|delete|set(?:accesscontrol|(?:creation|lastaccess|lastwrite)time(?:utc)?))$/i;
 const PS_NEW_WRITER_RE = /(?:^|[\s=({;|&])new-object\s+(?:-typename\s+)?(?:system\.)?io\.streamwriter(?=[\s(,;|)]|$)/i;
 
-function isLikelyMutatingCommandInternal(command, depth) {
-  const text = String(command ?? '');
+function isLikelyMutatingCommandInternal(command, depth, hashComments = true) {
+  const { text, masked } = maskQuotedSpans(String(command ?? ''), hashComments);
   if (!text.trim()) return false;
-  const masked = maskQuotedSpans(text);
   if (/io\.(?:file|directory|streamwriter)/i.test(masked)) {
-    const code = masked.replace(/(?:^|[ \t])#[^\r\n]*/gm, '');
-    if (PS_NEW_WRITER_RE.test(code)) return true;
-    for (const [, type, method] of code.matchAll(PS_IO_CALL_RE)) {
+    if (PS_NEW_WRITER_RE.test(masked)) return true;
+    for (const [, type, method] of masked.matchAll(PS_IO_CALL_RE)) {
       if (type.toLowerCase() === 'streamwriter') {
         if (/^new$/i.test(method)) return true;
       } else if (PS_PATH_WRITE_RE.test(method)) return true;
