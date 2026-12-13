@@ -233,9 +233,10 @@ export function scanDatabaseSecrets(db, { maxFindings = 200, includeVirtual = tr
  * - memory_triggers 的触发器取值含凭据时整行删除（凭据片段不作为触发器，也避免改写后撞唯一键）
  * - project_memories 的标题脱敏后与同作用域标题撞唯一键时，加「（#编号）」后缀
  * - 识别出错的单元格与触发器不改写、不删除，记入 failed（不把库里的内容整段换成占位；ok 为 false，调用方不写完成标记、下次重试）
- * 单行失败记入 failed 继续处理其余行。返回 { redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemoryIds }
+ * 默认单行失败记入 failed 继续处理其余行。宿主库遇写错误立即终止，防止 SQLite 已自动回滚后继续写入。
+ * 返回 { redacted, byTable, droppedTriggers, renamedTitles, failed, touchedMemoryIds }
  */
-export function redactDatabaseSecrets(db) {
+export function redactDatabaseSecrets(db, { stopOnWriteError = false } = {}) {
   const out = { redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], touchedMemoryIds: [] };
   const touched = new Set();
   const { tables, virtual } = listContentTables(db);
@@ -297,6 +298,7 @@ export function redactDatabaseSecrets(db) {
         if (table === 'memory_triggers' && row.memory_id !== undefined) touched.add(Number(row.memory_id));
         record();
       } catch (err) {
+        if (stopOnWriteError) throw err;
         out.failed.push({ table, rowid: Number(row.__rid), error: '数据库记录更新失败' });
       }
     }
@@ -316,6 +318,7 @@ export function redactDatabaseSecrets(db) {
       out.byTable['memory_triggers.value'] = (out.byTable['memory_triggers.value'] || 0) + hit.count;
       touched.add(hit.memoryId);
     } catch (err) {
+      if (stopOnWriteError) throw err;
       out.failed.push({ table: 'memory_triggers', rowid: hit.rowid, error: '数据库记录更新失败' });
     }
   }
@@ -400,21 +403,31 @@ export function checkDatabasePaths(dbPath, { optional = false } = {}) {
 }
 
 /**
- * 清洗一个库文件（备份副本等，没有其他进程在用）：secure_delete 下逐单元格清洗，重建记忆全文检索；之后不论改写了多少单元格，
- * 一律整理检索段、VACUUM 并截断 WAL，再改回单文件日志模式（凭据原文只剩在已删除行的空闲页、日志里时同样清掉）。
+ * 在 secure_delete 下逐单元格清洗，重建全文检索，整理检索段、VACUUM 并截断 WAL。
+ * 备份副本改回单文件日志模式。宿主库（detached=false）保持原日志模式，占用时保留原件待重试。
  * beforeCommit 在写事务内同步核验本次清洗结果，抛错即回滚。整理失败时 ok 为 false。
  */
 export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, archive } = {}) {
   let db = null;
   try {
-    checkDatabasePaths(dbPath);
+    const initial = checkDatabasePaths(dbPath);
     archive?.verify();
     db = new DatabaseSync(dbPath);
-    db.exec(archive ? 'PRAGMA locking_mode=EXCLUSIVE;' : 'PRAGMA busy_timeout = 3000;');
+    // WAL 下单独 BEGIN EXCLUSIVE 仍允许读者持旧快照，提交后才发现无法截断就已来不及回滚。
+    // 首次访问前设置连接级独占，持锁到 VACUUM 和检查点结束。
+    const exclusive = archive || !detached;
+    if (!archive) db.exec(detached ? 'PRAGMA busy_timeout = 3000;' : 'PRAGMA busy_timeout = 100;');
+    if (exclusive && db.prepare('PRAGMA locking_mode=EXCLUSIVE').get()?.locking_mode !== 'exclusive') {
+      throw new Error('无法独占数据库');
+    }
     db.exec('PRAGMA secure_delete = ON;');
-    db.exec(archive ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;');
+    db.exec(exclusive ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;');
     let res, expected, allowTriggerGaps = false;
     try {
+      if (!detached) {
+        const locked = checkDatabasePaths(dbPath);
+        if (initial.dev !== locked.dev || initial.ino !== locked.ino) throw new Error('宿主库已变化');
+      }
       if (archive) {
         archive.verify(true);
         requireIntegrity(db);
@@ -424,9 +437,9 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
           ).get().contiguous);
         }
       }
-      res = redactDatabaseSecrets(db);
-      // 暂存备份可能是旧库唯一副本。部分提交会改掉业务摘要，导致下次归位把清洗误当成旧版写入。
-      if (detached && res.failed.length) {
+      res = redactDatabaseSecrets(db, { stopOnWriteError: !detached });
+      // 备份和宿主库均不得部分提交。
+      if (res.failed.length) {
         db.exec('ROLLBACK;');
         return {
           ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0,
@@ -455,11 +468,16 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
         }
       }
       // 会话检索库采用外部内容表。除触发器增量维护外，重建以清除旧检索段。
-      if (listContentTables(db).virtual.includes('docs_fts')) db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
+      if (listContentTables(db).virtual.includes('docs_fts')) {
+        db.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')");
+        if (!detached) db.exec("INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)");
+      }
       beforeCommit?.(db);
+      if (exclusive) {
+        const scan = scanDatabaseSecrets(db, { maxFindings: 0 });
+        if (!scan.ok || scan.total) throw new Error('库内仍有未清洗的内容');
+      }
       if (archive) {
-        const scan = scanDatabaseSecrets(db);
-        if (!scan.ok || scan.total) throw new Error('备份仍有未清洗的内容');
         allowTriggerGaps &&= res.droppedTriggers > 0;
         expected = backupContents(db, listContentTables(db), allowTriggerGaps);
       }
@@ -490,7 +508,9 @@ export function redactDatabaseFile(dbPath, { detached = true, beforeCommit, arch
       ...(compact.error ? { error: `整理失败：${compact.error}` } : {})
     };
   } catch (err) {
-    return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [], error: '数据库读写或整理失败' };
+    const busy = !detached && (err?.errcode === 5 || err?.errcode === 6);
+    return { ok: false, redacted: 0, byTable: {}, droppedTriggers: 0, renamedTitles: 0, failed: [],
+      ...(busy ? { reason: 'database_busy', error: '宿主库占用中，请稍后重试' } : { error: '数据库读写或整理失败' }) };
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }

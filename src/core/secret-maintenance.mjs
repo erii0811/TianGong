@@ -177,15 +177,17 @@ function maintainHostDatabases(dataDir, write) {
       const path = join(dir, name);
       const check = scanDatabaseFamily(path);
       const total = databaseCount(check);
-      if (!check.ok) out.ok = false;
       if (!total && check.ok) continue;
+      const entry = { file: name, total, ok: check.ok, byTable: check.byTable, residue: check.residue };
       if (write && check.ok) {
         const res = redactDatabaseFile(path, { detached: false });
-        if (!res.ok) out.ok = false;
+        entry.ok = res.ok;
+        if (res.reason) entry.reason = res.reason;
         out.redacted += res.redacted;
       }
+      if (!entry.ok) out.ok = false;
       out.total += total;
-      out.files.push({ file: name, total, ok: check.ok, byTable: check.byTable, residue: check.residue });
+      out.files.push(entry);
     }
   } catch {
     out.ok = false;
@@ -266,7 +268,8 @@ export function redactAllSecrets(opts = {}) {
     memoryFiles: { files: memoryFiles.files, redacted: memoryFiles.redacted, failed: Number(memoryFiles.failed || 0),
       failures: memoryFiles.failures || [] },
     hostCaches, hostDatabases, backups, evolveRuns,
-    verification: { ok: after.ok, clean: after.clean, total: after.total,
+    // 命令口令可能仅剩在尚未整理的历史页中，逻辑复扫为零不能覆盖宿主库清洗失败。
+    verification: { ok: after.ok && hostDatabases.ok, clean: after.clean && hostDatabases.ok, total: after.total,
       legacy: after.database.legacy ? databaseCount(after.database.legacy) : 0 },
     pending: { inserted: Number(pending?.inserted || 0), truncated: Boolean(pending?.truncated) }
   };
