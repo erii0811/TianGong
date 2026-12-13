@@ -719,6 +719,75 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenRe
   };
 }
 
+test('审批与撤销后同步可校准项，旧表单和延迟保存不覆盖新设置', async t => {
+  const { createCdpBridge } = await import('../src/sidecar/cdp-bridge.mjs');
+  const { createServerSupervisor } = await import('../src/modules/dev-servers/supervisor.mjs');
+  const { createInboxProposal } = await import('../src/core/evolution-store.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'tg-panel-cal-'));
+  const dataDir = join(dir, 'data');
+  const supervisor = createServerSupervisor({ dataDir });
+  const bridge = createCdpBridge({
+    dataDir, supervisor, appDataDir: join(dir, 'app'), pluginRoot: join(dir, 'plugin'), portFile: join(dir, 'none')
+  });
+  const methods = new Set(['panel.getState', 'panel.saveSettings', 'evolution.listInbox', 'evolution.getSummary',
+    'evolution.decideProposal', 'evolution.undoCalibration', 'evolution.listCalibrations', 'evolution.listRulePatches']);
+  const initialSettings = saveSettings({ modules: { devServers: { autoEnableCdp: false } } }, { dataDir });
+  const cases = [
+    ['uiCraft', 'autoInjectEnabled', 'ui-craft-auto-inject', true, false],
+    ['sculta3d', 'autoInjectEnabled', 'sculta-3d-auto-inject', true, false],
+    ['dailyReview', 'minSubstantiveFiles', 'daily-review-min-files', 3, 7]
+  ];
+  const proposals = cases.map(([group, field, , currentValue, suggestedValue]) => createInboxProposal({
+    title: '校准 ' + group, targetKind: 'tiangong_calibration',
+    draftPayload: { settingPath: group + '.' + field, currentValue, suggestedValue, reason: '调整频率' }
+  }, { dataDir }));
+  const { panel, shadowRoot: sr, rpcCalls } = await mountPanelInMockSandbox({
+    initialSettings, callHostImpl: async (method, params) =>
+      methods.has(method) ? bridge.dispatchRpc(method, structuredClone(params || {})) : {}
+  });
+  t.after(async () => {
+    panel.unmount();
+    await bridge.stop();
+    await supervisor.stopAll();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  panel.selectTab('evolution');
+  for (const [i, item] of proposals.entries()) {
+    const [group, field, control, before, after] = cases[i];
+    const displayed = () => typeof before === 'boolean' ? sr.getElementById(control).checked : Number(sr.getElementById(control).value);
+    const actual = () => loadSettings({ dataDir }).modules.quotaGuard[group][field];
+    const card = () => sr.querySelector('[data-proposal-id="' + item.id + '"]');
+    await waitFor(card);
+    card().querySelector('[data-evo-action="approve_private"]').click();
+    await waitFor(() => sr.getElementById('evo-choice-dialog').open);
+    sr.getElementById('evo-choice-ok').click();
+    await waitFor(() => sr.querySelector('[data-undo-calibration="' + (i + 1) + '"]'));
+    assert.equal(actual(), after);
+    panel.notifyEvolutionUpdated({ action: 'approve_private', targetKind: 'tiangong_calibration' });
+    await waitFor(() => displayed() === after);
+    panel.selectTab('settings');
+    const other = sr.getElementById('ui-craft-static-audit');
+    other.checked = !other.checked;
+    other.dispatch('change');
+    await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.uiCraft.staticAuditEnabled === other.checked);
+    const patch = rpcCalls.filter(c => c.method === 'panel.saveSettings').at(-1).params.patch;
+    assert.equal(Object.hasOwn(patch.modules.quotaGuard[group], field), false);
+    assert.equal(actual(), after);
+    await bridge.dispatchRpc('evolution.undoCalibration', { id: i + 1 });
+    panel.notifyEvolutionUpdated({ action: 'calibrationUndone' });
+    await waitFor(() => displayed() === before);
+    assert.equal(actual(), before);
+    panel.selectTab('evolution');
+  }
+  const stale = { modules: { quotaGuard: { dailyReview: { minSubstantiveFiles: 6 } } } };
+  saveSettings(stale, { dataDir });
+  await assert.rejects(bridge.dispatchRpc('panel.saveSettings', {
+    patch: { modules: { quotaGuard: { dailyReview: { minSubstantiveFiles: 4 } } } },
+    expectedCalibration: { dailyReview: { minSubstantiveFiles: 3 } }
+  }), /已变化/);
+  assert.equal(loadSettings({ dataDir }).modules.quotaGuard.dailyReview.minSubstantiveFiles, 6);
+});
+
 test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、编码安全及 CSS 规则校验', async () => {
   const checkedFiles = ['src/ui/index.html', 'src/ui/app.ts', 'src/ui/quota-history-view.ts', 'src/ui/styles.css'];
   for (const rel of checkedFiles) {
@@ -5703,6 +5772,27 @@ test('审批面板只批量采纳普通项，逐项核对档位校准、当前�
     await waitFor(() => !sr.querySelector('[data-undo-calibration="23"]'));
     assert.deepEqual(calls('undoCalibration'), [{ id: 23 }]);
     assert.ok(!session.rpcCalls.some(c => c.method === 'panel.saveSettings'));
+  });
+});
+
+test('规则历史按稳定游标显示早期可撤销记录，补偿任务只能回退', async () => {
+  const items = Array.from({ length: 27 }, (_, i) => ({
+    seq: 27 - i, proposalId: 27 - i, target: 'global', status: i === 26 ? 'rollback_queued' : 'applied',
+    path: 'global.md', outputPath: 'global.md', updatedMs: Date.now(), diff: '+规则', approvalHash: 'review'
+  }));
+  await withChangePanel(async (sr, calls) => {
+    const button = label => Array.from(sr.querySelectorAll('button')).find(b => b.textContent === label);
+    await waitFor(() => button('更早的记录'));
+    button('更早的记录').click();
+    await waitFor(() => sr.querySelector('[data-patch-undo="2"]'));
+    assert.equal(calls('listRulePatches').at(-1).beforeSeq, 3);
+    assert.equal(sr.querySelector('[data-patch-now="1"]').textContent, '立即回退规则');
+    assert.ok(!sr.querySelector('[data-patch-cancel="1"]'));
+    button('返回最新记录').click();
+    await waitFor(() => sr.querySelector('[data-patch-undo="27"]'));
+  }, {
+    'evolution.listRulePatches': ({ beforeSeq, limit }) =>
+      ({ items: items.filter(item => !beforeSeq || item.seq < beforeSeq).slice(0, limit) })
   });
 });
 

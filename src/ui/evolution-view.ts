@@ -1654,8 +1654,8 @@ export function mountEvolutionView(
     onStatus: (text, isError) => options.onStatus?.(text, isError),
     onNavigateConversation: options.onNavigateConversation,
     onOpenImportSettings: () => setActiveSubtab('migration'),
-    onOpenInbox: rules => {
-      if (rules) changeReview.openRules();
+    onOpenInbox: (rules, memoryId) => {
+      if (rules) changeReview.openRules(memoryId);
       else {
         inboxStatusFilter = 'pending';
         inboxKindFilter = '';

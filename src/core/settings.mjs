@@ -623,7 +623,7 @@ export function loadSettings({ dataDir, throwOnIoError = false } = {}) {
 /**
  * 原子保存配置（锁内读改写，支持增量 patch 深度合并，避免并发读写或瞬态锁覆盖丢失配置）
  */
-export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
+export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCalibration } = {}) {
   const dir = getPluginDataDir(dataDir);
   const target = join(dir, 'settings.json');
   assertManagedFile(dir, target + '.lock');
@@ -631,6 +631,18 @@ export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
   return withFileLockSync(`${target}.lock`, () => {
     const record = readManagedRecord(dir, target);
     const base = replace || !record.value ? cloneDefaults() : sanitizeSettings(record.value, { dataDir: dir });
+    // 校准和面板用同一把锁。旧窗口的在途编辑不能覆盖刚审批或撤销的单项设置。
+    if (!replace && expectedCalibration) {
+      for (const group of ['uiCraft', 'sculta3d', 'dailyReview']) {
+        const key = group === 'dailyReview' ? 'minSubstantiveFiles' : 'autoInjectEnabled';
+        const expected = expectedCalibration[group]?.[key];
+        const incoming = patchOrFull?.modules?.quotaGuard?.[group]?.[key];
+        const actual = base.modules.quotaGuard[group][key];
+        if (incoming !== undefined && expected !== undefined && expected !== actual && incoming !== actual) {
+          throw new Error('校准设置已变化，请核对最新值后重试');
+        }
+      }
+    }
     const next = sanitizeSettings(
       replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}),
       { dataDir: dir }

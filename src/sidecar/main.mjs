@@ -943,15 +943,16 @@ function createEvolutionMaintainer({
     } catch (err) {
       skills = { ok: false, error: String(err?.message || err) };
     }
+    // 冷却后先应用已批准的差异，避免首次接入创建空模板使同批差异过期。
+    try {
+      const pending = processPendingRulePatches(opts);
+      if (pending.results?.length) emitUpdated({ action: 'rulePatchChanged' });
+    } catch { /* 不阻塞宿主适配。 */ }
     try {
       rules = processPendingResidentRuleChange(opts);
     } catch (err) {
       rules = { ok: false, error: String(err?.message || err) };
     }
-    try {
-      const pending = processPendingRulePatches(opts);
-      if (pending.results?.length) emitUpdated({ action: 'rulePatchChanged' });
-    } catch { /* 不阻塞宿主适配。 */ }
     lastHostAdaptation = {
       at: now,
       skills: skills ? { ok: skills.ok !== false, written: skills.written || 0, removed: skills.removed || 0, deferred: skills.deferred || 0, conflicts: skills.conflicts || 0 } : null,

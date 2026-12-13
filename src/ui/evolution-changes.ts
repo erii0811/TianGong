@@ -14,11 +14,13 @@ const PATCH_TARGETS: Record<string, string> = {
   host: '宿主规则建议', plugin: '插件规则开发待办'
 };
 const PATCH_STATUS: Record<string, string> = {
+  rollback_queued: '升档未提交，已写入的规则等待回退',
   queued: '已批准，写入排队中', undo_queued: '撤销排队中，原规则仍在使用',
   applied: '已写入', exported: '已导出开发待办', suggested: '已记录建议，未改文件',
   conflict: '写入有冲突', undo_conflict: '撤销有冲突', undone: '已撤销', cancelled: '已取消写入'
 };
 const PATCH_REASON: Record<string, string> = {
+  recovery_required: '请核对原件后恢复', rolled_back: '已安全回退原件',
   warm: '仍有热缓存', running: '会话运行中', read_failed: '无法确认缓存状态',
   prepared: '准备写入', recovered: '已核对并恢复', cancelled: '已取消排队',
   memory_changed: '关联记忆已变化', file_changed: '文件已变化', plan_changed: '审批记录异常'
@@ -26,6 +28,7 @@ const PATCH_REASON: Record<string, string> = {
 const CACHE_NOTE = '写入和撤销默认等到没有运行中的会话及热缓存时执行。立即执行会跳过等待，可能导致活跃会话下一轮重建提示缓存。';
 
 interface Patch {
+  seq: number;
   proposalId: number;
   target: string;
   path: string;
@@ -128,6 +131,7 @@ export function createChangeReview(deps: ReviewDeps) {
   settings.id = 'evo-calibrations';
   root.append(rules, settings);
   let seq = 0;
+  let ruleMemoryId: number | undefined;
   let busy = false;
 
   // 以最终状态为准。补丁可能已获批准，随后落盘遇到冲突或重新转热。
@@ -156,10 +160,11 @@ export function createChangeReview(deps: ReviewDeps) {
 
   async function confirmPatch(p: Patch, action: 'approve' | 'now' | 'undo' | 'cancel') {
     const cancel = action === 'cancel';
-    const undo = action === 'undo' || p.status === 'undo_queued';
+    const rollback = p.status === 'rollback_queued';
+    const undo = action === 'undo' || p.status === 'undo_queued' || rollback;
     const managed = p.target === 'project' || p.target === 'global';
     const project = p.target === 'project' || p.requiresProjectConfirmation;
-    const verb = cancel ? (undo ? '取消撤销，保留现状' : '取消写入')
+    const verb = rollback ? '立即回退规则' : cancel ? (undo ? '取消撤销，保留现状' : '取消写入')
       : action === 'now' ? (undo ? '立即撤销' : '立即生效')
       : undo ? '撤销补丁' : !p.outputPath ? '采纳建议' : p.target === 'plugin' ? '导出开发待办' : '批准补丁';
     if (!p.approvalHash || !p.diff || !p.path || !Object.hasOwn(PATCH_TARGETS, p.target) ||
@@ -169,7 +174,8 @@ export function createChangeReview(deps: ReviewDeps) {
       message: [cancel ? '仅取消本次排队。' : p.notice, !cancel && managed ? CACHE_NOTE : ''].filter(Boolean).join('\n'),
       lines: [
         p.path, p.outputPath && p.outputPath !== p.path ? `仅导出至 ${p.outputPath}` : '',
-        p.memoryId ? `记忆 #${p.memoryId} · ${undo ? 'T4 → ' + p.fromTier : p.fromTier + ' → T4'}` : '',
+        rollback ? '只回退已写入的补丁，保留当前记忆和档位。' :
+          p.memoryId ? `记忆 #${p.memoryId} · ${undo ? 'T4 → ' + p.fromTier : p.fromTier + ' → T4'}` : '',
         undo ? '原审批差异（撤销将还原下列修改）' : '审批差异', p.diff
       ],
       choices: managed && !cancel && action !== 'now' ? [
@@ -264,7 +270,9 @@ export function createChangeReview(deps: ReviewDeps) {
       }); });
       actions.appendChild(button);
     };
-    if (queued) {
+    if (p.status === 'rollback_queued') {
+      add('now', '立即回退规则', 'evolution.applyRulePatchNow');
+    } else if (queued) {
       add('now', p.status === 'queued' ? '立即生效' : '立即撤销', 'evolution.applyRulePatchNow');
       add('cancel', p.status === 'queued' ? '取消写入' : '取消撤销', 'evolution.cancelRulePatch');
     } else if (['applied', 'exported', 'undo_conflict'].includes(p.status)) {
@@ -300,6 +308,42 @@ export function createChangeReview(deps: ReviewDeps) {
 
   async function load() {
     const request = ++seq;
+    const filter = ruleMemoryId;
+    async function loadRules(beforeSeq?: number) {
+      const pending = ['queued', 'undo_queued', 'rollback_queued'];
+      const pageSize = 25;
+      try {
+        const response = await callHost('evolution.listRulePatches', {
+          limit: pageSize + 1, ...(filter ? { memoryId: filter } : {}), ...(beforeSeq ? { beforeSeq } : {})
+        });
+        if (request !== seq || deps.disposed()) return;
+        const rows: Patch[] = Array.isArray(response?.items) ? response.items : [];
+        const items = rows.slice(0, pageSize);
+        const next = items.at(-1)?.seq;
+        const count = items.filter(p => pending.includes(p.status)).length;
+        const conflicts = items.filter(p => ['conflict', 'undo_conflict'].includes(p.status)).length;
+        const label = filter ? '记忆 #' + filter : '全部项目';
+        rules.textContent = '';
+        rules.appendChild(createEl('summary', 'evo-evidence-summary',
+          `${label}的规则记录（本页 ${items.length}） · 排队 ${count}${conflicts ? ' · 冲突 ' + conflicts : ''}`));
+        const nav = createEl('div', 'evo-item-actions');
+        const navigate = (label: string, action: () => void) => {
+          const button = createButton(label);
+          button.addEventListener('click', action);
+          nav.appendChild(button);
+        };
+        if (filter) navigate('查看全部项目', () => { ruleMemoryId = undefined; void load(); });
+        if (beforeSeq) navigate('返回最新记录', () => { void loadRules(); });
+        if (rows.length > pageSize && next) navigate('更早的记录', () => { void loadRules(next); });
+        rules.appendChild(nav);
+        if (!items.length) rules.appendChild(createEl('p', 'hint', '暂无处理记录。'));
+        for (const item of items) rules.appendChild(patchRow(item));
+      } catch (err) {
+        if (request !== seq || deps.disposed()) return;
+        rules.textContent = '';
+        rules.appendChild(createEl('summary', 'hint is-error', errorMessage(err, '读取失败，请刷新')));
+      }
+    }
     const render = async <T>(box: HTMLElement, method: string, title: (items: T[]) => string, view: (item: T) => HTMLElement) => {
       try {
         const result = await callHost(method, {});
@@ -316,13 +360,9 @@ export function createChangeReview(deps: ReviewDeps) {
       }
     };
     await Promise.all([
-      render<Patch>(rules, 'evolution.listRulePatches', items => {
-        const pending = items.filter(p => ['queued', 'undo_queued'].includes(p.status)).length;
-        const conflicts = items.filter(p => ['conflict', 'undo_conflict'].includes(p.status)).length;
-        return `全部项目的规则记录（${items.length}） · 排队 ${pending}${conflicts ? ' · 冲突 ' + conflicts : ''}`;
-      }, patchRow),
+      loadRules(),
       render<Calibration>(settings, 'evolution.listCalibrations', items => `本机校准记录（${items.length}）`, calibrationRow)
     ]);
   }
-  return { root, approve, load, openRules: () => { rules.open = true; } };
+  return { root, approve, load, openRules: (memoryId?: number) => { ruleMemoryId = memoryId; rules.open = true; } };
 }

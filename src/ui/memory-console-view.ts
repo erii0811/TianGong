@@ -54,7 +54,7 @@ export interface MemoryConsoleDeps {
   onStatus?: (text: string, isError?: boolean) => void;
   onNavigateConversation?: (conversationId: string) => void;
   onOpenImportSettings?: () => void;
-  onOpenInbox: (rules: boolean) => void;
+  onOpenInbox: (rules: boolean, memoryId?: number) => void;
   onDataChanged?: () => void;
 }
 

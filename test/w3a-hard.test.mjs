@@ -47,6 +47,15 @@ function fixture(t) {
   return { opts, form, rpc, get, entry, memoryId, ws, hash, draft, propose, preview, decide };
 }
 
+test('面板提交的不同守卫不能被相同档位的标题吞掉', async t => {
+  const { draft, propose, preview } = fixture(t);
+  const strict = await propose({ ...draft, guard: { mode: 'deny', patterns: ['python :heredoc'] } });
+  const warn = await propose();
+  assert.notEqual(strict, warn);
+  assert.equal(await propose(), warn);
+  assert.notEqual((await preview(strict)).approvalHash, (await preview(warn)).approvalHash);
+});
+
 test('守卫按受审批的模式与原作用域落地，禁止未校验模式、伪造回放或用普通写入绕过', async t => {
   const { rpc, draft, memoryId, propose, preview, decide, get, opts, entry, form } = fixture(t);
   const info = await rpc('getGuardOptions', { memoryId, patterns: draft.guard.patterns });

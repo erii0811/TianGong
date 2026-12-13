@@ -6,6 +6,7 @@
  * - 双向 RPC 路由至本地 supervisor 与配置引擎，并主动向所有已挂载窗口推送实时状态与日志事件
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -1752,7 +1753,7 @@ export function createCdpBridge(options = {}) {
         if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) {
           throw new Error('保存配置参数 patch 必须为对象。');
         }
-        const saved = saveSettings(patch || {}, { dataDir });
+        const saved = saveSettings(patch || {}, { dataDir, expectedCalibration: params?.expectedCalibration });
         await notifySettingsChanged();
         const state = buildPanelStatePayload();
         return {
@@ -2688,7 +2689,10 @@ export function createCdpBridge(options = {}) {
           evidence: { source: 'panel', memoryId }, draftPayload: draft
         });
         if (!checked.ok) throw createInvalidParamsError(checked.reason);
-        const res = createInboxProposal(checked.value, { dataDir });
+        const dedupeKey = createHash('sha256').update(JSON.stringify([
+          'panel', targetKind, mem.workspaceHash, memoryId, checked.value.draftPayload
+        ])).digest('hex');
+        const res = createInboxProposal({ ...checked.value, dedupeKey }, { dataDir });
         if (!res.id || res.rejected || res.skipped) throw createInvalidParamsError('提案未保存，请检查收件箱或写锁');
         broadcastEvolutionUpdated({ action: 'changeProposed', proposalId: res.id });
         return { ok: true, proposalId: res.id, deduplicated: !!res.deduplicated };
@@ -2705,8 +2709,15 @@ export function createCdpBridge(options = {}) {
         if (!result?.ok) throw createInvalidParamsError(result?.error || result?.reason || '该提案不支持预览');
         return result;
       }
-      case 'evolution.listRulePatches':
-        return { items: listRulePatches({ dataDir, appDataDir, pluginRoot }) };
+      case 'evolution.listRulePatches': {
+        const filters = {};
+        for (const key of ['proposalId', 'memoryId', 'beforeSeq', 'limit']) {
+          if (params?.[key] === undefined) continue;
+          if (!Number.isSafeInteger(params[key]) || params[key] <= 0) throw createInvalidParamsError('请核对规则筛选或分页参数');
+          filters[key] = params[key];
+        }
+        return { items: listRulePatches({ dataDir, appDataDir, pluginRoot, ...filters }) };
+      }
       case 'evolution.undoRulePatch':
       case 'evolution.cancelRulePatch':
       case 'evolution.applyRulePatchNow': {

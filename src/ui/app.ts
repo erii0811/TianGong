@@ -1536,7 +1536,14 @@ function ensureEvolutionMounted() {
   const mountEl = shadowRoot.getElementById('evolution-view-mount');
   if (!mountEl) return;
   evolutionView = mountEvolutionView(mountEl, {
-    callHost: options.callHost,
+    callHost: async (method, params, timeoutMs) => {
+      const result = await options.callHost(method, params, timeoutMs);
+      if (result?.ok && (method === 'evolution.undoCalibration' ||
+          (method === 'evolution.decideProposal' && result.targetKind === 'tiangong_calibration'))) {
+        refreshCalibratedSettings();
+      }
+      return result;
+    },
     onPendingCountChange: updateEvolutionBadge,
     onStatus: setStatus,
     onOpenSettingsSection: openSettingsSection,
@@ -2724,6 +2731,48 @@ function collectPatchFromForm() {
   };
 }
 
+const calibrationFields = [
+  ['uiCraft', 'autoInjectEnabled', 'ui-craft-auto-inject'],
+  ['sculta3d', 'autoInjectEnabled', 'sculta-3d-auto-inject'],
+  ['dailyReview', 'minSubstantiveFiles', 'daily-review-min-files']
+];
+
+// 其他窗口的审批也会改这三项。既不能把旧表单的值带回去，也不能整表刷新丢掉未提交输入。
+function collectSaveRequest() {
+  const patch = collectPatchFromForm();
+  const form: any = patch.modules.quotaGuard;
+  const expectedCalibration: Record<string, unknown> = {};
+  for (const [section, key] of calibrationFields) {
+    const original = currentSettings?.modules?.quotaGuard?.[section]?.[key];
+    if (original === form[section][key]) delete form[section][key];
+    else expectedCalibration[section] = { [key]: original };
+  }
+  return { patch, expectedCalibration };
+}
+
+let refreshSequence = 0;
+function refreshCalibratedSettings() {
+  const seq = ++refreshSequence;
+  const epoch = stateEpoch;
+  pendingSaveChain = pendingSaveChain.then(async () => {
+    if (disposed || epoch !== stateEpoch || seq !== refreshSequence) return;
+    const state = await options.callHost('panel.getState', {});
+    if (disposed || epoch !== stateEpoch || seq !== refreshSequence) return;
+    const live = state?.settings?.modules?.quotaGuard;
+    const snapshot = currentSettings?.modules?.quotaGuard;
+    for (const [section, key, id] of calibrationFields) {
+      const value = live?.[section]?.[key];
+      const input = shadowRoot.getElementById(id) as HTMLInputElement | null;
+      if (value === undefined || !snapshot?.[section] || !input) continue;
+      if (typeof value === 'boolean') input.checked = value;
+      else input.value = String(value);
+      snapshot[section][key] = value;
+    }
+  }).catch(() => {
+    if (!disposed && seq === refreshSequence) setStatus('校准结果同步失败，请刷新设置', true);
+  });
+}
+
 function cancelPendingSaveTimer(): boolean {
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
@@ -2741,11 +2790,11 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
     if (disposed || capturedEpoch !== stateEpoch) return;
-    const patch = collectPatchFromForm();
+    const request = collectSaveRequest();
     pendingSaveChain = pendingSaveChain.then(async () => {
       if (disposed || capturedEpoch !== stateEpoch) return;
       try {
-        const res = await callAppTool('tg_save_settings', { patch });
+        const res = await callAppTool('tg_save_settings', request);
         if (disposed || capturedEpoch !== stateEpoch) return;
         const sc = res?.structuredContent as any;
         if (!sc?.settings) {
@@ -2811,6 +2860,7 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
       } catch (err: any) {
         if (!disposed && capturedEpoch === stateEpoch) {
           setStatus(`保存失败：${err?.message || '请重试'}`, true);
+          if (err?.message?.includes('校准设置已变化')) refreshCalibratedSettings();
         }
       }
     });
@@ -6128,8 +6178,7 @@ function unmount() {
     window.clearTimeout(saveTimer);
     saveTimer = null;
     try {
-      const pendingPatch = collectPatchFromForm();
-      void options.callHost('panel.saveSettings', { patch: pendingPatch }).catch(() => {});
+      void options.callHost('panel.saveSettings', collectSaveRequest()).catch(() => {});
     } catch {
       // 卸载时兜底 flush 失败忽略
     }
@@ -6264,6 +6313,10 @@ return {
   },
   notifyEvolutionUpdated: (payload?: unknown) => {
     if (disposed) return;
+    const event = payload as { action?: string; targetKind?: string } | undefined;
+    if (event?.action === 'calibrationUndone' || event?.targetKind === 'tiangong_calibration') {
+      refreshCalibratedSettings();
+    }
     const candidate = payload && typeof payload === 'object' && 'summary' in (payload as Record<string, unknown>)
       ? (payload as Record<string, unknown>).summary
       : payload;

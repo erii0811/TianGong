@@ -57,7 +57,7 @@ function choice(value: string, label: string) {
 
 export function createConstraintSection(
   memory: EvolutionMemoryItem, body: string, callHost: InsightsHostCaller,
-  onProposed: (message: string) => void, openInbox: (rules: boolean) => void
+  onProposed: (message: string) => void, openInbox: (rules: boolean, memoryId?: number) => void
 ): HTMLElement {
   const box = createEl('div', 'evo-mc-edit-form');
   const { id, tier = 'T1' } = memory;
@@ -65,7 +65,7 @@ export function createConstraintSection(
   const global = memory.scope === 'global';
   const name = (key: string) => `evo-constraint-${key}-${id}`;
   const manage = createButton('查看规则与撤销记录', 'btn btn-sm btn-ghost');
-  manage.addEventListener('click', () => openInbox(true));
+  manage.addEventListener('click', () => openInbox(true, id));
   if (tier === 'T4') {
     box.append(createEl('p', 'hint', '请在收件箱的规则记录中撤销补丁。恢复原档位后，可再编辑或删除这条记忆。'), manage);
     return box;
