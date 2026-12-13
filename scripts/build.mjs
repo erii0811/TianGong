@@ -14,10 +14,13 @@
  *   - dist/evolution-cli.mjs（零外部依赖主动演进摩擦扫描与提案导入确定性 CLI）
  */
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants } from 'node:zlib';
 import * as esbuild from 'esbuild';
+import { unpackEmbeddedClients } from '../src/sidecar/embedded-clients.mjs';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = join(rootDir, 'dist');
@@ -305,8 +308,7 @@ const navLogoAst = navLogoAstList[0] || null;
 
 const sidebarPanelEntryPath = join(rootDir, 'src/sidecar/sidebar-panel.js');
 const sidebarPanelRaw = readFileSync(sidebarPanelEntryPath, 'utf8');
-// 客户端脚本会作为字符串再次打入 Sidecar。两层都用 UTF-8，避免把中文转义后
-// 再次转义反斜杠，超出早期更新器对单个 Base64 文件的校验能力。
+// 前端产物与内联资源均保留原始 UTF-8，避免中文转义膨胀。
 const sidecarCharset = 'utf8';
 const sidebarPanelBuild = await esbuild.build({
   entryPoints: [sidebarPanelEntryPath],
@@ -363,8 +365,38 @@ const overviewClientMin = await esbuild.transform(overviewClientRaw, {
 });
 const overviewClientSource = overviewClientMin.code;
 assertClientBundleSafe('overview-client', overviewClientSource, overviewClientRaw);
+
+// <= v0.12.1 的更新器对单文件 Base64 做回溯校验，Sidecar 原始文件约 2.8 MB 即可能溢栈。
+// 只压缩已通过安全检查的客户端。Brotli 流不含平台和时间戳，解码器随 Sidecar 一并打包。
+function packClient(source) {
+  const bytes = Buffer.from(source, 'utf8');
+  const compressed = brotliCompressSync(bytes, {
+    params: {
+      [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
+      [constants.BROTLI_PARAM_QUALITY]: 6
+    }
+  });
+  return {
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    data: compressed.toString('base64')
+  };
+}
+
+// inject 文件里的复合 define 会使 esbuild 0.25 解析失败，传入单个字符串字面量。
+const packedClientsJson = JSON.stringify({
+  overview: packClient(overviewClientSource),
+  sidebar: packClient(sidebarPanelSource),
+  tabs: packClient(sessionTabsSource)
+});
+const restored = unpackEmbeddedClients(packedClientsJson);
+if (restored.overview !== overviewClientSource || restored.sidebar !== sidebarPanelSource || restored.tabs !== sessionTabsSource) {
+  throw new Error('构建门禁失败：Sidecar 内联客户端解压后与原始脚本不一致');
+}
+
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
+  inject: [join(rootDir, 'src/sidecar/embedded-clients.mjs')],
   charset: sidecarCharset,
   bundle: true,
   platform: 'node',
@@ -374,9 +406,7 @@ await esbuild.build({
   external: ['node:*'],
   define: {
     ...versionDefine,
-    __TIANGONG_OVERVIEW_CLIENT_SOURCE__: JSON.stringify(overviewClientSource),
-    __TIANGONG_SIDEBAR_PANEL_SOURCE__: JSON.stringify(sidebarPanelSource),
-    __TIANGONG_SESSION_TABS_SOURCE__: JSON.stringify(sessionTabsSource)
+    __TIANGONG_CLIENTS_BR_JSON__: JSON.stringify(packedClientsJson)
   },
   outfile: join(distDir, 'sidecar.mjs'),
   minify: true,
