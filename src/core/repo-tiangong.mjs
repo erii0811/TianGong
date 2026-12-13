@@ -24,7 +24,7 @@ import {
   statSync,
   unlinkSync
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { mergeRepoMigrationStatus, readMigrationStatus, reconcileRepoMigrationRecord } from './migration-status.mjs';
 import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
@@ -210,6 +210,29 @@ function gitIgnoredPaths(root, relPaths) {
   }
 }
 
+// Windows 能按别名打开同一文件，但 core.ignoreCase=false 时 Git 匹配的是磁盘实际拼写。
+// 每一层只核对已有的普通路径，未创建的后缀仍使用将要写入的名称，不解析链接目标。
+function worktreeSpellings(root, relPaths) {
+  if (process.platform !== 'win32') return relPaths;
+  const known = new Map();
+  return relPaths.map(rel => {
+    const parts = rel.split('/');
+    let path = root;
+    for (let i = 0; i < parts.length; i++) {
+      path = join(path, parts[i]);
+      if (!known.has(path)) {
+        const st = lstatSync(path, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) break;
+        const actual = basename(realpathSync.native(path));
+        if (actual.toLowerCase() !== parts[i].toLowerCase()) throw new Error('无法核实 Git 路径的真实拼写');
+        known.set(path, actual);
+      }
+      parts[i] = known.get(path);
+    }
+    return parts.join('/');
+  });
+}
+
 function inspectGitPaths(root, relPaths) {
   if (!isInsideGitWorkTree(root)) {
     // 有仓库标记却无法调用 Git 时不能把所有文件都当作普通文件迁走。
@@ -230,7 +253,10 @@ function inspectGitPaths(root, relPaths) {
     names.set(key, name);
   }
   const tracked = new Set(relPaths.filter(rel => names.has(pathKeyOf(rel))));
-  const ignored = gitIgnoredPaths(root, relPaths.filter(rel => !tracked.has(rel)));
+  const untracked = relPaths.filter(rel => !tracked.has(rel));
+  const actual = worktreeSpellings(root, untracked);
+  const ignoredOnDisk = gitIgnoredPaths(root, actual);
+  const ignored = new Set(untracked.filter((_, i) => ignoredOnDisk.has(actual[i])));
   return { isRepo: true, ignored, tracked };
 }
 
@@ -297,7 +323,8 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
     const lines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
     const added = [];
     const present = [];
-    for (const rel of rels) {
+    const actual = worktreeSpellings(root, rels);
+    for (const rel of actual) {
       const literal = (prefix + rel).replace(/[\\*?\[\]]/g, '\\$&');
       const entry = '/' + literal;
       if (lines.has(entry) || lines.has(literal)) {
@@ -311,8 +338,9 @@ export function appendGitInfoExclude(root, relPaths, comment = DEFAULT_EXCLUDE_C
       const newline = existing && !existing.endsWith(eol) ? eol : '';
       appendFileSync(excludePath, `${newline}# ${comment}${eol}${added.join(eol)}${eol}`, 'utf8');
     }
-    const ignored = gitIgnoredPaths(root, rels);
-    const pending = rels.filter(rel => !ignored.has(rel));
+    const verified = worktreeSpellings(root, rels);
+    const ignored = gitIgnoredPaths(root, verified);
+    const pending = rels.filter((_, i) => !ignored.has(verified[i]));
     if (pending.length) {
       return { ok: false, code: 'EXCLUDE_INEFFECTIVE', error: 'Git 排除未生效，请检查反向规则或已跟踪的目标',
         excludePath, added: [], present: [], pending };
