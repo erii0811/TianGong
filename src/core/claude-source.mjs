@@ -50,7 +50,8 @@ export const CLAUDE_SKIP_REASONS = Object.freeze({
 });
 
 function isWindowsLikePath(p) {
-  return process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(String(p || ''));
+  // 回放里的路径与当前进程可能来自不同平台。
+  return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(String(p || ''));
 }
 
 function safeTruncateChars(text, maxChars) {
@@ -110,47 +111,59 @@ function isMemoryMarkdownName(name) {
   return lower.endsWith('.md') && lower !== CLAUDE_MEMORY_INDEX_FILENAME.toLowerCase();
 }
 
-/**
- * 列出带 memory/ 子目录的 Claude 项目：返回 { ok, projects: [{ projectKey, memoryDir }], code }
- */
-export function listClaudeProjectMemoryDirs(configDir) {
-  const projectsDir = join(String(configDir || ''), 'projects');
-  let entries;
-  try {
-    const st = statSync(projectsDir, { throwIfNoEntry: false });
-    if (!st || !st.isDirectory()) return { ok: true, projects: [], code: '' };
-    entries = readdirSync(projectsDir, { withFileTypes: true });
-  } catch (err) {
-    return { ok: false, projects: [], code: String(err?.code || 'UNKNOWN') };
+// 每轮只处理一页。页外仍在目录中的名字只在本轮核对删除时使用，不把未检查的名字写进状态。
+function namePage(names, limit, offset, visit = (name) => name) {
+  const start = Number.isSafeInteger(offset) && offset > 0 && offset < names.length ? offset : 0;
+  const items = [];
+  let end = start;
+  while (end < names.length && items.length < limit) {
+    const item = visit(names[end++]);
+    if (item) items.push(item);
   }
-  const projects = [];
-  for (const entry of entries) {
-    if (projects.length >= MAX_PROJECT_DIRS) break;
-    if (!entry.isDirectory()) continue;
-    const memoryDir = join(projectsDir, entry.name, 'memory');
-    try {
-      const st = statSync(memoryDir, { throwIfNoEntry: false });
-      if (st && st.isDirectory()) projects.push({ projectKey: entry.name, memoryDir });
-    } catch {
-      // 单个项目不可访问时跳过，由导入轮记录
-      projects.push({ projectKey: entry.name, memoryDir, unreadable: true });
-    }
-  }
-  projects.sort((a, b) => a.projectKey.localeCompare(b.projectKey));
-  return { ok: true, projects, code: '' };
+  const deferred = new Set();
+  for (let i = 0; i < start; i++) deferred.add(names[i]);
+  for (let i = end; i < names.length; i++) deferred.add(names[i]);
+  return { items, deferred, nextOffset: end < names.length ? end : 0 };
 }
 
 /**
- * 列出某个项目 memory/ 下的记忆文件名（排除 MEMORY.md 索引）：返回 { ok, files: [文件名], code }
+ * 列出带 memory/ 子目录的 Claude 项目，按项目名稳定翻页。
  */
-export function listClaudeMemoryFileNames(memoryDir) {
+export function listClaudeProjectMemoryDirs(configDir, offset = 0) {
+  const projectsDir = join(String(configDir || ''), 'projects');
+  let names;
+  try {
+    const st = lstatSync(projectsDir, { throwIfNoEntry: false });
+    if (!st || !st.isDirectory()) return { ok: true, projects: [], code: '' };
+    names = readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  } catch (err) {
+    return { ok: false, projects: [], code: String(err?.code || 'UNKNOWN') };
+  }
+  const { items: projects, deferred, nextOffset } = namePage(names, MAX_PROJECT_DIRS, offset, (projectKey) => {
+    const memoryDir = join(projectsDir, projectKey, 'memory');
+    try {
+      const st = lstatSync(memoryDir, { throwIfNoEntry: false });
+      return st?.isDirectory() ? { projectKey, memoryDir } : null;
+    } catch {
+      // 单个项目不可访问时跳过，由导入轮记录
+      return { projectKey, memoryDir, unreadable: true };
+    }
+  });
+  projects.sort((a, b) => a.projectKey.localeCompare(b.projectKey));
+  return { ok: true, projects, code: '', deferred, nextOffset };
+}
+
+/**
+ * 分页列出某个项目 memory/ 下的记忆文件名（排除 MEMORY.md 索引）。
+ */
+export function listClaudeMemoryFileNames(memoryDir, offset = 0) {
   try {
     const names = readdirSync(memoryDir, { withFileTypes: true })
       .filter((e) => (e.isFile() || e.isSymbolicLink()) && isMemoryMarkdownName(e.name))
       .map((e) => e.name)
-      .sort()
-      .slice(0, MAX_MEMORY_FILES_PER_PROJECT);
-    return { ok: true, files: names, code: '' };
+      .sort();
+    const { items, deferred, nextOffset } = namePage(names, MAX_MEMORY_FILES_PER_PROJECT, offset);
+    return { ok: true, files: items, code: '', deferred, nextOffset };
   } catch (err) {
     return { ok: false, files: [], code: String(err?.code || 'UNKNOWN') };
   }
@@ -209,7 +222,9 @@ export function encodeClaudeProjectPath(absPath) {
  * 纯文本判断、零 I/O：用于判断「本轮把内容写进了哪个项目的外部记忆目录」，再用 matchClaudeProjectKey 对到工作区
  */
 export function claudeProjectKeyOfMemoryPath(filePath) {
-  const m = /\/projects\/([^/]+)\/memory(?:\/|$)/.exec(String(filePath || '').trim().replace(/\\/g, '/'));
+  const path = String(filePath || '').trim().replace(/\\/g, '/');
+  const pattern = isWindowsLikePath(path) ? /\/projects\/([^/]+)\/memory(?:\/|$)/i : /\/projects\/([^/]+)\/memory(?:\/|$)/;
+  const m = pattern.exec(path);
   return m ? m[1] : '';
 }
 
@@ -738,8 +753,8 @@ export const claudeSourceAdapter = Object.freeze({
   maxFileBytes: MAX_CLAUDE_MEMORY_FILE_BYTES,
   resolveRoot: (opts) => resolveClaudeConfigDir(opts),
   probe: (opts) => probeClaudeConfigDir(opts),
-  listProjects: (root) => listClaudeProjectMemoryDirs(root),
-  listFiles: (memoryDir) => listClaudeMemoryFileNames(memoryDir),
+  listProjects: listClaudeProjectMemoryDirs,
+  listFiles: listClaudeMemoryFileNames,
   countMemories: (root) => countClaudeProjectMemories(root),
   matchProject: (projectKey, roots) => matchClaudeProjectKey(projectKey, roots),
   projectKeyOfMemoryPath: (filePath) => claudeProjectKeyOfMemoryPath(filePath),

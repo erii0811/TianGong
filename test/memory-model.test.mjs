@@ -302,6 +302,52 @@ test('memory_update / memory_forget 项目记忆当场生效且可撤销：删�
   assert.equal(forgetMemory({ id: ext.id, reason: '尝试删除' }, ctx).code, 'READ_ONLY');
 });
 
+for (const state of ['paused', 'deleted', 'unreachable', 'unlinked', 'disabled']) {
+  test('W1R3-13 memory_get 对不再送达的外部记忆按缺失处理，不记送达 ' + state, () => {
+    const env = makeEnv();
+    const ctx = { dataDir: env.dataDir };
+    mkdirSync(env.home, { recursive: true });
+    writeFileSync(join(env.home, 'config.json'), JSON.stringify({ imports: { claude: { enabled: state !== 'disabled' } } }));
+    const ext = upsertProjectMemory({
+      scope: 'project_private', workspaceHash: state === 'unlinked' ? '' : env.wsHash, sourceType: 'external',
+      sourceEvidence: { importer: 'claude' }, externalState: ['unlinked', 'disabled'].includes(state) ? 'active' : state,
+      title: '外部部署记录', guidance: '仅供面板查阅'
+    }, ctx);
+    assert.ok(ext.id > 0);
+    const result = getMemories({ ids: [ext.id] }, ctx);
+    assert.deepEqual(result.missing, [ext.id]);
+    assert.deepEqual(result.items, []);
+    assert.equal(listMemoryEvents(ext.id, ctx).filter(e => e.eventType === 'delivered').length, 0);
+    assert.equal(listProjectMemories({ ...ctx, ids: [ext.id] })[0].guidance, '仅供面板查阅');
+  });
+}
+
+for (const query of ['部署', '部署命令']) {
+  test('W1R3-13 开关关闭先于库状态，检索在截取结果前排除暂停来源 ' + query, () => {
+    const env = makeEnv();
+    const ctx = { dataDir: env.dataDir };
+    mkdirSync(env.home, { recursive: true });
+    const cfg = join(env.home, 'config.json');
+    const put = enabled => writeFileSync(cfg, JSON.stringify({ imports: { claude: { enabled } } }));
+    const native = upsertProjectMemory({ scope: 'project_private', workspaceHash: env.wsHash, title: '本地部署命令', guidance: '天工正文' }, ctx);
+    const ext = upsertProjectMemory({
+      scope: 'project_private', workspaceHash: env.wsHash, sourceType: 'external', sourceEvidence: { importer: 'claude' },
+      externalState: 'active', pinned: true, title: '外部部署命令', guidance: '外部正文'
+    }, ctx);
+    assert.ok(native.id > 0 && ext.id > 0);
+    const search = () => searchMemoryEntries({ query, workspaceRoot: env.ws, limit: 1 }, ctx).items.map(m => m.id);
+    put(true);
+    assert.deepEqual(search(), [ext.id]);
+    put(false);
+    assert.deepEqual(search(), [native.id]);
+    assert.deepEqual(getMemories({ ids: [ext.id, native.id] }, ctx).items.map(m => m.id), [native.id]);
+    writeFileSync(cfg, '{');
+    assert.deepEqual(search(), [ext.id]);
+    assert.equal(getMemories({ ids: [ext.id] }, ctx).items[0].id, ext.id);
+    assert.deepEqual(readdirSync(env.home).filter(f => f === 'backups'), []);
+  });
+}
+
 test('memory_get / memory_search：文件为准取全文并记送达；FTS5 trigram 中英文子串与短词降级；覆盖外部记忆', () => {
   const env = makeEnv('tg-mem-get-');
   const ctx = { dataDir: env.dataDir };

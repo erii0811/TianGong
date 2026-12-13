@@ -10,7 +10,7 @@
 
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { claudeSourceAdapter } from './claude-source.mjs';
 import { appendEvent } from './events.mjs';
@@ -23,7 +23,7 @@ import {
   rebuildMemoryIndex
 } from './evolution-store.mjs';
 import { redactCredentialsDeep } from './privacy-redact.mjs';
-import { readTiangongConfig, resolveTiangongHomeForData, updateTiangongConfig, unsafeMemoryPath } from './tiangong-home.mjs';
+import { assertManagedFile, readTiangongConfig, resolveTiangongHomeForData, updateTiangongConfig, unsafeMemoryPath } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -185,6 +185,7 @@ export function readExternalImportState(sourceId, opts = {}) {
   const empty = emptyState(sourceId);
   try {
     const p = getExternalImportStatePath(sourceId, opts);
+    assertManagedFile(homeOf(opts), p);
     const st = statSync(p, { throwIfNoEntry: false });
     if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_STATE_BYTES) return empty;
     const buf = readFileSyncWithRetry(p, { encoding: null });
@@ -213,8 +214,13 @@ export function readExternalImportState(sourceId, opts = {}) {
 function writeExternalImportState(sourceId, state, opts = {}) {
   try {
     const p = getExternalImportStatePath(sourceId, opts);
-    withFileLockSync(`${p}.lock`, () => {
-      atomicWriteFileSync(p, `${JSON.stringify({ ...state, version: STATE_VERSION, source: sourceId }, null, 2)}\n`);
+    const lock = `${p}.lock`;
+    const check = () => assertManagedFile(homeOf(opts), p);
+    assertManagedFile(homeOf(opts), lock);
+    withFileLockSync(lock, () => {
+      check();
+      const text = JSON.stringify({ ...state, version: STATE_VERSION, source: sourceId }, null, 2);
+      atomicWriteFileSync(p, `${text}\n`, { beforeReplace: check });
     });
     return true;
   } catch {
@@ -224,7 +230,9 @@ function writeExternalImportState(sourceId, state, opts = {}) {
 
 function stateFileExists(sourceId, opts) {
   try {
-    return Boolean(statSync(getExternalImportStatePath(sourceId, opts), { throwIfNoEntry: false }));
+    const path = getExternalImportStatePath(sourceId, opts);
+    assertManagedFile(homeOf(opts), path);
+    return Boolean(statSync(path, { throwIfNoEntry: false }));
   } catch {
     return false;
   }
@@ -311,7 +319,7 @@ export function collectKnownWorkspaceRoots({ dataDir, extraRoots = [] } = {}) {
       return;
     }
     if (unsafeMemoryPath(norm)) return;
-    const key = norm.toLowerCase();
+    const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
     if (seen.has(key)) return;
     seen.add(key);
     out.push(norm);
@@ -395,8 +403,11 @@ function rebuildAffectedIndexes(affected, { dataDir, now }) {
       const stackTags = Array.isArray(prev?.entries)
         ? [...new Set(prev.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))]
         : [];
-      rebuildMemoryIndex(wsHash, { dataDir, stackTags, now });
-      rebuilt.push(wsHash);
+      const next = rebuildMemoryIndex(wsHash, { dataDir, stackTags, now });
+      // 写索引失败时底层仍返回内存里的结果。只把读回一致的工作区算作已重建。
+      const stored = readMemoryIndex(wsHash, { dataDir });
+      if (stored?.generatedMs === next.generatedMs && stored.entries.length === next.entries.length &&
+          stored.entries.every((entry, i) => entry.id === next.entries[i].id)) rebuilt.push(wsHash);
     } catch {
       // 单个工作区索引重建失败不影响其余
     }
@@ -407,6 +418,39 @@ function rebuildAffectedIndexes(affected, { dataDir, now }) {
 function stateOpsForRows(rows, state, reason) {
   const ids = rows.filter((r) => r.externalState !== state).map((r) => r.id);
   return ids.length > 0 ? [{ op: 'state', ids, state, reason }] : [];
+}
+
+// 关闭与卸载都以数据库为准，不能依赖可能已丢失的导入缓存。独占锁或索引写入失败后，维护轮次继续补齐。
+function pauseSource(sourceId, reason, counts, { dataDir, now }) {
+  const base = { skipped: true, reason, counts, affectedWorkspaces: [] };
+  try {
+    const { rows } = listExternalMemoryRows({ dataDir, importer: sourceId });
+    const active = [];
+    const pausedIds = new Set();
+    const pausedWorkspaces = new Set();
+    for (const row of rows.values()) {
+      if (row.externalState === 'active') active.push(row);
+      if (row.externalState === 'paused' && row.workspaceHash) {
+        pausedIds.add(row.id);
+        pausedWorkspaces.add(row.workspaceHash);
+      }
+    }
+    const ops = stateOpsForRows(active, 'paused', reason);
+    const applied = applyExternalImportOps(ops, { dataDir, importer: sourceId, now });
+    if (applied.skipped) return { ...base, ok: false, reason: 'exclusive_lock' };
+    counts.stateChanges = applied.results[0]?.changed || 0;
+    const affected = new Set(applied.affectedWorkspaces);
+    for (const hash of pausedWorkspaces) {
+      if (affected.has(hash)) continue;
+      const index = readMemoryIndex(hash, { dataDir });
+      if (!index || index.entries.some((e) => pausedIds.has(e.id))) affected.add(hash);
+    }
+    const rebuilt = rebuildAffectedIndexes(affected, { dataDir, now });
+    if (rebuilt.length !== affected.size) return { ...base, ok: false, reason: 'index_pending', affectedWorkspaces: rebuilt };
+    return { ...base, ok: true, affectedWorkspaces: rebuilt };
+  } catch {
+    return { ...base, ok: false, reason: 'pause_pending' };
+  }
 }
 
 /**
@@ -439,16 +483,7 @@ export function syncExternalSource(sourceId, opts = {}) {
   }
 
   if (!cfg.enabled) {
-    // 未开启导入：不读外部目录；只有此前导入过时才把仍在送达的外部记忆停下
-    if (!stateFileExists(sourceId, ctxOpts)) return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: [] };
-    const state = readExternalImportState(sourceId, ctxOpts);
-    if (!state.hasImported) return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: [] };
-    const { rows } = listExternalMemoryRows({ dataDir, importer: sourceId });
-    const ops = stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'paused', 'disabled');
-    const applied = applyExternalImportOps(ops, { dataDir, importer: sourceId, now: nowMs });
-    if (applied.skipped) return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
-    const rebuilt = rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
-    return { ok: true, skipped: true, reason: 'disabled', counts, affectedWorkspaces: rebuilt };
+    return pauseSource(sourceId, 'disabled', counts, { dataDir, now: nowMs });
   }
 
   const probe = adapter.probe(opts.adapterOpts || {});
@@ -466,21 +501,13 @@ export function syncExternalSource(sourceId, opts = {}) {
   if (!probe.exists && !probe.code) {
     // 来源目录不存在：未安装或已卸载 -> 停止送达，不写日志
     if (!state.rootMissingSince) state.rootMissingSince = nowMs;
-    let affected = [];
-    if (state.hasImported) {
-      const { rows } = listExternalMemoryRows({ dataDir, importer: sourceId });
-      const applied = applyExternalImportOps(
-        stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'paused', 'missing'),
-        { dataDir, importer: sourceId, now: nowMs }
-      );
-      if (applied.skipped) return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
-      affected = rebuildAffectedIndexes(applied.affectedWorkspaces, { dataDir, now: nowMs });
-    }
+    const paused = pauseSource(sourceId, 'missing', counts, { dataDir, now: nowMs });
+    if (!paused.ok) return paused;
     if (stateFileExists(sourceId, ctxOpts)) {
       state.lastResult = { at: nowMs, reason: 'missing', counts };
       writeExternalImportState(sourceId, state, ctxOpts);
     }
-    return { ok: true, skipped: true, reason: 'missing', counts, affectedWorkspaces: affected };
+    return paused;
   }
   state.rootMissingSince = 0;
 
@@ -489,7 +516,7 @@ export function syncExternalSource(sourceId, opts = {}) {
   const label = adapter.label;
 
   // 根目录读不到：继续用上次内容，7 天后停止
-  const listed = probe.code ? { ok: false, projects: [], code: probe.code } : adapter.listProjects(probe.path);
+  const listed = probe.code ? { ok: false, projects: [], code: probe.code } : adapter.listProjects(probe.path, state.projectOffset);
   if (!listed.ok) {
     const stop = noteFailure(state, 'root', listed.code || 'UNKNOWN', nowMs, { dataDir, sourceId, label });
     if (stop) ops.push(...stateOpsForRows([...rows.values()].filter((r) => r.externalState === 'active'), 'unreachable', 'unreachable_7d'));
@@ -505,7 +532,8 @@ export function syncExternalSource(sourceId, opts = {}) {
   const seenRefKeys = new Set();
   const nextFiles = {};
   const nextProjects = {};
-  const listedProjectKeys = new Set();
+  const deferredFiles = new Map();
+  const deferred = (key, file) => listed.deferred?.has(key) || deferredFiles.get(key)?.has(file);
   let readBudget = maxFiles;
   const skipSource = (path, prior) => {
     const key = 'skipped-' + createHash('sha256').update(path).digest('hex').slice(0, 24);
@@ -521,10 +549,11 @@ export function syncExternalSource(sourceId, opts = {}) {
       skipSource(project.memoryDir, rowsForProject(rows, projectKey));
       continue;
     }
-    listedProjectKeys.add(projectKey);
     const link = resolveProjectLink(adapter, projectKey, cfg.links, knownRoots);
     const failureKey = `project:${projectKey}`;
-    const filesRes = project.unreadable ? { ok: false, files: [], code: 'EACCES' } : adapter.listFiles(project.memoryDir);
+    const filesRes = project.unreadable
+      ? { ok: false, files: [], code: 'EACCES' }
+      : adapter.listFiles(project.memoryDir, state.projects[projectKey]?.fileOffset);
     if (!filesRes.ok) {
       // 该项目的记忆目录读不到：保留上次内容与状态，7 天后停止送达
       const stop = noteFailure(state, failureKey, filesRes.code || 'UNKNOWN', nowMs, { dataDir, sourceId, label });
@@ -541,7 +570,10 @@ export function syncExternalSource(sourceId, opts = {}) {
     if (filesRes.files.length === 0) continue;
     counts.projects += 1;
     if (link.status !== 'linked' && link.status !== 'manual') counts.unlinkedProjects += 1;
-    nextProjects[projectKey] = { ...link, files: filesRes.files.length };
+    if (filesRes.deferred?.size) deferredFiles.set(projectKey, filesRes.deferred);
+    nextProjects[projectKey] = {
+      ...link, files: filesRes.files.length + (filesRes.deferred?.size || 0), fileOffset: filesRes.nextOffset || 0
+    };
 
     for (const fileName of filesRes.files) {
       counts.files += 1;
@@ -645,25 +677,24 @@ export function syncExternalSource(sourceId, opts = {}) {
     }
   }
 
+  // 仅保留目录枚举证实仍存在、但不在本页的条目。不能把缓存里的文件路径拿来直接探测。
+  for (const [key, project] of Object.entries(state.projects)) {
+    if (listed.deferred?.has(key)) nextProjects[key] = project;
+  }
+  for (const [key, file] of Object.entries(state.files)) {
+    if (isPlainObject(file) && deferred(file.projectKey, file.fileName)) nextFiles[key] = file;
+  }
+
   // 来源文件被删除（所在项目目录能列出、文件已不在）：停止送达并标记「来源已删除」
   const deletedRows = [];
   for (const [refKey, row] of rows) {
     if (seenRefKeys.has(refKey)) continue;
+    if (deferred(row.projectKey, basename(row.externalRef))) continue;
     if (row.externalState === 'deleted') continue;
     deletedRows.push(row);
   }
   if (deletedRows.length > 0) {
     ops.push({ op: 'state', ids: deletedRows.map((r) => r.id), state: 'deleted', reason: 'source_deleted' });
-    for (const row of deletedRows) {
-      appendEvent({
-        ts: nowMs,
-        event: 'ExternalImport',
-        rule: `${sourceId}_source_deleted`,
-        action: 'info',
-        target: row.projectKey ? `${row.projectKey}` : '',
-        reason: `${label} 记忆来源文件已删除，记忆 #${row.id}「${row.title}」停止送达`
-      }, { dataDir });
-    }
   }
   // 保留已删除来源的状态条目（记忆详情显示来源状态）
   for (const [k, v] of Object.entries(state.files)) {
@@ -678,6 +709,16 @@ export function syncExternalSource(sourceId, opts = {}) {
   if (applied.skipped) {
     // CLI 独占锁：本轮不推进状态，下轮重试
     return { ok: true, skipped: true, reason: 'exclusive_lock', counts, affectedWorkspaces: [] };
+  }
+  for (const row of deletedRows) {
+    appendEvent({
+      ts: nowMs,
+      event: 'ExternalImport',
+      rule: `${sourceId}_source_deleted`,
+      action: 'info',
+      target: row.projectKey || '',
+      reason: `${label} 记忆来源文件已删除，记忆 #${row.id}「${row.title}」停止送达`
+    }, { dataDir });
   }
   for (const res of applied.results) {
     if (res.op === 'upsert') {
@@ -703,6 +744,7 @@ export function syncExternalSource(sourceId, opts = {}) {
 
   state.files = nextFiles;
   state.projects = nextProjects;
+  state.projectOffset = listed.nextOffset || 0;
   state.lastSyncOkAt = nowMs;
   state.hasImported = state.hasImported || counts.imported > 0 || rows.size > 0;
   state.lastResult = { at: nowMs, reason: '', counts };
@@ -729,6 +771,12 @@ export function setExternalSourceEnabled(sourceId, enabled, opts = {}) {
   if (!written.ok) return configFailure(written);
   if (on) return { ok: true, enabled: true, affectedWorkspaces: [] };
   const res = syncExternalSource(sourceId, { ...opts, now: nowMs });
+  if (!res.ok) {
+    return {
+      ...res, enabled: false, code: 'IMPORT_PAUSE_PENDING',
+      message: '导入开关已关闭，暂停来源或重建送达索引尚未完成，下轮维护会重试'
+    };
+  }
   return { ok: true, enabled: false, affectedWorkspaces: res.affectedWorkspaces || [] };
 }
 

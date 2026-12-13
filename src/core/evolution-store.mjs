@@ -4375,6 +4375,7 @@ export function searchMemories({
   includeArchived = false,
   allWorkspaces = false,
   includeInactiveExternal = false,
+  excludedImporter = '',
   limit = 10
 } = {}) {
   const q = String(query ?? '').trim();
@@ -4390,7 +4391,15 @@ export function searchMemories({
     const params = [];
     if (!includeArchived) clauses.push("m.status <> 'archived'");
     // 外部记忆只有来源状态为 active 时可检索（来源已删除、导入关闭、连续读不到的不再送达）；面板记忆台可检索全部
-    if (!includeInactiveExternal) clauses.push("(m.source_type <> 'external' OR m.external_state = 'active')");
+    if (!includeInactiveExternal) {
+      clauses.push("(m.source_type <> 'external' OR m.external_state = 'active')");
+      // 两种检索都在 LIMIT 前排除已关闭的来源，避免无效命中挤掉天工自己的记忆。
+      if (excludedImporter) {
+        clauses.push(`(m.source_type <> 'external' OR CASE WHEN json_valid(m.source_evidence_json)
+          THEN json_extract(m.source_evidence_json, '$.importer') IS NOT ? ELSE 0 END)`);
+        params.push(excludedImporter);
+      }
+    }
     if (!allWorkspaces) {
       clauses.push(`(
         m.scope IN ('global', 'stack')

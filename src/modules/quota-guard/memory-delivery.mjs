@@ -12,7 +12,7 @@
  */
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { assertManagedFile } from '../../core/tiangong-home.mjs';
+import { assertManagedFile, readImportEnabledForDelivery } from '../../core/tiangong-home.mjs';
 import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
 import { readFileSyncWithRetry } from '../../core/atomic-fs.mjs';
 import {
@@ -427,7 +427,9 @@ function recordDelivery({ channel, ids, conversationId = '', parentConversationI
 function loadDeliverableEntries(scope, ctx) {
   const index = readMemoryIndexForHook(scope.indexKey, { dataDir: ctx?.dataDir });
   const entries = Array.isArray(index?.entries) ? index.entries : [];
-  return entries.filter((e) => e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
+  // 当前索引只有 Claude 一种外部来源。即使命中进程缓存，仍以导入开关为准，未知时沿用上次索引。
+  const disabled = entries.some((e) => e.sourceType === 'external') && readImportEnabledForDelivery('claude', ctx) === false;
+  return entries.filter((e) => !(disabled && e.sourceType === 'external') && e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
 }
 
 function computeResidency(entries, scope, ctx) {
@@ -908,8 +910,13 @@ export function evaluateMemoryDeliveryPreInvocation(payload, ctx, opts = {}) {
       let step;
       const flushed = patchDeliveryState(identity.conversationId, ctx, (s) => {
         if (!s.pending.length) return false;
+        // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧版与本地提醒仍按原语义处理。
         pending = s.pending;
-        step = prepareStep([REMINDER_HEADER, ...pending.map((p) => p.text)].join('\n\n'));
+        if (pending.some((p) => p.external)) {
+          const available = new Set(loadDeliverableEntries(scope, ctx).filter((e) => e.sourceType === 'external').map((e) => String(e.id)));
+          pending = pending.filter((p) => !p.external || (Array.isArray(p.ids) && p.ids.length && p.ids.every((id) => available.has(String(id)))));
+        }
+        if (pending.length) step = prepareStep([REMINDER_HEADER, ...pending.map((p) => p.text)].join('\n\n'));
         s.pending = [];
       }, overBudget);
       if (flushed && pending.length > 0) {
@@ -1146,7 +1153,10 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
       s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));
       for (const m of nonBlocking) {
-        s.pending.push({ text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern } });
+        s.pending.push({
+          text: render(m), ids: [m.entry.id], trigger: { kind: 'command', value: m.pattern },
+          ...(m.entry.sourceType === 'external' ? { external: true } : {})
+        });
       }
       s.pending = s.pending.slice(-MAX_PENDING_REMINDERS);
     });

@@ -270,7 +270,7 @@ function mergeConfigDefaults(defaults, current) {
  * 读 config.json 的原始内容：{ ok, exists, raw, hadBom } 或 { ok: false, reason, buf, detail }
  * 容忍 UTF-8 BOM；按严格 UTF-8 解码（GBK 等其他编码保存的文件按读不出处理，避免写回时把原字节换成替换字符）
  */
-function loadConfigFile(cfgPath) {
+function loadConfigFile(cfgPath, { forDelivery = false } = {}) {
   let st;
   try {
     st = lstatSync(cfgPath);
@@ -280,9 +280,10 @@ function loadConfigFile(cfgPath) {
   }
   if (st.isSymbolicLink() || (st.isFile() && st.nlink > 1)) return { ok: false, reason: 'linked', buf: null };
   if (!st.isFile()) return { ok: false, reason: 'not_file', buf: null };
+  if (forDelivery && st.size > MAX_CONFIG_BYTES) return { ok: false, reason: 'too_large', buf: null };
   let buf;
   try {
-    buf = readFileSyncWithRetry(cfgPath, { encoding: null });
+    buf = readFileSyncWithRetry(cfgPath, { encoding: null, maxRetries: forDelivery ? 0 : undefined });
   } catch (err) {
     return { ok: false, reason: 'read_error', buf: null, detail: String(err?.code || 'ERROR') };
   }
@@ -309,6 +310,14 @@ function loadConfigFile(cfgPath) {
   return { ok: true, exists: true, raw: parsed, hadBom, buf };
 }
 
+/**
+ * 送达前只核对导入开关，不取锁、不重试、不备份。配置不存在按默认关闭，损坏或暂时读不到返回未知。
+ */
+export function readImportEnabledForDelivery(sourceId, opts = {}) {
+  const home = resolveTiangongHomeForData(opts);
+  const config = loadConfigFile(join(home, 'config.json'), { forDelivery: true });
+  return config.ok ? config.raw?.imports?.[sourceId]?.enabled === true : null;
+}
 
 /**
  * 读不出的 config.json 原样备份到 <天工目录>/backups/<时间>/config.json：同一内容只备份一次（按内容哈希记在 state/config-backup.json），

@@ -66,6 +66,7 @@ import {
   getTiangongMemoryDir,
   isManagedHomePath,
   listProjectMemoryDirs,
+  readImportEnabledForDelivery,
   resolveTiangongHomeForData,
   unsafeMemoryPath
 } from './tiangong-home.mjs';
@@ -961,7 +962,13 @@ export function getMemories(input = {}, ctx = {}) {
     if (ids.length === 0) return fail('INVALID_PARAMS', 'ids 至少包含一个正整数编号');
     if (ids.length > MAX_GET_IDS) return fail('TOO_MANY', `一次最多取 ${MAX_GET_IDS} 条`);
     const rows = listProjectMemories({ dataDir: ctx.dataDir, ids });
-    const byId = new Map(rows.map((m) => [m.id, m]));
+    // 开关可能已经关闭而数据库仍在等独占锁。面板保留原文，模型按缺失处理，不记送达。
+    const disabled = rows.some(m => m.sourceType === 'external' && m.sourceEvidence?.importer === 'claude') &&
+      readImportEnabledForDelivery('claude', ctx) === false;
+    const visible = rows.filter(m => m.sourceType !== 'external' ||
+      (m.externalState === 'active' && (m.scope !== 'project_private' || m.workspaceHash) &&
+        !(disabled && m.sourceEvidence?.importer === 'claude')));
+    const byId = new Map(visible.map((m) => [m.id, m]));
     const items = [];
     const missing = [];
     for (const id of ids) {
@@ -1036,7 +1043,10 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     const type = String(input.type || '').trim();
     if (type && !MEMORY_TYPES.includes(type)) return fail('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`);
     const limit = Math.max(1, Math.min(MAX_SEARCH_RESULTS, Math.trunc(Number(input.limit) || 8)));
-    const res = searchMemories({ dataDir: ctx.dataDir, query, workspaceHash: wsHash, memoryType: type, limit });
+    const res = searchMemories({
+      dataDir: ctx.dataDir, query, workspaceHash: wsHash, memoryType: type, limit,
+      excludedImporter: readImportEnabledForDelivery('claude', ctx) === false ? 'claude' : ''
+    });
     return {
       ok: true,
       degradedLike: res.degradedLike,
