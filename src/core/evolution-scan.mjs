@@ -36,6 +36,7 @@ import {
   isAgentScratchPath,
   parseTranscriptLine,
   readConversationWorkspaceScopes,
+  readEvolveSignalScope,
   transcriptEntryHash
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
@@ -315,7 +316,36 @@ export function restrictBlueprintContext(inputs, wsHash, appDataDir) {
   }
 }
 
-function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs, attributed = false }) {
+// 同一批只核验一次会话角色。只取编号和已采集的父关系，不打开跨项目转录。
+// 用查询内的同名视图同时约束主行和 noiseEditSql 的关联行，不改原件及 processed。
+function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, untilId }, mode) {
+  const types = [...EVOLVE_SIGNAL_TYPES, 'cmd_fail_then_fix'];
+  const ids = new Set(), parents = new Map(), unassigned = new Set();
+  const local = mode === 'scan' ? '' : 'AND workspace_hash = ?';
+  const since = mode === 'evidence' ? 'ts >= ?' : '(ts >= ? OR (workspace_hash = ? AND processed = 0))';
+  const rows = db.prepare(`SELECT DISTINCT conversation_id, workspace_hash = '' AS unassigned,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.parentConversationId') END AS parent
+    FROM friction_signals WHERE conversation_id <> '' AND id <= ? AND ts <= ? ${local} AND ${since}
+      AND signal_type IN (${types.map(() => '?').join(',')})`);
+  for (const row of rows.iterate(untilId, nowMs, ...(local ? [wsHash] : []), cutoffTs,
+    ...(mode === 'evidence' ? [] : [wsHash]), ...types)) {
+    ids.add(row.conversation_id);
+    if (row.unassigned) unassigned.add(row.conversation_id);
+    if (isSafeConversationId(row.parent)) parents.set(row.conversation_id, row.parent);
+  }
+  const { verdicts, unresolved } = readEvolveSignalScope([...ids], { dataDir, appDataDir, parents, unassigned });
+  const excluded = [...ids].filter(cid => verdicts.get(cid) !== false);
+  if (!excluded.length && !unresolved.size) return { sql: '', args: [] };
+  return {
+    sql: `WITH friction_signals AS NOT MATERIALIZED (
+      SELECT * FROM main.friction_signals WHERE conversation_id NOT IN (SELECT value FROM json_each(?))
+        AND (workspace_hash <> '' OR conversation_id NOT IN (SELECT value FROM json_each(?)))
+    ) `,
+    args: [JSON.stringify(excluded), JSON.stringify([...unresolved])]
+  };
+}
+
+function loadEvolveSelection(db, { view, wsHash, appDataDir, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs, attributed = false }) {
   const types = [...EVOLVE_SIGNAL_TYPES];
   const placeholders = types.map(() => '?').join(', ');
   // 2 表示归因回路已处理，1 保留人工审阅事实。已审行后来也可能被归因。
@@ -325,7 +355,7 @@ function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includ
         AND event_type IN ('failed','missed','related') AND json_valid(detail_json)
         AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.source') = 'attribution' END
   )))` : includeProcessed ? '' : 'AND processed = 0';
-  const rows = db.prepare(`
+  const rows = db.prepare(view.sql + `
     SELECT id, ts, conversation_id, signal_type, target, fingerprint, payload_json,
            ${noiseEditSql({ cutoffTs, untilId, untilTs: nowMs })} AS noiseEdit
     FROM friction_signals
@@ -333,7 +363,7 @@ function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includ
       AND id <= ? AND ts BETWEEN ? AND ? ${signalId ? 'AND id = ?' : ''}
       AND signal_type IN (${placeholders})
     ORDER BY ts ASC, id ASC
-  `).all(wsHash, ...(attributed ? [wsHash, cutoffTs, nowMs] : []), untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
+  `).all(...view.args, wsHash, ...(attributed ? [wsHash, cutoffTs, nowMs] : []), untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
 
   const clusterMap = new Map();
   const noiseIds = [];
@@ -378,14 +408,14 @@ function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includ
   return { rows, clusters, noiseIds, noiseByCategory };
 }
 
-function loadExpiredIds(db, { wsHash, cutoffTs, untilId }) {
+function loadExpiredIds(db, { view, wsHash, cutoffTs, untilId }) {
   const types = [...EVOLVE_SIGNAL_TYPES];
   const placeholders = types.map(() => '?').join(', ');
-  return db.prepare(`
+  return db.prepare(view.sql + `
     SELECT id FROM friction_signals
     WHERE workspace_hash = ? AND processed = 0 AND id <= ? AND ts < ?
       AND signal_type IN (${placeholders})
-  `).all(wsHash, untilId, cutoffTs, ...types).map((r) => Number(r.id));
+  `).all(...view.args, wsHash, untilId, cutoffTs, ...types).map((r) => Number(r.id));
 }
 
 function pickSampleRows(rows, limit) {
@@ -453,16 +483,16 @@ function renderSample({ row, payload }, type, compact, normRoot) {
   return { ...base, target: clip(row.target, 160) };
 }
 
-function buildFixIndex(db, { wsHash, cutoffTs, untilId, nowMs }) {
+function buildFixIndex(db, { view, wsHash, cutoffTs, untilId, nowMs }) {
   const index = new Map();
   try {
-    const rows = db.prepare(`
+    const rows = db.prepare(view.sql + `
       SELECT conversation_id, fingerprint, payload_json
       FROM friction_signals
       WHERE workspace_hash = ? AND signal_type = 'cmd_fail_then_fix' AND ts BETWEEN ? AND ? AND id <= ?
       ORDER BY ts DESC, id DESC
       LIMIT 400
-    `).all(wsHash, cutoffTs, nowMs, untilId);
+    `).all(...view.args, wsHash, cutoffTs, nowMs, untilId);
     for (const source of rows) {
       const { row: r, payload: p } = prepareEvolutionSignal(source);
       const fp = r.fingerprint.trim();
@@ -518,20 +548,22 @@ function renderCluster(cluster, fixIndex, normRoot) {
   return out;
 }
 
-// 仅同一窗口的类别频数能跨工作区流转。其他工作区不取对话编号、不暴露样本。
+// 仅同一窗口的类别频数能跨工作区流转。角色核验后，其他工作区不传递对话编号、不暴露样本。
 // 本工作区已审阅的行只参与复发统计，不进入样本、排序或审阅票据。
-function annotateTopics(db, presented, memories, opts) {
-  if (!presented.length) return;
-  const { wsHash, cutoffTs, untilId, nowMs, normRoot } = opts;
+function annotateTopics(db, presented, attributed, memories, opts) {
+  const all = [...presented, ...attributed];
+  if (!all.length) return;
+  const { view, wsHash, cutoffTs, untilId, nowMs, normRoot } = opts;
   const counts = new Map();
   const topics = new Map();
   const categoryKey = d => d.type + ':' + d.category;
-  for (const c of presented) {
+  for (const c of all) {
     counts.set(categoryKey(c), { otherWorkspaces: 0, noWorkspace: 0 });
-    topics.set(c.key, { ...c, rows: [...c.rows] });
   }
-  const types = [...new Set(presented.map(c => c.type))];
-  const history = db.prepare(`
+  // 只有待审主题需要补入历史。复发清单已含已归因行，同键时仍须分开计算。
+  for (const c of presented) topics.set(c.key, { ...c, rows: [...c.rows] });
+  const types = [...new Set(all.map(c => c.type))];
+  const history = db.prepare(view.sql + `
     SELECT id, ts, workspace_hash = ? AS local, workspace_hash = '' AS unassigned,
            CASE WHEN workspace_hash = ? THEN conversation_id ELSE '' END AS conversation_id,
            signal_type, target, fingerprint, payload_json, ${noiseEditSql({ cutoffTs, untilId, untilTs: nowMs })} AS noiseEdit
@@ -541,7 +573,8 @@ function annotateTopics(db, presented, memories, opts) {
       AND signal_type IN (${types.map(() => '?').join(',')})
   `);
   const historical = [];
-  for (const source of history.iterate(wsHash, wsHash, untilId, cutoffTs, nowMs, wsHash, ...types)) {
+  for (const source of history.iterate(...view.args, wsHash, wsHash, untilId, cutoffTs, nowMs, wsHash, ...types)) {
+    if (source.local && !topics.size) continue;
     const input = prepareEvolutionSignal(source);
     const desc = describeCluster(input);
     if (desc.noise) continue;
@@ -557,7 +590,8 @@ function annotateTopics(db, presented, memories, opts) {
     }
   }
   restrictBlueprintContext(historical, wsHash, opts.appDataDir);
-  for (const topic of topics.values()) {
+  const combined = [...topics.values(), ...attributed];
+  for (const topic of combined) {
     topic.rows.sort((a, b) => a.row.ts - b.row.ts || a.row.id - b.row.id);
     if (topic.type === 'repeat_file_edit') {
       for (const input of topic.rows) {
@@ -565,11 +599,9 @@ function annotateTopics(db, presented, memories, opts) {
       }
     }
   }
-  annotateRecurrences(db, [...topics.values()], memories, opts);
-  for (const c of presented) {
-    c.crossWorkspace = counts.get(categoryKey(c));
-    c.relatedMemories = topics.get(c.key).relatedMemories;
-  }
+  annotateRecurrences(db, combined, memories, opts);
+  for (const c of all) c.crossWorkspace = counts.get(categoryKey(c));
+  for (const c of presented) c.relatedMemories = topics.get(c.key).relatedMemories;
 }
 
 function loadCoverage(db, wsHash, memories) {
@@ -789,9 +821,10 @@ export function scanWorkspaceEvolution({
     db.exec('BEGIN');
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
     const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs };
+    opts.view = scanSignalView(db, opts, 'scan');
     const selection = loadEvolveSelection(db, opts);
     const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
-    const expiredIds = loadExpiredIds(db, { wsHash, cutoffTs, untilId });
+    const expiredIds = loadExpiredIds(db, opts);
     const fixIndex = buildFixIndex(db, opts);
 
     const sessions = new Set();
@@ -812,21 +845,12 @@ export function scanWorkspaceEvolution({
       noiseByCategory: selection.noiseByCategory
     };
     const memories = readScanMemories(db, opts);
-    annotateTopics(db, presented, memories, opts);
-    if (memories.size) {
-      // 复发单列，绝不挤占待提炼主题数或混入审阅票据。仍能按 signalId 定点取证。
-      const attributed = loadEvolveSelection(db, { ...opts, attributed: true });
-      const topics = attributed.clusters;
-      result.totals.attributedSignals = attributed.rows.length;
-      for (const topic of topics) {
-        if (topic.type !== 'repeat_file_edit') continue;
-        for (const input of topic.rows) {
-          input.relativePath = displayPathForWorkspace(input.payload.filePath || input.row.target, normRoot);
-        }
-      }
-      annotateRecurrences(db, topics, memories, opts);
-      result.recurrences = topics.map(({ key, type, category, relatedMemories }) => ({ key, type, category, relatedMemories }));
-    }
+    // 复发单列，绝不挤占待提炼主题数或混入审阅票据。仍能按 signalId 定点取证。
+    const attributed = memories.size ? loadEvolveSelection(db, { ...opts, attributed: true }) : { rows: [], clusters: [] };
+    result.totals.attributedSignals = attributed.rows.length;
+    annotateTopics(db, presented, attributed.clusters, memories, opts);
+    result.recurrences = attributed.clusters.map(({ key, type, category, relatedMemories, crossWorkspace }) =>
+      ({ key, type, category, relatedMemories, crossWorkspace }));
     result.clusters = presented.map(c => ({
       ...renderCluster(c, fixIndex, normRoot),
       relatedMemories: c.relatedMemories, crossWorkspace: c.crossWorkspace
@@ -890,6 +914,7 @@ export function scanWorkspaceEvolution({
  */
 export function markWorkspaceEvolveReviewed({
   dataDir,
+  appDataDir,
   workspaceRoot,
   untilId,
   cutoffTs,
@@ -941,27 +966,38 @@ export function markWorkspaceEvolveReviewed({
             return;
           }
           ticket = readReviewTicket(resolvedDataDir, wsHash, safeUntilId, safeCutoffTs, batchId);
+          const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, cutoffTs: safeCutoffTs,
+            untilId: safeUntilId, nowMs: scannedMs || nowMs };
+          // 除原水位内的行，也要核对扫描后新增、会改变编辑噪声判定的会话。
+          const view = scanSignalView(db, { ...opts, untilId: Number.MAX_SAFE_INTEGER, nowMs: Math.max(opts.nowMs, nowMs) }, 'mark');
           let selected = ticket;
           if (!selected) {
-            const selection = loadEvolveSelection(db, {
-              wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId, nowMs: scannedMs || nowMs
-            });
-            const expired = loadExpiredIds(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId });
+            const selection = loadEvolveSelection(db, { ...opts, view });
+            const expired = loadExpiredIds(db, { ...opts, view });
             selected = reviewTicket(wsHash, safeUntilId, safeCutoffTs, scannedMs || nowMs, selection, expired);
             if (batchId && reviewBatchId(selected) !== batchId) {
               throw new Error('审阅票据缺失，当前线索已变化，请重新扫描');
             }
           }
-          const { presentedIds, expiredIds, truncatedClusters } = selected;
-          let { noiseIds } = selected;
+          const { truncatedClusters } = selected;
+          let { presentedIds, expiredIds, noiseIds } = selected;
+          if (ticket && view.sql) {
+            // 票据只证明当时展示过，不能消费已确认提炼或仍待判的原件。
+            const visible = db.prepare(view.sql + `SELECT id FROM friction_signals
+              WHERE workspace_hash = ? AND processed = 0 AND id <= ?`);
+            const ids = new Set(visible.all(...view.args, wsHash, safeUntilId).map(row => row.id));
+            presentedIds = presentedIds.filter(id => ids.has(id));
+            expiredIds = expiredIds.filter(id => ids.has(id));
+            noiseIds = noiseIds.filter(id => ids.has(id));
+          }
           // 采集器可在同一行补记后续失败交替，另一会话也可能刚编辑了同一文件。
           // 持有写事务后重验原票据及重算得到的噪声，不消费 scan 当时没展示过的有效证据。
           if (noiseIds.length) {
-            const current = db.prepare(`SELECT signal_type, fingerprint, target, payload_json
+            const current = db.prepare(view.sql + `SELECT signal_type, fingerprint, target, payload_json
               FROM friction_signals WHERE id = ? AND signal_type = 'repeat_file_edit'
                 AND ${noiseEditSql({ cutoffTs: safeCutoffTs, untilTs: nowMs })} = 0`);
             noiseIds = noiseIds.filter(id => {
-              const row = current.get(id);
+              const row = current.get(...view.args, id);
               return !row || deriveSignalCluster(row).noise;
             });
           }
@@ -1363,14 +1399,19 @@ export function collectClusterEvidence({
     if (!db) {
       return { workspaceHash: wsHash, cluster: key, found: false, items: [], availableKeys: [] };
     }
+    // 暂存区可以按原编号恢复行，核对角色与取证选行必须使用同一份库快照。
+    db.exec('BEGIN');
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const pending = loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, nowMs, signalId, includeProcessed: signalId !== null });
+    const opts = { wsHash, dataDir: resolvedDataDir, appDataDir, cutoffTs, untilId, nowMs };
+    opts.view = scanSignalView(db, opts, 'evidence');
+    const pending = loadEvolveSelection(db, { ...opts, signalId, includeProcessed: signalId !== null });
     cluster = pending.clusters.find((c) => c.key === key) || null;
     if (!cluster && signalId === null) {
-      const all = loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, nowMs, includeProcessed: true });
+      const all = loadEvolveSelection(db, { ...opts, includeProcessed: true });
       cluster = all.clusters.find((c) => c.key === key) || null;
       availableKeys = pending.clusters.slice(0, 15).map((c) => c.key);
     }
+    db.exec('COMMIT');
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }

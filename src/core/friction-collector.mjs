@@ -1941,6 +1941,8 @@ function transcriptSenderOf(ctx, cid) {
 }
 
 function senderOf(ctx, cid) {
+  // 扫描只可使用采集时记录的父编号，不能为判定其他工作区的角色打开转录。
+  if (ctx.summaryOnly) return ctx.senderById.get(cid) || '';
   if (!ctx.senderById.has(cid)) ctx.senderById.set(cid, transcriptSenderOf(ctx, cid));
   return ctx.senderById.get(cid);
 }
@@ -2011,9 +2013,10 @@ function evolveVerdictOf(convId, ctx, depth = 0, budget = { remaining: MAX_VERDI
   if (projectId) {
     if (ctx.evolveProjectUnknown) verdict = { value: null, reason: 'config_unreadable' };
     else verdict = projectId === ctx.evolveProjectId ? { value: true, reason: 'project' } : { value: false, reason: 'other_project' };
-  } else if (known?.evolveChecked) {
-    verdict = { value: known.evolveExcluded === true, reason: 'cached' };
+  } else if (known?.evolveExcluded) {
+    verdict = { value: true, reason: 'cached' };
   } else {
+    // 子会话之前排除了提炼身份，父项目号仍可能迟到。否定缓存不能盖过本轮父链。
     verdict = verdictFromParents(cid, sum, ctx, depth, budget);
   }
   // 来自长链末端的待判不消耗该会话自身作为起点时的查询机会。
@@ -2037,27 +2040,53 @@ function evolveProjectContext(dataDir) {
 
 /** 归因复用采集器的排除结论和父链判定，不推进采集进度。只有明确的 false 可用于归因。 */
 export function readConversationEvolveVerdicts(convIds, { dataDir, appDataDir } = {}) {
+  return readEvolveSignalScope(convIds, { dataDir, appDataDir }).verdicts;
+}
+
+/** 一次批查角色与空工作区的归属。扫描传入已记录的父编号，归因沿用系统首条 sender。 */
+export function readEvolveSignalScope(convIds, { dataDir, appDataDir, parents, unassigned } = {}) {
   const results = new Map(convIds.map(cid => [cid, null]));
-  if (!results.size) return results;
+  const scope = { verdicts: results, unresolved: new Set() };
+  if (!results.size) return scope;
   try {
     const statePath = getFrictionCollectorStatePath(dataDir);
     assertManagedFile(dirname(statePath), statePath);
     const state = readCollectorState(statePath);
     const project = evolveProjectContext(dataDir);
+    const noProject = !project.evolveProjectId && !project.evolveProjectUnknown;
     const ids = [];
     for (const cid of results.keys()) {
       if (!isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
       if (state.sessions[cid]?.evolveExcluded) results.set(cid, true);
-      else if (!project.evolveProjectId && !project.evolveProjectUnknown) results.set(cid, false);
-      else ids.push(cid);
+      else if (noProject) {
+        results.set(cid, false);
+        // 尚无提炼项目只排除了提炼身份。空哈希仍可能是等待普通工作区回填。
+        if (unassigned?.has(cid)) ids.push(cid);
+      } else ids.push(cid);
     }
-    if (!ids.length) return results;
+    if (!ids.length) return scope;
     const root = getAntigravityRoot(appDataDir);
-    if (!assertManagedFile(root, join(root, 'conversation_summaries.db'))) return results;
+    if (!assertManagedFile(root, join(root, 'conversation_summaries.db'))) return scope;
     const ctx = { ...createWorkspaceContext(ids, root), ...project, state };
-    for (const cid of ids) results.set(cid, evolveVerdictOf(cid, ctx).value);
+    if (parents) {
+      ctx.summaryOnly = true;
+      ctx.senderById = parents;
+    }
+    for (const cid of ids) {
+      const verdict = evolveVerdictOf(cid, ctx).value;
+      if (verdict === false && unassigned?.has(cid)) {
+        const summary = summaryFor(ctx, cid);
+        // 未建提炼项目且没有摘要的旧行沿用原归属。其余按采集器的项目外判据。
+        if (!summary && noProject) continue;
+        const current = resolveSummaryWorkspace(cid, ctx);
+        if (current.pending || current.workspaceHash || (!noProject && summary?.projectId !== OUTSIDE_PROJECT_ID)) {
+          scope.unresolved.add(cid);
+        }
+      }
+      results.set(cid, verdict);
+    }
   } catch { /* 不可信路径、配置或摘要本轮保持未决 */ }
-  return results;
+  return scope;
 }
 
 /**
@@ -2645,7 +2674,8 @@ export function collectFrictionSignalsOnce({
       const waitingForWorkspace = !workspace && !outside && ((pending && !missingSummaryOnly) || prev.evolvePending?.reason === 'workspace_gap' ||
         (prev.evolvePending && evolveCtx.evolveProjectId));
       const explicitEvolve = directProject && directProject === evolveCtx.evolveProjectId;
-      if (!prev.evolveChecked || (!prev.evolveExcluded && (explicitEvolve || waitingForWorkspace))) {
+      const checkParents = !directProject && (evolveCtx.evolveProjectId || evolveCtx.evolveProjectUnknown);
+      if (!prev.evolveChecked || (!prev.evolveExcluded && (explicitEvolve || waitingForWorkspace || checkParents))) {
         let verdict = evolveVerdictOf(item.convId, evolveCtx);
         if (verdict.value === false && waitingForWorkspace) {
           // 项目与工作区可能分轮到达。未读的记录也要等归属补齐，且下轮仍需复查 sender 链。
@@ -2660,7 +2690,7 @@ export function collectFrictionSignalsOnce({
           stateDirty = true;
           if (!noted.expired) continue;
           evolveCtx.expired.add(item.convId);
-        } else {
+        } else if (!prev.evolveChecked || prev.evolveExcluded !== verdict.value || prev.evolvePending) {
           prev.evolveExcluded = verdict.value;
           prev.evolveChecked = true;
           prev.evolvePending = null;
