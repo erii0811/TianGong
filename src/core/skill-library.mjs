@@ -35,7 +35,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { atomicWriteFileSync, sleepSyncMs, withFileLockSync } from './atomic-fs.mjs';
 import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
 import { decodeTextFile, decodeUtf8Text } from './text-file-encoding.mjs';
 import { probeClaudeConfigDir, resolveClaudeConfigDir } from './claude-source.mjs';
@@ -1000,6 +1000,42 @@ function isSymlinkPath(p) {
   }
 }
 
+// 目录短暂被占用时只在同一目录内有限重试，每次重新核对原件和目标。
+function renameSkillDir(from, to, expected) {
+  const root = dirname(from);
+  if (pathKey(root) !== pathKey(dirname(to))) throw new Error('技能目录跨层移动，已放弃操作');
+  const original = lstatSync(from, { bigint: true });
+  for (let attempt = 0; ; attempt++) {
+    if (attempt) {
+      const current = lstatSync(from, { bigint: true });
+      if (original.dev !== current.dev || original.ino !== current.ino || !sameHashes(checkedFiles(from), expected)) {
+        throw new Error('等待期间技能目录已变化，已放弃操作');
+      }
+    }
+    if (hostSkillDirKind(root, from) !== 'dir' || hostSkillDirKind(root, to) !== 'missing') {
+      throw new Error('技能目录已变化或被占用，未覆盖');
+    }
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      if (attempt >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) throw err;
+      sleepSyncMs(15 * 2 ** attempt);
+    }
+  }
+}
+
+// 写入中途也可能失败。只清理本轮的文件子集，保留被其他进程改过的临时目录。
+function discardSkillStage(dir, expected) {
+  const dirs = [];
+  const files = checkedFiles(dir, null, dirs);
+  if (Object.keys(files).some(k => files[k] !== expected[k]) ||
+      dirs.some(d => !Object.keys(expected).some(k => k.startsWith(d + '/')))) {
+    throw new Error('临时技能目录已变化，已保留');
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
 function applyOp(op, hctx, home, nowMs, backups, changes) {
   // 只动宿主技能目录下一层的技能目录（清单读入时已去掉越界条目，这里再兜一层）
   if (!isValidSkillName(op.name) || !isInsideDir(hctx.root, op.dir) || pathKey(dirname(op.dir)) !== pathKey(hctx.root)) {
@@ -1033,20 +1069,20 @@ function applyOp(op, hctx, home, nowMs, backups, changes) {
     if (stage && !sameHashes(checkedFiles(stage), op.hashes)) throw new Error('待生成的技能未通过校验');
     if (!creating) {
       if (!sameHashes(checkedFiles(op.dir), op.prevFiles)) throw new Error('生成期间用户改过宿主技能，已放弃覆盖');
-      renameSync(op.dir, saved);
+      renameSkillDir(op.dir, saved, op.prevFiles);
       moved = true;
     }
     if (hostSkillDirKind(hctx.root, op.dir) !== 'missing') throw new Error('技能目录已被占用，未覆盖');
-    if (stage) renameSync(stage, op.dir);
+    if (stage) renameSkillDir(stage, op.dir, op.hashes);
     installed = true;
     changes.push({ op, saved: moved ? saved : '', stage });
   } finally {
     if (!installed) {
-      try { if (stage) rmSync(stage, { recursive: true, force: true }); } catch { /* 清理失败不影响恢复原件 */ }
+      try { if (stage) discardSkillStage(stage, op.hashes); } catch { /* 清理失败不影响恢复原件 */ }
       if (moved) {
         try {
           if (hostSkillDirKind(hctx.root, op.dir) !== 'missing') throw new Error('目录已被占用');
-          renameSync(saved, op.dir);
+          renameSkillDir(saved, op.dir, op.prevFiles);
         } catch {
           throw new Error(`恢复宿主技能失败，原件保留在 ${saved}，请手工恢复`);
         }
@@ -1069,13 +1105,13 @@ function finishSkillChanges(changes, committed) {
       }
       if (stage) {
         if (!sameHashes(checkedFiles(op.dir), op.hashes)) throw new Error('副本已变化');
-        renameSync(op.dir, stage);
+        renameSkillDir(op.dir, stage, op.hashes);
       }
       if (saved) {
         if (hostSkillDirKind(dirname(op.dir), op.dir) !== 'missing') throw new Error('目录已被占用');
-        renameSync(saved, op.dir);
+        renameSkillDir(saved, op.dir, op.prevFiles);
       }
-      if (stage) rmSync(stage, { recursive: true, force: true });
+      if (stage) discardSkillStage(stage, op.hashes);
     } catch {
       retained.push({ name: op.name, original: saved, generated: stage, target: op.dir });
     }
@@ -1317,6 +1353,9 @@ export function adoptHostSkill(input = {}, opts = {}) {
     return fail('BACKUP_FAILED', `备份宿主原副本失败，已放弃收归：${String(err?.message || err)}`);
   }
   let tmpDir;
+  const expected = hashFiles(primary.extra);
+  expected[SKILL_FILENAME] = sha256(primary.text);
+  for (const [h, text] of Object.entries(overlays)) expected[`${SKILL_HOSTS_DIRNAME}/${h}.md`] = sha256(text);
   try {
     assertManagedFile(home, join(libDir, SKILL_FILENAME));
     mkdirSync(dirname(libDir), { recursive: true });
@@ -1326,9 +1365,10 @@ export function adoptHostSkill(input = {}, opts = {}) {
     for (const [h, text] of Object.entries(overlays)) atomicWriteFileSync(join(tmpDir, SKILL_HOSTS_DIRNAME, `${h}.md`), text);
     assertManagedFile(home, join(libDir, SKILL_FILENAME));
     if (existsSync(libDir)) throw new Error('技能目录已被占用');
-    renameSync(tmpDir, libDir);
+    if (!sameHashes(checkedFiles(tmpDir), expected)) throw new Error('收归的技能未通过校验');
+    renameSkillDir(tmpDir, libDir, expected);
   } catch (err) {
-    try { if (tmpDir) rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 保留无法清理的临时目录 */ }
+    try { if (tmpDir) discardSkillStage(tmpDir, expected); } catch { /* 保留无法清理的临时目录 */ }
     return fail('WRITE_FAILED', `写入技能库失败：${String(err?.message || err)}`);
   }
   try {

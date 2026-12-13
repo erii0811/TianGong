@@ -339,6 +339,69 @@ test('SB-08 强制覆盖写到第二个文件或换入目录失败，原件与�
   }
 });
 
+for (const changed of ['source', 'target']) {
+  test('技能目录短暂占用后保留并发改动 ' + changed, () => {
+    const env = setupEnv();
+    const opts = { ...env.opts, configRoot: env.configRoot, mode: 'now' };
+    const target = join(env.agSkills, 'demo');
+    writeLibrarySkill(env, 'demo', BASE);
+    let dir;
+    let attempts = 0;
+    const spy = spyFsPaths([env.base], { throwFor(fn, path) {
+      if (fn !== 'renameSync' || !/\/\.tg-new-[^/]+$/.test(String(path).replace(/\\/g, '/'))) return null;
+      if (++attempts !== 1) return null;
+      dir = changed === 'source' ? String(path) : target;
+      if (changed === 'target') mkdirSync(dir);
+      writeFileSync(join(dir, 'SKILL.md'), '并发编辑');
+      return Object.assign(new Error('短暂占用'), { code: 'EACCES' });
+    } });
+    let result;
+    try { result = syncSkillLibrary(opts); } finally { spy.restore(); }
+    assert.equal(attempts, 1);
+    assert.equal(result.written, 0);
+    assert.equal(readFileSync(join(dir, 'SKILL.md'), 'utf8'), '并发编辑');
+    assert.equal(readSkillManifest(opts).hosts.antigravity.skills.demo, undefined);
+  });
+}
+
+for (const step of ['adopt', 'install', 'save']) {
+  test('技能目录改名遇到短暂占用，复核后自动重试 ' + step, () => {
+    const env = setupEnv();
+    const opts = { ...env.opts, configRoot: env.configRoot, mode: 'now' };
+    const target = join(env.agSkills, 'demo');
+    const library = join(getSkillLibraryDir(opts), 'demo');
+    if (step === 'adopt') {
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, 'SKILL.md'), BASE);
+    } else {
+      writeLibrarySkill(env, 'demo', BASE);
+      if (step === 'save') {
+        assert.equal(syncSkillLibrary(opts).written, 1);
+        writeLibrarySkill(env, 'demo', BASE + '\n新增说明\n');
+      }
+    }
+    let blocked = false;
+    const spy = spyFsPaths([env.base], { throwFor(fn, path) {
+      if (blocked || fn !== 'renameSync') return null;
+      const from = String(path).replace(/\\/g, '/');
+      const hit = step === 'adopt' ? /\/\.adopt-[^/]+$/.test(from) :
+        step === 'install' ? /\/\.tg-new-[^/]+$/.test(from) : from === target.replace(/\\/g, '/');
+      if (!hit) return null;
+      blocked = true;
+      return Object.assign(new Error('短暂占用'), { code: 'EPERM' });
+    } });
+    let result;
+    try {
+      result = step === 'adopt' ? adoptHostSkill({ name: 'demo', hosts: ['antigravity'] }, opts) : syncSkillLibrary(opts);
+    } finally { spy.restore(); }
+    assert.equal(blocked, true);
+    if (step === 'adopt') assert.equal(result.ok, true);
+    else assert.equal(result.written, 1);
+    assert.equal(readFileSync(join(library, 'SKILL.md'), 'utf8'), step === 'save' ? BASE + '\n新增说明\n' : BASE);
+    assert.ok(existsSync(join(target, 'SKILL.md')));
+  });
+}
+
 test('SB-08 生成清单写入失败，新增、更新、移除与强制覆盖一并恢复，重试不误判为手改', () => {
   const env = setupEnv();
   const o = { ...env.opts, configRoot: env.configRoot, mode: 'now', force: ['forced'] };
