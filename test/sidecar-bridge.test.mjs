@@ -42,6 +42,7 @@ import { requestSidecar } from '../src/core/sidecar-client.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { buildInjectionScript, createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
+import { httpHubOrigin, httpHubProbe, matchesLocalService } from '../src/sidecar/hub-origin.mjs';
 import { createControlServer } from '../src/sidecar/control-server.mjs';
 import { startSidecar } from '../src/sidecar/main.mjs';
 
@@ -69,7 +70,7 @@ function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, payload]);
 }
 
-function createMockCdpServer({ onCdpCommand } = {}) {
+function createMockCdpServer({ onCdpCommand, makeTargets } = {}) {
   const receivedCommands = [];
   const commandTargets = [];
   const sockets = new Set();
@@ -77,7 +78,7 @@ function createMockCdpServer({ onCdpCommand } = {}) {
 
   const httpServer = createServer((req, res) => {
     if (req.url === '/json/list') {
-      const payload = JSON.stringify([
+      const payload = JSON.stringify(makeTargets ? makeTargets(wsPort) : [
         {
           id: 'target-devtools',
           type: 'page',
@@ -200,7 +201,7 @@ function createMockCdpServer({ onCdpCommand } = {}) {
           }
           receivedCommands.push(msg);
           commandTargets.push({ targetPath: req.url || '', ...msg });
-          const customResult = typeof onCdpCommand === 'function' ? onCdpCommand(msg, socket) : undefined;
+          const customResult = typeof onCdpCommand === 'function' ? onCdpCommand(msg, socket, req.url) : undefined;
           let result = customResult;
           if (result === undefined) {
             if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
@@ -1055,6 +1056,148 @@ test('control-server: openConfig 拦截指向工作区外部的符号链接，�
     rmSync(wsDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
   }
+});
+
+test('v2.40 本机 Hub 来源必须和宿主端口、桌面主窗口、侧栏同时匹配', () => {
+  const origin = 'http://127.0.0.1:43210';
+  const page = { type: 'page', url: origin + '/c/test', webSocketDebuggerUrl: 'ws://127.0.0.1:43111/devtools/page/demo' };
+  for (const pathname of ['/', '/c/demo', '/forked/original/copy', '/customizations', '/view/sample', '/tiangong']) {
+    assert.equal(httpHubOrigin({ ...page, url: origin + pathname }, 43111), origin);
+  }
+  for (const href of ['http://localhost.example.invalid:43210/', 'https://127.0.0.1:43210/', 'http://u@127.0.0.1:43210/', origin + '/preview']) {
+    assert.equal(httpHubOrigin({ ...page, url: href }, 43111), '');
+  }
+  assert.equal(httpHubOrigin(page, 43112), '');
+  assert.equal(matchesLocalService(origin, 'localhost:43210'), true);
+  assert.equal(matchesLocalService(origin, 'http://127.0.0.1:43210'), true);
+  assert.equal(matchesLocalService('http://[::1]:43210', '[::1]:43210'), true);
+  for (const addr of ['', 'bad', 'example.invalid:43210', 'localhost:43211', 'https://localhost:43210', 'user@localhost:43210', 'localhost:43210/path', '[::1]:43210']) {
+    assert.equal(matchesLocalService(origin, addr), false);
+  }
+  const env = { electronNative: {}, nativeStorage: {}, agent: {}, location: new URL(page.url), document: { querySelector: () => ({}) } };
+  assert.equal(vm.runInNewContext(httpHubProbe(origin), { ...env, top: {} }), false);
+  assert.equal(vm.runInNewContext('globalThis.top = globalThis; ' + httpHubProbe('http://localhost:12345'), env), false);
+});
+
+test('v2.40 只给宿主声明的 HTTP 主窗口挂载天工，拒绝普通网页、嵌入窗口和跨来源导航', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-http-hub-'));
+  const portFile = join(dataDir, 'DevToolsActivePort');
+  const origin = 'http://127.0.0.1:43210';
+  const url = origin + '/c/session-demo';
+  let currentUrl = url;
+  let currentSocket;
+  let context = 12;
+  let ready = false;
+  let seenPreview = false;
+  const event = (socket, method, params) => socket.write(encodeWsFrame(1, JSON.stringify({ method, params })));
+  const cdp = createMockCdpServer({
+    makeTargets(port) {
+      if (currentUrl.includes(':5173/')) seenPreview = true;
+      const page = (id, href, type = 'page') => ({
+        id, type, title: '项目 / 示例', url: href, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${id}`
+      });
+      return [
+        page('hub', currentUrl),
+        page('ordinary', 'http://127.0.0.1:5173/c/preview'),
+        page('remote', 'http://example.invalid:43210/c/fake'),
+        page('credentials', 'http://user@127.0.0.1:43210/c/fake'),
+        page('embedded', url, 'iframe'),
+        page('unverified', url),
+        page('switched', url),
+        page('preview', url),
+        page('failed', url),
+        { ...page('redirect', url), webSocketDebuggerUrl: 'ws://example.invalid/devtools/page/fake' }
+      ];
+    },
+    onCdpCommand(msg, socket, path) {
+      const id = path.split('/').pop();
+      const where = id === 'switched' ? 'http://localhost:5173/' : id === 'preview' ? origin + '/preview' : url;
+      if (id === 'hub') currentSocket = socket;
+      if (msg.method === 'Runtime.enable') {
+        for (const [frameId, key] of [['child', 7], ['main', context]]) {
+          event(socket, 'Runtime.executionContextCreated', { context: {
+            id: key, origin, auxData: { frameId, isDefault: true }
+          } });
+        }
+      }
+      if (msg.method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: where } } };
+      if (msg.method === 'Runtime.evaluate' && msg.params.returnByValue) {
+        const env = {
+          location: new URL(where), document: { title: '项目 / 示例', querySelector: () => ready ? {} : null },
+          navigator: { userAgent: 'Antigravity/2.40' }
+        };
+        if (id !== 'unverified') Object.assign(env, { electronNative: {}, nativeStorage: {}, agent: {}, extensions: {} });
+        const value = vm.runInNewContext('globalThis.top = globalThis; ' + msg.params.expression, env);
+        return { result: { type: typeof value, value } };
+      }
+      if (msg.method === 'Runtime.evaluate' && id === 'failed') return { exceptionDetails: { text: '启动失败' } };
+    }
+  });
+  const port = await cdp.start();
+  writeFileSync(portFile, String(port) + '\n');
+  let bridge;
+  t.after(async () => {
+    await bridge?.stop();
+    await cdp.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  bridge = createCdpBridge({
+    dataDir, portFile, supervisor: createServerSupervisor({ dataDir }), env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:43210' },
+    pollIntervalMs: 120, cdpTimeoutMs: 1000,
+    recordDebugPortReadyFn: () => {}, maybeActivateCdpFn: async () => ({ action: 'skipped' })
+  });
+  const commandsFor = (id, method) => cdp.commandTargets.filter(m => m.targetPath.endsWith('/' + id) && m.method === method);
+  bridge.start();
+  await waitFor(() => bridge.getStatus().connected);
+  await waitFor(() => commandsFor('hub', 'Runtime.evaluate').length > 0, 2000);
+  assert.equal(commandsFor('hub', 'Runtime.addBinding').length, 0, '导航尚未就绪不能挂载');
+  ready = true;
+  await waitFor(() => bridge.getStatus().attachedWindows === 1);
+  await waitFor(() => commandsFor('failed', 'Runtime.addBinding').length > 0);
+  assert.equal(bridge.getStatus().attachedWindows, 1);
+  for (const id of ['ordinary', 'remote', 'credentials', 'embedded', 'unverified', 'switched', 'preview', 'redirect']) {
+    assert.equal(commandsFor(id, 'Runtime.addBinding').length, 0, id);
+  }
+  assert.equal(commandsFor('ordinary', 'Runtime.enable').length, 0);
+  assert.equal(commandsFor('hub', 'Runtime.addBinding')[0].params.executionContextId, context);
+  assert.equal(commandsFor('hub', 'Page.addScriptToEvaluateOnNewDocument').length, 0);
+  const inject = commandsFor('hub', 'Runtime.evaluate').find(m => m.params.expression.includes('tiangong-sidebar-trigger'));
+  assert.equal(inject.params.contextId, context);
+  // 把桥接实际下发的脚本交给侧栏 DOM 夹具执行，避免只验证收到 CDP 命令。
+  const dom = createMinimalMockDom({ pathname: '/c/session-demo', title: '项目 / 示例' });
+  dom.customizationsLink.removeAttribute('href');
+  dom.customizationsLink.setAttribute('data-testid', 'plugins-button');
+  dom.customizationsLink.textContent = 'Plugins';
+  const sandbox = {
+    document: dom.documentObj, window: dom.windowObj, location: new URL(url), history: dom.historyObj,
+    localStorage: dom.localStorageObj, MutationObserver: dom.MutationObserver, navigator: {},
+    electronNative: {}, nativeStorage: {}, agent: {}, setTimeout, clearTimeout, setInterval, clearInterval,
+    console, __tiangongHost: () => {}
+  };
+  vm.createContext(sandbox);
+  t.after(() => sandbox.__tiangongNative?.dispose?.());
+  vm.runInContext('globalThis.top = globalThis;', sandbox);
+  assert.equal(vm.runInContext(httpHubProbe(origin), sandbox), true);
+  vm.runInContext(inject.params.expression, sandbox);
+  const trigger = dom.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+  assert.ok(trigger);
+  assert.equal(dom.sidebarNav.children[1], trigger);
+  for (const fn of trigger.listeners.get('click') || []) fn({ button: 0, preventDefault() {} });
+  assert.ok(dom.body.querySelector('[data-testid="tiangong-fallback-overlay"]'));
+  sandbox.__tiangongNative.dispose();
+  const send = key => event(currentSocket, 'Runtime.bindingCalled', { name: '__tiangongHost', executionContextId: key,
+    payload: JSON.stringify({ id: 'http-demo-' + key, method: 'servers.ping', params: {} }) });
+  send(7);
+  send(context);
+  await waitFor(() => commandsFor('hub', 'Runtime.evaluate').some(m => m.params.expression.includes('http-demo-12')));
+  assert.ok(!commandsFor('hub', 'Runtime.evaluate').some(m => m.params.expression.includes('http-demo-7')));
+  currentUrl = 'http://localhost:5173/c/preview';
+  event(currentSocket, 'Runtime.executionContextsCleared', {});
+  await waitFor(() => seenPreview && bridge.getStatus().attachedWindows === 0);
+  currentUrl = origin + '/';
+  context = 42;
+  await waitFor(() => bridge.getStatus().attachedWindows === 1);
+  assert.equal(commandsFor('hub', 'Runtime.addBinding').at(-1).params.executionContextId, 42);
 });
 
 test('cdp-bridge: 模拟 CDP 服务发现 Hub 页面、绑定 __tiangongHost、零污染注入、双向 RPC 与主动事件推送', async () => {

@@ -10,6 +10,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { httpHubOrigin, httpHubProbe, httpPageOrigin, matchesLocalService, verifyDesktopListener } from './hub-origin.mjs';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
@@ -3532,7 +3533,7 @@ export function createCdpBridge(options = {}) {
     }
   }
 
-  function createCdpSession(targetId, wsUrl) {
+  function createCdpSession(targetId, wsUrl, origin) {
     let nextCmdId = 1;
     const pending = new Map();
     let closed = false;
@@ -3541,6 +3542,9 @@ export function createCdpBridge(options = {}) {
     const session = {
       targetId,
       wsUrl,
+      origin,
+      contextId: null,
+      mainContexts: new Map(),
       ws,
       attached: false,
       scriptIdentifier: '',
@@ -3560,6 +3564,11 @@ export function createCdpBridge(options = {}) {
     function send(method, params = {}) {
       if (closed || ws.readyState !== 1) {
         return Promise.reject(new Error('CDP WebSocket 连接未打开'));
+      }
+      // HTTP 页面只操作已核验的主文档上下文，包括事件、异步回执与卸载。
+      if (origin && method === 'Runtime.evaluate') {
+        if (!session.contextId) return Promise.reject(new Error('尚未确认宿主主窗口'));
+        params = { ...params, contextId: session.contextId };
       }
       const id = nextCmdId++;
       return new Promise((resolvePromise, rejectPromise) => {
@@ -3708,6 +3717,7 @@ export function createCdpBridge(options = {}) {
     }
 
     ws.addEventListener('message', (event) => {
+      if (closed) return;
       let msg;
       try {
         msg = JSON.parse(decodeWsMessageData(event.data));
@@ -3726,6 +3736,22 @@ export function createCdpBridge(options = {}) {
           entry.resolve(msg.result || {});
         }
         return;
+      }
+      if (origin) {
+        if (msg.method === 'Runtime.executionContextCreated') {
+          const ctx = msg.params?.context;
+          if (ctx?.origin === origin && ctx.auxData?.isDefault && ctx.auxData.frameId && Number.isInteger(ctx.id)) {
+            session.mainContexts.set(ctx.auxData.frameId, ctx.id);
+          }
+          return;
+        }
+        if (msg.method === 'Runtime.executionContextsCleared' ||
+            (msg.method === 'Runtime.executionContextDestroyed' && msg.params?.executionContextId === session.contextId)) {
+          // 新文档须重新验证，不能沿用前一个页面的权限和脚本。
+          close();
+          return;
+        }
+        if (!session.contextId || msg.params?.executionContextId !== session.contextId) return;
       }
       if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === BINDING_NAME) {
         handleBindingPayload(msg.params.payload);
@@ -3761,19 +3787,27 @@ export function createCdpBridge(options = {}) {
     return openPromise;
   }
 
-  async function attachToTarget(target, activeHost) {
+  async function attachToTarget(target, activeHost, origin = '', port = 0) {
     const targetId = String(target.id || target.webSocketDebuggerUrl);
     if (sessions.has(targetId)) return;
 
-    const cachedNonHubAt = nonHubTargets.get(targetId);
-    if (cachedNonHubAt && Date.now() - cachedNonHubAt < NON_HUB_CACHE_TTL_MS) {
+    const rejected = nonHubTargets.get(targetId);
+    if (rejected?.origin === origin && Date.now() - rejected.at < NON_HUB_CACHE_TTL_MS) {
       return;
+    }
+    if (origin) {
+      const env = options.env ?? process.env;
+      if (!matchesLocalService(origin, env.ANTIGRAVITY_LS_ADDRESS) && !(await verifyDesktopListener(origin, port, env))) {
+        nonHubTargets.set(targetId, { origin, at: Date.now() });
+        return;
+      }
+      if (!running) return;
     }
 
     const wsUrl = rewriteWsHostIfNeeded(target.webSocketDebuggerUrl, activeHost);
     let session;
     try {
-      session = await createCdpSession(targetId, wsUrl);
+      session = await createCdpSession(targetId, wsUrl, origin);
     } catch {
       return;
     }
@@ -3784,7 +3818,22 @@ export function createCdpBridge(options = {}) {
       await session.send('Runtime.enable');
       await session.send('Page.enable');
 
-      if (!skipHubProbe) {
+      if (origin) {
+        const tree = await session.send('Page.getFrameTree');
+        const frame = tree?.frameTree?.frame;
+        const contextId = frame && session.mainContexts.get(frame.id);
+        if (!contextId || httpPageOrigin(frame.url) !== origin) {
+          session.close();
+          return;
+        }
+        session.contextId = contextId;
+        const probe = await session.send('Runtime.evaluate', { expression: httpHubProbe(origin), returnByValue: true });
+        if (probe?.exceptionDetails || probe?.result?.type !== 'boolean' || probe.result.value !== true) {
+          // 启动期间导航尚未渲染，下一次轮询即可复查。
+          session.close();
+          return;
+        }
+      } else if (!skipHubProbe) {
         const probeRes = await session.send('Runtime.evaluate', {
           expression: HUB_PROBE_EXPRESSION,
           returnByValue: true
@@ -3793,7 +3842,7 @@ export function createCdpBridge(options = {}) {
           ? Boolean(probeRes.result.value)
           : isLikelyHubTarget(target);
         if (!isHub) {
-          nonHubTargets.set(targetId, Date.now());
+          nonHubTargets.set(targetId, { origin, at: Date.now() });
           session.close();
           return;
         }
@@ -3804,17 +3853,22 @@ export function createCdpBridge(options = {}) {
         return;
       }
 
-      await session.send('Runtime.addBinding', { name: BINDING_NAME });
+      await session.send('Runtime.addBinding', {
+        name: BINDING_NAME,
+        ...(origin ? { executionContextId: session.contextId } : {})
+      });
       const injectionScript = buildInjectionScript(
         version,
         rawClientSource,
         rawSidebarSource,
         rawSessionTabsSource
       );
-      const added = await session.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: injectionScript
-      });
-      session.scriptIdentifier = typeof added?.identifier === 'string' ? added.identifier : '';
+      if (!origin) {
+        const added = await session.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: injectionScript
+        });
+        session.scriptIdentifier = typeof added?.identifier === 'string' ? added.identifier : '';
+      }
       if (!running) {
         if (session.scriptIdentifier) {
           await session.send('Page.removeScriptToEvaluateOnNewDocument', {
@@ -3824,10 +3878,14 @@ export function createCdpBridge(options = {}) {
         session.close();
         return;
       }
-      await session.send('Runtime.evaluate', {
+      const injected = await session.send('Runtime.evaluate', {
         expression: injectionScript,
         awaitPromise: false
       });
+      if (injected?.exceptionDetails) {
+        session.close();
+        return;
+      }
       if (!running) {
         await session.send('Runtime.evaluate', {
           expression: 'globalThis.__tiangongNative?.dispose?.()',
@@ -3968,18 +4026,25 @@ export function createCdpBridge(options = {}) {
         }
       }
 
-      const candidates = fetched.targets.filter(isCandidatePageTarget);
-      const liveIds = new Set(candidates.map((t) => String(t.id || t.webSocketDebuggerUrl)));
+      const candidates = new Map();
+      for (const target of fetched.targets) {
+        const origin = httpHubOrigin(target, port);
+        if (!origin && !isCandidatePageTarget(target)) continue;
+        candidates.set(String(target.id || target.webSocketDebuggerUrl), { target, origin });
+      }
 
+      for (const [id, rejected] of nonHubTargets) {
+        if (candidates.get(id)?.origin !== rejected.origin) nonHubTargets.delete(id);
+      }
       for (const [id, session] of sessions.entries()) {
-        if (!liveIds.has(id)) {
+        if (candidates.get(id)?.origin !== session.origin) {
           session.close();
         }
       }
 
-      for (const target of candidates) {
+      for (const { target, origin } of candidates.values()) {
         if (!running) break;
-        await attachToTarget(target, fetched.host);
+        await attachToTarget(target, fetched.host, origin, port);
       }
     } finally {
       pollInFlight = false;
