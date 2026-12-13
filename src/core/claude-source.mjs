@@ -204,6 +204,15 @@ export function encodeClaudeProjectPath(absPath) {
   return String(absPath || '').replace(/[^A-Za-z0-9]/g, '-');
 }
 
+/**
+ * 路径落在某个 Claude 项目记忆目录（<配置目录>/projects/<编码目录名>/memory/ 及其下）时返回编码目录名，否则返回空串。
+ * 纯文本判断、零 I/O：用于判断「本轮把内容写进了哪个项目的外部记忆目录」，再用 matchClaudeProjectKey 对到工作区
+ */
+export function claudeProjectKeyOfMemoryPath(filePath) {
+  const m = /\/projects\/([^/]+)\/memory(?:\/|$)/.exec(String(filePath || '').trim().replace(/\\/g, '/'));
+  return m ? m[1] : '';
+}
+
 function comparableKey(encoded, caseInsensitive) {
   return caseInsensitive ? encoded.toLowerCase() : encoded;
 }
@@ -731,6 +740,7 @@ export const claudeSourceAdapter = Object.freeze({
   listFiles: (memoryDir) => listClaudeMemoryFileNames(memoryDir),
   countMemories: (root) => countClaudeProjectMemories(root),
   matchProject: (projectKey, roots) => matchClaudeProjectKey(projectKey, roots),
+  projectKeyOfMemoryPath: (filePath) => claudeProjectKeyOfMemoryPath(filePath),
   parseFile: (buf, meta) => parseClaudeMemoryFile(buf, meta),
   isFileInside: (dir, filePath) => isRealFileInsideDir(dir, filePath),
   displayPath: (projectKey, fileName) => `claude/projects/${projectKey}/memory/${fileName}`,

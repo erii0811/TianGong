@@ -6,10 +6,12 @@
  * - 全部经构建产物的真实入口：MCP 走 dist/mcp-server.mjs 的 stdio；钩子走 hooks.json 里的启动命令（含 PreToolUse）；
  *   Sidecar 一次在子进程里经 dist/sidecar.mjs 跑一轮定时任务与跨会话检索，一次按生产方式经 sidecars/native-bridge/main.mjs
  *   默认参数启动、经控制接口调用与停机；产品迁移与状态查询走 dist/evolution-cli.mjs
- * - 每个子进程经 NODE_OPTIONS 的 --import 预载拦截（在任何模块加载之前挂上）：同步、回调与 promises 三套文件接口与
- *   子进程创建都记录；断言对 Claude 目录只有存在性检查、零创建零读取，没有访问本机真实目录，没有临时目录外的写入，
- *   没有拉起外部程序，临时目录里的全部文本文件与各进程输出都没有 Claude 相关内容（开关键名与显式状态查询除外）
- * - 存在性检查耗时在函数外部计时：拦截器按每次调用计时，另起不挂拦截的新进程测冷启动首次调用与同进程连续调用
+ * - 每个子进程经 NODE_OPTIONS 的 --import 预载拦截（在任何模块加载之前挂上）：同步、回调与 promises 三套文件接口、
+ *   node:sqlite 打开库文件、子进程与 Worker 线程创建都记录；断言对 Claude 目录只有存在性检查、零创建零读取，没有访问本机
+ *   真实目录，没有临时目录外的写入，没有拉起外部程序，临时目录里的全部文本文件与各进程输出（标准输出与标准错误、
+ *   MCP 工具结果）都没有 Claude 相关内容（开关键名与显式状态查询除外）
+ * - 存在性检查耗时在函数外部计时：拦截器按每次调用计时，另起不挂拦截的新进程测冷启动首次调用与同进程连续调用；
+ *   三种测法的中位、P95 与最大值都不超过 5 ms（验收线是单次检查不超过 5 ms）
  * - 另一组：临时 CLAUDE_CONFIG_DIR 放合成记忆，开启导入后能查看、能经钩子送达；关闭后不再送达、不再读取记忆内容
  * - 依赖 npm run build 产出的 dist/（与钩子、MCP 等产物测试一样）；TG_KEEP_E2E=1 时保留临时目录供排查
  */
@@ -46,7 +48,9 @@ const HOOK_COMMANDS = {
   Stop: HOOKS.Stop[0].command
 };
 const STAT_LIKE = new Set(['statSync', 'lstatSync', 'existsSync', 'accessSync', 'stat', 'lstat', 'exists', 'access', 'promises.stat', 'promises.lstat', 'promises.access']);
-const CONTENT_READ_RE = /readFile|^open|promises\.open|createReadStream|readdir|opendir|readlink|realpath/i;
+const CONTENT_READ_RE = /readFile|^open|promises\.open|createReadStream|readdir|opendir|readlink|realpath|glob|openAsBlob|^sqlite\./i;
+// 存在性检查的验收线：单次不超过 5 ms
+const PROBE_LIMIT_MS = 5;
 const EXTERNAL_PROGRAM_RE = /powershell|pwsh|explorer|cmd(?:\.exe)?$|wscript|cscript|mshta|antigravity|code(?:\.exe)?$/i;
 // 允许出现的 Claude 字样只有开关键名：天工目录 config.json 的 imports.claude / hosts.claude，插件设置里跨会话检索的 indexClaudeHistory
 const ALLOWED_MENTIONS = [
@@ -103,7 +107,8 @@ function setupEnv(mode, { withClaude = false } = {}) {
     TIANGONG_DISABLE_CONTEXT_LEDGER: '1',
     NODE_OPTIONS: `--import=${PRELOAD_URL}`,
     TG_SPY_OUT: join(spyDir, 'spy'),
-    TG_SPY_WATCH: JSON.stringify([claudeDir, join(home, '.claude'), ...realDirs]),
+    // 另外监视临时天工目录的 db/：确认 node:sqlite 打开库文件在真实入口进程里同样经过拦截
+    TG_SPY_WATCH: JSON.stringify([claudeDir, join(home, '.claude'), ...realDirs, join(tiangongHome, 'db')]),
     TG_SPY_ALLOW_WRITE: JSON.stringify([base])
   });
   return { base, home, tiangongHome, appDataDir, dataDir, claudeDir, ws, spyDir, env, realDirs };
@@ -146,6 +151,9 @@ function runCli(env, args, { record = true } = {}) {
   return { status: r.status, json, stderr: String(r.stderr || '') };
 }
 
+/**
+ * MCP 工具调用的结果（正文与结构化内容）记进各进程输出，一并检查「没有 Claude 相关内容」
+ */
 async function withMcp(env, fn) {
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -158,6 +166,12 @@ async function withMcp(env, fn) {
   transport.stderr?.on('data', (c) => { stderr += c; });
   const client = new Client({ name: 'fresh-env-e2e', version: '1.0.0' });
   await client.connect(transport);
+  const callTool = client.callTool.bind(client);
+  client.callTool = async (...args) => {
+    const res = await callTool(...args);
+    outputs.push((res?.content || []).map((c) => c.text || '').join('\n'), res?.structuredContent ? JSON.stringify(res.structuredContent) : '');
+    return res;
+  };
   try {
     return await fn(client);
   } finally {
@@ -167,7 +181,8 @@ async function withMcp(env, fn) {
 }
 
 /**
- * 在子进程里经 dist/sidecar.mjs 启动 Sidecar（维护与检索不自动开跑，CDP 自激活替换为空操作），执行 body 后停机
+ * 在子进程里经 dist/sidecar.mjs 启动 Sidecar（维护与检索不自动开跑，CDP 自激活替换为空操作），执行 body 后停机；
+ * 子进程的标准输出（结果行除外：那是测试显式查询的状态）与标准错误都记进各进程输出
  */
 function runSidecarScript(env, body, { workspaceRoots = [] } = {}) {
   const script = join(env.base, `sidecar-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);
@@ -195,8 +210,9 @@ process.stdout.write('\\n@@RESULT@@' + JSON.stringify(out) + '\\n');
 process.exit(0);
 `, 'utf8');
   const r = spawnSync(process.execPath, [script], { env: { ...env.env, TIANGONG_SIDECAR_NO_AUTOSTART: '1' }, encoding: 'utf8', timeout: 180000 });
-  outputs.push(String(r.stderr || ''));
-  const line = String(r.stdout || '').split('\n').find((l) => l.startsWith('@@RESULT@@'));
+  const stdoutLines = String(r.stdout || '').split('\n');
+  outputs.push(stdoutLines.filter((l) => !l.startsWith('@@RESULT@@')).join('\n'), String(r.stderr || ''));
+  const line = stdoutLines.find((l) => l.startsWith('@@RESULT@@'));
   assert.ok(line, `Sidecar 子进程未输出结果：${String(r.stderr || r.stdout || '').slice(-2000)}`);
   const res = JSON.parse(line.slice('@@RESULT@@'.length));
   assert.equal(res.error, undefined, res.error);
@@ -270,6 +286,7 @@ function collectSpy(env, { files = null } = {}) {
     entries: all.filter((s) => s.argv.length > 0).map((s) => s.argv[0]),
     claudeCalls: all.flatMap((s) => s.calls.filter((c) => under(c.path, claudeDirs)).map((c) => ({ ...c, pid: s.pid }))),
     realDirCalls: all.flatMap((s) => s.calls.filter((c) => under(c.path, env.realDirs.slice(1))).map((c) => ({ ...c, pid: s.pid }))),
+    dbOpens: all.flatMap((s) => s.calls.filter((c) => c.fn === 'sqlite.open' && under(c.path, [join(env.tiangongHome, 'db')])).map((c) => ({ ...c, entry: s.argv[0] || '' }))),
     writesOutside: all.flatMap((s) => s.writesOutside.map((w) => ({ ...w, pid: s.pid }))),
     spawns: all.flatMap((s) => s.spawns)
   };
@@ -469,6 +486,7 @@ test('验收①：没有 Claude 配置目录的全新环境，经真实入口全
     assert.ok(entries.some((e) => e.endsWith(entry)), `真实入口 ${entry} 挂了拦截`);
   }
   assert.ok(spy.processes >= 15, `每个进程（含钩子启动命令里的 node -e）都挂了拦截：${spy.processes}`);
+  assert.ok(spy.dbOpens.some((c) => String(c.entry).replace(/\\/g, '/').endsWith('dist/mcp-server.mjs')), `node:sqlite 打开天工库同样经过拦截（MCP 进程）：${JSON.stringify(spy.dbOpens.slice(0, 3))}`);
   const nonStat = spy.claudeCalls.filter((c) => !STAT_LIKE.has(c.fn));
   assert.deepEqual(nonStat, [], `对 Claude 目录只允许存在性检查：${JSON.stringify(nonStat)}`);
   assert.ok(spy.claudeCalls.length > 0, '确有存在性检查（拦截生效）');
@@ -482,19 +500,20 @@ test('验收①：没有 Claude 配置目录的全新环境，经真实入口全
   const claudeOutputs = outputs.flatMap((o) => o.split(/\r?\n/)).filter((l) => /claude/i.test(l));
   assert.deepEqual(claudeOutputs, [], '各进程的输出不得出现 Claude 相关内容');
 
-  // 7. 存在性检查耗时（函数外部计时）
+  // 7. 存在性检查耗时（函数外部计时）：验收线是单次不超过 5 ms，三种测法的中位、P95 与最大值都要在线内
   const probeMs = stats(spy.claudeCalls.map((c) => c.ms));
   const timing = measureProbe(env);
   assert.equal(timing.exists, false);
-  assert.ok(probeMs.median <= 5, `真实入口里的存在性检查中位 ${probeMs.median}ms`);
-  assert.ok(timing.cold.median <= 5, `冷启动首次调用中位 ${timing.cold.median}ms`);
-  assert.ok(timing.warm.median <= 5 && timing.warm.p95 <= 5, `连续调用中位 ${timing.warm.median}ms、P95 ${timing.warm.p95}ms`);
-  const summary = `入口进程 ${spy.processes} 个；对 Claude 目录 ${spy.claudeCalls.length} 次（${[...new Set(spy.claudeCalls.map((c) => c.fn))].join('、')}），拦截计时中位 ${probeMs.median.toFixed(4)}ms、最大 ${probeMs.max.toFixed(4)}ms；不插桩冷启动首次调用中位 ${timing.cold.median.toFixed(4)}ms、最大 ${timing.cold.max.toFixed(4)}ms；连续调用中位 ${timing.warm.median.toFixed(4)}ms、P95 ${timing.warm.p95.toFixed(4)}ms`;
+  const fmt = (s) => `中位 ${Number(s.median).toFixed(4)}ms、P95 ${Number(s.p95).toFixed(4)}ms、最大 ${Number(s.max).toFixed(4)}ms（${s.n} 次）`;
+  for (const [label, s] of [['真实入口里的存在性检查（拦截计时）', probeMs], ['不插桩冷启动首次调用', timing.cold], ['不插桩同进程连续调用', timing.warm]]) {
+    assert.ok(s.n > 0 && s.median <= PROBE_LIMIT_MS && s.p95 <= PROBE_LIMIT_MS && s.max <= PROBE_LIMIT_MS, `${label}超过 ${PROBE_LIMIT_MS} ms：${fmt(s)}`);
+  }
+  const summary = `入口进程 ${spy.processes} 个；对 Claude 目录 ${spy.claudeCalls.length} 次（${[...new Set(spy.claudeCalls.map((c) => c.fn))].join('、')}）；拦截计时${fmt(probeMs)}；不插桩冷启动首次调用${fmt(timing.cold)}；连续调用${fmt(timing.warm)}`;
   test.diagnostic?.(summary);
   console.log(`[fresh-env-e2e] ${summary}`);
 });
 
-test('拦截面：预载在模块加载之前生效；回调与 promises 版的追加、复制、改名、删除、realpath，临时目录外的写入与子进程创建都有记录', () => {
+test('拦截面：预载在模块加载之前生效；回调与 promises 版的追加、复制、改名、删除、realpath，少用的 glob、statfs、openAsBlob，node:sqlite 打开库文件与 VACUUM INTO、backup，Worker 线程里的读取，临时目录外的写入与子进程创建都有记录', () => {
   const base = mkdtempSync(join(tmpdir(), 'tg-fresh-spy-'));
   tempDirs.push(base);
   const watched = join(base, 'watched');
@@ -502,11 +521,16 @@ test('拦截面：预载在模块加载之前生效；回调与 promises 版的�
   // 预载之后才加载的模块在顶层捕获 statSync，调用仍被记录
   const mod = join(base, 'captured.mjs');
   writeFileSync(mod, "import { statSync } from 'node:fs';\nconst captured = statSync;\nexport function probe(p) { try { captured(p); } catch { /* 不存在 */ } }\n", 'utf8');
+  const outsideDb = join(base, 'outside.db');
+  const outsideBackup = join(base, 'outside-backup.db');
+  const workerFile = join(watched, 'worker.txt');
   const script = join(base, 'child.mjs');
   writeFileSync(script, `
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 const { probe } = await import(${JSON.stringify(pathToFileURL(mod).href)});
 const w = ${JSON.stringify(watched)};
@@ -518,6 +542,25 @@ await new Promise((r) => fs.rename(join(w, 'b.txt'), join(w, 'c.txt'), r));
 await new Promise((r) => fs.unlink(join(w, 'c.txt'), r));
 await fsp.appendFile(join(w, 'a.txt'), 'c');
 await fsp.realpath(join(w, 'a.txt'));
+fs.globSync('*.txt', { cwd: w });
+fs.statfsSync(w);
+await (await fs.openAsBlob(join(w, 'a.txt'))).text();
+const db = new DatabaseSync(join(w, 'x.db'));
+db.exec('CREATE TABLE t (a)');
+db.exec(${JSON.stringify(`VACUUM INTO '${outsideDb.replace(/'/g, "''")}'`)});
+await backup(db, ${JSON.stringify(outsideBackup)});
+db.close();
+// 只读打开临时目录外的库不算写入
+new DatabaseSync(${JSON.stringify(outsideDb)}, { readOnly: true }).close();
+const later = new DatabaseSync(join(w, 'y.db'), { open: false });
+later.open();
+later.close();
+fs.writeFileSync(${JSON.stringify(workerFile)}, 'w');
+await new Promise((resolveWorker, rejectWorker) => {
+  const worker = new Worker(${JSON.stringify(`require('node:fs').readFileSync(${JSON.stringify(workerFile)}, 'utf8');`)}, { eval: true });
+  worker.on('error', rejectWorker);
+  worker.on('exit', resolveWorker);
+});
 await fsp.unlink(join(w, 'a.txt'));
 fs.writeFileSync(${JSON.stringify(join(base, 'outside.txt'))}, 'x');
 execFileSync(process.execPath, ['-e', '0']);
@@ -529,16 +572,27 @@ execFileSync(process.execPath, ['-e', '0']);
   });
   assert.equal(r.status, 0, r.stderr);
   const records = readdirSync(base).filter((f) => SPY_RECORD_RE.test(f)).map((f) => JSON.parse(readFileSync(join(base, f), 'utf8')));
-  const main = records.find((x) => resolve(String(x.argv[0] || '')) === resolve(script));
+  const main = records.find((x) => resolve(String(x.argv[0] || '')) === resolve(script) && !x.threadId);
   assert.ok(main, '主进程写出了记录');
-  assert.ok(records.length >= 2, '经 NODE_OPTIONS 传给孙进程的预载同样生效');
+  assert.ok(records.filter((x) => !x.threadId).length >= 2, '经 NODE_OPTIONS 传给孙进程的预载同样生效');
   const fns = new Set(main.calls.map((c) => c.fn));
-  for (const fn of ['statSync', 'writeFileSync', 'appendFile', 'copyFile', 'rename', 'unlink', 'promises.appendFile', 'promises.realpath', 'promises.unlink']) {
+  for (const fn of ['statSync', 'writeFileSync', 'appendFile', 'copyFile', 'rename', 'unlink', 'promises.appendFile', 'promises.realpath', 'promises.unlink', 'globSync', 'statfsSync', 'openAsBlob', 'sqlite.open']) {
     assert.ok(fns.has(fn), `记录到 ${fn}：${[...fns].join('、')}`);
   }
+  const key = (p) => resolve(p).toLowerCase();
+  assert.ok(main.calls.some((c) => c.fn === 'globSync' && key(c.path) === key(join(watched, '*.txt'))), 'glob 按 cwd 解析出模式所在位置');
+  assert.equal(main.calls.filter((c) => c.fn === 'sqlite.open' && key(c.path) === key(join(watched, 'y.db'))).length, 1, '先建后 open() 的库同样记录');
   assert.ok(main.calls.every((c) => Number.isFinite(c.ms)), '每次调用在外部计时');
-  assert.deepEqual(main.writesOutside.map((w) => resolve(w.path)), [resolve(join(base, 'outside.txt'))], '临时目录外的写入被记录（拦截器自身的落盘不算）');
+  assert.deepEqual(
+    main.writesOutside.map((w) => `${w.fn}:${key(w.path)}`).sort(),
+    [`sqlite.backup:${key(outsideBackup)}`, `sqlite.vacuumInto:${key(outsideDb)}`, `writeFileSync:${key(join(base, 'outside.txt'))}`].sort(),
+    '临时目录外的写入被记录（含 SQLite 的 VACUUM INTO 与 backup；只读打开不算写入，拦截器自身的落盘不算）'
+  );
   assert.ok(main.spawns.some((s) => s.fn === 'execFileSync'), '子进程创建被记录');
+  assert.ok(main.spawns.some((s) => s.fn === 'Worker'), 'Worker 线程创建被记录');
+  const workerRecord = records.find((x) => x.threadId > 0);
+  assert.ok(workerRecord, 'Worker 线程里挂上了拦截并写出记录');
+  assert.ok(workerRecord.calls.some((c) => c.fn === 'readFileSync' && key(c.path) === key(workerFile)), `Worker 线程里的读取被记录：${JSON.stringify(workerRecord.calls)}`);
 });
 
 test('拦截记录：文件名带进程号、启动时刻与随机后缀，预载时先落一次记录；进程号复用时两个进程各自留下记录、互不覆盖', () => {
