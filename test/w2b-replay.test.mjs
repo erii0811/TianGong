@@ -19,7 +19,7 @@ const fingerprint = computeErrorFingerprint(error);
 const credential = 'OnlySynthetic' + '97531';
 const key = n => 'aeaeaeae-bbbb-4555-8888-' + String(n).padStart(12, '0');
 
-function fixture(t, { later = false, dispatch = true, forward = false } = {}) {
+function fixture(t, { later = false, dispatch = true, forward = false, olderWorker = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-history-'));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   const source = join(dir, 'source');
@@ -62,7 +62,8 @@ function fixture(t, { later = false, dispatch = true, forward = false } = {}) {
   legacy0223InsertSignals(source, signals);
   for (let i = 1; i <= (later || forward ? 5 : 3); ++i) {
     const offset = start + (i > 3 ? forward ? 40000 : day : 0);
-    const rows = [{ ts: offset + 1000, type: 'USER_INPUT', content: '操作' }];
+    const entered = i === 3 && !olderWorker ? 3000 : 1000;
+    const rows = [{ ts: offset + entered, type: 'USER_INPUT', content: '操作' }];
     if (i === 1 && dispatch) rows.push({
       ts: offset + 2000, type: 'PLANNER_RESPONSE',
       tool_calls: [{ name: 'swarm', args: { action: 'add', name: 'unit', brief: '校验' } }]
@@ -171,6 +172,12 @@ test('逐笔核对旧命中，保留转录差异，同刻不算提前送达，�
     if (file.isFile()) assert.equal(readFileSync(join(file.parentPath, file.name)).includes(credential), false);
   }
   env.run(2);
+});
+
+test('转录早于派工的旧 worker 不认领后续同名补注', t => {
+  const report = fixture(t, { olderWorker: true }).run(1);
+  assert.equal(report.counterfactual.rows[3].event, 'missed');
+  assert.equal(report.counterfactual.rows[3].channel, null);
 });
 
 test('下一天才使用调整后的送达，worker 不能靠主会话或自己的 Hook 获得送达', t => {

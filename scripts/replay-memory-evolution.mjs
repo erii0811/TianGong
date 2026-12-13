@@ -334,6 +334,7 @@ function makeHookReplay(source, ctx, start) {
     const children = Array.from(source.conversations.values()).sort((a, b) => time(a.entries[0]) - time(b.entries[0]));
     store.backfillDispatchBriefConversations({
       ...opts, resolveChildren: parent => children.filter(c => c.parent === parent && time(c.entries[0]) <= until)
+        .map(c => ({ conversationId: c.conversationId, agentName: c.agentName, startedMs: time(c.entries[0]) }))
     });
   };
 }
