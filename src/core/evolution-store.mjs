@@ -2324,8 +2324,18 @@ export function createInboxProposal(
   proposal,
   { dataDir, inboxSoftCap = 100, skipIfLocked = true, now = Date.now() } = {}
 ) {
+  return writeInboxProposal(proposal, { dataDir, inboxSoftCap, skipIfLocked, now });
+}
+
+/** 提炼报告与收件箱共用调用方事务，出错交给调用方回滚，提交前不写外部日志。 */
+export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now = Date.now() } = {}) {
+  if (!db?.isTransaction) throw new Error('提案必须与提炼报告在同一事务内写入');
+  return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now });
+}
+
+function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now }) {
   try {
-    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+    if (!dbInTx && shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, rejected: false, reason: 'exclusive_lock' };
     }
     if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) {
@@ -2346,6 +2356,8 @@ export function createInboxProposal(
       computeDefaultProposalDedupeKey(workspaceHash, targetKind, title);
     // 提案证据与草案入库前统一脱敏（密钥、令牌、口令、连接串）
     const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
+    const fromReport = inEvidence?.source === 'evolve_report';
+    if (fromReport && !dbInTx) return { skipped: false, rejected: true, reason: 'invalid_source' };
     const rawDraft = proposal.draftPayload ?? proposal.draft_payload ?? {};
     if (targetKind === 'rule_patch' && !validateRulePatchDraft(rawDraft).ok) {
       return { skipped: false, rejected: true, reason: 'invalid_rule_patch' };
@@ -2371,16 +2383,25 @@ export function createInboxProposal(
       : 100;
     const nowMs = normalizeNowMs(now);
 
-    const outcome = runWriteTransaction(dataDir, (db) => {
+    const write = (db) => {
       const existing = db.prepare(
         "SELECT * FROM evolution_inbox WHERE dedupe_key = ? AND status = 'pending'"
       ).get(dedupeKey);
 
       if (existing) {
-        const mergedEvidence = mergeEvidenceObjects(
-          safeParseJsonObject(existing.evidence_json),
-          inEvidence
-        );
+        const prior = safeParseJsonObject(existing.evidence_json);
+        if ((prior.source === 'evolve_report') !== fromReport ||
+            dbInTx && (existing.workspace_hash !== workspaceHash || existing.target_kind !== targetKind ||
+            existing.draft_payload_json !== draftPayloadJson)) {
+          return { rejected: true, reason: 'dedupe_conflict' };
+        }
+        const mergedEvidence = mergeEvidenceObjects(prior, inEvidence);
+        if (fromReport) {
+          // 保留整数外键。旧式字符串合并仅用于展示，不能用来重建回合许可。
+          for (const key of ['memoryIds', 'signalIds', 'eventIds']) {
+            mergedEvidence[key] = [...new Set([...(prior[key] || []), ...inEvidence[key]])].slice(-4096);
+          }
+        }
         db.prepare('UPDATE evolution_inbox SET evidence_json = ? WHERE id = ?').run(
           JSON.stringify(redactCredentialsDeep(mergedEvidence).value),
           existing.id
@@ -2428,9 +2449,10 @@ export function createInboxProposal(
         id: Number(res.lastInsertRowid),
         dedupeKey
       };
-    });
+    };
+    const outcome = dbInTx ? write(dbInTx) : runWriteTransaction(dataDir, write);
 
-    if (outcome.rejected && outcome.reason === 'inbox_full') {
+    if (!dbInTx && outcome.rejected && outcome.reason === 'inbox_full') {
       try {
         appendEvent(
           {
@@ -2449,7 +2471,8 @@ export function createInboxProposal(
     }
 
     return { skipped: false, ...outcome };
-  } catch {
+  } catch (err) {
+    if (dbInTx) throw err;
     return { skipped: false, rejected: false };
   }
 }

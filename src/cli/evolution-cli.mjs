@@ -1,19 +1,24 @@
 /**
  * 天工（TianGong）主动演进与记忆 CLI（打包至 dist/evolution-cli.mjs）
  * - 零第三方运行时依赖，UTF-8 无 BOM
- * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）/
+ * - 子命令：scan（只读）/ evidence（只读）/ report（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）/
  *   migrate（产品迁移）/ migration-status（只读）/ scan-secrets（只读脱敏扫描）/ redact-secrets（独占锁清洗）/ reconcile（记忆文件对账）/
  *   import-status / import-enable / import-disable / import-sync / import-link（外部来源导入）/ convert-external / mark-duplicate /
  *   skills-status / skills-sync / skills-adopt / skills-host（技能库）/ rules-status / rules-connect / rules-disconnect（常驻规则接入）
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
-import { existsSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
+import { parseLosslessJson } from '../core/checked-json.mjs';
 import { INBOX_STATUSES } from '../core/evolution-contract.mjs';
 import { formatEvolveAppDirArgument, validateProposalInput } from '../core/evolution-engine.mjs';
+import {
+  getEvolutionDecision, getEvolutionReport, importEvolutionReport, listEvolutionReports
+} from '../core/evolution-reports.mjs';
+import { getEvolveRunsRoot } from '../core/evolve-workspace.mjs';
+import { requirePlainPath } from '../core/secret-scan.mjs';
 import {
   collectClusterEvidence,
   markWorkspaceEvolveReviewed,
@@ -70,6 +75,9 @@ export const EVOLUTION_CLI_EXIT_CODES = Object.freeze({
 const VALID_STATUS_SET = new Set(INBOX_STATUSES);
 const VALUE_FLAGS = new Set([
   'workspace',
+  'run-id',
+  'decision-id',
+  'before-id',
   'since-days',
   'file',
   'status',
@@ -136,6 +144,9 @@ function parseCliArgs(argv) {
     const inlineVal = hasInline ? token.slice(eqIdx + 1) : '';
     if ((command === 'redact-search-cache' || command === 'redact-secrets') && Object.hasOwn(flags, key)) {
       return { error: '清洗参数不能重复', command, flags };
+    }
+    if (['import-proposals', 'report'].includes(command) && Object.hasOwn(flags, key)) {
+      return { error: '提炼参数不能重复', command, flags };
     }
 
     if (BOOL_FLAGS.has(key)) {
@@ -241,6 +252,11 @@ function emitUsage(writeOut) {
     '  scan              --workspace <abs> [--since-days 7] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  evidence          --workspace <abs> --cluster <聚类键> [--signal-id <线索编号>] [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  import-proposals  --workspace <abs> --file <proposals.json> [--data-dir <dir>] [--json]',
+    '  import-proposals  --run-id <回合编号> --file <本轮目录/proposals.json> [--workspace <abs>] [--data-dir <dir>] [--json]',
+    '                    具名回合整批提交 {runId,decisions,proposals}。每个主题一条 {topicKey,verdict,reason,proposalIndexes?,memoryId?}。',
+    '                    verdict 为 accepted、merged 或 discarded。提案下标从 0 开始，证据由天工核对并补入。',
+    '  report            [--workspace <abs>] [--before-id <回合编号>] [--limit 30] [--data-dir <dir>] [--json]',
+    '  report            (--run-id <回合编号> | --decision-id <判断编号>) [--data-dir <dir>] [--json]',
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
@@ -296,39 +312,47 @@ function resolveRequiredWorkspace(flags) {
   return { normRoot, wsHash };
 }
 
-function readProposalsJsonFile(rawPath) {
+function positiveId(value) {
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('编号和条数必须为正整数');
+  return Number(value);
+}
+
+function readProposalsJsonFile(rawPath, dataDir) {
   const cleanPath = String(rawPath || '').trim();
   if (!cleanPath) {
     throw new Error('缺少必需参数：--file <proposals.json>');
   }
   const absPath = resolve(cleanPath);
-  if (!existsSync(absPath)) {
-    throw new Error(`提案文件不存在：${absPath}`);
+  const rel = relative(getEvolveRunsRoot({ dataDir }), absPath);
+  if (!rel.startsWith('..' + sep) && !isAbsolute(rel)) {
+    throw new Error('本轮目录中的结果必须带 --run-id 提交');
   }
-  const st = statSync(absPath);
-  if (!st.isFile()) {
-    throw new Error(`提案路径不是有效文件：${absPath}`);
-  }
+  if (unsafeMemoryPath(absPath)) throw new Error('提案路径含疑似凭据，已取消操作');
+  const st = requirePlainPath(absPath);
   if (st.size > MAX_PROPOSALS_FILE_BYTES) {
     throw new Error(`提案文件超过 ${MAX_PROPOSALS_FILE_BYTES} 字节上限`);
   }
   const buf = readFileSyncWithRetry(absPath, { encoding: null });
-  if (!buf) {
-    throw new Error(`无法读取提案文件：${absPath}`);
+  const after = requirePlainPath(absPath);
+  if (!buf || buf.length !== st.size || st.dev !== after.dev || st.ino !== after.ino || st.mtimeMs !== after.mtimeMs) {
+    throw new Error('提案文件读取失败或已变化');
   }
   if (hasBomPrefix(buf)) {
     throw new Error(`提案文件包含 UTF-8/UTF-16 BOM，已拒绝读取：${absPath}`);
   }
   let parsed;
   try {
-    parsed = JSON.parse(buf.toString('utf8'));
-  } catch (err) {
-    throw new Error(`提案文件 JSON 解析失败：${err?.message || 'invalid json'}`);
+    parsed = parseLosslessJson(new TextDecoder('utf-8', { fatal: true }).decode(buf));
+  } catch {
+    throw new Error('提案文件 JSON 解析失败，请检查编码、重复键和数值');
   }
   if (Array.isArray(parsed)) {
     return parsed;
   }
   if (parsed && typeof parsed === 'object' && Array.isArray(parsed.proposals)) {
+    if (Object.hasOwn(parsed, 'runId') || Object.hasOwn(parsed, 'decisions')) {
+      throw new Error('提交本轮结果必须指定 --run-id');
+    }
     return parsed.proposals;
   }
   throw new Error('提案文件根节点必须为 JSON 数组（或包含 proposals 数组的对象）');
@@ -461,14 +485,40 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       return EVOLUTION_CLI_EXIT_CODES.OK;
     }
 
+    if (command === 'report') {
+      const runId = flags['run-id'];
+      const decisionId = flags['decision-id'];
+      if (runId && decisionId || (runId || decisionId) && (flags.workspace || flags.limit || flags['before-id'])) {
+        throw new Error('报告列表和详情请分开查询，每次只指定一个回合或判断编号');
+      }
+      const result = runId ? getEvolutionReport({ dataDir, runId: positiveId(runId) })
+        : decisionId ? getEvolutionDecision({ dataDir, decisionId: positiveId(decisionId) })
+        : listEvolutionReports({
+            dataDir, workspaceHash: flags.workspace ? resolveRequiredWorkspace(flags).wsHash : undefined,
+            limit: flags.limit ? positiveId(flags.limit) : undefined,
+            beforeId: flags['before-id'] ? positiveId(flags['before-id']) : undefined
+          });
+      emitJson(writeOut, result);
+      return result.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
     if (command === 'import-proposals') {
-      const { normRoot, wsHash } = resolveRequiredWorkspace(flags);
+      if (flags['decision-id'] || flags['before-id']) throw new Error('提交提炼结果请指定 --run-id');
       if (typeof flags.file !== 'string' || !flags.file.trim()) {
         throw new Error('缺少必需参数：--file <proposals.json>');
       }
-      const items = readProposalsJsonFile(flags.file);
       const settings = loadSettings({ dataDir });
       const inboxSoftCap = Number(settings?.modules?.quotaGuard?.evolution?.inboxSoftCap) || 100;
+      if (flags['run-id']) {
+        const result = importEvolutionReport({
+          dataDir, now: nowMs, inboxSoftCap, file: flags.file, runId: positiveId(flags['run-id']),
+          workspaceHash: flags.workspace ? resolveRequiredWorkspace(flags).wsHash : undefined
+        });
+        emitJson(writeOut, result);
+        return result.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+      }
+      const { normRoot, wsHash } = resolveRequiredWorkspace(flags);
+      const items = readProposalsJsonFile(flags.file, dataDir);
 
       const summary = withExclusiveLock(
         () => {
@@ -478,6 +528,11 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
 
           for (let index = 0; index < items.length; index += 1) {
             const rawItem = items[index];
+            if (rawItem?.evidence?.source === 'evolve_report' || rawItem?.runId !== undefined ||
+                rawItem?.decisions !== undefined) {
+              rejected.push({ index, reason: '具名回合必须带 --run-id 提交，证据由天工核对并补入' });
+              continue;
+            }
             const v = validateProposalInput(rawItem);
             if (!v.ok) {
               rejected.push({ index, reason: v.reason });
