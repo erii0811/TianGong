@@ -305,8 +305,12 @@ const navLogoAst = navLogoAstList[0] || null;
 
 const sidebarPanelEntryPath = join(rootDir, 'src/sidecar/sidebar-panel.js');
 const sidebarPanelRaw = readFileSync(sidebarPanelEntryPath, 'utf8');
+// 客户端脚本会作为字符串再次打入 Sidecar。两层都用 UTF-8，避免把中文转义后
+// 再次转义反斜杠，超出早期更新器对单个 Base64 文件的校验能力。
+const sidecarCharset = 'utf8';
 const sidebarPanelBuild = await esbuild.build({
   entryPoints: [sidebarPanelEntryPath],
+  charset: sidecarCharset,
   bundle: true,
   platform: 'browser',
   format: 'iife',
@@ -331,6 +335,7 @@ const sessionTabsEntryPath = join(rootDir, 'src/sidecar/session-tabs.js');
 const sessionTabsRaw = readFileSync(sessionTabsEntryPath, 'utf8');
 const sessionTabsBuild = await esbuild.build({
   entryPoints: [sessionTabsEntryPath],
+  charset: sidecarCharset,
   bundle: true,
   platform: 'browser',
   format: 'iife',
@@ -352,6 +357,7 @@ writeFileSync(join(distDir, 'session-tabs.js'), sessionTabsSource, 'utf8');
 const overviewClientRaw = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
 const overviewClientMin = await esbuild.transform(overviewClientRaw, {
   loader: 'js',
+  charset: sidecarCharset,
   target: 'es2022',
   minify: true
 });
@@ -359,6 +365,7 @@ const overviewClientSource = overviewClientMin.code;
 assertClientBundleSafe('overview-client', overviewClientSource, overviewClientRaw);
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
+  charset: sidecarCharset,
   bundle: true,
   platform: 'node',
   format: 'esm',
