@@ -214,7 +214,7 @@ function readMetaMap(db) {
   return map;
 }
 
-function initSearchFtsSchema(db, { ftsAvailable }) {
+export function initSearchFtsSchema(db, { ftsAvailable }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,
