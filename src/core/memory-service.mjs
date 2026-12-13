@@ -7,6 +7,7 @@
  * - 全链路 Fail-Open：任何异常返回结构化错误，不抛到宿主
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -461,21 +462,89 @@ function buildProposalDraft(value, route) {
   };
 }
 
-// 同名重记只解除本次闲置处置。须有实际归档修订，且只有降档时确为闲置的软档才可恢复。
+// 归因补齐后可原位改写旧事件。撤销只排除当时促成这次调整的版本，不复制会话或原文。
+export function memoryEventStamp(e) {
+  return createHash('sha256').update(JSON.stringify([
+    e.ts, e.eventType, e.conversationId, e.channel, e.detail
+  ])).digest('hex');
+}
+
+function revisionJson(text) {
+  if (!text) return {};
+  const value = JSON.parse(text);
+  if (!value || Array.isArray(value) || typeof value !== 'object') throw new SyntaxError('修订格式无效');
+  return value;
+}
+
+// 事实复核与健康调整共用内容观察期。命中统计、锚点校正等变更不代表重新采纳正文。
+export function readMemoryHealthWindow(db, memory, now) {
+  const proposalId = Number(memory.sourceEvidence?.proposalId);
+  const adoption = Number.isSafeInteger(proposalId) && proposalId > 0 ?
+    db.prepare("SELECT decided_ms FROM evolution_inbox WHERE id = ? AND status = 'approved'").get(proposalId) : null;
+  const adoptedMs = Math.max(memory.createdMs, Number(adoption?.decided_ms || 0));
+  const revisions = db.prepare(`
+    SELECT id, ts, actor, action, evidence_json, before_json, after_json, rolled_back_ms
+    FROM memory_revisions WHERE memory_id = ? AND ts <= ? ORDER BY id
+  `).all(memory.id, now);
+  const undone = new Set(revisions.filter(r => r.rolled_back_ms && r.rolled_back_ms <= now).map(r => r.id));
+  const decisions = new Map(), dismissed = new Map(), legacy = new Map();
+  let contentMs = 0, idleStartMs = 0, idleSinceMs = 0;
+  for (const rev of revisions) {
+    // 连续撤销时沿修订链找到原决定。反向撤销恢复原证据，再撤销则重新排除。
+    const evidence = revisionJson(rev.evidence_json);
+    if (rev.action === 'health_adjust') decisions.set(rev.id, { rev, evidence, reversed: false });
+    if (rev.action === 'health_rollback') {
+      const target = decisions.get(evidence.rollbackOf);
+      if (target) decisions.set(rev.id, { ...target, reversed: !target.reversed });
+    }
+    if (undone.has(rev.id)) continue;
+    const before = revisionJson(rev.before_json), after = revisionJson(rev.after_json);
+    // 同文保存重启闲置计时，但不能清除当前正文收到的纠正，也不能记为使用。
+    const reactivated = before.status === 'archived' && after.status === 'active' &&
+      Number.isSafeInteger(evidence.reactivatedArchiveId);
+    if (evidence.resaved) idleSinceMs = rev.ts;
+    if (reactivated || after.tier !== 'T0') idleStartMs = 0;
+    else if ((before.tier && before.tier !== 'T0') || (!idleStartMs && after.health === 'idle')) idleStartMs = rev.ts;
+    if (rev.action === 'health_rollback') {
+      const decision = decisions.get(rev.id);
+      if (!decision?.reversed) continue;
+      if (decision.evidence.conditions?.includes('idle')) idleSinceMs = rev.ts;
+      // 旧调整未留摘要，只能核对原清单、当时类型和发生时间，不能据撤销时的最大编号丢弃其他证据。
+      if (!decision.evidence.eventStamps) {
+        const type = {
+          conflicted: 'corrected', effective: 'held', not_holding: 'failed', outdated: 'anchor_broken',
+          under_delivered: 'missed', over_delivered: 'misdelivered'
+        }[revisionJson(decision.rev.after_json).health];
+        if (type) for (const id of decision.evidence.eventIds || []) legacy.set(id + '/' + type, decision.rev.ts);
+      }
+      for (const [id, stamp] of decision.evidence.eventStamps || []) {
+        if (!dismissed.has(id)) dismissed.set(id, new Set());
+        dismissed.get(id).add(stamp);
+      }
+    } else if (rev.action !== 'health_adjust' && rev.action !== 'migrate' &&
+        (reactivated || rev.action === 'restore' || ['body', 'title', 'why', 'description', 'howToApply', 'memoryType']
+          .some(k => before[k] !== after[k]))) contentMs = rev.ts;
+  }
+  const isDismissed = e => dismissed.get(e.id)?.has(memoryEventStamp(e)) || e.ts <= legacy.get(e.id + '/' + e.eventType);
+  return { revisions, undone, adoptedMs, contentMs: Math.max(contentMs, adoptedMs), idleStartMs, idleSinceMs, isDismissed };
+}
+
+// 同名重记只解除本次闲置处置。归档要有归档修订，仍生效的 T0 只恢复确由闲置自动降级的软档。
 // 手工设为 T0、冲突暂停、手工归档或被取代的记忆，不能借同名写入绕过原来的送达限制。
-function idleArchiveInTx(db, memory) {
-  if (memory.status !== 'archived' || memory.health !== 'archived' || memory.tier !== 'T0') return null;
+function idleDispositionInTx(db, memory, now) {
+  const archived = memory.status === 'archived' && memory.health === 'archived';
+  if ((!archived && memory.status !== 'active') || memory.tier !== 'T0' || memory.health === 'conflicted') return null;
   const history = db.prepare(`
     SELECT id, action, actor, before_json, after_json, evidence_json
     FROM memory_revisions WHERE memory_id = ? AND rolled_back_ms IS NULL ORDER BY id DESC
   `).iterate(memory.id);
-  let archive = null;
+  let disposition = null;
   for (const row of history) {
     const before = JSON.parse(row.before_json || '{}'), after = JSON.parse(row.after_json || '{}');
     const evidence = JSON.parse(row.evidence_json || '{}');
     const idle = row.action === 'health_adjust' && ['auto', 'approval'].includes(row.actor) &&
       evidence.source === 'memory_health' && evidence.conditions?.includes('idle');
-    if (!archive) {
+    if (archived && !disposition) {
       if (after.status !== 'archived') break;
       if (before.status === 'archived') continue;
       // 撤销重记只恢复了原归档，沿修订链回到作出降级决定的那一轮。
@@ -483,29 +552,45 @@ function idleArchiveInTx(db, memory) {
       // 撤销归档再反向撤销时，生效的归档记录是 health_rollback，原修订已标记撤销。
       const redo = row.action === 'health_rollback' && evidence.rollbackOf;
       if ((!idle && !redo) || before.status !== 'active' || before.tier !== 'T0' || after.health !== 'archived') break;
-      archive = { id: row.id, tier: 'T0' };
+      disposition = { reactivatedArchiveId: row.id, tier: 'T0' };
     } else {
       if (after.status !== 'active' || after.tier !== 'T0') break;
       if (row.action === 'health_rollback' && before.status === 'archived') continue;
+      if (row.action === 'update' && evidence.rollbackOf && evidence.reactivatedIdleId) continue;
+      if (evidence.manualTier === 'T0' || after.health === 'conflicted') break;
       if (before.status !== 'active') break;
       if (before.tier === 'T0') continue;
-      if (idle && ['T1', 'T2'].includes(before.tier)) archive.tier = before.tier;
+      if (!idle || !['T1', 'T2'].includes(before.tier)) break;
+      if (!archived && row.actor !== 'auto') break;
+      // 新纠正可能已归因但尚未日调，与日调共用正文观察期和撤销判定。
+      const window = readMemoryHealthWindow(db, memory, now);
+      const corrections = db.prepare(`
+        SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
+        FROM memory_events WHERE memory_id = ? AND event_type = 'corrected' AND ts BETWEEN ? AND ?
+      `).all(memory.id, window.contentMs, now);
+      if (corrections.some(e => {
+        const detail = revisionJson(e.detail_json);
+        return !window.undone.has(detail.revisionId) && !window.isDismissed({ ...e, detail });
+      })) break;
+      if (archived) disposition.tier = before.tier;
+      else disposition = { reactivatedIdleId: row.id, tier: before.tier };
       break;
     }
   }
-  return archive;
+  return disposition;
 }
 
 // 即时保存、面板新增、提案批准和「恢复生效」共用同一判定，按合并后的有效触发器恢复。
-function reactivateIdleArchiveInTx(db, before, after, now, triggersChanged) {
-  if (before?.status !== 'archived' || after.status !== 'active') return null;
-  const archive = idleArchiveInTx(db, before);
-  if (!archive) return null;
-  const tier = archive.tier === 'T0' || !triggersChanged ? archive.tier : (after.triggers.length ? 'T2' : 'T1');
+function reactivateIdleInTx(db, before, after, now, triggersChanged, resaved = false) {
+  if (!before || (!resaved && before.status !== 'archived') || after.status !== 'active') return null;
+  const disposition = idleDispositionInTx(db, before, now);
+  if (!disposition) return null;
+  const { tier: previous, ...evidence } = disposition;
+  const tier = previous === 'T0' || !triggersChanged ? previous : (after.triggers.length ? 'T2' : 'T1');
   const due = computeMemoryReviewDueMs(after.memoryType, now);
   if (due !== after.reviewDueMs) db.prepare('UPDATE project_memories SET review_due_ms = ? WHERE id = ?').run(due, after.id);
   writeMemoryHealthInTx(db, after, { ...after, tier, health: 'observing' }, { now });
-  return archive;
+  return evidence;
 }
 
 // 在写事务结束前核实终态。抛错让记忆、修订和账本一并回滚，延后提交的正文文件也不会落盘。
@@ -589,7 +674,8 @@ export function saveMemory(input = {}, ctx = {}) {
       let memoryId;
       let action;
       let before = null;
-      let archive = null;
+      let reactivated = null;
+      const resaved = existing?.status === 'active' && (ctx.source || 'memory_save') === 'memory_save';
       let original;
       const reviewDueMs = computeMemoryReviewDueMs(value.type, nowMs);
       if (existing) {
@@ -609,7 +695,7 @@ export function saveMemory(input = {}, ctx = {}) {
           ...(value.triggerKinds.length > 0 ? { triggers: value.triggers, triggerKinds: value.triggerKinds } : {})
         }, { now: nowMs });
         before = applied.before;
-        archive = reactivateIdleArchiveInTx(db, before, applied.after, nowMs, value.triggerKinds.length > 0);
+        reactivated = reactivateIdleInTx(db, before, applied.after, nowMs, value.triggerKinds.length > 0, resaved);
       } else {
         action = 'create';
         memoryId = insertMemoryRowInTx(db, {
@@ -645,7 +731,7 @@ export function saveMemory(input = {}, ctx = {}) {
         evidence: {
           source: String(ctx.source || 'memory_save'),
           ...(ctx.conversationId ? { conversationId: String(ctx.conversationId) } : {}),
-          ...(archive ? { reactivatedArchiveId: archive.id } : {})
+          ...(resaved ? { resaved } : {}), ...reactivated
         },
         now: nowMs
       });
@@ -686,14 +772,14 @@ export function saveMemory(input = {}, ctx = {}) {
         if (old.filePath && prior) filesToDelete.push({ memoryId: oldId, path: old.filePath, contentHash: prior.contentHash });
         superseded.push(oldId);
       }
-      return { memoryId, action, revisionId, filePath: after.filePath, superseded, filesToDelete, archive };
+      return { memoryId, action, revisionId, filePath: after.filePath, superseded, filesToDelete, reactivated };
     }, { dataDir: ctx.dataDir, now: nowMs });
 
     if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
     const res = outcome.value;
     if (res.ok === false) return res;
     for (const p of res.filesToDelete) removeMemoryFileOrQueue(p.path, { memoryId: p.memoryId, contentHash: p.contentHash, tiangongHome, now: nowMs });
-    if (res.archive) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
+    if (res.reactivated) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
     else refreshAfterWrite({ scope: 'project_private', workspaceHash: wsHash }, ctx);
     return {
       ok: true,
@@ -795,7 +881,7 @@ export function applyMemoryPatch(memoryId, patch, {
       if (owner) return { ok: false, code: 'CONFLICT', owner };
     }
     if (reactivation) {
-      // 撤销同名重记会重新归档文件，不能覆盖其后的修订或尚未对账的手改。
+      // 撤销同名重记会恢复原送达状态，不能覆盖其后的修订或尚未对账的手改。
       const current = readMemorySnapshotInTx(db, memoryId);
       if (!current) return { ok: false, code: 'NOT_FOUND' };
       if (!isDeepStrictEqual(current, reactivation.after) || !isMemoryHealthFileCurrent(db, current, ctx, true)) {
@@ -803,7 +889,7 @@ export function applyMemoryPatch(memoryId, patch, {
       }
     }
     // 重记撤销仅在空路径恢复文件或按已核实的原哈希清理，不再把途中的手改作为新版本对账后删除。
-    const original = reactivation ? null : guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
+    const original = reactivation?.evidence.reactivatedArchiveId ? null : guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
     if (rollbackOf) {
       // 先确认记忆还在再标记：返回失败时事务照常提交，标记不能先于「找不到」落库
       if (!readMemorySnapshotInTx(db, memoryId)) return { ok: false, code: 'NOT_FOUND' };
@@ -811,8 +897,8 @@ export function applyMemoryPatch(memoryId, patch, {
     }
     const applied = applyMemoryPatchInTx(db, memoryId, withReviewDue(db, memoryId, effectivePatch, nowMs), { now: nowMs });
     if (!applied) return { ok: false, code: 'NOT_FOUND' };
-    const archive = rollbackOf ? null :
-      reactivateIdleArchiveInTx(db, applied.before, applied.after, nowMs, Array.isArray(patch.triggers));
+    const reactivated = rollbackOf ? null :
+      reactivateIdleInTx(db, applied.before, applied.after, nowMs, Array.isArray(patch.triggers));
     if (reactivation) {
       writeMemoryHealthInTx(db, applied.after, reactivation.before, { now: nowMs });
       restoreSnapshotExtrasInTx(db, reactivation.before);
@@ -836,8 +922,12 @@ export function applyMemoryPatch(memoryId, patch, {
       evidence: {
         source: source || 'memory_update', ...(conversationId ? { conversationId } : {}),
         ...(approvalId ? { proposalId: approvalId } : {}),
-        ...(archive ? { reactivatedArchiveId: archive.id } : {}),
-        ...(reactivation ? { rollbackOf, reactivatedArchiveId: reactivation.evidence.reactivatedArchiveId } : {})
+        ...(!rollbackOf && patch.tier && actor === 'panel' ? { manualTier: patch.tier } : {}),
+        ...reactivated,
+        ...(reactivation?.evidence.reactivatedArchiveId ? { rollbackOf, reactivatedArchiveId: reactivation.evidence.reactivatedArchiveId } : {}),
+        ...(reactivation?.evidence.reactivatedIdleId ? {
+          rollbackOf, reactivatedIdleId: reactivation.evidence.reactivatedIdleId, resaved: after.tier !== 'T0'
+        } : {})
       },
       now: nowMs
     });
@@ -850,12 +940,12 @@ export function applyMemoryPatch(memoryId, patch, {
       detail: { revisionId, reason }
     }, { now: nowMs });
     if (approvalId) approvePendingInTx(db, approvalId, nowMs);
-    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash, archive };
+    return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash, reactivated };
   }, { dataDir: ctx.dataDir, now: nowMs });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
   if (!res.ok) return res.owner ? titleConflictFailure(res.owner) : fail(res.code || 'UPDATE_FAILED', res.message || '修订失败');
-  if (reactivation || res.archive) {
+  if (reactivation || res.reactivated) {
     if (res.after.status === 'archived') finishMemoryHealthArchive(res.before, ctx);
     flushMemoryHealthIndexes({ ...ctx, now: nowMs });
     return { ok: true, revisionId: res.revisionId, filePath: res.filePath };
@@ -1274,7 +1364,8 @@ export function materializeMemoryFile(id, {
       }
       const snap = readMemorySnapshotInTx(db, memoryId);
       if (!snap) return { ok: false };
-      const archive = input && reactivateIdleArchiveInTx(db, before, snap, nowMs, input.triggers.length > 0 || upsert.replaceTriggers);
+      const resaved = input && before?.status === 'active' && snap.status === 'active' && (actor === 'panel' || proposalId > 0);
+      const reactivated = input && reactivateIdleInTx(db, before, snap, nowMs, input.triggers.length > 0 || upsert.replaceTriggers, resaved);
       scope = snap.scope;
       wsHash = snap.workspaceHash;
       const prevRevision = db.prepare('SELECT COUNT(*) AS c FROM memory_revisions WHERE memory_id = ?').get(memoryId);
@@ -1288,7 +1379,7 @@ export function materializeMemoryFile(id, {
         before: isUpdate ? before : null,
         after,
         evidence: {
-          ...(proposalId ? { proposalId } : {}), ...(archive ? { reactivatedArchiveId: archive.id } : {})
+          ...(proposalId ? { proposalId } : {}), ...(resaved ? { resaved } : {}), ...reactivated
         },
         now: nowMs
       });
@@ -1300,12 +1391,12 @@ export function materializeMemoryFile(id, {
         detail: { revisionId, ...(proposalId ? { proposalId } : {}) }
       }, { now: nowMs });
       if (proposalId) approvePendingInTx(db, proposalId, nowMs);
-      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, archive };
+      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, reactivated };
     }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false });
     if (outcome.skipped) return { ...outcome, ok: false };
     if (!outcome.value?.ok) return outcome.value;
-    const { archive, ...result } = outcome.value;
-    if (archive) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
+    const { reactivated, ...result } = outcome.value;
+    if (reactivated) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
     else refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
     return result;
   } catch {
@@ -1379,7 +1470,9 @@ function rollbackHealthRevision(rev, ctx) {
     // 同名重记后再次降级或归档时，字段值可能恰好相同，但旧周期的撤销不再适用。
     if (db.prepare(`
       SELECT 1 FROM memory_revisions WHERE memory_id = ? AND id > ? AND rolled_back_ms IS NULL
-      AND action = 'update' AND json_extract(evidence_json, '$.reactivatedArchiveId') IS NOT NULL
+      AND action = 'update' AND (json_extract(evidence_json, '$.reactivatedArchiveId') IS NOT NULL
+        OR json_extract(evidence_json, '$.reactivatedIdleId') IS NOT NULL AND json_extract(evidence_json, '$.resaved') = 1
+        OR json_extract(evidence_json, '$.manualTier') IS NOT NULL)
       AND json_extract(after_json, '$.status') = 'active' LIMIT 1
     `).get(current.id, rev.id)) return conflict();
     const changedTriggers = !isDeepStrictEqual(target.triggers, expected.triggers);
@@ -1409,11 +1502,10 @@ function rollbackHealthRevision(rev, ctx) {
         tiangongHome: home, workspaceRoot: meta?.workspaceRoot || '', original, defer
       });
     }
-    const lastEventId = db.prepare('SELECT MAX(id) AS id FROM memory_events WHERE memory_id = ?').get(current.id).id || 0;
     const reason = '撤销送达调整 #' + rev.id;
     const revisionId = insertMemoryRevisionInTx(db, {
       memoryId: current.id, actor: ctx.actor || 'panel', action: 'health_rollback', reason,
-      before: current, after, evidence: { rollbackOf: rev.id, lastEventId }, now
+      before: current, after, evidence: { rollbackOf: rev.id }, now
     });
     insertMemoryEventInTx(db, {
       memoryId: current.id, eventType: current.status === 'archived' ? 'restored' : 'updated',
@@ -1530,6 +1622,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
       if (res.ok) refreshAfterWrite({ scope: snap.scope, workspaceHash: snap.workspaceHash }, ctx);
     } else {
       const b = rev.before;
+      const reactivation = rev.evidence.reactivatedArchiveId || rev.evidence.reactivatedIdleId ? rev : null;
       res = applyMemoryPatch(rev.memoryId, {
         title: b.title,
         body: b.body,
@@ -1543,13 +1636,13 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         hosts: b.hosts,
         triggers: b.triggers,
         reviewDueMs: b.reviewDueMs,
-        ...(rev.evidence.reactivatedArchiveId ? {
+        ...(reactivation ? {
           category: b.category, stackTag: b.stackTag, governance: b.governance, sourceEvidence: b.sourceEvidence
         } : {}),
         duplicateOf: b.duplicateOf || null
       }, {
         reason, actor, source: 'rollback', rollbackOf: rev.id,
-        reactivation: rev.evidence.reactivatedArchiveId ? rev : null
+        reactivation
       }, ctx);
     }
     // 「已撤销」标记与恢复写入在同一个事务里：中途失败不会留下「已恢复却没标记」的修订，也挡住重复撤销

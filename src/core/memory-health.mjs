@@ -11,8 +11,10 @@ import {
   readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
 } from './evolution-store.mjs';
 import {
-  flushMemoryHealthIndexes, isMemoryHealthFileCurrent, finishMemoryHealthArchive
+  flushMemoryHealthIndexes, isMemoryHealthFileCurrent, finishMemoryHealthArchive,
+  memoryEventStamp, readMemoryHealthWindow
 } from './memory-service.mjs';
+export { readMemoryHealthWindow };
 import { findContextualTriggerCredentials, redactCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const DAY = 86_400_000;
@@ -108,7 +110,7 @@ function broadTriggers(memory, reminders, wrong) {
  * 同时满足多个条件时保留全部，纠正优先暂停，守不住不妨碍修复其他会话的漏送。
  */
 export function evaluateMemoryHealth(memory, evidence, {
-  now = Date.now(), automatic = false, contentMs = 0, idleStartMs = 0, resetEventId = 0
+  now = Date.now(), automatic = false, contentMs = 0, idleStartMs = 0, idleSinceMs = 0, isDismissed
 } = {}) {
   const created = Number(memory.createdMs) || now;
   const since = Math.max(created, contentMs);
@@ -122,7 +124,7 @@ export function evaluateMemoryHealth(memory, evidence, {
     const cid = e.conversationId;
     const type = e.eventType;
     if (type === 'used' || type === 'held' || (type === 'delivered' && e.channel === 'memory_get')) lastUsedMs = e.ts;
-    if (e.ts < since || (resetEventId > 0 && e.id <= resetEventId)) continue;
+    if (e.ts < since || isDismissed?.(e)) continue;
     const recent = e.ts >= now - WINDOW;
     if (type === 'anchor_broken' || type === 'anchor_verified') {
       anchors.set(e.detail?.anchorKey || 'default', type);
@@ -158,7 +160,7 @@ export function evaluateMemoryHealth(memory, evidence, {
   const over = reminders.size >= 5 && wrong.size * 2 > reminders.size;
   const outdated = (memory.reviewDueMs > 0 && memory.reviewDueMs <= now) ||
     [...anchors.values()].includes('anchor_broken');
-  const idle = !memory.pinned && !corrected && now - Math.max(since, lastUsedMs) >= WINDOW;
+  const idle = !memory.pinned && !corrected && now - Math.max(since, idleSinceMs, lastUsedMs) >= WINDOW;
   const archive = idle && memory.tier === 'T0' && idleStartMs > 0 && now - idleStartMs >= WINDOW;
   const conditions = [];
   if (memory.status === 'archived' || (archive && automatic)) conditions.push('archived');
@@ -197,39 +199,25 @@ export function evaluateMemoryHealth(memory, evidence, {
   };
 }
 
-// 事实复核与健康调整共用内容观察期。命中统计、锚点校正等变更不代表重新采纳正文。
-export function readMemoryHealthWindow(db, memory, now) {
-  const proposalId = Number(memory.sourceEvidence?.proposalId);
-  const adoption = Number.isSafeInteger(proposalId) && proposalId > 0 ?
-    db.prepare("SELECT decided_ms FROM evolution_inbox WHERE id = ? AND status = 'approved'").get(proposalId) : null;
-  const adoptedMs = Math.max(memory.createdMs, Number(adoption?.decided_ms || 0));
-  const revisions = db.prepare(`
-    SELECT id, ts, actor, action, evidence_json, before_json, after_json, rolled_back_ms
-    FROM memory_revisions WHERE memory_id = ? AND ts <= ? ORDER BY id
-  `).all(memory.id, now);
-  const undone = new Set(revisions.filter(r => r.rolled_back_ms && r.rolled_back_ms <= now).map(r => r.id));
-  let contentMs = 0, idleStartMs = 0, resetEventId = 0;
-  for (const rev of revisions) {
-    if (undone.has(rev.id)) continue;
-    const before = json(rev.before_json), after = json(rev.after_json);
-    // 同名重记即使一个字也没改，仍是新观察期。手工 T0 也不能沿用上次归档前的降档时间。
-    const reactivated = before.status === 'archived' && after.status === 'active' &&
-      Number.isSafeInteger(json(rev.evidence_json).reactivatedArchiveId);
-    if (reactivated || after.tier !== 'T0') idleStartMs = 0;
-    else if ((before.tier && before.tier !== 'T0') || (!idleStartMs && after.health === 'idle')) idleStartMs = rev.ts;
-    if (rev.action === 'health_rollback') {
-      resetEventId = Math.max(resetEventId, Number(json(rev.evidence_json).lastEventId || 0));
-      contentMs = rev.ts;
-    } else if (rev.action !== 'health_adjust' && rev.action !== 'migrate' &&
-        (reactivated || rev.action === 'restore' || ['body', 'title', 'why', 'description', 'howToApply', 'memoryType']
-          .some(k => before[k] !== after[k]))) contentMs = rev.ts;
+function adjustmentEvidence(decision, events) {
+  const types = new Set();
+  if (decision.health === 'conflicted') types.add('corrected');
+  if (decision.health === 'effective') types.add('held');
+  if (decision.health === 'not_holding') types.add('failed');
+  if (decision.health === 'outdated') types.add('anchor_broken');
+  if (decision.health === 'under_delivered' || decision.addedTriggers.length || decision.tier === 'T2' && decision.previousTier === 'T1') {
+    types.add('missed');
   }
-  return { revisions, undone, adoptedMs, contentMs: Math.max(contentMs, adoptedMs), idleStartMs, resetEventId };
+  if (decision.health === 'over_delivered' || decision.removedTriggers.length || decision.tier === 'T1' && decision.previousTier === 'T2') {
+    types.add('misdelivered');
+  }
+  const applied = new Set(decision.eventIds);
+  return events.filter(e => types.has(e.eventType) && applied.has(e.id)).map(e => [e.id, memoryEventStamp(e)]);
 }
 
 // 自动治理需要同一条 memory_save 的创建修订和创建事件。旧快照、手工导入或仅有 auto 字段均走审批。
 function readContext(db, memory, now) {
-  const { revisions, undone, adoptedMs, contentMs, idleStartMs, resetEventId } = readMemoryHealthWindow(db, memory, now);
+  const { revisions, undone, adoptedMs, contentMs, idleStartMs, idleSinceMs, isDismissed } = readMemoryHealthWindow(db, memory, now);
   const events = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
     FROM memory_events WHERE memory_id = ? AND ts >= ? AND ts <= ?
@@ -245,7 +233,7 @@ function readContext(db, memory, now) {
     json(origin.after_json).governance === 'auto' &&
     events.some(e => e.eventType === 'created' && e.channel === 'memory_save' && e.detail.revisionId === origin.id) &&
     !revisions.some(r => r.actor === 'approval' && r.action !== 'health_adjust');
-  const decision = evaluateMemoryHealth(memory, events, { now, automatic, contentMs, idleStartMs, resetEventId });
+  const decision = evaluateMemoryHealth(memory, events, { now, automatic, contentMs, idleStartMs, idleSinceMs, isDismissed });
   return { decision, automatic, latestRevisionId: revisions.at(-1)?.id || 0, events };
 }
 
@@ -254,7 +242,7 @@ function changed(memory, decision) {
     decision.addedTriggers.length > 0 || decision.removedTriggers.length > 0;
 }
 
-function adjust(db, before, decision, now, proposalId = 0) {
+function adjust(db, before, decision, events, now, proposalId = 0) {
   const after = writeMemoryHealthInTx(db, before, decision, { now });
   const actor = proposalId ? 'approval' : 'auto';
   const { counts, conditions, eventIds, lastUsedMs, idleStartMs, addedTriggers, removedTriggers } = decision;
@@ -265,7 +253,7 @@ function adjust(db, before, decision, now, proposalId = 0) {
     proposalId && '已批准提案 #' + proposalId
   ].filter(Boolean).join('，');
   const evidence = {
-    source: 'memory_health', counts, conditions, eventIds, lastUsedMs, idleStartMs,
+    source: 'memory_health', counts, conditions, eventIds, eventStamps: adjustmentEvidence(decision, events), lastUsedMs, idleStartMs,
     ...(proposalId ? { proposalId } : {})
   };
   const revisionId = insertMemoryRevisionInTx(db, {
@@ -343,7 +331,7 @@ function daily(db, ctx) {
       continue;
     }
     if (changed(memory, decision)) {
-      const { after, adjustment, revisionId } = adjust(db, memory, decision, now);
+      const { after, adjustment, revisionId } = adjust(db, memory, decision, events, now);
       result.adjustments.push(adjustment);
       if (after.status === 'archived' && memory.filePath) result.archives.push(memory);
       state = after;
@@ -393,12 +381,12 @@ export function applyMemoryHealthProposal(draft, { proposalId, dataDir, now = Da
       const memory = readMemorySnapshotInTx(db, draft.memoryIds[0]);
       if (!memory || memory.sourceType !== 'native' || memory.status !== 'active' || memory.pinned ||
           memory.workspaceHash !== item.workspace_hash || !SOFT_TIERS.has(memory.tier)) return invalid;
-      const { decision, latestRevisionId, automatic } = readContext(db, memory, ctx.now);
+      const { decision, latestRevisionId, automatic, events } = readContext(db, memory, ctx.now);
       if (automatic || !decision.proposal || !isDeepStrictEqual(draftFor(memory, decision, latestRevisionId), draft) ||
           !isMemoryHealthFileCurrent(db, memory, ctx, draft.action === 'archive')) return invalid;
       const archive = draft.action === 'archive';
       const approved = { ...decision, tier: 'T0', ...(archive ? { status: 'archived', health: 'archived' } : {}) };
-      const { revisionId } = adjust(db, memory, approved, ctx.now, proposalId);
+      const { revisionId } = adjust(db, memory, approved, events, ctx.now, proposalId);
       if (db.prepare("UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ? AND status = 'pending'")
         .run(ctx.now, proposalId).changes !== 1) throw new Error('审批状态已过期');
       return { ok: true, memoryId: memory.id, revisionId, archiveFile: archive ? memory : null };

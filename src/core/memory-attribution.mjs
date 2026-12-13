@@ -115,7 +115,7 @@ function verifiedRoot(roots, hash) {
 function observeFacts(db, snapshots, roots, nowMs, plan) {
   const latest = db.prepare(`SELECT event_type,detail_json FROM memory_events
     WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken')
-      AND ts BETWEEN ? AND ? AND id>? ORDER BY ts DESC,id DESC`);
+      AND ts BETWEEN ? AND ? ORDER BY ts DESC,id DESC`);
   for (const m of snapshots.values()) {
     if (m.sourceType !== 'native' || !m.scope.startsWith('project_') || !Array.isArray(m.sourceEvidence.facts)) continue;
     const root = verifiedRoot(roots, m.workspaceHash);
@@ -128,7 +128,7 @@ function observeFacts(db, snapshots, roots, nowMs, plan) {
     }
     if (window.contentMs > nowMs) continue;
     const history = new Map();
-    for (const e of latest.iterate(m.id, window.contentMs, nowMs, window.resetEventId)) {
+    for (const e of latest.iterate(m.id, window.contentMs, nowMs)) {
       const key = parse(e.detail_json).anchorKey;
       if (!history.has(key)) history.set(key, e.event_type);
     }
@@ -139,7 +139,7 @@ function observeFacts(db, snapshots, roots, nowMs, plan) {
       const type = ok ? 'anchor_verified' : 'anchor_broken';
       if (history.get(anchorKey) === type) continue;
       history.set(anchorKey, type);
-      const key = anchorKey + '/' + nowMs + (window.resetEventId ? '/' + window.resetEventId : '');
+      const key = anchorKey + '/' + nowMs;
       plan.set({ memoryId: m.id, workspaceHash: m.workspaceHash }, type, nowMs, key,
         { anchorKey, file: clean(f.file, 180), ...(f.key ? { configKey: clean(f.key, 160) } : {}) });
     }
