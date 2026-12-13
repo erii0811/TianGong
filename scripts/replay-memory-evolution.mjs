@@ -172,24 +172,46 @@ function prepareSource(args) {
       for (const e of events.filter(e => e.row.conversation_id === cid)) {
         requireFact(e.child === Boolean(parent), '主子关系不符');
         // 旧清单的命令经过截断。按原行号核对，再用同毫秒、同指纹和真实退出码独立复核。
+        const original = redactCredentialsDeep(parseLosslessJson(e.row.payload_json)).value;
+        // 旧版读取简版转录，长命令与完整转录的文本可能不同。此时要求两份完整报错字段和退出码逐字一致。
         const matches = detected.filter(d => d.signalType === 'cmd_fail' && d.ts === e.row.ts
-          && d.fingerprint === e.row.fingerprint && d.payload.exitCode > 0);
-        e.confirmed = matches.length === 1 && !claimed.has(matches[0]);
+          && d.fingerprint === e.row.fingerprint && (d.payload.command === original.command ||
+            (original.normalizedError && original.errorSummary && original.exitCode > 0 &&
+              d.payload.exitCode === original.exitCode && d.payload.normalizedError === original.normalizedError &&
+              d.payload.errorSummary === original.errorSummary)));
+        e.reproduced = matches.length === 1 && !claimed.has(matches[0]);
+        e.confirmed = e.reproduced && matches[0].payload.exitCode > 0;
         e.session = conversations.size;
-        if (e.confirmed) {
+        if (e.reproduced) {
           claimed.add(matches[0]);
           e.commandMs = matches[0].payload.commandTs;
           e.commandHash = digest(matches[0].payload.command);
           e.hookError = entries.filter(item => time(item) === e.row.ts)
             .flatMap(item => collectLastStepCommandErrors([item]))
             .find(err => err.fingerprints.has(e.row.fingerprint));
+        } else {
+          // 旧采集器可能把别的工具回执归给先前的命令。只恢复可唯一定位的动作时间，不推断失败。
+          const calls = entries.filter(item => item.type === 'PLANNER_RESPONSE' && time(item) <= e.row.ts)
+            .flatMap(item => extractToolCallsFromEntry(item)
+              .filter(call => call.kind === 'command' && call.command === original.command).map(() => time(item)));
+          if (calls.length === 1) e.commandMs = calls[0];
         }
+        if (isId(original.commandTs)) {
+          requireFact(!e.commandMs || e.commandMs === original.commandTs, '动作时点与原信号不符');
+          e.commandMs = original.commandTs;
+        }
+        requireFact(!e.commandMs || (isId(e.commandMs) && e.commandMs <= e.row.ts), '命令时间越界');
       }
     }
   }, true);
   const end = rows.at(-1).ts;
   requireFact(isId(adopted) && end - adopted <= 366 * DAY, '时间窗口异常');
-  return { id, seed, adopted, end, rows, events, conversations,
+  // 仅在回放的内存投影中向旧版入库行补生产采集器可确定的时刻，保留信号、回执和原始样本。
+  const actionTimes = new Map(events.filter(e => e.commandMs).map(e => [e.row.id, e.commandMs]));
+  const projected = rows.map(row => actionTimes.has(row.id) ? {
+    ...row, payload_json: JSON.stringify({ ...parseLosslessJson(row.payload_json), commandTs: actionTimes.get(row.id) })
+  } : row);
+  return { id, seed, adopted, end, rows: projected, events, conversations,
     hashes: { snapshot: digest(snapshot), samples: digest(sampleBytes), summaries: digest(summaries), transcripts } };
 }
 
@@ -367,18 +389,18 @@ function readEvidence(ctx, source, deployAfter) {
     const sent = events.filter(e => e.event_type === 'delivered' && e.ts > source.adopted && e.conversation_id &&
       (e.channel !== 'dispatch_brief' || e.parent_conversation_id !== e.conversation_id));
     const deliveries = hits.concat(sent).sort((a, b) => a.ts - b.ts);
-    const rows = source.events.map(({ row, category, child, index, session, confirmed, commandMs, commandHash }) => {
+    const rows = source.events.map(({ row, category, child, index, session, confirmed, reproduced, commandMs, commandHash }) => {
       const { conversation_id: cid, ts } = row;
       const payload = parseLosslessJson(row.payload_json);
       const frozenExitCode = Number.isSafeInteger(payload.exitCode) ? payload.exitCode : null;
-      const actionMs = isId(payload.commandTs) && payload.commandTs <= ts ? payload.commandTs : ts;
+      const actionMs = commandMs || ts;
       const workspace = ctx.workspaces.get(row.workspace_hash)?.hash || '';
       const sentBefore = deliveries.filter(d => d.conversation_id === cid && d.ts < actionMs &&
         (!d.workspace_hash || d.workspace_hash === workspace));
       const delivery = sentBefore[0];
       const history = sentBefore.map(d => ({ ts: d.ts, channel: d.channel, ...verifyOutput(ctx, source, d) }));
       const calls = ctx.hooks.filter(h => h.cid === cid && h.ts === commandMs && h.commandHash === commandHash);
-      const reason = child ? 'parent_dispatch_only' : !confirmed ? 'no_matching_failure' :
+      const reason = child ? 'parent_dispatch_only' : !reproduced ? 'no_matching_failure' :
         (!deployAfter || commandMs <= deployAfter) ? 'before_simulation' :
           (calls.length === 1 ? null : calls.length ? 'ambiguous_call' : 'no_command_hook');
       const commandHook = { ts: commandMs || null, executed: calls.length === 1, reason };
@@ -391,10 +413,11 @@ function readEvidence(ctx, source, deployAfter) {
       const wouldBlock = Boolean(commandMs && sent.some(d => d.conversation_id === cid && d.ts === commandMs &&
         d.detail.mode === 'block' && d.detail.trigger?.kind === 'command' &&
         matchCommandPattern(d.detail.trigger.value, payload.command)));
-      return { index, session, ts, category, child, frozenExitCode, confirmed, wouldBlock, commandHook, history, noDeliveryReason, event,
+      return { index, session, ts, actionMs, actionVerified: Boolean(commandMs), category, child, frozenExitCode,
+        confirmed, reproduced, wouldBlock, commandHook, history, noDeliveryReason, event,
         channel: delivery?.channel || null, deliveryMs: delivery?.ts || null,
         correct: history.every(h => h.verified) && event === (delivery ? 'failed' : 'missed') &&
-          Boolean(matches[0].is_subsession) === child &&
+          matches[0].detail.actionMs === actionMs && Boolean(matches[0].is_subsession) === child &&
           matches[0].parent_conversation_id === source.conversations.get(cid).parent &&
           matches[0].channel === (delivery?.channel || '') && matches[0].detail.deliveredMs === delivery?.ts };
     });
