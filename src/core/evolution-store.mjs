@@ -39,6 +39,7 @@ import { appendEvent } from './events.mjs';
 import { publishExternalDeliveryIds, revokeExternalDeliveryIds } from './external-delivery-state.mjs';
 import { getHomeEvolutionDbPath, getLegacyEvolutionDbPath, resolveEvolutionDbLocation } from './evolution-db-location.mjs';
 import {
+  compareMemoryDeliveryPriority,
   DEFAULT_MEMORY_TIER,
   EVOLUTION_DB_SCHEMA_VERSION,
   EVOLUTION_SCHEMA_VERSION,
@@ -337,6 +338,9 @@ function cloneIndexEntry(e) {
     memoryType: String(e.memoryType || 'lesson'),
     category: String(e.category || ''),
     tier: String(e.tier || DEFAULT_MEMORY_TIER),
+    health: pickEnum(e.health, VALID_MEMORY_HEALTH, 'observing'),
+    rankScore: Number(e.rankScore || 0),
+    lastUsedMs: Number(e.lastUsedMs ?? e.lastHitMs ?? 0),
     pinned: Boolean(e.pinned),
     title: String(e.title || ''),
     description: String(e.description || ''),
@@ -364,8 +368,16 @@ function cloneMemoryIndex(index) {
     schemaVersion: Number(index.schemaVersion || EVOLUTION_SCHEMA_VERSION),
     generatedMs: Number(index.generatedMs || 0),
     workspaceHash: String(index.workspaceHash || ''),
+    ...(Array.isArray(index.stackTags) ? { stackTags: index.stackTags.slice() } : {}),
     entries: Array.isArray(index.entries) ? index.entries.map(cloneIndexEntry) : []
   };
+}
+
+// 最后一条技术栈记忆降到 T0 后索引可为空，不能因此丢掉撤销时所需的适用工作区。
+export function memoryIndexStackTags(index) {
+  const tags = Array.isArray(index?.stackTags) ? index.stackTags :
+    (index?.entries || []).filter(e => e.scope === 'stack' && e.stackTag).map(e => e.stackTag);
+  return [...new Set(tags.filter(t => typeof t === 'string' && t && !unsafeMemoryPath(t)))];
 }
 
 // =============================================================================
@@ -1649,6 +1661,14 @@ function parseDuplicateOf(rawJson) {
   return normalizeDuplicateOf(safeParseJsonObject(rawJson));
 }
 
+// 旧版没有用到事件，保留最后一次历史命中作为排序依据。已知只是提醒或守卫送达则不算用到。
+const LAST_USED_SQL = `COALESCE(
+  (SELECT MAX(ts) FROM memory_events WHERE memory_id = project_memories.id AND
+    (event_type = 'used' OR (event_type = 'delivered' AND channel = 'memory_get'))),
+  CASE WHEN NOT EXISTS (SELECT 1 FROM memory_events WHERE memory_id = project_memories.id
+    AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard'))
+    THEN last_hit_ms END, 0) AS last_used_ms`;
+
 function mapMemoryRow(row, triggers = []) {
   if (!row) return null;
   const trigList = safeMemoryTriggers(row, triggers);
@@ -1674,6 +1694,7 @@ function mapMemoryRow(row, triggers = []) {
     duplicateOf: parseDuplicateOf(row.duplicate_of_json),
     tier: String(row.tier || DEFAULT_MEMORY_TIER),
     rankScore: Number(row.rank_score || 0),
+    lastUsedMs: Number(row.last_used_ms || 0),
     pinned: Number(row.pinned || 0) === 1,
     health: String(row.health || 'observing'),
     confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : 0.5,
@@ -2210,7 +2231,7 @@ export function listProjectMemories({
       params.push(...cleanIds);
     }
 
-    let sql = 'SELECT * FROM project_memories';
+    let sql = `SELECT *, ${LAST_USED_SQL} FROM project_memories`;
     if (clauses.length > 0) {
       sql += ` WHERE ${clauses.join(' AND ')}`;
     }
@@ -2782,9 +2803,7 @@ export function consumeMemoryFeedbackSignals({
         }
         if (stackTags === null) {
           const prevIdx = readMemoryIndex(wsHash, { dataDir });
-          stackTags = Array.isArray(prevIdx?.entries)
-            ? [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))]
-            : [];
+          stackTags = memoryIndexStackTags(prevIdx);
         }
         rebuildMemoryIndex(wsHash, { dataDir, stackTags, now: nowMs });
         rebuiltWorkspaces.push(wsHash);
@@ -3074,15 +3093,14 @@ export function getScultaInjectStats({ dataDir } = {}) {
 
 /**
  * 容量与生命周期裁剪：
- * - friction_signals：仅删 processed = 1 的超期/超限旧行，未处理行（processed = 0）永不删除
- * - project_memories：每工作区 active 超 200 时按最旧 last_hit_ms/created_ms 置 archived，绝不硬删
+ * - 仅删除超期/超限的已审阅（1）或已归因但未人工审阅（2）线索，待审（0）永不删除
+ * - §8.2 统一管理记忆归档。送达容量只限制索引，兼容旧调用方保留空的归档统计
  */
 export function pruneEvolutionStore({
   dataDir,
   now = Date.now(),
   maxSignalDays = SIGNAL_RETENTION_DAYS,
   maxSignalsPerWorkspace = MAX_SIGNALS_PER_WORKSPACE,
-  maxActiveMemoriesPerWorkspace = MAX_MEMORY_INDEX_ENTRIES,
   skipIfLocked = true
 } = {}) {
   try {
@@ -3100,21 +3118,18 @@ export function pruneEvolutionStore({
     const safeMaxSignals = Number.isFinite(Number(maxSignalsPerWorkspace)) && Number(maxSignalsPerWorkspace) > 0
       ? Math.trunc(Number(maxSignalsPerWorkspace))
       : MAX_SIGNALS_PER_WORKSPACE;
-    const safeMaxMemories = Number.isFinite(Number(maxActiveMemoriesPerWorkspace)) && Number(maxActiveMemoriesPerWorkspace) > 0
-      ? Math.trunc(Number(maxActiveMemoriesPerWorkspace))
-      : MAX_MEMORY_INDEX_ENTRIES;
     const cutoffTs = nowMs - safeDays * DAY_MS;
 
     const outcome = runWriteTransaction(dataDir, (db) => {
       let deletedSignals = 0;
 
-      // 1) 删除超过保留天数且已归纳（processed = 1）的旧摩擦信号
+      // 1) 删除超过保留天数的已处理线索
       const ageDelRes = db.prepare(
-        'DELETE FROM friction_signals WHERE processed = 1 AND ts < ?'
+        'DELETE FROM friction_signals WHERE processed IN (1, 2) AND ts < ?'
       ).run(cutoffTs);
       deletedSignals += Number(ageDelRes?.changes || 0);
 
-      // 2) 按工作区控制信号总行数，超出部分仅从 processed = 1 中按最旧时间删除
+      // 2) 按工作区控制信号总行数，超出部分仅从已处理行中按最旧时间删除
       const overflowWorkspaces = db.prepare(`
         SELECT workspace_hash, COUNT(*) AS c
         FROM friction_signals
@@ -3126,7 +3141,7 @@ export function pruneEvolutionStore({
         DELETE FROM friction_signals
         WHERE id IN (
           SELECT id FROM friction_signals
-          WHERE workspace_hash = ? AND processed = 1
+          WHERE workspace_hash = ? AND processed IN (1, 2)
           ORDER BY ts ASC, id ASC
           LIMIT ?
         )
@@ -3138,40 +3153,7 @@ export function pruneEvolutionStore({
         deletedSignals += Number(capDelRes?.changes || 0);
       }
 
-      // 3) 每工作区 active 记忆超出软上限时，按最旧 last_hit_ms / created_ms 归档（不硬删）
-      let archivedMemories = 0;
-      const overflowMemWorkspaces = db.prepare(`
-        SELECT workspace_hash, COUNT(*) AS c
-        FROM project_memories
-        WHERE status = 'active'
-        GROUP BY workspace_hash
-        HAVING c > ?
-      `).all(safeMaxMemories);
-
-      const stmtArchiveOldest = db.prepare(`
-        UPDATE project_memories
-        SET status = 'archived', updated_ms = ?
-        WHERE id IN (
-          SELECT id FROM project_memories
-          WHERE workspace_hash = ? AND status = 'active'
-          ORDER BY COALESCE(last_hit_ms, 0) ASC, created_ms ASC, id ASC
-          LIMIT ?
-        )
-      `);
-      const archivedWorkspaces = [];
-      for (const row of overflowMemWorkspaces) {
-        const excess = Number(row.c || 0) - safeMaxMemories;
-        if (excess <= 0) continue;
-        const wsKey = String(row.workspace_hash ?? '');
-        const archRes = stmtArchiveOldest.run(nowMs, wsKey, excess);
-        const changed = Number(archRes?.changes || 0);
-        if (changed > 0) {
-          archivedMemories += changed;
-          archivedWorkspaces.push(wsKey);
-        }
-      }
-
-      return { deletedSignals, archivedMemories, archivedWorkspaces };
+      return { deletedSignals, archivedMemories: 0, archivedWorkspaces: [] };
     });
 
     if (outcome.deletedSignals > 0) {
@@ -3200,7 +3182,7 @@ export function pruneEvolutionStore({
 /**
  * 重建指定工作区的送达索引缓存（${PLUGIN_DATA}/projects/<workspaceHash>/memory-index.json，Hook 只读）
  * - 合并：本工作区 active（private/shared）+ global + 命中 stackTags 的 stack 记忆 + 已导入且关联本工作区的外部记忆
- * - 按需检索档（T0）不进送达索引；置顶优先，其余按最近用到与更新时间倒序
+ * - 按需检索档（T0）不进送达索引，裁剪前使用与送达一致的 §6.1 排序
  * - 预算：<= 200 条、guidance <= 120 字、整体序列化 UTF-8 <= 96KB（原子落盘无 BOM）
  */
 export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now(), onPublished } = {}) {
@@ -3208,6 +3190,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
   const nowMs = normalizeNowMs(now);
   const tagSet = new Set(
     (Array.isArray(stackTags) ? stackTags : [])
+      .filter(t => typeof t === 'string' && !unsafeMemoryPath(t))
       .map((t) => String(t ?? '').trim().toLowerCase())
       .filter(Boolean)
   );
@@ -3221,11 +3204,12 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (db) {
       // 在读取候选前记下来源版本，避免较早启动的重建覆盖较新的停送决定。
-      revision = externalRevision(db);
+      revision = deliveryRevision(db);
       pending = Boolean(db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(EXTERNAL_PENDING_PREFIX + wsHash));
       rows = db.prepare(`
         SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, category, tier, pinned, title,
-               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, last_hit_ms, updated_ms
+               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, last_hit_ms, updated_ms,
+               health, rank_score, ${LAST_USED_SQL}
         FROM project_memories
         WHERE status = 'active'
           AND tier <> 'T0'
@@ -3235,7 +3219,6 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
             OR scope = 'global'
             OR scope = 'stack'
           )
-        ORDER BY pinned DESC, COALESCE(last_hit_ms, 0) DESC, updated_ms DESC, id DESC
       `).all(wsHash, wsHash);
       triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
     }
@@ -3287,6 +3270,9 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       memoryType: pickEnum(row.memory_type, VALID_MEMORY_TYPES, 'lesson'),
       category: redactCredentials(String(row.category || '')).text,
       tier: pickEnum(row.tier, VALID_MEMORY_TIERS, DEFAULT_MEMORY_TIER),
+      health: pickEnum(row.health, VALID_MEMORY_HEALTH, 'observing'),
+      rankScore: Number(row.rank_score || 0),
+      lastUsedMs: Number(row.last_used_ms || 0),
       pinned: Number(row.pinned || 0) === 1,
       title: redactCredentials(String(row.title || '')).text,
       description: safeText(row.description, MAX_INDEX_GUIDANCE_CHARS),
@@ -3308,8 +3294,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     });
   }
 
-  filtered.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) ||
-    (b.lastHitMs - a.lastHitMs) || (b.updatedMs - a.updatedMs) || (b.id - a.id));
+  filtered.sort(compareMemoryDeliveryPriority);
 
   const allEntries = filtered.slice(0, MAX_MEMORY_INDEX_ENTRIES);
 
@@ -3319,6 +3304,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     workspaceHash: wsHash,
     entries: allEntries
   };
+  if (tagSet.size && Buffer.byteLength(JSON.stringify([...tagSet])) <= 4096) payload.stackTags = [...tagSet];
 
   let jsonText = JSON.stringify(payload);
   if (Buffer.byteLength(jsonText, 'utf8') > MAX_MEMORY_INDEX_BYTES && allEntries.length > 0) {
@@ -3344,13 +3330,13 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     const checkIndex = () => assertManagedFile(root, indexPath);
     const externalIds = payload.entries.filter(e => e.sourceType === 'external').map(e => e.id);
     if (revision === undefined && onPublished) return payload;
-    if (pending || externalIds.length) {
-      // 与导入事务互斥。写锁内只尝试一次，索引被占用时保留待重建标记，不阻塞其他写者。
+    if (revision !== undefined) {
+      // 发布前与导入、健康调整和撤销事务互斥。防止较早的重建覆盖新的停送决定。
       const published = runWriteTransaction(dataDir, (writer) => {
-        if (revision !== externalRevision(writer)) return false;
+        if (revision !== deliveryRevision(writer)) return false;
         checkIndex();
         atomicWriteFileSync(indexPath, jsonText, { beforeReplace: checkIndex, maxRetries: 0 });
-        publishExternalDeliveryIds(indexPath, root, externalIds);
+        if (pending || externalIds.length) publishExternalDeliveryIds(indexPath, root, externalIds);
         if (pending) writer.prepare('DELETE FROM schema_meta WHERE key = ?').run(EXTERNAL_PENDING_PREFIX + wsHash);
         return true;
       });
@@ -3441,6 +3427,7 @@ export function readMemoryIndex(workspaceHash, { dataDir } = {}) {
     schemaVersion: EVOLUTION_SCHEMA_VERSION,
     generatedMs: Number(parsed.generatedMs || 0),
     workspaceHash: String(parsed.workspaceHash || ''),
+    ...(Array.isArray(parsed.stackTags) ? { stackTags: parsed.stackTags.filter(t => typeof t === 'string') } : {}),
     entries: parsed.entries
       .filter((e) => e && typeof e === 'object' && !Array.isArray(e))
       .slice(0, MAX_MEMORY_INDEX_ENTRIES)
@@ -3863,14 +3850,9 @@ export function backfillDispatchBriefConversations({
     out.checked = rows.length;
     if (rows.length === 0) return out;
     const childrenByParent = new Map();
-    const assignedByParent = new Map();
-    const assignments = [];
-    const pendingByKey = new Map();
     for (const row of rows) {
       const parentId = String(row.parent_conversation_id || '').trim();
-      const detail = safeParseJsonObject(row.detail_json);
-      const workerName = String(detail.workerName || '').trim().toLowerCase();
-      if (!parentId || !workerName) continue;
+      if (!parentId) continue;
       if (!childrenByParent.has(parentId)) {
         let children = [];
         try {
@@ -3879,27 +3861,44 @@ export function backfillDispatchBriefConversations({
           children = [];
         }
         childrenByParent.set(parentId, children);
-        assignedByParent.set(parentId, new Set());
       }
-      // 同一次派工补注对多条记忆各写一条事件：同一时刻、同一 worker 的事件归到同一个子会话
-      const batchKey = `${parentId}\u0000${workerName}\u0000${row.ts}`;
-      let target = pendingByKey.get(batchKey) || '';
-      if (!target) {
-        const used = assignedByParent.get(parentId);
-        const candidate = childrenByParent.get(parentId)
-          .find((c) => String(c.agentName || '').trim().toLowerCase() === workerName && !used.has(c.conversationId));
-        if (!candidate) continue;
-        target = candidate.conversationId;
-        used.add(target);
-        pendingByKey.set(batchKey, target);
-      }
-      assignments.push({ id: Number(row.id), conversationId: target });
     }
-    if (assignments.length === 0) return out;
+    if (!childrenByParent.size) return out;
     out.updated = runWriteTransaction(dataDir, (db) => {
+      // 摘要查询在事务外完成。写锁内复核已经认领的全部批次，避免跨轮及并发时把同名 worker 重复分配。
+      const assigned = new Set();
+      const batches = new Map();
+      const worker = row => String(safeParseJsonObject(row.detail_json).workerName || '').trim().toLowerCase();
+      const batch = row => JSON.stringify([row.parent_conversation_id, worker(row), row.ts]);
+      const previous = db.prepare(`
+        SELECT ts, parent_conversation_id, conversation_id, detail_json FROM memory_events
+        WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND conversation_id <> ''
+          AND parent_conversation_id IN (${[...childrenByParent.keys()].map(() => '?').join(',')})
+      `).all(...childrenByParent.keys());
+      for (const row of previous) {
+        assigned.add(row.conversation_id);
+        batches.set(batch(row), row.conversation_id);
+      }
       const stmt = db.prepare("UPDATE memory_events SET conversation_id = ? WHERE id = ? AND conversation_id = ''");
       let n = 0;
-      for (const a of assignments) n += Number(stmt.run(safeIdentifier(a.conversationId), a.id)?.changes || 0);
+      for (const row of rows) {
+        const name = worker(row);
+        if (!name) continue;
+        const key = batch(row);
+        let target = batches.get(key);
+        if (!target) {
+          const candidate = childrenByParent.get(row.parent_conversation_id)?.find(c =>
+            String(c.agentName || '').trim().toLowerCase() === name && !assigned.has(safeIdentifier(c.conversationId)));
+          if (!candidate) continue;
+          target = safeIdentifier(candidate.conversationId);
+          if (!target) continue;
+        }
+        if (stmt.run(target, Number(row.id)).changes) {
+          assigned.add(target);
+          batches.set(key, target);
+          n++;
+        }
+      }
       return n;
     });
     return out;
@@ -3967,8 +3966,10 @@ export function backfillMemoryGetConversations(calls, {
 /**
  * 重建插件数据目录里全部已有的送达索引（含无工作区会话用的全局索引），供产品迁移后与全局记忆变化后刷新
  */
-export function rebuildAllMemoryIndexes({ dataDir, now = Date.now(), resolveStackTags = null, includeGlobal = true } = {}) {
-  const targets = new Set();
+export function rebuildAllMemoryIndexes({
+  dataDir, now = Date.now(), resolveStackTags = null, includeGlobal = true, extraTargets = [], onIncomplete
+} = {}) {
+  const targets = new Set(extraTargets);
   const projectsDir = join(resolveDataDirArg(dataDir), 'projects');
   if (existsSync(projectsDir)) {
     try {
@@ -3976,7 +3977,7 @@ export function rebuildAllMemoryIndexes({ dataDir, now = Date.now(), resolveStac
         if (entry.isDirectory() && existsSync(join(projectsDir, entry.name, 'memory-index.json'))) targets.add(entry.name);
       }
     } catch {
-      // 忽略扫描异常
+      onIncomplete?.();
     }
   }
   if (includeGlobal) targets.add(GLOBAL_MEMORY_INDEX_KEY);
@@ -3989,11 +3990,11 @@ export function rebuildAllMemoryIndexes({ dataDir, now = Date.now(), resolveStac
     }
     if (stackTags === null) {
       const prevIdx = wsHash === GLOBAL_MEMORY_INDEX_KEY ? null : readMemoryIndex(wsHash, { dataDir });
-      stackTags = Array.isArray(prevIdx?.entries)
-        ? [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))]
-        : [];
+      stackTags = memoryIndexStackTags(prevIdx);
     }
-    rebuildMemoryIndex(wsHash, { dataDir, stackTags, now });
+    let published = false;
+    rebuildMemoryIndex(wsHash, { dataDir, stackTags, now, onPublished: onIncomplete ? () => { published = true; } : undefined });
+    if (!published) onIncomplete?.(wsHash);
     rebuilt.push(wsHash);
   }
   return rebuilt;
@@ -4081,9 +4082,11 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
   params.push(nowMs);
   db.prepare(`UPDATE project_memories SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
   if (Array.isArray(patch.triggers)) {
-    const current = loadTriggersForIds(db, [id]).get(id) || [];
+    const current = before.triggers;
     const merged = mergeTriggerUpdate(current, patch.triggers, Array.isArray(patch.triggerKinds) ? patch.triggerKinds : null);
     replaceTriggersInTx(db, id, merged, nowMs);
+    // 只改一类触发器时其他类别的生效时间仍取初次启用时间，避免回放把历史触发器误判为刚刚启用。
+    restoreTriggerRowsInTx(db, id, current);
     if (patch.tier === undefined && merged.length > 0 && before.tier === 'T1') {
       db.prepare("UPDATE project_memories SET tier = 'T2' WHERE id = ?").run(id);
     }
@@ -4099,6 +4102,39 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
  */
 export function readMemorySnapshotInTx(db, memoryId) {
   return readSnapshotInTx(db, Math.trunc(Number(memoryId)));
+}
+
+// 送达层变化不刷新正文的更新时间、复核期或使用计数。只增删目标触发器，保留其余行号和证据。
+// 归档时由调用方先审核文件状态，提交后按原始哈希清理受管文件。
+export function writeMemoryHealthInTx(db, before, {
+  tier, health, rankScore, status, addedTriggers = [], removedTriggers = []
+}, { now, restore = false } = {}) {
+  const id = before.id;
+  if (!VALID_MEMORY_TIERS.has(tier) || !VALID_MEMORY_HEALTH.has(health) ||
+      !Number.isFinite(rankScore) || !VALID_MEMORY_STATUSES.has(status)) throw new Error('记忆送达状态无效');
+  db.prepare('UPDATE project_memories SET tier = ?, health = ?, rank_score = ?, status = ? WHERE id = ?')
+    .run(tier, health, rankScore, status, id);
+  if (status === 'archived') {
+    db.prepare("UPDATE project_memories SET file_path = '', content_hash = '' WHERE id = ?").run(id);
+  }
+  if (removedTriggers.length || addedTriggers.length) {
+    const remove = db.prepare('DELETE FROM memory_triggers WHERE memory_id = ? AND kind = ? AND value = ?');
+    for (const t of removedTriggers) remove.run(id, t.kind, t.value);
+    const additions = normalizeTriggerInputs({ triggers: addedTriggers });
+    if (additions.length !== addedTriggers.length ||
+        insertTriggersInTx(db, id, additions, now) !== addedTriggers.length) throw new Error('触发器校验未通过');
+    if (restore) restoreTriggerRowsInTx(db, id, addedTriggers);
+    refreshMemoryFtsInTx(db, id);
+  }
+  queueMemoryHealthIndexInTx(db, id);
+  return readSnapshotInTx(db, id);
+}
+
+export function queueMemoryHealthIndexInTx(db, memoryId) {
+  const version = randomBytes(12).toString('hex');
+  const mark = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
+  mark.run('memory_health_revision', version);
+  mark.run('memory_health_pending:' + memoryId, version);
 }
 
 /**
@@ -4192,6 +4228,10 @@ const EXTERNAL_PENDING_PREFIX = 'external_pending:';
 
 function externalRevision(db) {
   return String(db.prepare("SELECT value FROM schema_meta WHERE key = 'external_revision'").get()?.value || '');
+}
+
+function deliveryRevision(db) {
+  return externalRevision(db) + '/' + (db.prepare("SELECT value FROM schema_meta WHERE key = 'memory_health_revision'").get()?.value || '');
 }
 
 function externalRefKey(ref) {

@@ -125,6 +125,16 @@ export const MEMORY_HEALTH_STATES = Object.freeze([
  */
 export const MEMORY_GOVERNANCE = Object.freeze(['auto', 'approved']);
 
+// §6.1 在索引字节裁剪和开局条数裁剪之前使用同一优先级。旧缓存没有用到时间。
+const DELIVERY_TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
+export function compareMemoryDeliveryPriority(a, b) {
+  return Number(Boolean(b?.pinned)) - Number(Boolean(a?.pinned)) ||
+    (DELIVERY_TYPE_ORDER[a?.memoryType] ?? 9) - (DELIVERY_TYPE_ORDER[b?.memoryType] ?? 9) ||
+    Number(b?.rankScore || 0) - Number(a?.rankScore || 0) ||
+    Number(b?.lastUsedMs ?? b?.lastHitMs ?? 0) - Number(a?.lastUsedMs ?? a?.lastHitMs ?? 0) ||
+    Number(b?.updatedMs || 0) - Number(a?.updatedMs || 0) || Number(b?.id || 0) - Number(a?.id || 0);
+}
+
 /**
  * 触发器类别（§4.3）：报错类别、精确指纹、命令模式、路径、关键词、行为条件
  */
@@ -146,6 +156,8 @@ export const MEMORY_EVENT_TYPES = Object.freeze([
   'forgotten',
   'restored',
   'delivered',
+  'related',
+  'health_adjusted',
   'used',
   'held',
   'failed',

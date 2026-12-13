@@ -1028,7 +1028,7 @@ test('project_memories & evolution_inbox: upsert 数组并集、pending 去重�
   assert.equal(allPending.length, 2, '达到 inboxSoftCap 后不得新增 pending 提案');
 });
 
-test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永不删），active 记忆超 200 归档最旧不硬删', () => {
+test('pruneEvolutionStore: 保留待审线索，容量只限制索引，超过 200 条也不绕过置顶与审批', () => {
   const dataDir = makeTempDataDir('tg-evo-prune-');
   const now = Date.parse('2026-12-10T12:00:00Z');
   const dayMs = 24 * 3600 * 1000;
@@ -1050,7 +1050,7 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
   }
   insertFrictionSignals(signals, { dataDir });
 
-  // 在 DB 中将对应信号标记为 processed=1，并批量写入 205 条 active 记忆校验默认 200 软上限
+  // 保留 205 条 active 记忆。索引的 200 条限制不改变原件及治理方式。
   const db = openEvolutionDb({ dataDir });
   try {
     db.exec('BEGIN IMMEDIATE;');
@@ -1092,12 +1092,14 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
         hitAt
       );
     }
+    db.exec("UPDATE project_memories SET pinned = 1 WHERE title = 'oldest-mem-0'");
+    db.exec("UPDATE project_memories SET governance = 'auto' WHERE title = 'oldest-mem-1'");
     db.exec('COMMIT;');
   } finally {
     db.close();
   }
 
-  // 执行裁剪：maxSignalDays=90, maxSignalsPerWorkspace=5, 默认 maxActiveMemoriesPerWorkspace=200
+  // 执行裁剪：maxSignalDays=90, maxSignalsPerWorkspace=5
   const pruneRes = pruneEvolutionStore({
     dataDir,
     now,
@@ -1106,7 +1108,11 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
   });
   assert.equal(pruneRes.skipped, false);
   assert.equal(pruneRes.deletedSignals, 4, '应删 1 条超 90 天已处理 + 3 条超限最旧已处理');
-  assert.equal(pruneRes.archivedMemories, 5, 'active 超过 200 条时应归档最旧 5 条');
+  assert.equal(pruneRes.archivedMemories, 0);
+  const index = rebuildMemoryIndex('ws-cap', { dataDir, now });
+  assert.equal(index.entries[0].title, 'oldest-mem-0');
+  assert.ok(index.entries.length <= 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(index)) <= 96 * 1024);
 
   // 验证未处理行一条未删，已处理行仅保留最新 2 条（3 未处理 + 2 已处理 = 5）
   const checkDb = openEvolutionDb({ dataDir, readOnly: true });
@@ -1125,7 +1131,7 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
     assert.ok(remainUids.has('recent-proc-4'), '最新已处理行应保留');
     assert.equal(remainUids.has('old-proc'), false);
 
-    // 验证记忆归档而不硬删
+    // 活跃条目都在，未被送达的也可以正常检索
     const activeRows = checkDb
       .prepare("SELECT title FROM project_memories WHERE workspace_hash = 'ws-cap' AND status = 'active'")
       .all();
@@ -1138,11 +1144,11 @@ test('pruneEvolutionStore: 90 天与上限仅删 processed=1（未处理行永�
         .get().c
     );
 
-    assert.equal(totalMemCount, 205, '超限记忆只能置 archived，严禁硬删除');
-    assert.equal(activeRows.length, 200);
-    assert.equal(archivedRows.length, 5);
-    const archivedTitles = archivedRows.map((r) => String(r.title)).sort();
-    assert.deepEqual(archivedTitles, [
+    assert.equal(totalMemCount, 205);
+    assert.equal(activeRows.length, 205);
+    assert.equal(archivedRows.length, 0);
+    assert.equal(checkDb.prepare("SELECT governance FROM project_memories WHERE title = 'oldest-mem-1'").get().governance, 'auto');
+    assert.deepEqual(activeRows.map(r => r.title).filter(t => t.startsWith('oldest-')).sort(), [
       'oldest-mem-0',
       'oldest-mem-1',
       'oldest-mem-2',
@@ -1673,7 +1679,7 @@ test('mergePendingSignalsFile (M1): 超阈值期间锁内 Hook 追加新行时�
   }
 });
 
-test('consumeMemoryFeedbackSignals (M3) & pruneEvolutionStore (m2): 跨仓标旧保留 stackTags 且裁剪返回归档工作区列表', () => {
+test('consumeMemoryFeedbackSignals (M3) & pruneEvolutionStore (m2): 跨仓标旧保留 stackTags，旧容量参数不触发归档', () => {
   const dataDir = makeTempDataDir('tg-evo-m3-m2-');
   const now = Date.parse('2026-12-10T16:00:00Z');
 
@@ -1787,7 +1793,7 @@ test('consumeMemoryFeedbackSignals (M3) & pruneEvolutionStore (m2): 跨仓标旧
   assert.equal(idxADefault.entries.some((e) => e.id === m3.id), false);
   assert.equal(idxADefault.entries.some((e) => e.id === m1.id && e.scope === 'stack' && e.stackTag === 'dotnet'), true);
 
-  // m2: pruneEvolutionStore 返回实际归档的工作区列表
+  // 兼容旧调用方传入小容量
   for (let i = 0; i < 3; i++) {
     upsertProjectMemory(
       {
@@ -1807,8 +1813,9 @@ test('consumeMemoryFeedbackSignals (M3) & pruneEvolutionStore (m2): 跨仓标旧
     maxActiveMemoriesPerWorkspace: 2
   });
   assert.equal(pruneRes.skipped, false);
-  assert.equal(pruneRes.archivedMemories, 1);
-  assert.deepEqual(pruneRes.archivedWorkspaces, ['ws-prune']);
+  assert.equal(pruneRes.archivedMemories, 0);
+  assert.deepEqual(pruneRes.archivedWorkspaces, []);
+  assert.equal(listProjectMemories({ dataDir, workspaceHash: 'ws-prune', status: 'active' }).length, 3);
 });
 
 test('rebuildMemoryIndex (Minor-1): 80 条高优小记忆 + 20 条低优大记忆 (>120KB) 精确二分保留全部高优条目', () => {

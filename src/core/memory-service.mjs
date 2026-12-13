@@ -10,7 +10,9 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
+  compareMemoryDeliveryPriority,
   MEMORY_TYPES,
   computeMemoryReviewDueMs
 } from './evolution-contract.mjs';
@@ -26,6 +28,7 @@ import {
   listMemoryFileHistory,
   listProjectMemories,
   markRevisionRolledBackInTx,
+  memoryIndexStackTags,
   normalizeMemoryWrite,
   openEvolutionDb,
   restoreSnapshotExtrasInTx,
@@ -38,6 +41,7 @@ import {
   recordWorkspaceMeta,
   searchMemories,
   upsertNormalizedMemoryInTx,
+  writeMemoryHealthInTx,
   withEvolutionWriteTransaction
 } from './evolution-store.mjs';
 import {
@@ -49,6 +53,7 @@ import {
   readMemoryFile,
   redactMemoryTextFields,
   resolveMemoryFileDir,
+  serializeMemoryFile,
   writeMemoryFile,
   writeMemoryIndexFile
 } from './memory-files.mjs';
@@ -79,7 +84,6 @@ import {
 import { redactTextFile, scanTextFile, walkFiles } from './secret-scan.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
-const TYPE_ORDER = Object.freeze({ feedback: 0, user: 1, lesson: 2, project: 3, reference: 4 });
 const DUPLICATE_SIMILARITY = 0.6;
 const RELATED_SIMILARITY = 0.35;
 const MAX_SIMILAR_REPORTED = 5;
@@ -286,6 +290,86 @@ function reservedMemoryPath(db, id, path) {
   return Boolean(db.prepare("SELECT id FROM project_memories WHERE id <> ? AND file_path = ? COLLATE NOCASE LIMIT 1").get(id, path));
 }
 
+// 自动维护和闲置提案不得把未对账的手改当作旧版本继续归档，也不读仓库或外部来源的文件。
+export function isMemoryHealthFileCurrent(db, snap, ctx, archive = false) {
+  if (snap.sourceType !== 'native') return false;
+  if (!snap.filePath) return true;
+  if (snap.scope === 'project_shared' || !snap.contentHash || !isInsideMemoryDir(snap.filePath, homeOf(ctx)) ||
+      reservedMemoryPath(db, snap.id, snap.filePath)) return false;
+  const file = readMemoryFile(snap.filePath, { includeBytes: archive });
+  if (!file || file.encodingBlocked || file.invalidId || (file.id && file.id !== snap.id) ||
+      file.contentHash !== snap.contentHash || file.title !== snap.title ||
+      file.body !== String(snap.body).replace(/\r\n?/g, '\n').trim()) return false;
+  if (!archive) return true;
+  // 手工另存的 BOM、换行、头部扩展等不在标准修订字段里。无法由快照原样重建时，先备份并核实完整原件。
+  const updatedMs = db.prepare('SELECT updated_ms AS ts FROM project_memories WHERE id = ?').get(snap.id).ts;
+  const rendered = serializeMemoryFile({ ...snapshotToFileMemory(snap), createdMs: snap.createdMs, updatedMs });
+  if (file.bytes.equals(Buffer.from(rendered))) return true;
+  try {
+    const clean = redactCredentials(file.bytes.toString('utf8'));
+    return !clean.failed && !clean.count && Boolean(backupMemoryEdit(homeOf(ctx), file, ctx.now || Date.now()));
+  } catch {
+    return false;
+  }
+}
+
+// 提交后再清理。另一进程已撤销或复用了同一路径时保留原件，占用或崩溃由待删清单及既有修订对账补偿。
+export function finishMemoryHealthArchive(snap, ctx) {
+  if (!snap.filePath || !snap.contentHash || snap.sourceType !== 'native' || snap.scope === 'project_shared') return;
+  try {
+    withEvolutionWriteTransaction(db => {
+      const current = readMemorySnapshotInTx(db, snap.id);
+      if (current?.status !== 'archived' || current.filePath || reservedMemoryPath(db, snap.id, snap.filePath)) return;
+      removeMemoryFileOrQueue(snap.filePath, {
+        memoryId: snap.id, tiangongHome: homeOf(ctx), now: ctx.now, contentHash: snap.contentHash
+      });
+    }, ctx);
+  } catch { /* 对账核对修订记录及原始哈希后补删 */ }
+}
+
+// 写事务中的待重建标记直到发布成功才清除。与下一次调整、撤销并发时只确认自己读到的版本。
+export function flushMemoryHealthIndexes(ctx) {
+  let db;
+  try {
+    db = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true });
+    if (!db) return false;
+    const pending = db.prepare(`
+      SELECT s.key, s.value, m.scope, m.workspace_hash, m.file_path, m.status
+      FROM schema_meta s LEFT JOIN project_memories m
+        ON m.id = CAST(substr(s.key, length('memory_health_pending:') + 1) AS INTEGER)
+      WHERE s.key GLOB 'memory_health_pending:*'`).all();
+    db.close();
+    db = null;
+    if (!pending.length) return true;
+    const dirs = new Map(), targets = new Set();
+    for (const row of pending) {
+      const scope = row.scope, workspaceHash = row.workspace_hash;
+      if (workspaceHash && ['project_private', 'project_shared'].includes(scope)) targets.add(workspaceHash);
+      if (scope && scope !== 'project_shared' && (row.file_path || row.status === 'archived')) {
+        const dir = resolveMemoryFileDir({ scope, workspaceHash, tiangongHome: homeOf(ctx), create: false });
+        if (dir && existsSync(dir)) dirs.set(dir, { scope, workspaceHash });
+      }
+    }
+    let complete = true;
+    rebuildAllMemoryIndexes({
+      dataDir: ctx.dataDir, now: ctx.now, extraTargets: [...targets],
+      onIncomplete() { complete = false; }
+    });
+    for (const ref of dirs.values()) if (!regenerateMemoryDirIndex(ref, ctx).ok) complete = false;
+    if (!complete) return false;
+    const result = withEvolutionWriteTransaction(writer => {
+      const clear = writer.prepare('DELETE FROM schema_meta WHERE key = ? AND value = ?');
+      for (const { key, value } of pending) clear.run(key, value);
+      return !writer.prepare("SELECT 1 FROM schema_meta WHERE key GLOB 'memory_health_pending:*'").get();
+    }, ctx);
+    return result.value === true;
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* Fail-Open */ }
+  }
+}
+
 /**
  * 事务内：把记忆行写成文件并回写 file_path / content_hash；返回写后快照。仓库共享经验与外部记忆不落天工目录
  */
@@ -307,17 +391,6 @@ function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '',
   return readMemorySnapshotInTx(db, memoryId);
 }
 
-function sortForIndex(a, b) {
-  const ta = TYPE_ORDER[a.memoryType] ?? 9;
-  const tb = TYPE_ORDER[b.memoryType] ?? 9;
-  if (ta !== tb) return ta - tb;
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-  const la = Number(a.lastHitMs || 0);
-  const lb = Number(b.lastHitMs || 0);
-  if (la !== lb) return lb - la;
-  return Number(b.updatedMs || 0) - Number(a.updatedMs || 0) || a.id - b.id;
-}
-
 /**
  * 重写全局目录或某个项目目录的 MEMORY.md（按 feedback -> user -> lesson -> project -> reference 排序）
  */
@@ -326,7 +399,7 @@ export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}
   if (scope === 'global' || scope === 'stack') {
     const rows = listProjectMemories({ dataDir: ctx.dataDir, status: 'active', sourceType: 'native' })
       .filter((m) => (m.scope === 'global' || m.scope === 'stack') && m.filePath);
-    rows.sort(sortForIndex);
+    rows.sort(compareMemoryDeliveryPriority);
     return writeMemoryIndexFile(getGlobalMemoryDir({ tiangongHome }), rows, { heading: '全局记忆索引', tiangongHome });
   }
   if (scope === 'project_private' && workspaceHash) {
@@ -334,7 +407,7 @@ export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}
       .filter((m) => m.filePath);
     const dir = rows[0]?.filePath ? dirname(rows[0].filePath) : resolveMemoryFileDir({ scope, workspaceHash, tiangongHome, create: false });
     if (!dir) return { ok: false, reason: 'no_memory_dir' };
-    rows.sort(sortForIndex);
+    rows.sort(compareMemoryDeliveryPriority);
     const meta = readWorkspaceMeta(workspaceHash, { dataDir: ctx.dataDir });
     const heading = meta?.name ? `${meta.name} 项目记忆索引` : '项目记忆索引';
     return writeMemoryIndexFile(dir, rows, { heading, tiangongHome });
@@ -343,9 +416,7 @@ export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}
 }
 
 function collectStackTagsFromIndex(wsHash, dataDir) {
-  const prev = readMemoryIndex(wsHash, { dataDir });
-  if (!Array.isArray(prev?.entries)) return [];
-  return [...new Set(prev.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))];
+  return memoryIndexStackTags(readMemoryIndex(wsHash, { dataDir }));
 }
 
 /**
@@ -998,6 +1069,7 @@ export function getMemories(input = {}, ctx = {}) {
         scope: m.scope,
         status: m.status,
         tier: m.tier,
+        health: m.health,
         hosts: m.hosts,
         description: safe.description,
         body: safe.body,
@@ -1057,6 +1129,7 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
           id: m.id,
           title: safe.title,
           memoryType: m.memoryType,
+          health: m.health,
           scope: m.scope,
           sourceType: m.sourceType,
           snippet: m.snippet,
@@ -1157,6 +1230,65 @@ export function discardMemoryFileEdit(id, hash, ctx = {}) {
   return { ok: true, memoryId: id };
 }
 
+// 健康修订只拥有送达层及本次归档。不能用旧正文覆盖后续手工编辑，也不能改写未关联文件的记忆。
+function rollbackHealthRevision(rev, ctx) {
+  const now = nowOf(ctx.now);
+  const home = homeOf(ctx);
+  const target = rev.before, expected = rev.after;
+  const conflict = () => fail('CONFLICT', '送达状态已变化，请先撤销较新的调整或核对当前版本');
+  const outcome = withMemoryTransaction((db, defer) => {
+    const current = readMemorySnapshotInTx(db, rev.memoryId);
+    if (!current) return fail('NOT_FOUND', '找不到待恢复的记忆');
+    if (!expected || !target || target.id !== current.id || expected.id !== current.id ||
+        current.sourceType !== 'native' ||
+        ['scope', 'workspaceHash', 'tier', 'health', 'rankScore', 'status'].some(k => current[k] !== expected[k])) return conflict();
+    const changedTriggers = !isDeepStrictEqual(target.triggers, expected.triggers);
+    if (changedTriggers && !isDeepStrictEqual(current.triggers, expected.triggers)) return conflict();
+    const archiving = target.status === 'archived' && current.status !== 'archived';
+    if (archiving && (current.pinned || !isMemoryHealthFileCurrent(db, current, ctx, true))) return conflict();
+    if (!markRevisionRolledBackInTx(db, rev.id, now)) return fail('ALREADY_ROLLED_BACK', '该修订已撤销');
+    const difference = (a, b) => a.filter(t => !b.some(other => t.kind === other.kind && t.value === other.value));
+    let after = writeMemoryHealthInTx(db, current, {
+      ...target,
+      addedTriggers: difference(target.triggers, expected.triggers),
+      removedTriggers: difference(expected.triggers, target.triggers)
+    }, { now, restore: true });
+    if (current.status === 'archived' && target.status !== 'archived' && target.filePath) {
+      // 空闲时复用原路径，被手工占用则由原子写入逻辑分配新路径。
+      const path = target.filePath;
+      let original;
+      if (target.scope !== 'project_shared' && isInsideMemoryDir(path, home) && !reservedMemoryPath(db, current.id, path)) {
+        const present = lstatSync(path, { throwIfNoEntry: false });
+        if (present) original = readMemoryFile(path, { includeBytes: true });
+        if (!present || (original && !original.encodingBlocked && original.contentHash === target.contentHash)) {
+          db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ?').run(path, current.id);
+        } else original = null;
+      }
+      const meta = readWorkspaceMeta(current.workspaceHash, { dataDir: ctx.dataDir });
+      after = persistMemoryFileInTx(db, current.id, {
+        tiangongHome: home, workspaceRoot: meta?.workspaceRoot || '', original, defer
+      });
+    }
+    const lastEventId = db.prepare('SELECT MAX(id) AS id FROM memory_events WHERE memory_id = ?').get(current.id).id || 0;
+    const reason = '撤销送达调整 #' + rev.id;
+    const revisionId = insertMemoryRevisionInTx(db, {
+      memoryId: current.id, actor: ctx.actor || 'panel', action: 'health_rollback', reason,
+      before: current, after, evidence: { rollbackOf: rev.id, lastEventId }, now
+    });
+    insertMemoryEventInTx(db, {
+      memoryId: current.id, eventType: current.status === 'archived' ? 'restored' : 'updated',
+      workspaceHash: current.workspaceHash, channel: 'rollback', detail: { rollbackOf: rev.id, revisionId, reason }
+    }, { now });
+    return { ok: true, memoryId: current.id, revisionId, archiveFile: archiving ? current : null,
+      ...(target.filePath && target.filePath !== after.filePath ? { relocatedFrom: target.filePath } : {}) };
+  }, { dataDir: ctx.dataDir, now });
+  if (outcome.skipped) return fail('LOCKED', '演进库正被独占，请稍后再试');
+  const { archiveFile, ...result } = outcome.value;
+  if (!result.ok) return result;
+  if (archiveFile) finishMemoryHealthArchive(archiveFile, ctx);
+  return { ...result, indexPending: !flushMemoryHealthIndexes(ctx) };
+}
+
 /**
  * 回滚一条修订（面板撤销）：创建 -> 删除；删除 -> 按原编号恢复；其余 -> 恢复为修订前快照。回滚本身也写修订
  */
@@ -1165,6 +1297,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
     if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
     if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
+    if (rev.action === 'health_adjust' || rev.action === 'health_rollback') return rollbackHealthRevision(rev, ctx);
     const current = listProjectMemories({ dataDir: ctx.dataDir, ids: [rev.memoryId] })[0] || null;
     if (current?.sourceType === 'external' || rev.actor === 'import') {
       return fail('READ_ONLY', '外部记忆跟随来源文件，不能撤销导入修订；需要修改时先「转为天工记忆」');
