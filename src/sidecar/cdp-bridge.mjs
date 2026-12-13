@@ -2591,6 +2591,10 @@ export function createCdpBridge(options = {}) {
       }
 
       case 'evolution.listInbox': {
+        const proposalId = params?.proposalId;
+        if (proposalId !== undefined && (!Number.isSafeInteger(proposalId) || proposalId < 1)) {
+          throw createInvalidParamsError('提案编号必须为正整数');
+        }
         const rawStatus = typeof params?.status === 'string' ? params.status.trim() : '';
         if (rawStatus && !VALID_INBOX_STATUSES_SET.has(rawStatus)) {
           throw createInvalidParamsError(`无效的提案状态筛选：${rawStatus}`);
@@ -2610,7 +2614,7 @@ export function createCdpBridge(options = {}) {
           : 200;
         const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
         const rawItems = listInboxProposals({
-          dataDir,
+          dataDir, proposalId,
           ...(wsHashFilter ? { workspaceHash: wsHashFilter } : {}),
           ...(rawStatus ? { status: rawStatus } : {}),
           ...(rawKind ? { targetKind: rawKind } : {}),
@@ -2636,6 +2640,8 @@ export function createCdpBridge(options = {}) {
                   title: cur.title,
                   memoryType: cur.memoryType,
                   scope: cur.scope,
+                  reviewDueMs: cur.reviewDueMs,
+                  duplicateOf: cur.duplicateOf,
                   description: cur.description,
                   body: cur.guidance,
                   why: cur.why,
@@ -2703,7 +2709,7 @@ export function createCdpBridge(options = {}) {
       }
       case 'evolution.previewChange': {
         const proposalId = Number(params?.proposalId);
-        const item = listInboxProposals({ dataDir, status: 'pending' }).find(p => p.id === proposalId);
+        const [item] = listInboxProposals({ dataDir, status: 'pending', proposalId });
         if (!item) throw createInvalidParamsError('提案已失效，请刷新收件箱');
         const workspaceRoot = typeof params.workspaceRoot === 'string' && params.workspaceRoot.trim()
           ? params.workspaceRoot.trim() : resolveObservedWorkspaceRootByHash(item.workspaceHash);
@@ -2753,7 +2759,7 @@ export function createCdpBridge(options = {}) {
           throw createInvalidParamsError('参数 action 必须为 approve_private / approve_shared / reject 之一。');
         }
 
-        const proposal = listInboxProposals({ dataDir }).find((p) => p.id === proposalId) || null;
+        const [proposal] = listInboxProposals({ dataDir, proposalId });
         if (!proposal) {
           throw createCodedError(`未找到编号为 #${proposalId} 的演进提案。`, 'NOT_FOUND', 404);
         }

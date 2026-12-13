@@ -2481,7 +2481,7 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
 /**
  * 查询演进收件箱提案列表（只读 Fail-Open）
  */
-export function listInboxProposals({ dataDir, workspaceHash, status, targetKind, limit } = {}) {
+export function listInboxProposals({ dataDir, workspaceHash, status, targetKind, limit, proposalId } = {}) {
   let db = null;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
@@ -2489,6 +2489,11 @@ export function listInboxProposals({ dataDir, workspaceHash, status, targetKind,
 
     const clauses = [];
     const params = [];
+    if (proposalId !== undefined) {
+      if (!Number.isSafeInteger(proposalId) || proposalId <= 0) return [];
+      clauses.push('id = ?');
+      params.push(proposalId);
+    }
     if (workspaceHash !== undefined && workspaceHash !== null) {
       clauses.push('workspace_hash = ?');
       params.push(String(workspaceHash).trim());

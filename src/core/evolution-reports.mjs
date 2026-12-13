@@ -486,6 +486,12 @@ function reportView(row) {
 function decisionView(db, original) {
   const { row, run, record } = original;
   const { topic, proposalIds, sessions } = record;
+  const proposals = db.prepare(`SELECT id, status, title FROM evolution_inbox
+    WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`).all(JSON.stringify(proposalIds || []));
+  const retry = row.verdict === 'discarded' && run.kind !== 'reconsider' && db.prepare(`
+    SELECT id, status FROM evolve_runs WHERE kind='reconsider' AND json_valid(summary_json)
+      AND json_extract(summary_json, '$.decisionId')=? ORDER BY id DESC LIMIT 1
+  `).get(row.id);
   let canReconsider = row.verdict === 'discarded' && !row.overturned_ms && run.kind !== 'reconsider';
   let reconsiderReason = '';
   if (canReconsider) {
@@ -499,6 +505,7 @@ function decisionView(db, original) {
   return {
     id: row.id, runId: run.id, topicKey: row.topic_key, verdict: row.verdict, reason: row.reason,
     model: row.model, proposalId: row.proposal_id, proposalIds, memoryId: row.memory_id,
+    proposals, reconsiderRunId: retry?.id ?? null, reconsiderStatus: retry?.status ?? null,
     createdMs: row.created_ms, overturnedMs: row.overturned_ms, canReconsider, reconsiderReason,
     evidence: { workspaceHash: topic.workspaceHash, memoryIds: topic.memoryIds, signalIds: topic.signalIds,
       eventIds: topic.eventIds, sessions }

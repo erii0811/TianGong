@@ -83,6 +83,10 @@ test('全局发起、报告、定点改判只回看原主题，创建前暂停�
   const result = submit(again, [{ targetKind: 'memory_global', title: '回答提问', draftPayload: { guidance: '先给结论' } }]);
   assert.equal(result.ok, true, result.error);
   assert.equal((await rpc('listReports')).reports.length, 3);
+  const [original] = (await rpc('getReport', { runId: launch.runId })).decisions;
+  assert.equal(original.reconsiderRunId, again.runId);
+  assert.equal(original.reconsiderStatus, 'completed');
+  assert.equal(original.canReconsider, false);
   assert.equal((await rpc('reconsider', { decisionId })).ok, false);
   assert.equal(requests.length, 2);
   assert.ok((await rpc('getDashboard')).ok);
@@ -118,6 +122,12 @@ test('复审双提案从导出走到报告与审批，改写前后都不能把�
   assert.equal(result.ok, true, result.error);
   const report = await rpc('getReport', { runId: launch.runId });
   const [rewrite, guard] = report.decisions[0].proposalIds;
+  const single = await rpc('listInbox', { proposalId: rewrite, limit: 1 });
+  assert.equal(single.items.length, 1);
+  assert.equal(single.items[0].id, rewrite);
+  assert.ok(Object.hasOwn(single.items[0].memoryBefore, 'reviewDueMs'));
+  assert.ok(Object.hasOwn(single.items[0].memoryBefore, 'duplicateOf'));
+  await assert.rejects(rpc('listInbox', { proposalId: -1 }));
   const approve = async () => {
     const preview = await rpc('previewChange', { proposalId: guard });
     return rpc('decideProposal', { proposalId: guard, action: 'approve_private', approvalHash: preview.approvalHash });
@@ -125,6 +135,9 @@ test('复审双提案从导出走到报告与审批，改写前后都不能把�
   await assert.rejects(approve(), /改写|失守/);
   const changed = await rpc('decideProposal', { proposalId: rewrite, action: 'approve_private' });
   assert.equal(changed.ok, true);
+  const [updated] = (await rpc('getReport', { runId: launch.runId })).decisions;
+  assert.equal(updated.proposals.find(p => p.id === rewrite).status, 'approved');
+  assert.equal(updated.proposals.find(p => p.id === guard).status, 'pending');
   await assert.rejects(approve(), /失守|改写/);
   assert.equal(failures('later-', Date.now() + 1).inserted, 2);
   await new Promise(resolve => setTimeout(resolve, 10));
