@@ -1,0 +1,428 @@
+/**
+ * §7.1、§8.1 采集后的逐条归因。只读快照阶段取证，短写事务提交账本及处理标志。
+ * processed=2 表示已有证据，不冒充人工审阅。晚到的旧编号、送达、父关系每轮同样参与核对。
+ */
+import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
+import { readConversationWorkspaceScopes } from './friction-collector.mjs';
+import { safeSignalIdentifier } from './friction-log.mjs';
+import { isSafeConversationId } from './insights-contract.mjs';
+import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
+import { workspaceHash } from './workspace-key.mjs';
+import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
+import { matchCommandPattern } from './memory-delivery-format.mjs';
+import { EVOLVE_SIGNAL_TYPES, SIGNAL_RETENTION_DAYS } from './evolution-contract.mjs';
+import { noiseEditSql } from './evolution-noise.mjs';
+import {
+  checkExclusiveLockSkip, insertMemoryEventInTx, openEvolutionDb, withEvolutionWriteTransaction
+} from './evolution-store.mjs';
+import {
+  correctedMemoryIds, readScanMemories, readSignalHistory, signalActionTime, signalMemoryRelation, triggersAt
+} from './evolution-attribution.mjs';
+import {
+  prepareEvolutionSignal, describeCluster, displayPathForWorkspace, restrictBlueprintContext
+} from './evolution-scan.mjs';
+import { inspectDeliveredConversation } from './memory-attribution-operations.mjs';
+
+const FAILURE_TYPES = new Set(['cmd_fail', 'gate_intercept', 'degrade_event', 'user_feedback', 'user_correction', 'review_defect']);
+const DAY = 86_400_000;
+const SIGNALS = [...EVOLVE_SIGNAL_TYPES, 'cmd_fail_then_fix', 'user_correction'];
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const safeId = cid => isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid;
+const clean = (value, max) => redactCredentialText(String(value || '')).slice(0, max);
+const keyOf = (id, key) => id + '/' + key;
+const deliveryKey = d => d.deliveryId ? 'event/' + d.deliveryId : 'signal/' + d.deliverySignalId;
+const deliveryRef = d => d ? {
+  deliveredMs: d.ts, ...(d.deliveryId ? { deliveryId: d.deliveryId } : { deliverySignalId: d.deliverySignalId })
+} : {};
+
+function parse(json) {
+  try { return JSON.parse(json) || {}; } catch { return {}; }
+}
+
+// 不保存命令中的路径、参数原值或代码正文作为触发器。只接受解释器内联选项与带引号的搜索模式。
+function commandPattern(command, category) {
+  if (!['pwsh_parser_error', 'inline_script_syntax', 'regex_parse_error'].includes(category) || !/\\["']/.test(command)) return '';
+  const head = /(?:^|[;&|(\r\n])\s*(node|python(?:3(?:\.\d+)?)?|py|pwsh|powershell|rg|grep|git\s+grep)(?:\.exe)?\s+/gi;
+  for (const match of command.matchAll(head)) {
+    const tool = match[1].toLowerCase();
+    const tokens = command.slice(match.index + match[0].length, match.index + match[0].length + 240).trim().split(/\s+/, 7);
+    const words = [tool];
+    for (const token of tokens) {
+      if (['rg', 'grep', 'git grep'].includes(tool) && /^["']/.test(token)) {
+        words.push(':escaped_quote');
+        return words.join(' ');
+      }
+      if (!/^-(?:[a-zA-Z0-9]{1,6}|-(?:input-type=(?:module|commonjs)|eval|regexp|line-number|ignore-case|no-heading)|command|noprofile|noninteractive)$/i.test(token)) break;
+      words.push(token);
+      if ((tool === 'node' && /^(-e|--eval)$/.test(token)) ||
+          (/^py/.test(tool) && token === '-c') ||
+          (/^(pwsh|powershell)$/.test(tool) && /^-(?:c|command)$/i.test(token))) return [...words, ':escaped_quote'].join(' ');
+    }
+  }
+  return '';
+}
+
+function features(topic, input) {
+  if (topic.key === 'user_feedback:acted_before_answer') return [{ kind: 'behavior', value: 'answer_before_act' }];
+  if (topic.type !== 'cmd_fail') return [];
+  const out = [];
+  const command = String(input.payload.command || input.row.target || '');
+  if (/^[a-z][a-z0-9_]{1,63}$/.test(topic.category) && !['other', 'unknown'].includes(topic.category)) {
+    out.push({ kind: 'error_category', value: topic.category });
+  }
+  const value = commandPattern(command, topic.category);
+  if (value && matchCommandPattern(value, command)) out.push({ kind: 'command', value });
+  else if (/^[a-f0-9]{16}$/.test(input.row.fingerprint)) out.push({ kind: 'fingerprint', value: input.row.fingerprint });
+  return out;
+}
+
+// 相对文件、JSON 键及可选标量。未登记工作区、链接、权限/编码错误或读取不全不推断失效。
+function checkFact(root, fact) {
+  const file = fact?.file;
+  if (typeof file !== 'string' || !file || unsafeMemoryPath(file) || /[:\\]/.test(file) ||
+      file.split('/').some(part => !part || part === '.' || part === '..')) return null;
+  if (fact.key !== undefined && (!/\.json$/i.test(file) || typeof fact.key !== 'string' || !fact.key ||
+      fact.key.length > 160 || unsafeMemoryPath(fact.key) || fact.key.split('.').some(part => !part) ||
+      (fact.value != null && !['string', 'number', 'boolean'].includes(typeof fact.value)))) return null;
+  try {
+    const path = join(root, file);
+    const st = assertManagedFile(root, path);
+    if (!st) return false;
+    if (fact.key === undefined) return true;
+    let actual = readManagedRecord(root, path).value;
+    if (!actual) return null;
+    for (const key of fact.key.split('.')) {
+      if (!actual || typeof actual !== 'object' || !Object.hasOwn(actual, key)) return false;
+      actual = actual[key];
+    }
+    return !Object.hasOwn(fact, 'value') || fact.value === actual;
+  } catch { return null; }
+}
+
+function verifiedRoot(roots, hash) {
+  const root = roots?.get?.(hash);
+  if (!root || !hash || !isAbsolute(root) || unsafeMemoryPath(root)) return '';
+  try {
+    return lstatSync(root).isDirectory() && workspaceHash(root) === hash ? root : '';
+  } catch { return ''; }
+}
+
+function observeFacts(db, snapshots, roots, nowMs, plan) {
+  const latest = db.prepare("SELECT event_type,ts,detail_json FROM memory_events WHERE memory_id=? AND event_type IN ('anchor_verified','anchor_broken') AND ts<=? ORDER BY ts DESC,id DESC");
+  for (const m of snapshots.values()) {
+    if (m.sourceType !== 'native' || !m.scope.startsWith('project_') || !Array.isArray(m.sourceEvidence.facts)) continue;
+    const root = verifiedRoot(roots, m.workspaceHash);
+    if (!root) continue;
+    const history = new Map();
+    for (const e of latest.iterate(m.id, nowMs)) {
+      const key = parse(e.detail_json).anchorKey;
+      if (!history.has(key)) history.set(key, e.event_type);
+    }
+    for (const f of m.sourceEvidence.facts.slice(0, 20)) {
+      const ok = checkFact(root, f);
+      if (ok === null) continue;
+      const anchorKey = 'fact:' + digest(f);
+      const type = ok ? 'anchor_verified' : 'anchor_broken';
+      if (history.get(anchorKey) === type) continue;
+      history.set(anchorKey, type);
+      plan.set({ memoryId: m.id, workspaceHash: m.workspaceHash }, type, nowMs, anchorKey + '/' + nowMs,
+        { anchorKey, file: clean(f.file, 180), ...(f.key ? { configKey: clean(f.key, 160) } : {}) });
+    }
+  }
+}
+
+function observeCorrections(db, nowMs, plan) {
+  const corrections = new Map();
+  const revisions = db.prepare(`SELECT id,memory_id,ts,reason,evidence_json,rolled_back_ms,action,
+      CASE WHEN json_valid(before_json) THEN json_extract(before_json,'$.workspaceHash') END AS workspace
+    FROM memory_revisions WHERE actor='model' AND action IN ('update','forget') AND ts<=? AND reason<>''`);
+  for (const r of revisions.iterate(nowMs)) {
+    const reason = clean(r.reason, 300);
+    const key = 'revision/' + r.id;
+    if (!/(?:过时|不再适用|不适用|已经失效|\boutdated\b|\bno longer applies\b)/i.test(reason) ||
+        /(?:未|没|没有|并非|不是|是否|如果|可能|没有证据)[^。！？\n]{0,8}(?:过时|不适用|失效)|\bnot\s+outdated\b/i.test(reason)) continue;
+    if (r.rolled_back_ms && r.rolled_back_ms <= nowMs) {
+      plan.drop(r.memory_id, key);
+      continue;
+    }
+    const cid = parse(r.evidence_json).conversationId;
+    if (safeId(cid)) {
+      const pair = keyOf(r.memory_id, cid);
+      corrections.set(pair, Math.max(corrections.get(pair) || 0, r.ts));
+    }
+    plan.set({ memoryId: r.memory_id, workspaceHash: r.workspace || '', channel: 'memory_' + r.action, conversationId: safeId(cid) ? cid : '' },
+      'corrected', r.ts, key, { revisionId: r.id, reason, relation: 'revision' });
+  }
+  return corrections;
+}
+
+function planChanges(db, nowMs) {
+  const previous = new Map(), pending = new Map(), remove = new Set(), mark = new Set();
+  for (const e of db.prepare("SELECT * FROM memory_events WHERE ts<=? AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.source')='attribution' END").iterate(nowMs)) {
+    const detail = parse(e.detail_json);
+    if (detail.key) previous.set(keyOf(e.memory_id, detail.key), { ...e, detail });
+  }
+  return {
+    previous, mark, pending, remove,
+    set(base, eventType, ts, key, detail) {
+      const id = keyOf(base.memoryId, key);
+      const prior = previous.get(id);
+      const event = {
+        conversationId: '', parentConversationId: '', isSubsession: false, workspaceHash: '', channel: '',
+        ...base, ts, eventType, detail: { source: 'attribution', key, ...detail }
+      };
+      event.workspaceHash = safeSignalIdentifier(event.workspaceHash);
+      // 未变化的既有证据不发生写入，可跳过再次深度检查。新增与更新走同一套完整值检查。
+      if (prior && prior.event_type === eventType && prior.ts === ts && prior.channel === event.channel &&
+          prior.conversation_id === event.conversationId && prior.parent_conversation_id === event.parentConversationId &&
+          Boolean(prior.is_subsession) === event.isSubsession && prior.workspace_hash === event.workspaceHash &&
+          prior.detail_json === JSON.stringify(event.detail)) return;
+      const safe = redactCredentialsDeep(event.detail);
+      if (safe.failed || !safe.value?.key) throw new Error('证据未通过核验');
+      event.detail = safe.value;
+      const json = JSON.stringify(event.detail);
+      if (Buffer.byteLength(json) > 8192) throw new Error('证据超限');
+      pending.set(id, { event, json, prior });
+    },
+    drop(memoryId, key) {
+      const prior = previous.get(keyOf(memoryId, key));
+      if (prior) remove.add(prior.id);
+    }
+  };
+}
+
+function commitPlan(db, plan) {
+  const update = db.prepare('UPDATE memory_events SET event_type=?,ts=?,channel=?,conversation_id=?,parent_conversation_id=?,is_subsession=?,workspace_hash=?,detail_json=? WHERE id=?');
+  let inserted = 0, updated = 0;
+  for (const { prior, event, json } of plan.pending.values()) {
+    if (prior) {
+      update.run(event.eventType, event.ts, event.channel, event.conversationId, event.parentConversationId,
+        Number(event.isSubsession), event.workspaceHash, json, prior.id);
+      updated++;
+    } else {
+      if (!insertMemoryEventInTx(db, event)) throw new Error('证据未入库');
+      inserted++;
+    }
+  }
+  const drop = db.prepare('DELETE FROM memory_events WHERE id=?');
+  for (const id of plan.remove) drop.run(id);
+  const mark = db.prepare('UPDATE friction_signals SET processed=2 WHERE id=? AND processed=0');
+  for (const id of plan.mark) mark.run(id);
+  return { ok: true, inserted, updated, removed: plan.remove.size, attributed: plan.mark.size };
+}
+
+function metadata(root, ids, collected) {
+  const summaries = new Map();
+  try {
+    if (!ids.length || !assertManagedFile(root, join(root, 'conversation_summaries.db'))) return summaries;
+    const missing = ids.filter(cid => !collected.has(cid));
+    if (missing.length) {
+      for (const cid of missing) collected.set(cid, null);
+      for (const s of readConversationSummaries({ appDataDir: root, conversationIds: missing })) {
+        collected.set(s.conversationId, s);
+      }
+    }
+    for (const cid of ids) if (collected.get(cid)) summaries.set(cid, collected.get(cid));
+  } catch { /* 摘要缺失不能凭空推断子会话或结束 */ }
+  return summaries;
+}
+
+function disposition({ row, payload }, topic) {
+  const command = topic.type === 'cmd_fail' ? clean(payload.command || row.target, 420) : '';
+  const quote = clean(payload.quote, 320);
+  return {
+    signalId: row.id, signalType: row.signal_type, category: clean(topic.category, 80),
+    ...(command ? { command } : {}), ...(quote ? { quote } : {}),
+    // 旧信号记录的退出码不是独立的转录核验结果。
+    ...(topic.type === 'cmd_fail' ? {
+      actionMs: signalActionTime({ row, payload }),
+      reportedExitCode: Number.isInteger(payload.exitCode) ? payload.exitCode : null
+    } : {})
+  };
+}
+
+function pairKey(cid, ts, fp, command) {
+  return digest([cid, ts, fp || '', command || '']);
+}
+
+function attributeWorkspace(db, group, opts, plan) {
+  const { root, dataDir, nowMs, snapshots, summaries: allSummaries, workspaceRoots, corrections } = opts;
+  const { wsHash, rows, ids } = group;
+  const memories = readScanMemories(db, { dataDir, wsHash, nowMs, snapshots });
+  if (!memories.size) return;
+  const inputs = rows.map(source => ({ ...prepareEvolutionSignal(source), processed: source.processed }));
+  restrictBlueprintContext(inputs, wsHash, root);
+  for (const { row } of inputs) if (safeId(row.conversation_id)) ids.add(row.conversation_id);
+  const conversations = [...ids];
+  const summaries = metadata(root, conversations, allSummaries);
+  const { deliveries, children, timeline } = readSignalHistory(db, memories, conversations, {
+    wsHash, untilId: Number.MAX_SAFE_INTEGER, nowMs, includeEvidence: false
+  });
+  const withDelivery = [...deliveries.keys()].filter(cid => summaries.has(cid));
+  const scopes = withDelivery.length ? readConversationWorkspaceScopes(withDelivery, { appDataDir: root, summaryOnly: true }) : new Map();
+  const participants = new Map();
+  for (const d of timeline) {
+    const { cid, memoryId } = d;
+    if (!participants.has(cid)) participants.set(cid, new Map());
+    const all = participants.get(cid);
+    if (!all.has(memoryId)) all.set(memoryId, {
+      id: memoryId, first: deliveries.get(cid).get(memoryId), memory: memories.get(memoryId), reminders: [], failures: []
+    });
+    if (d.channel === 'context_reminder') all.get(memoryId).reminders.push(d);
+    if (d.channel === 'memory_get') (all.get(memoryId).gets ??= []).push(d);
+  }
+  function baseFor(id, cid, d, payload = {}) {
+    const parent = summaries.get(cid)?.parentConversationId || d?.parent || payload.parentConversationId;
+    const parentConversationId = safeId(parent) && parent !== cid ? parent : '';
+    return {
+      memoryId: id, workspaceHash: wsHash, conversationId: cid, parentConversationId,
+      isSubsession: Boolean(cid && (parentConversationId || children.has(cid) || payload.isChild || payload.isSubsession)),
+      channel: d?.channel || ''
+    };
+  }
+
+  const failures = new Set();
+  let normRoot;
+  for (const input of inputs) {
+    const { row, payload, processed } = input;
+    const topic = describeCluster(input);
+    if (topic.noise) continue;
+    const cid = safeId(row.conversation_id) ? row.conversation_id : '';
+    if (row.signal_type === 'cmd_fail_then_fix') continue;
+    if (topic.type === 'repeat_file_edit') {
+      normRoot ??= verifiedRoot(workspaceRoots, wsHash);
+      input.relativePath = displayPathForWorkspace(payload.filePath || row.target, normRoot);
+    }
+    const commandTs = signalActionTime(input);
+    for (const m of memories.values()) {
+      const id = m.memoryId;
+      if (!(m.adoptedMs > 0 && commandTs > m.adoptedMs)) continue;
+      const key = 'signal/' + row.id;
+      const previous = plan.previous.get(keyOf(id, key));
+      const relation = previous?.detail.relation || signalMemoryRelation(triggersAt(m, commandTs), topic, input);
+      if (!relation) continue;
+      const participant = participants.get(cid)?.get(id);
+      const d = participant?.first.ts < commandTs ? participant.first : null;
+      const base = baseFor(id, cid, d, payload);
+      // 摘要暂不可用时保留先前已证实的父链。蓝图失去认证时 cid 被清空，必须同步撤回。
+      if (cid && previous?.conversation_id === cid && !summaries.has(cid) && previous.is_subsession && !base.isSubsession) {
+        base.isSubsession = true;
+        if (safeId(previous.parent_conversation_id)) base.parentConversationId = previous.parent_conversation_id;
+      }
+      const type = !cid || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
+      const detail = { ...disposition(input, topic), relation, ...deliveryRef(d), features: features(topic, input) };
+      if (type === 'failed') participant.failures.push(commandTs);
+      if (topic.type === 'cmd_fail') failures.add(pairKey(cid, row.ts, row.fingerprint, payload.command));
+      plan.set(base, type, row.ts, key, detail);
+      if (topic.type === 'user_correction' || (topic.type === 'user_feedback' && correctedMemoryIds(payload.quote).includes(id))) {
+        plan.set(base, 'corrected', row.ts, 'correction/' + row.id, detail);
+      }
+      if (!processed) plan.mark.add(row.id);
+    }
+  }
+  for (const { row, payload, processed } of inputs) {
+    if (processed || row.signal_type !== 'cmd_fail_then_fix') continue;
+    const original = failures.has(pairKey(row.conversation_id, payload.failedTs, row.fingerprint, payload.failedCommand));
+    if (original) plan.mark.add(row.id);
+  }
+  for (const [cid, byMemory] of participants) {
+    const scope = scopes.get(cid);
+    const summary = summaries.get(cid);
+    const facts = scope?.workspaceHash === wsHash
+      ? inspectDeliveredConversation({ root, cid, scope, summary, participants: [...byMemory.values()], nowMs }) : null;
+    for (const part of byMemory.values()) {
+      const { id, first, reminders, failures: contrary } = part;
+      const corrected = corrections.get(keyOf(id, cid));
+      if (corrected > first.ts) contrary.push(corrected);
+      const base = baseFor(id, cid, first);
+      const uses = facts?.uses.get(id)?.slice() || [];
+      for (const d of part.gets || []) uses.push({ ts: d.ts, relation: 'memory_get', delivery: d });
+      for (const { ts, relation, delivery, entryHash } of uses) {
+        const d = delivery || first;
+        const key = 'use/' + (entryHash || deliveryKey(d));
+        plan.set(baseFor(id, cid, d), 'used', ts, key + '/' + digest(cid), {
+          relation, ...deliveryRef(d), ...(entryHash ? { entryHash } : {})
+        });
+      }
+      const heldKey = 'held/' + digest(cid);
+      if (contrary.length || summary?.isRunning || (facts && !facts.ended)) plan.drop(id, heldKey);
+      const uncertain = facts?.uncertain.get(id) || 0;
+      if (facts?.ended && uses.length && !contrary.length && !uncertain && uses.every(u => u.ts <= facts.last)) {
+        plan.set(base, 'held', facts.last, heldKey, { ...deliveryRef(first), relation: 'session_end' });
+      }
+      for (const reminder of reminders) {
+        if (!reminder.deliveryId) continue;
+        const key = 'misdelivery/' + deliveryKey(reminder);
+        if (uses.some(u => u.ts > reminder.ts) || contrary.some(ts => ts > reminder.ts) ||
+            summary?.isRunning || (facts && (!facts.ended || uncertain >= reminder.ts))) {
+          plan.drop(id, key);
+        } else if (facts?.ended && facts.last > reminder.ts) {
+          const trigger = reminder.trigger;
+          plan.set(baseFor(id, cid, reminder), 'misdelivered', facts.last, key, {
+            ...deliveryRef(reminder), relation: 'session_end',
+            ...(trigger?.kind && trigger.value ? { trigger: { kind: clean(trigger.kind, 40), value: clean(trigger.value, 160) } } : {})
+          });
+        }
+      }
+    }
+  }
+}
+
+function collectPlan(db, opts) {
+  const { nowMs, workspaceRoots } = opts;
+  const plan = planChanges(db, nowMs);
+  const corrections = observeCorrections(db, nowMs, plan);
+  const start = db.prepare("SELECT MIN(created_ms) AS t FROM project_memories WHERE status='active' AND created_ms<=?").get(nowMs).t;
+  if (start == null) return plan;
+  const groups = new Map();
+  const group = wsHash => {
+    if (!groups.has(wsHash)) groups.set(wsHash, { wsHash, ids: new Set(), rows: [] });
+    return groups.get(wsHash);
+  };
+  const cutoff = Math.max(start, nowMs - SIGNAL_RETENTION_DAYS * DAY);
+  const observed = db.prepare('SELECT *,' + noiseEditSql({ untilTs: nowMs }) +
+    ' AS noiseEdit FROM friction_signals WHERE ts>=? AND ts<=? AND signal_type IN (' + SIGNALS.map(() => '?').join(',') + ') ORDER BY ts,id');
+  for (const row of observed.iterate(start, nowMs, ...SIGNALS)) group(row.workspace_hash).rows.push(row);
+  const delivered = db.prepare("SELECT DISTINCT workspace_hash,conversation_id FROM memory_events WHERE event_type='delivered' AND ts BETWEEN ? AND ? UNION SELECT workspace_hash,conversation_id FROM friction_signals WHERE signal_type='memory_hit' AND ts BETWEEN ? AND ?");
+  for (const r of delivered.iterate(cutoff, nowMs, cutoff, nowMs)) {
+    if (safeId(r.conversation_id)) group(r.workspace_hash).ids.add(r.conversation_id);
+  }
+  for (const r of db.prepare("SELECT DISTINCT workspace_hash FROM project_memories WHERE scope IN ('project_private','project_shared') AND status='active' AND source_type='native' AND source_evidence_json LIKE '%\"facts\"%'").iterate()) group(r.workspace_hash);
+  const snapshots = new Map();
+  const summaries = new Map();
+  for (const g of groups.values()) attributeWorkspace(db, g, { ...opts, snapshots, summaries, corrections }, plan);
+  observeFacts(db, snapshots, workspaceRoots, nowMs, plan);
+  return plan;
+}
+
+export function runMemoryAttribution({ dataDir, appDataDir, now = Date.now(), skipIfLocked = true, workspaceRoots } = {}) {
+  let reader;
+  const empty = { inserted: 0, updated: 0, removed: 0, attributed: 0 };
+  try {
+    const nowMs = Math.trunc(Number(now));
+    if (!Number.isSafeInteger(nowMs) || nowMs <= 0) return { ...empty, ok: false, reason: 'invalid_time' };
+    const options = { dataDir, now: nowMs, skipIfLocked };
+    if (checkExclusiveLockSkip(options)) return { ...empty, ok: false, skipped: true, reason: 'exclusive_lock' };
+    reader = openEvolutionDb({ dataDir, readOnly: true });
+    if (!reader) return { ...empty, ok: true };
+    const version = () => reader.prepare('PRAGMA data_version').get().data_version;
+    const initial = version();
+    reader.exec('BEGIN');
+    const plan = collectPlan(reader, { root: getAntigravityRoot(appDataDir), dataDir, nowMs, workspaceRoots });
+    reader.exec('COMMIT');
+    if (!plan.pending.size && !plan.remove.size && !plan.mark.size) return { ...empty, ok: true };
+    const result = withEvolutionWriteTransaction(db => {
+      // 读转录时不占写锁。并发提交后原快照可能不再有效，放弃整批，下一次重新归因。
+      if (version() !== initial) return { ...empty, ok: false, skipped: true, reason: 'snapshot_changed' };
+      return commitPlan(db, plan);
+    }, options);
+    return result.skipped ? { ...empty, ok: false, ...result } : result.value;
+  } catch {
+    return { ...empty, ok: false, reason: 'attribution_failed' };
+  } finally {
+    try { reader?.close(); } catch { /* 放行 */ }
+  }
+}

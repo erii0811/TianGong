@@ -19,7 +19,7 @@ function parseObject(value) {
 
 // 仅读取本项目有效记忆与可跨项目使用的记忆。技术栈以已发布到本项目的索引为准。
 // 快照沿用送达层的凭据检查，停用的外部记忆连标题也不展示。
-export function readScanMemories(db, { dataDir, wsHash, nowMs }) {
+export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
   const memories = new Map();
   const rows = db.prepare(`
     SELECT id, scope, source_type FROM project_memories
@@ -32,11 +32,13 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs }) {
   const stackIds = rows.some(r => r.scope === 'stack')
     ? new Set(readMemoryIndex(wsHash, { dataDir })?.entries?.filter(e => e.scope === 'stack').map(e => e.id)) : null;
   const approved = db.prepare("SELECT decided_ms FROM evolution_inbox WHERE id = ? AND status = 'approved'");
+  const upgrade = parseObject(db.prepare("SELECT value FROM schema_meta WHERE key='v2_upgrade_report'").get()?.value);
   const importEnabled = new Map();
   for (const row of rows) {
     if (row.scope === 'stack' && !stackIds.has(row.id)) continue;
-    const m = readMemorySnapshotInTx(db, row.id);
+    const m = snapshots?.get(row.id) || readMemorySnapshotInTx(db, row.id);
     if (!m || !hostAllows(m)) continue;
+    snapshots?.set(row.id, m);
     const e = m.sourceEvidence;
     if (row.source_type === 'external') {
       if (!e.importer) continue;
@@ -56,35 +58,93 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs }) {
     }
     if (e.source === 'correction_fallback' && e.category) topics.add('user_feedback:' + e.category);
     if (e.source === 'degrade_event' && e.category) topics.add('degrade_event:' + e.category);
-    const values = kind => m.triggers.filter(t => t.kind === kind).map(t => t.value);
     memories.set(m.id, {
       memoryId: m.id, title: redactCredentialText(m.title), scope: m.scope, adoptedMs, topics,
+      memoryType: m.memoryType, category: m.category, topicTimes: new Map(),
+      filePath: m.sourceType === 'native' ? m.filePath : '',
       codeAnchors: m.workspaceHash === wsHash ? m.codeAnchors : [],
       proposalId: decision ? proposalId : null,
-      fingerprints: new Set(values('fingerprint')), categories: new Set(values('error_category')),
-      commands: values('command'), paths: values('path'), keywords: values('keyword'),
-      behaviors: new Set(values('behavior'))
+      legacyAt: upgrade.memories > 0 ? upgrade.at : null,
+      triggers: m.triggers, ...triggerFields(m.triggers)
     });
   }
   // 明确的已采纳、已合并主题才建立关联。剔除、被改判的记录不产生关联。
   for (const d of db.prepare(`
-    SELECT topic_key, memory_id FROM evolve_decisions
+    SELECT topic_key, memory_id, created_ms FROM evolve_decisions
     WHERE memory_id IS NOT NULL AND verdict IN ('accepted', 'merged')
       AND overturned_ms IS NULL AND created_ms <= ?
   `).iterate(nowMs)) {
-    memories.get(d.memory_id)?.topics.add(d.topic_key);
+    const m = memories.get(d.memory_id);
+    if (!m || m.topics.has(d.topic_key)) continue;
+    m.topicTimes.set(d.topic_key, Math.min(m.topicTimes.get(d.topic_key) ?? Infinity, d.created_ms));
   }
   return memories;
 }
 
+function triggerFields(triggers) {
+  const values = kind => triggers.filter(t => t.kind === kind).map(t => t.value);
+  return {
+    fingerprints: new Set(values('fingerprint')), categories: new Set(values('error_category')),
+    commands: values('command'), paths: values('path'), keywords: values('keyword'),
+    // 漏送学来的命令模式可证明发生过相应操作。另一个类别的报错不能据此就判定记忆失守。
+    failureCommands: triggers.filter(t => t.kind === 'command' && t.evidence?.from !== 'missed').map(t => t.value),
+    behaviors: new Set(values('behavior'))
+  };
+}
+
+// 迁移时可由旧版指纹、原文直接还原类别。后来学到的模式不能反投给较早的操作或线索。
+export function triggersAt(memory, ts) {
+  if (!memory.triggers) return memory;
+  const available = t => !t.createdMs || t.createdMs <= ts ||
+    ['fingerprint_signal', 'legacy_keywords', 'legacy_path_globs'].includes(t.evidence?.from) ||
+    (t.createdMs === memory.legacyAt && ['error_signature', 'error_signature_text'].includes(t.evidence?.from));
+  if (memory.triggers.every(available)) return memory;
+  return { ...memory, ...triggerFields(memory.triggers.filter(available)) };
+}
+
+// Shell 传参时丢失引号或转义，同一根因可能由外壳、内联解释器或接收参数的正则引擎报错。
+// 需要记忆与现场两方的依据。普通应用代码里的正则错误、仅关键词重叠不建立关系。
+function shellParsingRelation(memory, category, command, payload) {
+  if (memory.memoryType !== 'lesson' || !/^(?:power)?shell\b|^(?:powershell|pwsh|shell)_/i.test(memory.category)) return false;
+  const parser = (kind, keyword) => memory.categories.has(kind) || memory.keywords.some(k => keyword.test(k));
+  const shell = parser('pwsh_parser_error', /^parsererror$/i);
+  const inline = parser('inline_script_syntax', /^syntaxerror$/i);
+  if (category === 'pwsh_parser_error') return shell;
+  if (category === 'inline_script_syntax') return inline;
+  if (category !== 'regex_parse_error' || !shell || !inline) return false;
+  const error = [payload.errorSummary, payload.normalizedError].join('\n');
+  return (/\brg(?:\.exe)?\s/i.test(command) && /["']/.test(command)) ||
+    (/\brg:\s*regex parse error/i.test(error) && /\b(?:unclosed group|unopened group|unclosed character class|invalid escape)/i.test(error));
+}
+
+export function correctedMemoryIds(quote) {
+  // 明确否定带编号的这条记忆，不能把“没有按记忆做”当成对记忆本身的否定。
+  const pattern = /(?:^|[。！\n])\s*(?:这条)?(?:天工)?记忆\s*[#＃]\s*(\d{1,16})\s*(?:的(?:内容|要求|说法|判断)\s*)?(?:已经|已|现在)?(?:过时|不适用|失效|有误|错误|不对|不成立)(?:了)?(?=\s*(?:[。，、,！!]|$))/gu;
+  const ids = new Set();
+  for (const m of String(quote ?? '').matchAll(pattern)) {
+    const id = Number(m[1]);
+    if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+    if (ids.size >= 10) break;
+  }
+  return [...ids];
+}
+
+export function signalActionTime({ row, payload }) {
+  return row.signal_type === 'cmd_fail' && Number.isSafeInteger(payload.commandTs) &&
+    payload.commandTs > 0 && payload.commandTs <= row.ts ? payload.commandTs : row.ts;
+}
+
 /** 供归因回路与 scan 共用。入参是逐条完成脱敏和类别判定的线索。 */
 export function signalMemoryRelation(memory, topic, { row, payload, relativePath }) {
-  if (memory.topics.has(topic.key)) return 'topic';
+  if (memory.topics.has(topic.key) || memory.topicTimes?.get(topic.key) <= signalActionTime({ row, payload })) return 'topic';
+  if (topic.type === 'user_feedback' && correctedMemoryIds(payload.quote).includes(memory.memoryId)) return 'explicit';
+  if (topic.type === 'user_correction' && Array.isArray(payload.ids) && payload.ids.includes(memory.memoryId)) return 'explicit';
   if (topic.type === 'cmd_fail') {
     if (row.fingerprint && memory.fingerprints.has(row.fingerprint.toLowerCase())) return 'fingerprint';
     if (memory.categories.has(topic.category)) return 'error_category';
     const command = payload.command || row.target;
-    if (command && memory.commands.some(p => matchCommandPattern(p, command))) return 'command';
+    if (command && (memory.failureCommands ?? memory.commands).some(p => matchCommandPattern(p, command))) return 'command';
+    if (shellParsingRelation(memory, topic.category, command, payload)) return 'shell_parsing';
   }
   if (topic.type === 'repeat_file_edit' && relativePath && memory.paths.some(p => matchGlob(p, relativePath))) return 'path';
   if (topic.key === 'user_feedback:acted_before_answer' && memory.behaviors.has('answer_before_act')) return 'behavior';
@@ -98,26 +158,30 @@ export function signalMemoryRelation(memory, topic, { row, payload, relativePath
 
 // 分批按会话编号查，不按扫描窗口截断送达时间。开局补注可能早于近 N 天窗口。
 // 同会话取采纳后最早一次实际送达，未回填的派工、无会话的全文读取不推断给父会话。
-export function readSignalHistory(db, memories, conversationIds, { untilId, nowMs, wsHash }) {
+export function readSignalHistory(db, memories, conversationIds, { untilId, nowMs, wsHash, includeEvidence = true }) {
   const deliveries = new Map();
   const evidence = new Map();
   const children = new Set();
-  function remember(cid, memoryId, ts, channel) {
+  const timeline = [];
+  function remember(cid, memoryId, ts, channel, extras) {
     const memory = memories.get(memoryId);
     if (!memory || !(ts > memory.adoptedMs)) return;
+    const item = { ts, channel, cid, memoryId, ...extras };
+    timeline.push(item);
     if (!deliveries.has(cid)) deliveries.set(cid, new Map());
     const byMemory = deliveries.get(cid);
     if (!byMemory.has(memoryId) || byMemory.get(memoryId).ts > ts) {
-      byMemory.set(memoryId, { ts, channel });
+      byMemory.set(memoryId, item);
     }
   }
   for (let i = 0; i < conversationIds.length; i += 400) {
     const batch = conversationIds.slice(i, i + 400);
     const where = `conversation_id IN (${batch.map(() => '?').join(',')}) AND ts <= ?
       AND (workspace_hash = ? OR workspace_hash = '')`;
-    const events = db.prepare(`SELECT conversation_id, memory_id, ts, channel, is_subsession, parent_conversation_id,
+    const types = includeEvidence ? "IN ('delivered', 'failed', 'missed', 'corrected', 'used', 'related')" : "= 'delivered'";
+    const events = db.prepare(`SELECT id, conversation_id, memory_id, ts, channel, is_subsession, parent_conversation_id,
         event_type, detail_json FROM memory_events WHERE ${where}
-        AND event_type IN ('delivered', 'failed', 'missed', 'corrected', 'used')`);
+        AND event_type ${types} ORDER BY ts, id`);
     for (const e of events.iterate(...batch, nowMs, wsHash)) {
       const cid = e.conversation_id;
       if (e.event_type !== 'delivered') {
@@ -134,10 +198,12 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (e.is_subsession || e.channel === 'dispatch_brief' || (e.parent_conversation_id && e.parent_conversation_id !== cid)) {
         children.add(cid);
       }
-      remember(cid, e.memory_id, e.ts, e.channel);
+      remember(cid, e.memory_id, e.ts, e.channel, {
+        deliveryId: e.id, parent: e.parent_conversation_id, trigger: parseObject(e.detail_json).trigger
+      });
     }
     // v0.22 的命中只有原线索，没有 delivered 事件。新版尚未归并的送达也有明确的会话编号。
-    const signals = db.prepare(`SELECT conversation_id, ts, signal_type, target, payload_json
+    const signals = db.prepare(`SELECT id, conversation_id, ts, signal_type, target, payload_json
       FROM friction_signals WHERE ${where} AND id <= ?
         AND (signal_type = 'memory_hit' OR (signal_type = 'memory_delivery' AND processed = 0))`);
     for (const s of signals.iterate(...batch, nowMs, wsHash, untilId)) {
@@ -146,10 +212,12 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (s.signal_type === 'memory_delivery' && (!DELIVERY_CHANNELS.has(channel) || channel === 'dispatch_brief')) continue;
       if (p.isSubsession === true) children.add(s.conversation_id);
       const ids = p.ids ?? p.memoryIds;
-      if (Array.isArray(ids)) for (const id of ids) remember(s.conversation_id, id, s.ts, channel);
+      if (Array.isArray(ids)) for (const id of ids) remember(s.conversation_id, id, s.ts, channel, {
+        deliverySignalId: s.id, parent: p.parentConversationId, trigger: p.trigger
+      });
     }
   }
-  return { deliveries, children, evidence };
+  return { deliveries, children, evidence, timeline };
 }
 
 function addChildSessions(children, ids, appDataDir) {
@@ -194,14 +262,15 @@ export function annotateRecurrences(db, topics, memories, opts) {
       for (const input of topic.rows) {
         const { row } = input;
         const conv = row.conversation_id;
+        const actionMs = signalActionTime(input);
         const via = conv && evidence.get(row.id)?.get(memoryId) === conv
-          ? 'ledger' : signalMemoryRelation(memory, topic, input);
+          ? 'ledger' : signalMemoryRelation(triggersAt(memory, actionMs), topic, input);
         if (!via) continue;
         related = true;
-        if (!(adoptedMs > 0 && row.ts > adoptedMs)) continue;
+        if (!(adoptedMs > 0 && actionMs > adoptedMs)) continue;
         if (conv) sessions.add(conv);
         const delivery = deliveries.get(conv)?.get(memoryId);
-        const delivered = Boolean(delivery && delivery.ts < row.ts);
+        const delivered = Boolean(delivery && delivery.ts < actionMs);
         recurrences.push({
           signalId: row.id, ts: row.ts, conv, via, isChild: Boolean(conv && children.has(conv)), delivered,
           ...(delivered ? { deliveredMs: delivery.ts, channel: delivery.channel } : {})

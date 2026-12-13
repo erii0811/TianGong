@@ -34,6 +34,7 @@ import {
   extractCommandOutcome,
   extractToolCallsFromEntry,
   isAgentScratchPath,
+  parseTranscriptLine,
   readConversationWorkspaceScopes,
   transcriptEntryHash
 } from './friction-collector.mjs';
@@ -155,11 +156,14 @@ function resolveWorkspace(workspaceRoot) {
   return { normRoot, wsHash };
 }
 
-function displayPathForWorkspace(rawPath, normRoot) {
-  const p = String(rawPath || '').trim().replace(/\\/g, '/');
-  if (!p) return '';
+export function displayPathForWorkspace(rawPath, normRoot) {
+  // Windows 的 URI 摘要不带长路径前缀，编辑工具的绝对路径可能带。此处只为展示和 glob 比对归一。
+  const normalize = value => String(value || '').trim().replace(/\\/g, '/')
+    .replace(/^\/\/\?\/(?=[a-z]:\/)/i, '').replace(/^\/\/\?\/UNC\//i, '//');
+  const p = normalize(rawPath);
+  if (!p || !normRoot) return p;
   try {
-    const rel = relative(resolve(normRoot), resolve(p)).replace(/\\/g, '/');
+    const rel = relative(resolve(normalize(normRoot)), resolve(p)).replace(/\\/g, '/');
     if (rel && !rel.startsWith('..') && !/^[A-Za-z]:/.test(rel)) return rel;
   } catch {
     // 无法计算相对路径时保留原路径
@@ -220,7 +224,7 @@ export function deriveSignalCluster(row, payload = null) {
   return describeCluster(prepareEvolutionSignal(row, payload));
 }
 
-function describeCluster({ row, payload: data }) {
+export function describeCluster({ row, payload: data }) {
   const type = row.signal_type.trim();
   const fp = row.fingerprint.trim();
 
@@ -283,7 +287,7 @@ function compareClusters(a, b) {
 
 // 蓝图的工作区只证明阶段事件归属。旧记录曾将这个哈希误作对话证明，
 // 所以要求采集时独立核实且当前仍能核实。缺摘要或换项目时不关联对话和派工。
-function restrictBlueprintContext(inputs, wsHash, appDataDir) {
+export function restrictBlueprintContext(inputs, wsHash, appDataDir) {
   const blueprints = inputs.filter(({ row, payload }) =>
     row.signal_type === 'degrade_event' && payload.source === 'blueprint');
   if (!blueprints.length) return;
@@ -296,7 +300,7 @@ function restrictBlueprintContext(inputs, wsHash, appDataDir) {
   try {
     const root = getAntigravityRoot(appDataDir);
     if (ids.size && assertManagedFile(root, join(root, 'conversation_summaries.db'))) {
-      scopes = readConversationWorkspaceScopes([...ids], { appDataDir: root });
+      scopes = readConversationWorkspaceScopes([...ids], { appDataDir: root, summaryOnly: true });
     }
   } catch { /* 无法复核时仅保留阶段事实 */ }
   for (const { row, payload } of blueprints) {
@@ -311,10 +315,16 @@ function restrictBlueprintContext(inputs, wsHash, appDataDir) {
   }
 }
 
-function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs }) {
+function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs, attributed = false }) {
   const types = [...EVOLVE_SIGNAL_TYPES];
   const placeholders = types.map(() => '?').join(', ');
-  const processedClause = includeProcessed ? '' : 'AND processed = 0';
+  // 2 表示归因回路已处理，1 保留人工审阅事实。已审行后来也可能被归因。
+  const processedClause = attributed ? `AND (processed = 2 OR (processed = 1 AND id IN (
+    SELECT CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.signalId') END
+      FROM memory_events WHERE workspace_hash = ? AND ts BETWEEN ? AND ?
+        AND event_type IN ('failed','missed','related') AND json_valid(detail_json)
+        AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.source') = 'attribution' END
+  )))` : includeProcessed ? '' : 'AND processed = 0';
   const rows = db.prepare(`
     SELECT id, ts, conversation_id, signal_type, target, fingerprint, payload_json,
            ${noiseEditSql({ cutoffTs, untilId, untilTs: nowMs })} AS noiseEdit
@@ -323,7 +333,7 @@ function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includ
       AND id <= ? AND ts BETWEEN ? AND ? ${signalId ? 'AND id = ?' : ''}
       AND signal_type IN (${placeholders})
     ORDER BY ts ASC, id ASC
-  `).all(wsHash, untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
+  `).all(wsHash, ...(attributed ? [wsHash, cutoffTs, nowMs] : []), untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
 
   const clusterMap = new Map();
   const noiseIds = [];
@@ -602,6 +612,7 @@ function loadCoverage(db, wsHash, memories) {
 
 function emptyTotals() {
   return {
+    attributedSignals: 0,
     pendingSignals: 0,
     windowSignals: 0,
     presentedSignals: 0,
@@ -760,6 +771,7 @@ export function scanWorkspaceEvolution({
     sessions: 0,
     totals: emptyTotals(),
     hints: {},
+    recurrences: [],
     clusters: [],
     coverage: [],
     review: null,
@@ -801,6 +813,20 @@ export function scanWorkspaceEvolution({
     };
     const memories = readScanMemories(db, opts);
     annotateTopics(db, presented, memories, opts);
+    if (memories.size) {
+      // 复发单列，绝不挤占待提炼主题数或混入审阅票据。仍能按 signalId 定点取证。
+      const attributed = loadEvolveSelection(db, { ...opts, attributed: true });
+      const topics = attributed.clusters;
+      result.totals.attributedSignals = attributed.rows.length;
+      for (const topic of topics) {
+        if (topic.type !== 'repeat_file_edit') continue;
+        for (const input of topic.rows) {
+          input.relativePath = displayPathForWorkspace(input.payload.filePath || input.row.target, normRoot);
+        }
+      }
+      annotateRecurrences(db, topics, memories, opts);
+      result.recurrences = topics.map(({ key, type, category, relatedMemories }) => ({ key, type, category, relatedMemories }));
+    }
     result.clusters = presented.map(c => ({
       ...renderCluster(c, fixIndex, normRoot),
       relatedMemories: c.relatedMemories, crossWorkspace: c.crossWorkspace
@@ -986,7 +1012,7 @@ export function markWorkspaceEvolveReviewed({
 // 5. evidence：按聚类键定点抽取 transcript 上下文
 // =============================================================================
 
-function readTranscriptEntries(root, transcriptPath) {
+export function readTranscriptEntries(root, transcriptPath, proof = null) {
   let fd = null;
   try {
     const st = assertManagedFile(root, transcriptPath);
@@ -998,20 +1024,27 @@ function readTranscriptEntries(root, transcriptPath) {
     const actual = fstatSync(fd);
     if (actual.dev !== st.dev || actual.ino !== st.ino || actual.nlink > 1) return [];
     const bytesRead = readSync(fd, buf, 0, buf.length, start);
-    let text = buf.subarray(0, bytesRead).toString('utf8');
-    if (start > 0) {
-      const nl = text.indexOf('\n');
-      text = nl >= 0 ? text.slice(nl + 1) : '';
-    }
+    // 尾窗可能从多字节字符中间开始，截掉首个不完整行后再做严格 UTF-8 解码。
+    const bytes = buf.subarray(0, bytesRead);
+    const startOfLine = start ? bytes.indexOf(0x0a) + 1 : 0;
+    if (start && !startOfLine) return [];
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(startOfLine));
+    if (proof) proof.complete = !start && bytesRead === size;
     const entries = [];
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      if (proof) {
+        // 归因按采集器的行上限及缺口规则配对。缺口后的无编号回执不能被前一项认领。
+        const entry = parseTranscriptLine(trimmed);
+        if (entry) entries.push(entry);
+        continue;
+      }
       try {
         const obj = JSON.parse(trimmed);
-        if (obj && typeof obj === 'object') entries.push(obj);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) entries.push(obj);
       } catch {
-        // 损坏行跳过
+        // scan 的定点取证仍可使用前后完整行。
       }
     }
     return entries;
@@ -1024,7 +1057,7 @@ function readTranscriptEntries(root, transcriptPath) {
   }
 }
 
-function entryTsMs(entry) {
+export function entryTsMs(entry) {
   if (typeof entry?.ts === 'number' && Number.isFinite(entry.ts)) return Math.trunc(entry.ts);
   const parsed = Date.parse(String(entry?.created_at || entry?.timestamp || ''));
   return Number.isFinite(parsed) ? parsed : 0;

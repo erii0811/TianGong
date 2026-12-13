@@ -38,6 +38,7 @@ import { getEventsPath } from './events.mjs';
 import { BLUEPRINT_DEGRADE_RULE, blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { classifyDegradeReason, classifyDegradeText } from './evolution-feedback.mjs';
 import { failedTestFile } from './evolution-test-failure.mjs';
+import { correctedMemoryIds, readScanMemories, signalMemoryRelation, triggersAt } from './evolution-attribution.mjs';
 import { readPlanJson } from './plan-file.mjs';
 import { REPO_REL } from './repo-tiangong.mjs';
 import {
@@ -303,7 +304,7 @@ function extractAppliedEditPathsFromGeneric(content) {
   return out;
 }
 
-const MEMORY_GET_TOOL_RE = /(?:^|[_.-])memory_get$/i;
+const MEMORY_GET_TOOL_RE = /^(?:(?:mcp[_.-]{1,2})?tiangong(?:[_.-]{1,2}tiangong)?[_.-]{1,2})?memory_get$/i;
 
 function parseMemoryGetIds(args) {
   const raw = unwrapJsonString(args?.ids ?? args?.Ids);
@@ -319,7 +320,7 @@ function parseMemoryGetIds(args) {
 /**
  * 从单条 PLANNER_RESPONSE 中提取有序工具调用意图（命令与文件编辑；memory_get 附带记忆编号供送达记账回填会话）
  */
-export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
+export function extractToolCallsFromEntry(entry, { traceWrites = false, traceReads = false } = {}) {
   if (!entry || typeof entry !== 'object') return [];
   if (String(entry.type || '').toUpperCase() !== 'PLANNER_RESPONSE') return [];
   if (!Array.isArray(entry.tool_calls)) return [];
@@ -385,6 +386,13 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
       continue;
     }
 
+    if (traceReads && lower === 'read_file') {
+      const raw = unwrapText(args.AbsolutePath ?? args.TargetFile ?? args.path ?? args.file_path ?? args.Path);
+      const readPath = raw ? resolveFilePathWithCwd(raw, cwd).replace(/\\/g, '/') : '';
+      addCall({ kind: 'read', toolName: rawName, command: '', program: '', cwd, editPaths: [], readPath });
+      continue;
+    }
+
     if (DIRECT_EDIT_TOOLS.has(lower)) {
       const p = unwrapText(
         args.TargetFile ??
@@ -446,7 +454,7 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
       continue;
     }
 
-    if (MEMORY_GET_TOOL_RE.test(rawName)) {
+    if (MEMORY_GET_TOOL_RE.test(rawName) && (!server || isTiangongServer(server))) {
       addCall({ kind: 'other', toolName: rawName, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(args) });
       continue;
     }
@@ -458,7 +466,7 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
         memoryWrite(innerTool, innerArgs);
         continue;
       }
-      if (MEMORY_GET_TOOL_RE.test(innerTool)) {
+      if (MEMORY_GET_TOOL_RE.test(innerTool) && isTiangongServer(args.ServerName ?? args.serverName ?? args.server_name)) {
         addCall({ kind: 'other', toolName: innerTool, command: '', program: '', cwd, editPaths: [], memoryGetIds: parseMemoryGetIds(innerArgs) });
         continue;
       }
@@ -952,6 +960,18 @@ export function extractTranscriptFrictionSignals(
       const corrections = detectCorrections(text, {
         isFollowUp: sessionState.userTurns > 1, contextSummary: sessionState.lastAssistantSummary || ''
       });
+      // 带编号的明确否定是现有记忆的直接证据。已命中九类纠正时随原线索走，避免重复计数。
+      if (!corrections.length && text.includes('记忆')) {
+        const ids = correctedMemoryIds(text);
+        if (ids.length) {
+          const entryHash = transcriptEntryHash(entry);
+          signals.push({
+            uid: computeSignalUid({ ts: entryTs, conversationId, signalType: 'user_correction', target: entryHash }),
+            ts: entryTs, workspaceHash, conversationId, signalType: 'user_correction', target: 'memory_correction',
+            payload: { ids, entryHash, quote: quoteForEvidence(text), category: 'memory_correction' }
+          });
+        }
+      }
       if (intent || corrections.length > 0) {
         // 同刻序号与更早的普通轮数无关。时钟回退时用用户总轮数，必然大于这个时刻之前用过的序号。
         let turn = sessionState.userTurns;
@@ -1120,6 +1140,7 @@ export function extractTranscriptFrictionSignals(
           fingerprint,
           payload: {
             ...classification,
+            commandTs: matchedCall.ts,
             entryHash: transcriptEntryHash(entry),
             command: matchedCall.command,
             program: matchedCall.program,
@@ -1645,7 +1666,7 @@ function pruneCollectorSessions(sessions, nowMs) {
  * 采集与回放按相同的父摘要和 sender 路径查工作区。无项目会话可以没有工作区，
  * 有明确项目编号却尚未找到目录则需等待，不能只看空哈希就把提案送入全局。
  */
-function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
+function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '', summaryOnly = false) {
   let cid = String(conversationId || '');
   let project = '';
   let confirmedGlobal = false;
@@ -1670,7 +1691,7 @@ function resolveSummaryWorkspace(conversationId, ctx, expectedHash = '') {
       }
     }
     // 归属定论可跨轮缓存，sender 和父摘要只活在本轮。待判后续页必要时重新追溯。
-    const parent = sum?.parentConversationId || senderOf(ctx, cid);
+    const parent = sum?.parentConversationId || (!summaryOnly && senderOf(ctx, cid));
     // AG 对明确的「项目之外」写入独立标识。工作区 URI 优先；同号父链完整、
     // 直到根均未给出 URI 才能认定无项目。普通项目缺 URI 仍须等待。
     if (sum && !parent && (outside || (!depth && !project && !sum.workspaceUris?.length))) confirmedGlobal = true;
@@ -1711,9 +1732,9 @@ function createWorkspaceContext(convIds, appDataDir, workspaceByConversation) {
 }
 
 /** 供④回放和历史线索回填按同一批会话解析，不重复打开父摘要库。 */
-export function readConversationWorkspaceScopes(convIds, { appDataDir } = {}) {
-  const { scopeFor } = createWorkspaceContext(convIds, appDataDir);
-  return new Map(convIds.map((cid) => [cid, scopeFor(cid)]));
+export function readConversationWorkspaceScopes(convIds, { appDataDir, summaryOnly = false } = {}) {
+  const ctx = createWorkspaceContext(convIds, appDataDir);
+  return new Map(convIds.map((cid) => [cid, summaryOnly ? resolveSummaryWorkspace(cid, ctx, '', true) : ctx.scopeFor(cid)]));
 }
 
 function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSessions, sessions }) {
@@ -1998,7 +2019,7 @@ function ensureHeldTable(db) {
 function verifyBlueprintConversation(ctx, cid, workspace, payload) {
   const valid = isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid;
   if (valid && !ctx.blueprintScopes.has(cid)) {
-    ctx.blueprintScopes.set(cid, resolveSummaryWorkspace(cid, ctx).workspaceHash);
+    ctx.blueprintScopes.set(cid, resolveSummaryWorkspace(cid, ctx, '', true).workspaceHash);
   }
   const verified = Boolean(valid && workspace && ctx.blueprintScopes.get(cid) === workspace);
   if (!verified) {
@@ -2266,20 +2287,47 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
   return { updated: Number(res.updated || 0), changed: true };
 }
 
+// 本轮完整记账要等送达回填。这里只用同一套关联判据过滤补记，避免已经覆盖的纠正再出一条新记忆。
+function relatedFallbacks(signals, dataDir, nowMs) {
+  const covered = new Set();
+  let db;
+  try {
+    const scopes = new Map();
+    for (const sig of signals) {
+      if (!['memory_intent', 'user_feedback'].includes(sig?.signalType) || sig.payload?.saved === true) continue;
+      db ||= openEvolutionDb({ dataDir, readOnly: true });
+      if (!db) break;
+      const wsHash = sig.workspaceHash || '';
+      if (!scopes.has(wsHash)) scopes.set(wsHash, readScanMemories(db, { dataDir, wsHash, nowMs }));
+      const payload = redactCredentialsDeepSafe(sig.payload);
+      const category = payload.category || payload.trigger || sig.target;
+      const topic = { type: sig.signalType, category, key: sig.signalType + ':' + category };
+      for (const memory of scopes.get(wsHash).values()) {
+        if (sig.ts > memory.adoptedMs && signalMemoryRelation(triggersAt(memory, sig.ts), topic, { row: sig, payload })) {
+          covered.add(sig);
+          break;
+        }
+      }
+    }
+  } catch { /* 不能确认关联时保留原来的兜底 */ }
+  finally { db?.close(); }
+  return covered;
+}
+
 /**
- * 兜底补记（§5.2）：本轮未确认成功写入的显式记忆意图逐条生成待审提案；纠正按工作区与类别合并为一条待审提案。
- * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录：记忆意图按本轮写入落在工作区内外决定去向（§2.5）；
- * 天工登记的工作区作为已知工作区传给提案构造（只读一次，读不到按空列表）：写进另一个已知工作区时去向待定、
- * 与本工作区哈希相同的已知工作区（worktree 会话写进主仓库）算工作区内
+ * 兜底补记（§5.2）：本轮未确认成功写入且无既有记忆关联的显式记忆意图逐条生成待审提案，纠正按工作区与类别合并。
+ * resolveWorkspaceRoot(信号) 返回会话所在工作区根目录，按本轮写入落在工作区内外决定去向（§2.5）。
+ * 登记工作区只读一次，读不到按空列表。写进另一个工作区时去向待定，与本工作区哈希相同则算工作区内。
  */
 export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now(), resolveWorkspaceRoot = null } = {}) {
   const out = { created: 0, merged: 0, rejected: 0 };
   let knownWorkspaces = null;
+  const covered = relatedFallbacks(signals, dataDir, now);
   for (const sig of Array.isArray(signals) ? signals : []) {
     const type = String(sig?.signalType || '');
     if (type !== 'memory_intent' && type !== 'user_feedback') continue;
     const payload = sig.payload && typeof sig.payload === 'object' ? sig.payload : {};
-    if (payload.saved === true) continue;
+    if (payload.saved === true || covered.has(sig)) continue;
     const base = {
       conversationId: String(sig.conversationId || ''),
       workspaceHash: String(sig.workspaceHash || ''),
