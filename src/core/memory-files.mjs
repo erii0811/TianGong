@@ -199,6 +199,8 @@ export function parseMemoryFile(text) {
           out.hosts = list || String(parseYamlScalar(value)).split(/[,，]/).map((s) => s.trim()).filter(Boolean);
         } else if (key === 'id') {
           const n = Number(parseYamlScalar(value));
+          // 手工新增可以省略编号。显式编号损坏或重复时保留正文供查看，但不能用于认领改名文件。
+          if (out.id !== null || !Number.isSafeInteger(n) || n <= 0) out.invalidId = true;
           out.id = Number.isInteger(n) && n > 0 ? n : null;
         } else if (key === 'name' || key === 'title') {
           out.title = String(parseYamlScalar(value)).trim();

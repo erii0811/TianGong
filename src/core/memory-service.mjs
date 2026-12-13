@@ -1440,10 +1440,10 @@ function pathKey(p) {
 function listMemoryMdFiles(dir) {
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.md') && e.name.toUpperCase() !== MEMORY_INDEX_FILENAME.toUpperCase())
+      .filter((e) => (e.isFile() || e.isSymbolicLink()) && e.name.toLowerCase().endsWith('.md') && e.name.toUpperCase() !== MEMORY_INDEX_FILENAME.toUpperCase())
       .map((e) => join(dir, e.name));
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -1481,28 +1481,38 @@ export function reconcileMemoryFiles(ctx = {}) {
     // 不在没核对内容的情况下删除
     const queuedDeletes = retry.ran ? retry.queuedKeys : pendingDeleteKeys(tiangongHome);
     const dirs = [getGlobalMemoryDir({ tiangongHome }), ...listProjectMemoryDirs({ tiangongHome })];
-    const unreferenced = [];
-    const unsafeRenameDirs = new Set();
+    // 只有列举成功、没有无法辨认的新文件的目录，才足以判定手工删除。
+    // 读取失败、超限、写了一半或自管链接都可能是改名的原件，等下一轮再判。
+    const deletionReadyDirs = new Set();
+    const seenPaths = new Set();
+    const unrefById = new Map();
+    const parsedUnref = new Map();
     for (const dir of dirs) {
       if (!isManagedHomePath(tiangongHome, dir, { directory: true })) continue;
-      for (const file of listMemoryMdFiles(dir)) {
+      const files = listMemoryMdFiles(dir);
+      if (!files) continue;
+      const dirKey = pathKey(dir);
+      deletionReadyDirs.add(dirKey);
+      for (const file of files) {
         stats.scanned += 1;
-        // 手工改名后暂时无法安全地回写映射。保留原文件与旧行，不把旧路径缺失当成手工删除。
-        if (unsafeMemoryPath(file)) {
-          unsafeRenameDirs.add(pathKey(dir));
+        const key = pathKey(file);
+        if (referenced.has(key)) {
+          seenPaths.add(key);
+          continue;
+        }
+        const parsed = isInsideMemoryDir(file, tiangongHome) ? readForSync(file, null) : null;
+        if (!parsed || parsed.invalidId) {
+          deletionReadyDirs.delete(dirKey);
           stats.skipped += 1;
           continue;
         }
-        if (!referenced.has(pathKey(file)) && isInsideMemoryDir(file, tiangongHome)) unreferenced.push(file);
+        if (!parsed.title || !parsed.body) deletionReadyDirs.delete(dirKey);
+        parsedUnref.set(file, parsed);
+        if (parsed.id) {
+          if (!unrefById.has(parsed.id)) unrefById.set(parsed.id, []);
+          unrefById.get(parsed.id).push(file);
+        }
       }
-    }
-    const unrefById = new Map();
-    const parsedUnref = new Map();
-    for (const file of unreferenced) {
-      const parsed = readForSync(file, null);
-      if (!parsed) continue;
-      parsedUnref.set(file, parsed);
-      if (parsed.id) unrefById.set(parsed.id, file);
     }
     const touched = new Map();
     const touch = (scope, wsHash) => touched.set(`${scope}\u0000${wsHash}`, { scope, workspaceHash: wsHash });
@@ -1520,22 +1530,32 @@ export function reconcileMemoryFiles(ctx = {}) {
         continue;
       }
       if (!lstatSync(m.filePath, { throwIfNoEntry: false })) {
-        const relinkFile = unrefById.get(m.id);
-        if (relinkFile) {
+        const dirKey = pathKey(dirname(m.filePath));
+        // 枚举时原路径还在、现在才消失，改名发生在本轮扫描中，下一轮才能看到新路径。
+        const movedDuringScan = seenPaths.has(pathKey(m.filePath));
+        const candidates = unrefById.get(m.id);
+        if (candidates) {
+          // 同号副本有歧义，跨目录也不能据此更换项目归属。保留原行与所有候选，不按新增或残件处理。
+          const [relinkFile] = candidates;
           const parsed = parsedUnref.get(relinkFile);
+          for (const file of candidates) parsedUnref.delete(file);
+          if (movedDuringScan || candidates.length !== 1 || pathKey(dirname(relinkFile)) !== dirKey ||
+              !parsed.title || !parsed.body || queuedDeletes.has(pathKey(relinkFile))) {
+            stats.skipped += 1;
+            continue;
+          }
           const linked = withEvolutionWriteTransaction((db) => {
             if (!isInsideMemoryDir(relinkFile, tiangongHome) || reservedMemoryPath(db, m.id, relinkFile) ||
-                hashMemoryFileBytes(relinkFile) !== parsed?.contentHash || existsSync(m.filePath)) return false;
+                hashMemoryFileBytes(relinkFile) !== parsed.contentHash || existsSync(m.filePath)) return false;
             return db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ? AND file_path = ? AND content_hash = ?')
               .run(relinkFile, m.id, m.filePath, m.contentHash).changes > 0;
           }, { dataDir: ctx.dataDir, now: nowMs });
-          parsedUnref.delete(relinkFile);
           if (!linked.value) {
             stats.skipped += 1;
             continue;
           }
           stats.relinked += 1;
-          if (parsed && parsed.contentHash !== m.contentHash) {
+          if (parsed.contentHash !== m.contentHash) {
             const edit = applyFileEdit(m, parsed, ctx);
             if (edit === 'updated') stats.updated += 1;
             else if (edit === 'conflict') stats.titleConflicts += 1;
@@ -1543,7 +1563,7 @@ export function reconcileMemoryFiles(ctx = {}) {
           touch(m.scope, m.workspaceHash);
           continue;
         }
-        if (unsafeRenameDirs.has(pathKey(dirname(m.filePath))) || !existsSync(dirname(m.filePath))) {
+        if (movedDuringScan || !deletionReadyDirs.has(dirKey) || !existsSync(dirname(m.filePath))) {
           stats.skipped += 1;
           continue;
         }
