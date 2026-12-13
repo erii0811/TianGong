@@ -19,7 +19,7 @@ const fingerprint = computeErrorFingerprint(error);
 const credential = 'OnlySynthetic' + '97531';
 const key = n => 'aeaeaeae-bbbb-4555-8888-' + String(n).padStart(12, '0');
 
-function fixture(t, { later = false, dispatch = true } = {}) {
+function fixture(t, { later = false, dispatch = true, forward = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-history-'));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   const source = join(dir, 'source');
@@ -45,7 +45,7 @@ function fixture(t, { later = false, dispatch = true } = {}) {
     if (type === 'cmd_fail' && delta > 0) {
       sample.events.push({
         signalId: signals.length, at: new Date(ts).toISOString(), conversationId,
-        childSession: i === 3, workspaceHash: '', category: 'inline_script_syntax', command
+        childSession: i === 3 || (forward && i >= 4), workspaceHash: '', category: 'inline_script_syntax', command
       });
     }
   };
@@ -57,10 +57,11 @@ function fixture(t, { later = false, dispatch = true } = {}) {
   add(2, 20000);
   add(2, 20000, 'memory_hit');
   add(3, 30000);
+  if (forward) { add(4, 50000); add(5, 60000); }
   if (later) { add(4, day + 10000); add(5, day + 30000); }
   legacy0223InsertSignals(source, signals);
-  for (let i = 1; i <= (later ? 5 : 3); ++i) {
-    const offset = start + (i > 3 ? day : 0);
+  for (let i = 1; i <= (later || forward ? 5 : 3); ++i) {
+    const offset = start + (i > 3 ? forward ? 40000 : day : 0);
     const rows = [{ ts: offset + 1000, type: 'USER_INPUT', content: '操作' }];
     if (i === 1 && dispatch) rows.push({
       ts: offset + 2000, type: 'PLANNER_RESPONSE',
@@ -68,9 +69,14 @@ function fixture(t, { later = false, dispatch = true } = {}) {
     });
     for (const s of signals.filter(s => s.conversationId === key(i) && s.signalType === 'cmd_fail')) {
       rows.push({ type: 'PLANNER_RESPONSE', ts: s.ts - 500, tool_calls: [{ name: 'run_command', args: { CommandLine: command } }] });
-      rows.push({ type: 'GENERIC', ts: s.ts, content: i === 2 ? 'Command exited with code 0.' : error });
+      rows.push({ type: 'GENERIC', ts: s.ts, content: i === 2 && !forward ? 'Command exited with code 0.' : error });
     }
-    summaries.prepare('INSERT INTO conversation_summaries VALUES (?,?,?)').run(key(i), i === 3 ? 'unit' : '', i === 3 ? key(1) : '');
+    if (forward && i === 1) rows.push({
+      ts: start + 40000, type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'swarm', args: { action: 'add', name: 'review', n: 2, brief: '校验' } }]
+    });
+    const agent = i === 3 ? 'unit' : forward && i > 3 ? 'review-' + (i - 3) : '';
+    summaries.prepare('INSERT INTO conversation_summaries VALUES (?,?,?)').run(key(i), agent, agent ? key(1) : '');
     const logs = join(ag, 'brain', key(i), '.system_generated', 'logs');
     mkdirSync(logs, { recursive: true });
     writeFileSync(join(logs, 'transcript_full.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
@@ -86,10 +92,10 @@ function fixture(t, { later = false, dispatch = true } = {}) {
   const original = readFileSync(snapshot);
   return {
     sample, out,
-    run(status) {
+    run(status, extra = []) {
       writeFileSync(samples, JSON.stringify(sample));
       const proc = spawnSync(process.execPath, [script, '--snapshot', snapshot, '--samples', samples, '--app-data-dir', ag,
-        '--pool', poolPath, '--out', out], {
+        '--pool', poolPath, '--out', out, ...extra], {
         encoding: 'utf8', env: { ...process.env, HOME: dir, USERPROFILE: dir, TIANGONG_HOME: join(dir, 'home'),
           APPDATA: join(dir, 'roam'), LOCALAPPDATA: join(dir, 'local'), PLUGIN_DATA: join(dir, 'data'), CLAUDE_CONFIG_DIR: join(dir, 'absent') }
       });
@@ -102,6 +108,27 @@ function fixture(t, { later = false, dispatch = true } = {}) {
     }
   };
 }
+
+test('逐个切分穷举，只有实际部署后的派工才计入后段，保留原日程的失败', t => {
+  const report = fixture(t, { forward: true }).run(1, ['--forward']);
+  assert.equal(report.acceptance.bothHealthStates, false);
+  const { runs, eligible, passed } = report.forward;
+  assert.equal(runs.length, 6);
+  assert.equal(eligible, 1);
+  assert.equal(passed, true);
+  const split = runs[3];
+  assert.equal(split.firstTick, start + 30000);
+  assert.equal(split.priorMissed, 2);
+  assert.equal(split.futureWorkers, 2);
+  assert.equal(split.verifiedWorkers, 2);
+  assert.deepEqual(split.report.timeline.map(d => d.health), ['under_delivered', 'not_holding']);
+  assert.deepEqual(split.report.timeline.map(d => d.ts), [split.firstTick, split.firstTick + day]);
+  assert.deepEqual(split.report.rows.map(r => r.event), ['failed','failed','missed','missed','failed','failed']);
+  assert.equal(runs[4].futureWorkers, 0);
+  const none = fixture(t).run(1, ['--forward']);
+  assert.equal(none.forward.eligible, 0);
+  assert.equal(none.forward.passed, false);
+});
 
 test('逐笔核对旧命中，保留转录差异，同刻不算提前送达，按会话数判断健康', t => {
   const env = fixture(t);

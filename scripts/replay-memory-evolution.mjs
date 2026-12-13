@@ -2,7 +2,8 @@
  * W2 离线回放（开发工具，输入与明细只留在本机）。
  * node scripts/replay-memory-evolution.mjs --snapshot <旧库单文件副本> --samples <复发清单>
  *   --app-data-dir <会话摘要及转录副本> --out <新目录> [--pool <匿名命令投影>] [--phases]
- * --phases 单列 24 个 UTC 整点的调度敏感性，不改变主口径与退出码。
+ * --phases 单列 24 个 UTC 整点。--forward 穷举首次部署边界，之后仍每 24 小时调整。
+ * 两项试验均单列，不改变固定日程的判据与退出码。
  * 只接受独立的 v1 快照。按目标全局记忆核验，不从宿主目录加载个人配置或其他记忆。
  * 退出 0 表示固定日程达到三项指标，1 表示证据不足或指标未达，2 表示无法完整回放。
  */
@@ -619,11 +620,77 @@ async function schedulingSensitivity(out, source) {
   };
 }
 
+// 只凭旧转录中的父子关系、派工参数和时间确定机会。不能根据新版是否送到再决定是否纳入。
+function dispatchTime(source, event) {
+  if (!event.confirmed || !event.child || !event.commandMs) return null;
+  const member = source.conversations.get(event.row.conversation_id);
+  const parent = source.conversations.get(member.parent);
+  const name = member.agentName?.trim().toLowerCase();
+  if (!parent || parent.parent || !name) return null;
+  const times = [];
+  for (const entry of parent.entries) {
+    const ts = time(entry);
+    if (entry.type !== 'PLANNER_RESPONSE' || !(ts > source.adopted && ts < event.commandMs)) continue;
+    for (const call of entry.tool_calls || []) {
+      if (call.name !== 'swarm') continue;
+      const args = toolArgs(call.args ?? call.arguments);
+      if (args.action !== 'add') continue;
+      const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+      const size = tasks.length || Math.max(1, Math.min(50, Math.trunc(Number(args.n)) || 1));
+      for (let i = 0; i < size; i++) {
+        const worker = tasks[i]?.name || (size === 1 ? args.name : args.name + '-' + (i + 1));
+        if (String(worker || '').trim().toLowerCase() === name) times.push(ts);
+      }
+    }
+  }
+  return times.length === 1 ? times[0] : null;
+}
+
+async function forwardDeployment(out, source) {
+  const hits = source.rows.filter(row => {
+    if (row.signal_type !== 'memory_hit') return false;
+    const p = parseLosslessJson(row.payload_json);
+    return (p.ids ?? p.memoryIds)?.includes(source.id);
+  });
+  const events = source.events.map(e => ({
+    ...e, dispatch: dispatchTime(source, e),
+    missed: !hits.some(h => h.conversation_id === e.row.conversation_id && h.ts < (e.commandMs || e.row.ts) &&
+      (!h.workspace_hash || h.workspace_hash === e.row.workspace_hash))
+  }));
+  const runs = [];
+  for (const firstTick of new Set(events.map(e => e.row.ts))) {
+    const priorMissed = unique(events.filter(e => e.confirmed && e.missed && e.row.ts <= firstTick).map(e => e.session));
+    const future = events.filter(e => e.dispatch > firstTick);
+    const futureWorkers = unique(future.map(e => e.session));
+    const eligible = priorMissed >= 2 && futureWorkers >= 2;
+    const { report, before, after } = await replay(join(out, 'cut-' + runs.length), source, { firstTick });
+    const verifiedWorkers = unique(future.filter(e => {
+      const r = report.rows.find(row => row.index === e.index);
+      return r?.event === 'failed' && r.correct && !r.wouldBlock &&
+        r.history.some(h => h.verified && h.channel === 'dispatch_brief' && h.ts === e.dispatch);
+    }).map(e => e.session));
+    const ordered = report.timeline[0]?.health === 'under_delivered' &&
+      report.timeline.slice(1).some(t => t.health === 'not_holding');
+    const valid = report.rows.every(r => r.correct) && report.auditComplete &&
+      report.timeline.every((t, i) => t.ts === firstTick + i * DAY);
+    runs.push({
+      firstTick, priorMissed, futureWorkers, eligible, verifiedWorkers, ordered, valid, report,
+      triggers: triggerReport(source, before, after)
+    });
+  }
+  const eligible = runs.filter(r => r.eligible);
+  return {
+    runs, eligible: eligible.length, ordered: runs.filter(r => r.ordered).length,
+    passed: eligible.length > 0 && runs.every(r => r.valid) &&
+      eligible.every(r => r.ordered && r.verifiedWorkers === r.futureWorkers && r.report.audit.length >= 2)
+  };
+}
+
 async function main() {
   const required = ['snapshot', 'samples', 'app-data-dir', 'out'];
   const options = Object.fromEntries([...required, 'pool'].map(k => [k, { type: 'string' }]));
-  const { values } = parseArgs({ options: { ...options, phases: { type: 'boolean' } } });
-  const { phases = false, ...paths } = values;
+  const { values } = parseArgs({ options: { ...options, phases: { type: 'boolean' }, forward: { type: 'boolean' } } });
+  const { phases = false, forward = false, ...paths } = values;
   requireFact(required.every(k => paths[k]?.trim()), '请显式指定 --snapshot、--samples、--app-data-dir 和 --out');
   const args = Object.fromEntries(Object.entries(paths).map(([k, v]) => [k, resolve(v)]));
   requireFact(!lstatSync(args.out, { throwIfNoEntry: false }), '输出目录须为新目录');
@@ -650,7 +717,8 @@ async function main() {
     childSessions: unique(events.filter(e => e.child).map(e => e.row.conversation_id)),
     observed: actual.report, scheduled, baseline: baseline.report, counterfactual: adjusted.report,
     triggers, calibration: args.pool ? calibrate(args.pool, source, daily.before, daily.after) : null, acceptance,
-    sensitivity: phases ? await schedulingSensitivity(args.out, source) : null
+    sensitivity: phases ? await schedulingSensitivity(args.out, source) : null,
+    forward: forward ? await forwardDeployment(args.out, source) : null
   };
   writeFileSync(join(args.out, 'report.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
   console.log(JSON.stringify({ total: events.length, confirmed: report.confirmed,
