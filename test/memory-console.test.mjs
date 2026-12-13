@@ -8,14 +8,19 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
-import { createInboxProposal, listProjectMemories, recordWorkspaceMeta, upsertProjectMemory, updateMemoryContent } from '../src/core/evolution-store.mjs';
+import {
+  consumeMemoryFeedbackSignals, createInboxProposal, insertFrictionSignals, listProjectMemories, recordWorkspaceMeta,
+  recordMemoryEvents, upsertProjectMemory, updateMemoryContent
+} from '../src/core/evolution-store.mjs';
 import { reconcileMemoryFiles, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
 import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
+import { runMemoryAttribution } from '../src/core/memory-attribution.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { setMigrationSection, setRepoMigrationStatus } from '../src/core/migration-status.mjs';
-import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
+import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from '../src/core/workspace-key.mjs';
 
 const tempDirs = [];
@@ -143,6 +148,41 @@ test('记忆台：最近记下与撤销、详情（文件、修订、事件）�
     const forgetRev = listMemoryRevisions(saved.id, { dataDir }).find((r) => r.action === 'forget');
     await bridge.dispatchRpc('evolution.rollbackRevision', { revisionId: forgetRev.id });
     assert.equal(listProjectMemories({ dataDir, ids: [saved.id] }).length, 1);
+  });
+});
+
+test('最近变化按实际使用筛选，已确认的提炼会话取全文仍可查账但不抬高结果', async () => {
+  await withBridge(async ({ base, dataDir, bridge }) => {
+    const now = Date.now();
+    const appDataDir = join(base, 'antigravity');
+    mkdirSync(appDataDir, { recursive: true });
+    const home = resolveTiangongHomeForData(dataDir);
+    assert.ok(updateTiangongConfig({ evolve: { projectId: 'internal' } }, home).ok);
+    const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+    const ids = [];
+    try {
+      db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, project_id TEXT, workspace_uris TEXT)');
+      for (const kind of ['internal', 'ordinary']) {
+        const conversationId = 'read-' + kind;
+        db.prepare("INSERT INTO conversation_summaries VALUES (?, '', ?, '')").run(conversationId, kind);
+        const { id } = upsertProjectMemory({ title: '旧的说明 ' + kind, guidance: '先检查文件', scope: 'global' },
+          { dataDir, now: now - 5000 });
+        ids.push(id);
+        assert.equal(recordMemoryEvents([{ memoryId: id, eventType: 'delivered', channel: 'memory_get', conversationId }],
+          { dataDir, now: now - 500 }).inserted, 1);
+      }
+    } finally { db.close(); }
+    assert.equal(insertFrictionSignals([{
+      uid: 'internal-hit', conversationId: 'read-internal', signalType: 'memory_delivery',
+      ts: now - 400, payload: { ids: [ids[0]], channel: 'context_reminder' }
+    }], { dataDir, now }).inserted, 1);
+    assert.equal(consumeMemoryFeedbackSignals({ dataDir, now }).hitUpdates, 1);
+    assert.equal(runMemoryAttribution({ dataDir, appDataDir, now }).ok, true);
+    const recent = await bridge.dispatchRpc('evolution.listMemories', { changedSinceMs: now - 1000 });
+    assert.deepEqual(recent.items.map(m => m.id), [ids[1]]);
+    const detail = await bridge.dispatchRpc('evolution.getMemoryDetail', { id: ids[0] });
+    assert.equal(detail.events.filter(e => e.channel === 'memory_get').length, 1);
+    assert.equal(detail.events.find(e => e.channel === 'memory_get').evolveExcluded, true);
   });
 });
 

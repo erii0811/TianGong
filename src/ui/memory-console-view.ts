@@ -114,6 +114,7 @@ interface DetailEvent {
   id: number;
   ts: number;
   eventType: string;
+  evolveExcluded?: boolean;
   channel: string;
   conversationId: string;
   isSubsession: boolean;
@@ -1209,7 +1210,9 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         const activity = [
           EVENT_TYPE_LABELS[ev.eventType] || ev.eventType,
           ev.channel ? CHANNEL_LABELS[ev.channel] || ev.channel : '',
-          ev.isSubsession ? '子会话' : '', cause, proof
+          ev.isSubsession ? '子会话' : '',
+          ev.eventType === 'delivered' && ev.evolveExcluded ? '提炼会话，不计入健康统计' : '',
+          cause, proof
         ].filter(Boolean).join(' · ');
         li.appendChild(createEl('span', 'evo-mc-timeline-text', activity + triggerText + stateText));
         if (ev.conversationId) li.appendChild(renderConversationLink(ev.conversationId));

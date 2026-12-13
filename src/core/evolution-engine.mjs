@@ -43,6 +43,7 @@ import {
   computeMemoryReviewDueMs
 } from './evolution-contract.mjs';
 import {
+  EVOLVE_MEMORY_EVENT_SQL,
   checkExclusiveLockSkip,
   createInboxProposal,
   insertMemoryEventInTx,
@@ -2084,6 +2085,7 @@ export function recentlyChangedMemoryIds(dataDir, sinceMs) {
       SELECT DISTINCT memory_id FROM memory_revisions WHERE ts >= ? OR rolled_back_ms >= ?
       UNION SELECT memory_id FROM memory_events WHERE ts >= ?
         AND (event_type='used' OR (event_type='delivered' AND channel='memory_get'))
+        AND NOT (${EVOLVE_MEMORY_EVENT_SQL})
     `).iterate(sinceMs, sinceMs, sinceMs)) ids.add(row.memory_id);
   } catch { /* 不可读时仍按正文时间和原命中时间筛选 */ }
   finally { db?.close(); }

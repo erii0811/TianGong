@@ -2864,7 +2864,7 @@ export function createCdpBridge(options = {}) {
           .filter((m) => !healthFilter || m.health === healthFilter)
           .filter((m) => !sourceFilter || (sourceFilter === 'external' ? m.sourceType === 'external' : m.sourceType !== 'external'))
           .filter((m) => !changedIds || changedIds.has(m.id) ||
-            Number(m.updatedMs || 0) >= changedSinceMs || Number(m.lastHitMs || 0) >= changedSinceMs)
+            Number(m.updatedMs || 0) >= changedSinceMs || Number(m.lastUsedMs ?? m.lastHitMs ?? 0) >= changedSinceMs)
           .map((m) => enrichEvolutionWorkspaceMeta(m, wsLookup));
 
         if (stackTag) {
