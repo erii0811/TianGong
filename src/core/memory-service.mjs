@@ -884,7 +884,9 @@ export function applyMemoryPatch(memoryId, patch, {
       // 撤销同名重记会恢复原送达状态，不能覆盖其后的修订或尚未对账的手改。
       const current = readMemorySnapshotInTx(db, memoryId);
       if (!current) return { ok: false, code: 'NOT_FOUND' };
-      if (!isDeepStrictEqual(current, reactivation.after) || !isMemoryHealthFileCurrent(db, current, ctx, true)) {
+      // 命中由 Hook 单独累计，既不属于本次重记的内容，也不能因撤销而丢失。
+      const expected = { ...reactivation.after, hitCount: current.hitCount, lastHitMs: current.lastHitMs };
+      if (!isDeepStrictEqual(current, expected) || !isMemoryHealthFileCurrent(db, current, ctx, true)) {
         return fail('CONFLICT', '重记后内容或送达状态已变化，请先核对当前版本');
       }
     }

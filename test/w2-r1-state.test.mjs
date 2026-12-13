@@ -269,6 +269,41 @@ test('同文保存不会清除冲突、解除面板 T0 或跳过置顶，使用�
   assert.equal(get(ids[5]).status, 'archived');
 });
 
+test('重记后命中提醒只改变统计，撤销与反向撤销保留新增命中，手改正文仍受保护', t => {
+  for (const archived of [false, true]) {
+    const { at, save, daily, get, index } = fixture(t);
+    const name = archived ? '重新启用归档' : '重新启用提醒';
+    const { id } = save(name);
+    daily(30);
+    if (archived) daily(60);
+    const original = get(id);
+    const day = archived ? 61 : 59;
+    const saved = save(name, day, { body: '重新确认的正文' });
+    assert.equal(recordMemoryHits([id], at(day, 50)).updated, 1);
+    const undo = rollbackMemoryRevision(saved.revisionId, at(day, 100));
+    assert.equal(undo.ok, true, undo.message);
+    assert.equal(get(id).guidance, original.guidance);
+    assert.equal(get(id).status, original.status);
+    assert.equal(get(id).hitCount, 1);
+    assert.equal(get(id).lastHitMs, at(day, 50).now);
+    assert.deepEqual(index(), []);
+    // 旧的命中记录也可能在撤销之后才被归并。
+    assert.equal(recordMemoryHits([id], at(day, 150)).updated, 1);
+    const redo = rollbackMemoryRevision(undo.revisionId, at(day, 200));
+    assert.equal(redo.ok, true, redo.message);
+    assert.equal(get(id).guidance, '重新确认的正文');
+    assert.equal(get(id).hitCount, 2);
+    assert.equal(get(id).lastHitMs, at(day, 150).now);
+    assert.deepEqual(index(), [[id, 'T1']]);
+    const file = get(id).filePath;
+    const edited = readFileSync(file, 'utf8') + '\n用户手动追加\n';
+    writeFileSync(file, edited);
+    assert.equal(rollbackMemoryRevision(redo.revisionId, at(day, 300)).code, 'CONFLICT');
+    assert.equal(getMemoryRevision(redo.revisionId, at(day)).rolledBackMs, null);
+    assert.equal(readFileSync(file, 'utf8'), edited);
+  }
+});
+
 test('重新保存后可撤销、反向撤销，后续手动档位不能被旧操作覆盖', t => {
   const { at, save, daily, get, index } = fixture(t);
   const { id } = save('再次确认');
