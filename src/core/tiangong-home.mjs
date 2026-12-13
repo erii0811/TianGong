@@ -147,6 +147,12 @@ export function getTiangongMemoryDir(opts) {
  * 缺失的后缀允许新建。用户手工链接的文件由用户管理，原子替换会把链接拆成两份，故不接管。
  */
 export function isManagedHomePath(home, path, { directory = false } = {}) {
+  return Boolean(inspectManagedHomePath(home, path, directory, false));
+}
+
+// 逐段检查时保留末段的文件信息，供只读索引直接核对大小和纳秒时间戳。
+// 缺失的后缀可新建，但不能把已检查的父目录误作文件。
+function inspectManagedHomePath(home, path, directory, bigint) {
   try {
     const root = resolve(home);
     const rel = relative(root, resolve(path));
@@ -154,9 +160,10 @@ export function isManagedHomePath(home, path, { directory = false } = {}) {
     const parts = rel.split(sep);
     let current = root;
     let last = root;
+    let leaf;
     for (let i = 0; i < parts.length; i += 1) {
       current = join(current, parts[i]);
-      const st = lstatSync(current, { throwIfNoEntry: false });
+      const st = lstatSync(current, { throwIfNoEntry: false, bigint: bigint && i === parts.length - 1 });
       if (!st) break;
       if (st.isSymbolicLink()) return false;
       if (directory || i < parts.length - 1) {
@@ -165,10 +172,13 @@ export function isManagedHomePath(home, path, { directory = false } = {}) {
         return false;
       }
       last = current;
+      if (i === parts.length - 1) leaf = st;
     }
-    if (last === root) return true;
-    const actual = relative(realpathSync.native(root), realpathSync.native(last));
-    return Boolean(actual) && actual !== '..' && !actual.startsWith('..' + sep) && !isAbsolute(actual);
+    if (last !== root) {
+      const actual = relative(realpathSync.native(root), realpathSync.native(last));
+      if (!actual || actual === '..' || actual.startsWith('..' + sep) || isAbsolute(actual)) return false;
+    }
+    return { leaf };
   } catch {
     return false;
   }
@@ -182,10 +192,13 @@ function checkConfigTarget(path) {
 }
 
 /** 管理目录下的可写文件。包括锁文件在内，写入前要先排除链接和不可直接使用的路径。 */
-export function assertManagedFile(root, path) {
-  if (unsafeMemoryPath(path) || lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() || !isManagedHomePath(root, path)) {
+export function assertManagedFile(root, path, { bigint = false } = {}) {
+  const checked = !unsafeMemoryPath(path) && !lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() &&
+    inspectManagedHomePath(root, path, false, bigint);
+  if (!checked) {
     throw new Error('文件路径含疑似凭据、链接或不在指定目录内，已保留原件');
   }
+  return checked.leaf;
 }
 
 /** 对用户可能手改的配置与管理记录，在替换前再次比对原始字节，防止覆盖并发修改。 */

@@ -1050,11 +1050,15 @@ export function classifyShellCommand(commandText, depth = 0, initialInScratchDir
 export function resolveTranscriptPath(payload, { appDataDir } = {}) {
   const direct = String(payload?.transcriptPath || '').trim();
   if (direct && existsSync(direct)) return direct;
+  const fallback = defaultTranscriptPath(payload, appDataDir);
+  return fallback && existsSync(fallback) ? fallback : '';
+}
 
+function defaultTranscriptPath(payload, appDataDir) {
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return '';
 
-  const fallback = join(
+  return join(
     getAntigravityRoot(appDataDir),
     'brain',
     conversationId,
@@ -1062,18 +1066,32 @@ export function resolveTranscriptPath(payload, { appDataDir } = {}) {
     'logs',
     'transcript.jsonl'
   );
-  return existsSync(fallback) ? fallback : '';
+}
+
+// 情境提醒只需条目。一次 stat 同时确认直接路径存在和读取范围，只有路径缺失才回退。
+export function readInvocationTranscriptTail(payload, appDataDir, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
+  const direct = String(payload?.transcriptPath || '').trim();
+  if (direct) {
+    const entries = readTailIfPresent(direct, maxBytes);
+    if (entries) return entries;
+  }
+  const fallback = defaultTranscriptPath(payload, appDataDir);
+  return fallback && fallback !== direct ? readTranscriptTailEntries(fallback, maxBytes) : [];
 }
 
 export function readTranscriptTailEntries(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
-  if (!filePath || !existsSync(filePath)) return [];
-  let st;
+  return filePath ? readTailIfPresent(filePath, maxBytes) ?? [] : [];
+}
+
+function readTailIfPresent(filePath, maxBytes) {
+  let size;
   try {
-    st = statSync(filePath);
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    if (!st) return null;
+    size = st.size;
   } catch {
     return [];
   }
-  const size = Number(st.size || 0);
   if (size <= 0) return [];
 
   let text = '';

@@ -8,7 +8,6 @@
 import {
   appendFileSync,
   closeSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -16,7 +15,8 @@ import {
   renameSync,
   statSync,
   unlinkSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -119,7 +119,7 @@ function inspectLockPath(lockPath, noWait = false) {
   try {
     const st = noWait ? lstatSync(lockPath, { throwIfNoEntry: false }) : lstatSync(lockPath);
     if (!st) return { kind: 'missing' };
-    if (st.isFile()) return { kind: 'file' };
+    if (st.isFile()) return st.nlink > 1 ? { kind: 'unusable', detail: '是硬链接' } : { kind: 'file' };
     if (st.isDirectory()) return { kind: 'unusable', detail: '被目录占用' };
     if (st.isSymbolicLink()) return { kind: 'unusable', detail: '是符号链接' };
     return { kind: 'unusable', detail: '不是普通文件' };
@@ -128,6 +128,58 @@ function inspectLockPath(lockPath, noWait = false) {
     if (NON_TRANSIENT_LOCK_CODES.has(err?.code)) return { kind: 'unusable', detail: err.code };
     return { kind: 'unknown' };
   }
+}
+
+// 仅在创建失败时解析现有锁、处理宽限期和退避，首次成功取锁无需编译这段逻辑。
+function handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak) {
+  const code = err?.code;
+  if (code === 'EEXIST') {
+    permissionStreak = 0;
+    const found = inspectLockPath(lockPath);
+    if (found.kind === 'unusable') throw lockUnusableError(lockPath, found.detail);
+    if (found.kind === 'file') {
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        let parsed = null;
+        try {
+          parsed = raw ? JSON.parse(raw) : null;
+        } catch {
+          parsed = null;
+        }
+        const at = Number(parsed?.at || 0);
+        const pid = Number(parsed?.pid || 0);
+        let isStale = (at > 0 && Date.now() - at > staleMs) || (pid > 0 && !isPidAlive(pid));
+        if (!isStale && !(at > 0) && !(pid > 0)) {
+          // 空锁或内容残缺的锁（进程在「创建锁」与「写入锁内容」之间崩溃留下）：写入只需几毫秒，
+          // 按修改时间超过宽限期（不超过 staleMs）即视为过期，避免永远取不到锁
+          const mtimeMs = Number(statSync(lockPath).mtimeMs || 0);
+          isStale = mtimeMs > 0 && Date.now() - mtimeMs > Math.min(staleMs, EMPTY_LOCK_GRACE_MS);
+        }
+        if (isStale) {
+          try { unlinkSync(lockPath); return 0; } catch { /* 按冲突处理 */ }
+        }
+      } catch (readErr) {
+        if (NON_TRANSIENT_LOCK_CODES.has(readErr?.code)) throw lockUnusableError(lockPath, readErr.code);
+        // 其余（锁文件正在写入、刚被释放、被短暂占用）短暂等待后重试
+      }
+    }
+    // 锁刚被释放（missing）或暂时查不到（unknown）：同样短暂等待后重试
+    if (Date.now() >= deadline) {
+      throw new Error(`获取文件锁超时：${lockPath}`);
+    }
+    sleepSyncMs(8 + (randomBytes(1)[0] % 10));
+    return permissionStreak;
+  }
+  if (NON_TRANSIENT_LOCK_CODES.has(code)) throw lockUnusableError(lockPath, code);
+  if (RETRYABLE_CODES.has(code) && Date.now() < deadline) {
+    // Windows：锁文件被别的进程短暂占用或正在删除时创建会报 EPERM / EACCES，属于暂时性；
+    // 锁路径确实不存在而仍报权限错误，是锁所在目录不可写，连续几次即放弃
+    permissionStreak = code !== 'EBUSY' && inspectLockPath(lockPath).kind === 'missing' ? permissionStreak + 1 : 0;
+    if (permissionStreak >= LOCK_PERMISSION_STREAK_LIMIT) throw err;
+    sleepSyncMs(10);
+    return permissionStreak;
+  }
+  throw err;
 }
 
 /**
@@ -140,10 +192,11 @@ function inspectLockPath(lockPath, noWait = false) {
 export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 15000 } = {}) {
   // 限时送达通常已有状态目录且锁不存在。省去重复建目录与正常缺锁的异常构造。
   const parent = dirname(lockPath);
-  if (timeoutMs !== 0 || !existsSync(parent)) mkdirSync(parent, { recursive: true });
+  const dir = timeoutMs === 0 && lstatSync(parent, { throwIfNoEntry: false });
+  if (!dir) mkdirSync(parent, { recursive: true });
+  else if (!dir.isDirectory() || dir.isSymbolicLink()) throw lockUnusableError(lockPath, '父目录不可用');
   const nonce = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
   const deadline = Date.now() + timeoutMs;
-  let acquired = false;
   let permissionStreak = 0;
 
   while (true) {
@@ -154,58 +207,13 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
     try {
       fd = openSync(lockPath, 'wx');
     } catch (err) {
-      const code = err?.code;
-      if (code === 'EEXIST') {
-        permissionStreak = 0;
-        const found = inspectLockPath(lockPath);
-        if (found.kind === 'unusable') throw lockUnusableError(lockPath, found.detail);
-        if (found.kind === 'file') {
-          try {
-            const raw = readFileSync(lockPath, 'utf8');
-            let parsed = null;
-            try {
-              parsed = raw ? JSON.parse(raw) : null;
-            } catch {
-              parsed = null;
-            }
-            const at = Number(parsed?.at || 0);
-            const pid = Number(parsed?.pid || 0);
-            let isStale = (at > 0 && Date.now() - at > staleMs) || (pid > 0 && !isPidAlive(pid));
-            if (!isStale && !(at > 0) && !(pid > 0)) {
-              // 空锁或内容残缺的锁（进程在「创建锁」与「写入锁内容」之间崩溃留下）：写入只需几毫秒，
-              // 按修改时间超过宽限期（不超过 staleMs）即视为过期，避免永远取不到锁
-              const mtimeMs = Number(statSync(lockPath).mtimeMs || 0);
-              isStale = mtimeMs > 0 && Date.now() - mtimeMs > Math.min(staleMs, EMPTY_LOCK_GRACE_MS);
-            }
-            if (isStale) {
-              try { unlinkSync(lockPath); } catch { /* noop */ }
-              continue;
-            }
-          } catch (readErr) {
-            if (NON_TRANSIENT_LOCK_CODES.has(readErr?.code)) throw lockUnusableError(lockPath, readErr.code);
-            // 其余（锁文件正在写入、刚被释放、被短暂占用）短暂等待后重试
-          }
-        }
-        // 锁刚被释放（missing）或暂时查不到（unknown）：同样短暂等待后重试
-        if (Date.now() >= deadline) {
-          throw new Error(`获取文件锁超时：${lockPath}`);
-        }
-        sleepSyncMs(8 + (randomBytes(1)[0] % 10));
-        continue;
-      }
-      if (NON_TRANSIENT_LOCK_CODES.has(code)) throw lockUnusableError(lockPath, code);
-      if (RETRYABLE_CODES.has(code) && Date.now() < deadline) {
-        // Windows：锁文件被别的进程短暂占用或正在删除时创建会报 EPERM / EACCES，属于暂时性；
-        // 锁路径确实不存在而仍报权限错误，是锁所在目录不可写，连续几次即放弃
-        permissionStreak = code !== 'EBUSY' && inspectLockPath(lockPath).kind === 'missing' ? permissionStreak + 1 : 0;
-        if (permissionStreak >= LOCK_PERMISSION_STREAK_LIMIT) throw err;
-        sleepSyncMs(10);
-        continue;
-      }
-      throw err;
+      permissionStreak = handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak);
+      continue;
     }
     try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce, at: Date.now() }), 'utf8');
+      // 锁记录只含 ASCII 数字、十六进制和固定键名。直接写入已排他打开的描述符，短写视为失败。
+      const record = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
+      if (writeSync(fd, record) !== record.length) throw new Error('文件锁写入不完整');
     } catch (writeErr) {
       // 锁内容写不进去（磁盘满等）：删掉自己刚建的空锁再报错，不留下要等宽限期才能清理的残锁
       try { closeSync(fd); } catch { /* noop */ }
@@ -215,26 +223,24 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
     } finally {
       if (fd !== null) closeSync(fd);
     }
-    acquired = true;
     break;
   }
 
   try {
     return fn();
   } finally {
-    if (acquired) {
-      try {
-        if (existsSync(lockPath)) {
-          const raw = readFileSync(lockPath, 'utf8');
-          const parsed = raw ? JSON.parse(raw) : null;
-          if (!parsed || parsed.nonce === nonce) {
-            unlinkSync(lockPath);
-          }
-        }
-      } catch {
-        // 清理锁失败忽略
-      }
-    }
+    releaseFileLock(lockPath, nonce);
+  }
+}
+
+function releaseFileLock(lockPath, nonce) {
+  try {
+    if (inspectLockPath(lockPath, true).kind !== 'file') return;
+    const raw = readFileSync(lockPath, 'utf8');
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed?.nonce === nonce) unlinkSync(lockPath);
+  } catch {
+    // 清理锁失败忽略
   }
 }
 

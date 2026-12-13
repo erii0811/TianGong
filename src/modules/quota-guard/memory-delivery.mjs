@@ -11,7 +11,7 @@
  *   情境提醒每次调用有 8ms 预算，开局补注每个会话只算一次；全链路 Fail-Open，任何异常都不阻断宿主
  */
 
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { assertManagedFile, readImportEnabledForDelivery } from '../../core/tiangong-home.mjs';
 import { externalReminderVersion, readExternalDeliveryIds } from '../../core/external-delivery-state.mjs';
 import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
@@ -57,6 +57,7 @@ import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } fro
 import { hasEscapeHatch } from './escape-hatch.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
+  readInvocationTranscriptTail,
   readTranscriptTailEntries,
   resolveTranscriptPath
 } from './live-verification-guard.mjs';
@@ -221,13 +222,12 @@ function readCachedIndex(wsHash, opts) {
     let st;
     try {
       // 缓存命中也要检查链接，添加硬链接不会改变缓存使用的文件标记。
-      assertManagedFile(resolvePluginDataDir(opts), indexPath);
-      st = statSync(indexPath, { bigint: true });
+      st = assertManagedFile(resolvePluginDataDir(opts), indexPath, { bigint: true });
     } catch {
       memoryIndexCache.delete(indexPath);
       return null;
     }
-    if (!st.isFile() || st.size <= 0n || st.size > BigInt(MAX_MEMORY_INDEX_BYTES * 2)) {
+    if (!st || st.size <= 0n || st.size > BigInt(MAX_MEMORY_INDEX_BYTES * 2)) {
       memoryIndexCache.delete(indexPath);
       return null;
     }
@@ -235,23 +235,15 @@ function readCachedIndex(wsHash, opts) {
     const cached = memoryIndexCache.get(indexPath);
     if (cached && cached.stamp === stamp) return cached.value;
 
-    let buf;
-    try {
-      buf = readFileSyncWithRetry(indexPath, { encoding: null });
-    } catch {
-      return null;
-    }
-    if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_MEMORY_INDEX_BYTES * 2) {
-      setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
-      return null;
-    }
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    // JSON 直接读 UTF-8 文本，仍在读后核对字节上限并拒绝 BOM，不能只依赖读前大小。
+    const text = readFileSyncWithRetry(indexPath);
+    if (!text || text.charCodeAt(0) === 0xfeff || Buffer.byteLength(text) > MAX_MEMORY_INDEX_BYTES * 2) {
       setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
       return null;
     }
     let parsed;
     try {
-      parsed = JSON.parse(buf.toString('utf8'));
+      parsed = JSON.parse(text);
     } catch {
       setMemoryIndexCacheEntry(indexPath, { stamp, value: null });
       return null;
@@ -824,6 +816,24 @@ function scorePathMatches(turnEntries, scope, candidates, overBudget, bump) {
   return true;
 }
 
+// 3. 关键词：任意一轮用户消息都可触发（用户消息只转一次小写）
+function scoreKeywordMatches(payload, candidates, overBudget, bump) {
+  const text = String(payload?.lastUserInput || '');
+  if (!text.trim()) return true;
+  const lowered = text.toLowerCase();
+  for (const entry of candidates) {
+    if (overBudget()) return false;
+    const score = scoreKeywordHit(entry, lowered, { lowered: true });
+    if (score <= 0) continue;
+    const context = { title: entry.title, body: entry.bodyFull || entry.guidance };
+    const spans = findContextualTriggerCredentials(context, entry.keywords);
+    const keywords = entry.keywords.filter((_, i) => !spans[i].length);
+    const safeScore = keywords.length === entry.keywords.length ? score : scoreKeywordHit({ keywords }, lowered, { lowered: true });
+    if (safeScore > 0) bump(entry, safeScore, { kind: 'keyword', value: keywords[0] });
+  }
+  return true;
+}
+
 function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries = loadDeliverableEntries(scope, ctx)) {
   const skip = new Set([...state.reminded, ...state.residentIds]);
   const candidates = entries.filter((e) => e.tier === 'T2' && !skip.has(String(e.id)));
@@ -846,8 +856,7 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
   if (Number.isFinite(invNum) && invNum >= 1) {
     const needTranscript = candidates.some((e) => e.errorCategories.length > 0 || e.errorHashes.length > 0 || e.pathGlobs.length > 0);
     if (needTranscript) {
-      const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
-      const turnEntries = transcriptPath ? sliceCurrentTurnEntries(readTranscriptTailEntries(transcriptPath, MAX_TRANSCRIPT_TAIL_BYTES)) : [];
+      const turnEntries = sliceCurrentTurnEntries(readInvocationTranscriptTail(payload, ctx?.appDataDir, MAX_TRANSCRIPT_TAIL_BYTES));
       if (overBudget()) return null;
       if (turnEntries.length > 0) {
         // 1. 报错类别（执行后提醒，100 分；精确指纹加 20 分；只有指纹的旧记忆按指纹命中 100 分）
@@ -868,23 +877,8 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
         if (candidates.some((e) => e.pathGlobs.length > 0) && !scorePathMatches(turnEntries, scope, candidates, overBudget, bump)) return null;
       }
     }
-  } else if (invNum === 0) {
-    // 3. 关键词：任意一轮用户消息都可触发（用户消息只转一次小写）
-    const userText = String(payload?.lastUserInput || '');
-    if (userText.trim()) {
-      const lowered = userText.toLowerCase();
-      for (const entry of candidates) {
-        if (overBudget()) return null;
-        const score = scoreKeywordHit(entry, lowered, { lowered: true });
-        if (score > 0) {
-          const context = { title: entry.title, body: entry.bodyFull || entry.guidance };
-          const spans = findContextualTriggerCredentials(context, entry.keywords);
-          const keywords = entry.keywords.filter((_, i) => !spans[i].length);
-          const safeScore = keywords.length === entry.keywords.length ? score : scoreKeywordHit({ keywords }, lowered, { lowered: true });
-          if (safeScore > 0) bump(entry, safeScore, { kind: 'keyword', value: keywords[0] });
-        }
-      }
-    }
+  } else if (invNum === 0 && !scoreKeywordMatches(payload, candidates, overBudget, bump)) {
+    return null;
   }
 
   if (scores.size === 0 || overBudget()) return null;
@@ -904,6 +898,39 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
     ids: picked.map((p) => p.entry.id),
     triggers: picked.map((p) => p.trigger)
   };
+}
+
+// 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
+function preparePendingReminders(s, scope, ctx, overBudget, prepareStep) {
+  let entries;
+  let available;
+  if (s.pending.some(p => p.external)) {
+    entries = loadDeliverableEntries(scope, ctx);
+    available = new Map(entries.filter(e => e.sourceType === 'external').map(e => [String(e.id), e]));
+  }
+  const queued = new Set();
+  const texts = [];
+  const deliveries = [];
+  for (const p of s.pending) {
+    if (overBudget()) return null;
+    const ids = Array.isArray(p.ids) ? p.ids : [];
+    if (p.external) {
+      const entry = ids.length === 1 && available.get(String(ids[0]));
+      if (!entry || !p.externalVersion || externalReminderVersion(entry) !== p.externalVersion) continue;
+    }
+    if (ids.some(id => queued.has(String(id)))) continue;
+    for (const id of ids) queued.add(String(id));
+    texts.push(p.text);
+    deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
+  }
+  let step;
+  if (texts.length) {
+    step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
+    if (!step || overBudget()) return null;
+    s.reminded = addIds(s.reminded, queued);
+  }
+  s.pending = [];
+  return { entries, step, deliveries };
 }
 
 /**
@@ -953,33 +980,11 @@ function deliverPreInvocation(payload, ctx, opts, nowPerf, callStartedAt) {
     const hadPending = s.pending.length > 0;
     let entries;
     if (hadPending) {
-      // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
-      let available;
-      if (s.pending.some(p => p.external)) {
-        entries = loadDeliverableEntries(scope, ctx);
-        available = new Map(entries.filter(e => e.sourceType === 'external').map(e => [String(e.id), e]));
-      }
-      const queued = new Set();
-      const texts = [];
-      for (const p of s.pending) {
-        if (overBudget()) return false;
-        const ids = Array.isArray(p.ids) ? p.ids : [];
-        if (p.external) {
-          const entry = ids.length === 1 && available.get(String(ids[0]));
-          if (!entry || !p.externalVersion || externalReminderVersion(entry) !== p.externalVersion) continue;
-        }
-        if (ids.some(id => queued.has(String(id)))) continue;
-        for (const id of ids) queued.add(String(id));
-        texts.push(p.text);
-        deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
-      }
-      if (texts.length) {
-        const step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
-        if (!step || overBudget()) return false;
-        steps.push(step);
-        s.reminded = addIds(s.reminded, queued);
-      }
-      s.pending = [];
+      const pending = preparePendingReminders(s, scope, ctx, overBudget, prepareStep);
+      if (!pending) return false;
+      entries = pending.entries;
+      if (pending.step) steps.push(pending.step);
+      deliveries.push(...pending.deliveries);
     }
 
     // 已有待送内容时留出最后四分之一给状态准备、取锁和复核，避免重载下的新候选一直挤掉队列。

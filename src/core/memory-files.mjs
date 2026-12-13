@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
@@ -24,7 +25,6 @@ export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
 export const WHY_HEADING = '**为什么：**';
 export const HOW_HEADING = '**适用条件：**';
 const MAX_MEMORY_FILE_BYTES = 256 * 1024;
-const MEMORY_UTF8 = new TextDecoder('utf-8', { fatal: true });
 // 按原始字节算哈希时最多读这么多（天工写出的记忆文件远小于此；更大的文件算不出哈希，按「对不上」处理：不删）
 const MAX_HASH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_SLUG_CHARS = 40;
@@ -164,11 +164,13 @@ export function serializeMemoryFile(mem = {}) {
 }
 
 function splitMemoryFile(text) {
-  const raw = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  let raw = String(text ?? '');
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+  if (raw.includes('\r')) raw = raw.replace(/\r\n?/g, '\n');
   const end = raw.startsWith('---\n') ? raw.indexOf('\n---', 4) : -1;
-  return end > 0
-    ? { header: raw.slice(4, end), rest: raw.slice(end + 4).replace(/^[^\n]*\n?/, '') }
-    : { header: '', rest: raw };
+  if (end < 0) return { header: '', rest: raw };
+  const newline = raw.indexOf('\n', end + 4);
+  return { header: raw.slice(4, end), rest: newline < 0 ? '' : raw.slice(newline + 1) };
 }
 
 /**
@@ -229,20 +231,25 @@ export function parseMemoryFile(text) {
 }
 
 function parseMemoryBody(rest) {
+  if (!rest.includes('**')) return { body: rest.trim(), why: '', howToApply: '' };
   const bodyLines = [];
   const whyLines = [];
   const howLines = [];
   let section = 'body';
   for (const line of rest.split('\n')) {
-    if (WHY_HEADING_RE.test(line)) {
+    // 自写文件的标题固定，直接取出正文。手工变体（英文、空白、半角冒号等）仍按原格式解析。
+    const standardWhy = line.startsWith(WHY_HEADING);
+    const standardHow = line.startsWith(HOW_HEADING);
+    const custom = !standardWhy && !standardHow && line.includes('**');
+    if (standardWhy || (custom && WHY_HEADING_RE.test(line))) {
       section = 'why';
-      const tail = line.replace(WHY_HEADING_RE, '');
+      const tail = standardWhy ? line.slice(WHY_HEADING.length).trimStart() : line.replace(WHY_HEADING_RE, '');
       if (tail.trim()) whyLines.push(tail);
       continue;
     }
-    if (HOW_HEADING_RE.test(line)) {
+    if (standardHow || (custom && HOW_HEADING_RE.test(line))) {
       section = 'how';
-      const tail = line.replace(HOW_HEADING_RE, '');
+      const tail = standardHow ? line.slice(HOW_HEADING.length).trimStart() : line.replace(HOW_HEADING_RE, '');
       if (tail.trim()) howLines.push(tail);
       continue;
     }
@@ -405,13 +412,8 @@ export function readMemoryFile(filePath, { includeBytes = false, bodyOnly = fals
       filePath, ...(hadBom ? { hadBom: true } : {}), ...(includeBytes ? { bytes: buf } : {})
     };
     // 不允许零字节（无 BOM 的 UTF-16 也可能是合法的 UTF-8 字节序列）。
-    if (buf.includes(0)) return { ...info, encodingBlocked: true };
-    let text;
-    try {
-      text = MEMORY_UTF8.decode(buf);
-    } catch {
-      return { ...info, encodingBlocked: true };
-    }
+    if (buf.includes(0) || !isUtf8(buf)) return { ...info, encodingBlocked: true };
+    const text = buf.toString('utf8', hadBom ? 3 : 0);
     return bodyOnly ? parseMemoryBody(splitMemoryFile(text).rest) : { ...parseMemoryFile(text), ...info };
   } catch {
     return null;
