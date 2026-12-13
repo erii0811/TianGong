@@ -34,9 +34,10 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 const safeId = cid => isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid;
 const clean = (value, max) => redactCredentialText(String(value || '')).slice(0, max);
 const keyOf = (id, key) => id + '/' + key;
-const deliveryKey = d => d.deliveryId ? 'event/' + d.deliveryId : 'signal/' + d.deliverySignalId;
+const deliveryKey = d => d.receiptId ? 'receipt/' + d.receiptId : d.deliveryId ? 'event/' + d.deliveryId : 'signal/' + d.deliverySignalId;
 const deliveryRef = d => d ? {
-  deliveredMs: d.ts, ...(d.deliveryId ? { deliveryId: d.deliveryId } : { deliverySignalId: d.deliverySignalId })
+  deliveredMs: d.ts, ...(d.receiptId ? { receiptId: d.receiptId } :
+    d.deliveryId ? { deliveryId: d.deliveryId } : { deliverySignalId: d.deliverySignalId })
 } : {};
 
 function parse(json) {
@@ -269,7 +270,7 @@ function attributeWorkspace(db, group, opts, plan) {
   for (const { row } of inputs) if (safeId(row.conversation_id)) ids.add(row.conversation_id);
   const conversations = [...ids];
   const summaries = metadata(root, conversations, allSummaries);
-  const { deliveries, children, timeline } = readSignalHistory(db, memories, conversations, {
+  const { deliveries, children, timeline, pending } = readSignalHistory(db, memories, conversations, {
     wsHash, untilId: Number.MAX_SAFE_INTEGER, nowMs, includeEvidence: false
   });
   const withDelivery = [...deliveries.keys()].filter(cid => summaries.has(cid));
@@ -323,8 +324,10 @@ function attributeWorkspace(db, group, opts, plan) {
         base.isSubsession = true;
         if (safeId(previous.parent_conversation_id)) base.parentConversationId = previous.parent_conversation_id;
       }
-      const type = !cid || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
-      const detail = { ...disposition(input, topic), relation, ...deliveryRef(d), features: features(topic, input) };
+      const waiting = !d && pending.get(cid)?.get(id) <= commandTs;
+      const type = !cid || waiting || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
+      const detail = { ...disposition(input, topic), relation, ...deliveryRef(d), features: features(topic, input),
+        ...(waiting ? { deliveryPending: true } : {}) };
       if (participant) participant.relatedSignal = true;
       if (type === 'failed') participant.failures.push(commandTs);
       if (topic.type === 'cmd_fail') failures.add(pairKey(cid, row.ts, row.fingerprint, payload.command));
@@ -399,7 +402,9 @@ function collectPlan(db, opts) {
   const observed = db.prepare('SELECT *,' + noiseEditSql({ untilTs: nowMs }) +
     ' AS noiseEdit FROM friction_signals WHERE ts>=? AND ts<=? AND signal_type IN (' + SIGNALS.map(() => '?').join(',') + ') ORDER BY ts,id');
   for (const row of observed.iterate(start, nowMs, ...SIGNALS)) group(row.workspace_hash).rows.push(row);
-  const delivered = db.prepare("SELECT DISTINCT workspace_hash,conversation_id FROM memory_events WHERE event_type='delivered' AND ts BETWEEN ? AND ? UNION SELECT workspace_hash,conversation_id FROM friction_signals WHERE signal_type='memory_hit' AND ts BETWEEN ? AND ?");
+  const delivered = db.prepare(`SELECT DISTINCT workspace_hash,conversation_id FROM memory_events
+    WHERE (event_type='delivered' OR (event_type='related' AND channel='memory_get')) AND ts BETWEEN ? AND ?
+    UNION SELECT workspace_hash,conversation_id FROM friction_signals WHERE signal_type='memory_hit' AND ts BETWEEN ? AND ?`);
   for (const r of delivered.iterate(cutoff, nowMs, cutoff, nowMs)) {
     if (safeId(r.conversation_id)) group(r.workspace_hash).ids.add(r.conversation_id);
   }
@@ -422,6 +427,15 @@ function collectPlan(db, opts) {
   const snapshots = new Map();
   const summaries = new Map();
   for (const g of groups.values()) attributeWorkspace(db, g, { ...opts, snapshots, summaries, corrections }, plan);
+  // 派工原件转到正确会话后，旧会话可能已经完全不在本轮参与者中。撤回仅依赖错误归属
+  // 的使用和守住证据。同键已改由另一笔有效送达证明时，沿用正常的原位更新。
+  const owner = db.prepare("SELECT conversation_id FROM memory_events WHERE id=? AND channel='dispatch_brief'");
+  for (const [key, e] of plan.previous) {
+    if (e.channel !== 'dispatch_brief' || !e.detail.deliveryId || plan.pending.has(key) ||
+        !['used', 'held'].includes(e.event_type)) continue;
+    const actual = owner.get(e.detail.deliveryId);
+    if (actual && actual.conversation_id !== e.conversation_id) plan.remove.add(e.id);
+  }
   observeFacts(db, snapshots, workspaceRoots, nowMs, plan);
   return plan;
 }

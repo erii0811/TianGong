@@ -4,7 +4,7 @@
  */
 import { join } from 'node:path';
 import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
-import { readMemoryIndex, readMemorySnapshotInTx } from './evolution-store.mjs';
+import { dispatchCandidateKey, readMemoryIndex, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { hostAllows, matchCommandPattern } from './memory-delivery-format.mjs';
 import { matchGlob } from './path-glob.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
@@ -163,6 +163,12 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
   const evidence = new Map();
   const children = new Set();
   const timeline = [];
+  const pending = new Map();
+  function notePending(cid, memoryId, ts) {
+    if (!pending.has(cid)) pending.set(cid, new Map());
+    const starts = pending.get(cid);
+    starts.set(memoryId, Math.min(starts.get(memoryId) ?? Infinity, ts));
+  }
   function remember(cid, memoryId, ts, channel, extras) {
     const memory = memories.get(memoryId);
     if (!memory || !(ts > memory.adoptedMs)) return;
@@ -178,15 +184,18 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
     const batch = conversationIds.slice(i, i + 400);
     const where = `conversation_id IN (${batch.map(() => '?').join(',')}) AND ts <= ?
       AND (workspace_hash = ? OR workspace_hash = '')`;
-    const types = includeEvidence ? "IN ('delivered', 'failed', 'missed', 'corrected', 'used', 'related')" : "= 'delivered'";
+    const types = includeEvidence ? "IN ('delivered', 'failed', 'missed', 'corrected', 'used', 'related')" : "IN ('delivered','related')";
     const events = db.prepare(`SELECT id, conversation_id, memory_id, ts, channel, is_subsession, parent_conversation_id,
         event_type, detail_json FROM memory_events WHERE ${where}
         AND event_type ${types} ORDER BY ts, id`);
     for (const e of events.iterate(...batch, nowMs, wsHash)) {
       const cid = e.conversation_id;
-      if (e.event_type !== 'delivered') {
+      const detail = parseObject(e.detail_json);
+      const receipt = e.channel === 'memory_get' && e.event_type === 'related' && detail.source === 'memory_get_receipt';
+      if (e.event_type !== 'delivered' && !receipt) {
+        if (!includeEvidence) continue;
         // 账本里的关联只对原线索生效，不能把同会话、同类别的其他失败一并归给这条记忆。
-        const { signalId } = parseObject(e.detail_json);
+        const { signalId } = detail;
         if (!Number.isSafeInteger(signalId) || signalId < 1 || !memories.has(e.memory_id)) continue;
         if (!evidence.has(signalId)) evidence.set(signalId, new Map());
         evidence.get(signalId).set(e.memory_id, cid);
@@ -198,8 +207,14 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (e.is_subsession || e.channel === 'dispatch_brief' || (e.parent_conversation_id && e.parent_conversation_id !== cid)) {
         children.add(cid);
       }
-      remember(cid, e.memory_id, e.ts, e.channel, {
-        deliveryId: e.id, parent: e.parent_conversation_id, trigger: parseObject(e.detail_json).trigger
+      // 服务端写账时模型尚未收到正文。已配对按回执时刻计，交叉窗口不凭空选一条原件。
+      const ts = e.channel === 'memory_get' && detail.receiptMs >= e.ts ? detail.receiptMs : e.ts;
+      if (e.channel === 'memory_get' && detail.requestedMs > 0 && detail.requestedMs <= ts) {
+        notePending(cid, e.memory_id, detail.requestedMs);
+      }
+      if (ts > nowMs || (receipt && detail.confirmed !== true)) continue;
+      remember(cid, e.memory_id, ts, e.channel, {
+        ...(receipt ? { receiptId: e.id } : { deliveryId: e.id }), parent: e.parent_conversation_id, trigger: detail.trigger
       });
     }
     // v0.22 的命中只有原线索，没有 delivered 事件。新版尚未归并的送达也有明确的会话编号。
@@ -217,7 +232,21 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       });
     }
   }
-  return { deliveries, children, evidence, timeline };
+  // 派工早于转录。沿用回填时核对父会话、名称和首条活动后仍待判的候选。
+  let byKey;
+  const briefs = db.prepare(`SELECT memory_id, ts, detail_json FROM memory_events
+    WHERE conversation_id='' AND channel='dispatch_brief' AND event_type='delivered' AND ts<=?
+      AND (workspace_hash=? OR workspace_hash='')`);
+  for (const row of briefs.iterate(nowMs, wsHash)) {
+    if (!(row.ts > memories.get(row.memory_id)?.adoptedMs)) continue;
+    const { pendingWorkers } = parseObject(row.detail_json);
+    if (!Array.isArray(pendingWorkers)) continue;
+    byKey ??= new Map(conversationIds.map(cid => [dispatchCandidateKey(cid), cid]));
+    for (const hash of pendingWorkers) {
+      if (byKey.has(hash)) notePending(byKey.get(hash), row.memory_id, row.ts);
+    }
+  }
+  return { deliveries, children, evidence, timeline, pending };
 }
 
 function addChildSessions(children, ids, appDataDir) {
@@ -244,7 +273,7 @@ export function annotateRecurrences(db, topics, memories, opts) {
     for (const { row } of topic.rows) if (row.conversation_id) conversations.add(row.conversation_id);
   }
   if (!memories.size) return;
-  const { deliveries, children, evidence } = readSignalHistory(db, memories, [...conversations], opts);
+  const { deliveries, children, evidence, pending } = readSignalHistory(db, memories, [...conversations], opts);
   for (const topic of topics) {
     for (const { row, payload } of topic.rows) {
       if (payload.isChild === true || (payload.parentConversationId && payload.parentConversationId !== row.conversation_id)) {
@@ -270,7 +299,7 @@ export function annotateRecurrences(db, topics, memories, opts) {
         if (!(adoptedMs > 0 && actionMs > adoptedMs)) continue;
         if (conv) sessions.add(conv);
         const delivery = deliveries.get(conv)?.get(memoryId);
-        const delivered = Boolean(delivery && delivery.ts < actionMs);
+        const delivered = delivery && delivery.ts < actionMs ? true : pending.get(conv)?.get(memoryId) <= actionMs ? null : false;
         recurrences.push({
           signalId: row.id, ts: row.ts, conv, via, isChild: Boolean(conv && children.has(conv)), delivered,
           ...(delivered ? { deliveredMs: delivery.ts, channel: delivery.channel } : {})

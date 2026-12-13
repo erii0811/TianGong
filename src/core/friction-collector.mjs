@@ -321,7 +321,7 @@ function parseMemoryGetIds(args) {
 
 // 仅接受本次请求实际返回的条目。回执正文（含记忆全文）不落盘，入队只留编号和时间。
 function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
-  if (!call.ts || entry.is_error || entry.isError || entry.error || entry.ok === false) return null;
+  if (!call.ts || !Array.isArray(call.ids) || entry.is_error || entry.isError || entry.error || entry.ok === false) return null;
   const structured = entry.structuredContent ?? entry.structured_content;
   let receiptTs = parseEntryTimestampMs(entry, 0);
   const text = typeof entry.content === 'string' ? entry.content.trim() : '';
@@ -329,7 +329,7 @@ function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
   const completed = Date.parse(header[1] || '');
   if (completed > 0) receiptTs = Math.max(receiptTs, completed);
   if (receiptTs < call.ts) return null;
-  let ids;
+  let ids, numbered = true;
   if (structured) {
     if (structured.ok !== true || !Array.isArray(structured.items)) return null;
     ids = call.ids.filter(id => structured.items.some(item => item?.id === id));
@@ -337,6 +337,7 @@ function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
     const body = text.slice(header[0].length).trimStart();
     if (call.ids.length === 1 && /^(?:成功|success)$/i.test(body)) {
       ids = call.ids;
+      numbered = false;
     } else {
       // formatMemoryGetResult 的首行必须是记忆标题，错误回执里引用标题不算成功。
       if (!/^#\d+ \[[a-z_]+\] /.test(body)) return null;
@@ -348,7 +349,7 @@ function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
     }
   }
   if (!ids.length) return null;
-  const sig = { signalType: 'memory_get_call', ts: call.ts, receiptTs, conversationId, workspaceHash, ids };
+  const sig = { signalType: 'memory_get_call', ts: call.ts, receiptTs, conversationId, workspaceHash, ids, numbered };
   sig.uid = computeSignalUid({ ...sig, target: [receiptTs, call.callKey || call.index, ...ids].join(',') });
   return sig;
 }
@@ -1880,9 +1881,11 @@ function dispatchWorkers(parentId, names, appDataDir, brainDir) {
   for (const worker of workers) {
     const cid = worker.conversationId;
     if (!names.has(worker.agentName.trim().toLowerCase()) || !isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
-    const file = transcriptPathFor(brainDir, cid);
-    if (!isManagedHomePath(dirname(brainDir), file)) continue;
-    const startedMs = parseEntryTimestampMs(readTranscriptFirstEntry(file), 0);
+    const plain = transcriptPathFor(brainDir, cid);
+    const starts = [plain, join(dirname(plain), 'transcript_full.jsonl')]
+      .filter(file => isManagedHomePath(dirname(brainDir), file))
+      .map(file => parseEntryTimestampMs(readTranscriptFirstEntry(file), 0)).filter(Boolean);
+    const startedMs = starts.length ? Math.min(...starts) : 0;
     matches.push({ conversationId: cid, agentName: worker.agentName, modifiedMs: worker.modifiedMs, startedMs });
   }
   return matches;

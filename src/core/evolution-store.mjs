@@ -3817,28 +3817,21 @@ function pendingDispatchGroups(dataDir, sinceTs) {
       SELECT parent_conversation_id, CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.workerName') END AS name,
              COUNT(*) AS n
       FROM memory_events
-      WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND conversation_id = '' AND ts >= ?
+      WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND ts >= ?
+        AND (conversation_id = '' OR CASE WHEN json_valid(detail_json)
+          THEN json_extract(detail_json,'$.workerStartedMs') IS NULL END)
       GROUP BY parent_conversation_id, name
     `).all(sinceTs);
   } finally { db.close(); }
 }
 
 const workerKey = name => String(name || '').trim().toLowerCase();
+export const dispatchCandidateKey = cid => createHash('sha256').update(cid).digest('hex').slice(0, 24);
 
-function dispatchOwner(workers, assigned, start, next, singleBatch) {
-  let summaryOnly = '';
-  for (const w of workers) {
-    if (assigned.has(w.conversationId) || (w.modifiedMs && w.modifiedMs < start)) continue;
-    if (w.startedMs) {
-      if (w.startedMs >= start && w.startedMs < next) return w.conversationId;
-    } else if (!('startedMs' in w || 'modifiedMs' in w)) {
-      return w.conversationId;
-    } else if (singleBatch && w.modifiedMs >= start) {
-      // 没有转录时，最后修改时间只能排除早已结束的会话。剩余多个候选时等下一轮。
-      summaryOnly = summaryOnly === '' ? w.conversationId : null;
-    }
-  }
-  return summaryOnly;
+function validDispatchStart(worker, start, next) {
+  if (!('startedMs' in worker || 'modifiedMs' in worker)) return true; // 兼容旧的显式有序映射
+  if (worker.modifiedMs && worker.modifiedMs < start) return false;
+  return worker.startedMs >= start && worker.startedMs < next;
 }
 
 /**
@@ -3893,25 +3886,53 @@ export function backfillDispatchBriefConversations({
         if (row.conversation_id) assigned.add(row.conversation_id);
         const group = groups.get(row.parent_conversation_id)?.get(workerKey(safeParseJsonObject(row.detail_json).workerName));
         if (!group) continue;
-        if (!group.batches.has(row.ts)) group.batches.set(row.ts, { ts: row.ts, ids: [] });
+        if (!group.batches.has(row.ts)) group.batches.set(row.ts, { ts: row.ts, rows: [] });
         const batch = group.batches.get(row.ts);
         if (row.conversation_id) batch.owner = row.conversation_id;
-        else batch.ids.push(row.id);
+        batch.rows.push(row);
       }
-      const stmt = db.prepare("UPDATE memory_events SET conversation_id = ? WHERE id = ? AND conversation_id = ''");
+      const stmt = db.prepare(`UPDATE memory_events SET conversation_id = ?,
+        detail_json = json_patch(detail_json, ?) WHERE id = ? AND conversation_id = ?`);
       let n = 0;
       for (const names of groups.values()) {
         for (const { workers, batches } of names.values()) {
           const timeline = [...batches.values()];
+          // 旧版本只凭摘要最后修改时间就填入了会话。实际开始时间可证伪原归属，
+          // 先释放冲突，再整批重配。摘要/转录暂不可读不撤销先前的记录。
+          const byId = new Map(workers.map(w => [w.conversationId, w]));
           for (const [i, batch] of timeline.entries()) {
-            if (!batch.ids.length) continue;
+            if (batch.ts < since || !batch.owner) continue;
+            const prior = byId.get(batch.owner);
             const next = timeline[i + 1]?.ts ?? Infinity;
-            const owner = batch.owner || dispatchOwner(workers, assigned, batch.ts, next, timeline.length === 1);
-            if (!owner) continue;
-            assigned.add(owner);
-            for (const id of batch.ids) {
-              if (stmt.run(owner, id).changes !== 1) throw new Error('派工补注回填不完整');
-              n++;
+            if (prior && (prior.startedMs || prior.modifiedMs < batch.ts && prior.modifiedMs > 0)
+                && !validDispatchStart(prior, batch.ts, next)) {
+              assigned.delete(batch.owner);
+              batch.owner = '';
+            }
+          }
+          for (const [i, batch] of timeline.entries()) {
+            if (batch.ts < since) continue;
+            const next = timeline[i + 1]?.ts ?? Infinity;
+            const worker = batch.owner ? byId.get(batch.owner) :
+              workers.find(w => !assigned.has(w.conversationId) && validDispatchStart(w, batch.ts, next));
+            const owner = batch.owner || worker?.conversationId || '';
+            if (owner) assigned.add(owner);
+            // 只把同父同名、尚无首条时间的候选交给归因器等待。已明确早于派工的旧 worker
+            // 不能再被另一次仅凭摘要的判断变回未决。摘要暂不可用时保留上轮未决证据。
+            const waiting = owner ? [] : workers.filter(w => !assigned.has(w.conversationId) &&
+              !w.startedMs && (!w.modifiedMs || w.modifiedMs >= batch.ts))
+              .map(w => dispatchCandidateKey(w.conversationId)).sort();
+            for (const row of batch.rows) {
+              const changed = owner !== row.conversation_id;
+              const old = safeParseJsonObject(row.detail_json);
+              const workerStartedMs = worker?.startedMs || (!changed && old.workerStartedMs) || null;
+              const pendingWorkers = !owner && !workers.length ? old.pendingWorkers : waiting.length ? waiting : null;
+              if (!changed && (old.workerStartedMs || null) === workerStartedMs &&
+                  JSON.stringify(old.pendingWorkers || null) === JSON.stringify(pendingWorkers || null)) continue;
+              if (stmt.run(owner, JSON.stringify({ workerStartedMs, pendingWorkers }), row.id, row.conversation_id).changes !== 1) {
+                throw new Error('派工补注回填不完整');
+              }
+              if (changed) n++;
             }
           }
         }
@@ -3924,9 +3945,53 @@ export function backfillDispatchBriefConversations({
   }
 }
 
+// 只核验这一组回执是否能由互不重复的实送覆盖，不把某一种可能的匹配当作事实写回。
+// 同一编号的请求可以有交叉但不同的时间窗，单比总数并不能排除两次读取只有同一个候选。
+function verifyReceiptGroups(proofs) {
+  const requestsByEvent = new Map();
+  for (const p of proofs) {
+    for (const id of p.candidates) {
+      if (!requestsByEvent.has(id)) requestsByEvent.set(id, []);
+      requestsByEvent.get(id).push(p);
+    }
+  }
+  const seen = new Set();
+  for (const first of proofs) {
+    if (seen.has(first) || !first.candidates.length) continue;
+    const group = new Set([first]), events = new Set();
+    for (const p of group) {
+      seen.add(p);
+      for (const id of p.candidates) {
+        if (events.has(id)) continue;
+        events.add(id);
+        for (const other of requestsByEvent.get(id)) group.add(other);
+      }
+    }
+    if (group.size > events.size || group.size > 256) continue;
+    // 在各自相交的窗口内找增广路。只保留是否覆盖全部请求的结论。
+    const matched = new Map();
+    function cover(p, tried) {
+      for (const id of p.candidates) {
+        if (tried.has(id)) continue;
+        tried.add(id);
+        if (!matched.has(id) || cover(matched.get(id), tried)) {
+          matched.set(id, p);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (![...group].every(p => cover(p, new Set()))) continue;
+    for (const p of group) {
+      p.unique = group.size === 1 && events.size === 1;
+      p.confirmed = p.unique || p.call?.numbered === true;
+    }
+  }
+}
+
 /**
- * MCP 进程取不到会话编号。按请求至成功回执的时间段、工作区及实际返回编号核验。
- * 同次读取的所有送达在同一事务用同一时间写入。缺行时保留回执，候选有歧义时不认领。
+ * 记忆正文与实际返回编号按同一次 MCP 写入的时间核对。原件可以唯一对应时回填会话；
+ * 有多个候选只记录可复核的回执证据。证据尚不足时保留关联和复查入口，不能判漏送。
  */
 export function backfillMemoryGetConversations(calls, {
   dataDir,
@@ -3937,9 +4002,9 @@ export function backfillMemoryGetConversations(calls, {
   const out = { skipped: false, updated: 0, pending: [] };
   try {
     const list = (Array.isArray(calls) ? calls : []).filter(c =>
-      c?.conversationId && c.uid && Number.isSafeInteger(c.ts) && c.ts > 0 &&
+      c?.conversationId && /^[a-f0-9]{24}$/.test(c.uid) && Number.isSafeInteger(c.ts) && c.ts > 0 &&
       Number.isSafeInteger(c.receiptTs) && c.receiptTs >= c.ts &&
-      Array.isArray(c.ids) && c.ids.length && c.ids.every(id => Number.isSafeInteger(id) && id > 0));
+      Array.isArray(c.ids) && c.ids.length && c.ids.length <= 10 && c.ids.every(id => Number.isSafeInteger(id) && id > 0));
     if (!list.length) return out;
     const since = normalizeNowMs(now) - SEVEN_DAYS_MS;
     out.pending = list.filter(c => c.receiptTs >= since).map(c => c.uid);
@@ -3947,44 +4012,76 @@ export function backfillMemoryGetConversations(calls, {
     if (!existsSync(getEvolutionDbPath(dataDir))) return out;
     return runWriteTransaction(dataDir, db => {
       const find = db.prepare(`
-        SELECT json_group_array(id) AS rows, MAX(conversation_id <> '') AS claimed FROM memory_events
+        SELECT json_group_array(json_array(id,memory_id)) AS rows, MAX(conversation_id <> '') AS claimed FROM memory_events
         WHERE memory_id IN (SELECT value FROM json_each(?)) AND event_type = 'delivered' AND channel = 'memory_get'
           AND ts BETWEEN ? AND ? AND (workspace_hash = '' OR workspace_hash = ?)
+          AND (conversation_id = '' OR json_extract(detail_json,'$.receiptUid') = ?)
         GROUP BY ts HAVING COUNT(DISTINCT memory_id) = ?
-        LIMIT 2
+        LIMIT 257
       `);
       const update = db.prepare(`
         UPDATE memory_events
         SET conversation_id = ?, parent_conversation_id = ?, is_subsession = ?,
+            detail_json = json_patch(detail_json, ?),
             workspace_hash = CASE WHEN workspace_hash = '' THEN ? ELSE workspace_hash END
-        WHERE id IN (SELECT value FROM json_each(?)) AND conversation_id = ''
+        WHERE id = ? AND conversation_id = ''
       `);
-      const pending = [];
-      const candidates = new Map();
-      const counts = new Map();
+      const prior = db.prepare(`
+        SELECT id, detail_json FROM memory_events WHERE memory_id=? AND ts BETWEEN ? AND ?
+          AND event_type='related' AND channel='memory_get' AND json_extract(detail_json,'$.source')='memory_get_receipt'
+      `);
+      const setProof = db.prepare("UPDATE memory_events SET detail_json=? WHERE id=? AND detail_json<>?");
+      const removeProof = db.prepare("DELETE FROM memory_events WHERE id=?");
+      const pending = new Set();
+      const proofs = new Map();
+      const key = (id, uid) => id + '/' + uid;
       for (const call of list) {
         const end = Math.min(call.receiptTs, call.ts + windowMs);
-        const matches = find.all(JSON.stringify(call.ids), call.ts, end, call.workspaceHash || '', call.ids.length);
-        if (!matches.length) {
-          if (call.receiptTs >= since) pending.push(call.uid);
+        const matches = find.all(JSON.stringify(call.ids), call.ts, end, call.workspaceHash || '', call.uid, call.ids.length);
+        if (matches.some(m => m.claimed)) continue; // 上一轮已回填，不能顺延认领第二笔
+        const rows = matches.flatMap(m => JSON.parse(m.rows));
+        for (const memoryId of call.ids) {
+          const candidates = rows.filter(([, id]) => id === memoryId).map(([id]) => id).sort((a, b) => a - b);
+          const proof = { memoryId, call, candidates: candidates.length > 256 ? [] : candidates };
+          // 同一时间窗的其他成功回执可能出现在前几轮。它们占用的候选不能重复分给后来者。
+          for (const row of prior.iterate(memoryId, call.ts, Math.max(call.receiptTs, end + windowMs))) {
+            const detail = safeParseJsonObject(row.detail_json);
+            if (detail.receiptUid === call.uid) proof.priorId = row.id;
+            else if (detail.confirmed && detail.requestedMs <= end && Array.isArray(detail.candidates)) {
+              const k = key(memoryId, detail.receiptUid);
+              if (!proofs.has(k)) proofs.set(k, { candidates: detail.candidates });
+            }
+          }
+          proofs.set(key(memoryId, call.uid), proof);
+        }
+      }
+      verifyReceiptGroups([...proofs.values()]);
+      let updated = 0;
+      for (const { memoryId, call, candidates, unique, confirmed, priorId } of proofs.values()) {
+        if (!call) continue;
+        const receipt = { requestedMs: call.ts, receiptMs: call.receiptTs, receiptUid: call.uid };
+        if (unique && call.ids.every(id => proofs.get(key(id, call.uid))?.unique)) {
+          const changes = update.run(safeIdentifier(call.conversationId), safeIdentifier(call.parentConversationId),
+            call.isSubsession ? 1 : 0, JSON.stringify(receipt), safeIdentifier(call.workspaceHash), candidates[0]).changes;
+          if (changes !== 1) throw new Error('全文送达回填不完整');
+          if (priorId) removeProof.run(priorId);
+          updated++;
           continue;
         }
-        // 先统计全部会话的候选，再更新。已认领的事件仍参与检查，防止重读回执时顺延认领另一笔。
-        if (matches.length !== 1 || matches[0].claimed) continue;
-        const rows = JSON.parse(matches[0].rows);
-        if (rows.length !== call.ids.length) continue;
-        candidates.set(call, rows);
-        for (const id of rows) counts.set(id, (counts.get(id) || 0) + 1);
+        if (!confirmed && call.receiptTs >= since) pending.add(call.uid);
+        const detail = { source: 'memory_get_receipt', ...receipt, confirmed: Boolean(confirmed), candidates };
+        if (priorId) {
+          const json = JSON.stringify(detail);
+          setProof.run(json, priorId, json);
+        } else {
+          insertMemoryEventInTx(db, {
+            memoryId, ts: call.receiptTs, eventType: 'related', channel: 'memory_get', detail,
+            conversationId: call.conversationId, parentConversationId: call.parentConversationId,
+            isSubsession: call.isSubsession, workspaceHash: call.workspaceHash
+          });
+        }
       }
-      let updated = 0;
-      for (const [call, rows] of candidates) {
-        if (rows.some(id => counts.get(id) !== 1)) continue;
-        const changes = update.run(safeIdentifier(call.conversationId), safeIdentifier(call.parentConversationId),
-          call.isSubsession ? 1 : 0, safeIdentifier(call.workspaceHash), JSON.stringify(rows)).changes;
-        if (changes !== rows.length) throw new Error('全文送达回填不完整');
-        updated += changes;
-      }
-      return { skipped: false, updated, pending };
+      return { skipped: false, updated, pending: [...pending] };
     });
   } catch {
     return out;
