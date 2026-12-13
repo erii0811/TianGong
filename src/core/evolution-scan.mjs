@@ -1,6 +1,6 @@
 /**
  * 天工（TianGong）主动演进语义提炼：主题聚类扫描、审阅水位与定点取证
- * - scan：按报错类别把原始摩擦线索聚为主题，附命令/报错样本、涉及会话、已修复示例与已覆盖清单（只读）
+ * - scan：按类别聚合命令、纠正、降级与记忆意图；附样本、跨工作区计数、关联记忆、复发与实际送达
  * - mark-reviewed：按 scan 返回的 untilId / cutoffTs 确定性重算同一批线索并标记已审阅（含窗口外过期线索）
  * - evidence：按聚类键定点抽取 transcript 上下文（失败输出与随后的处置步骤）
  * - 输出里的样本、取证片段与时间线一律先脱敏再截断，整体再脱敏一次（经命令输出与「天工演进」本轮目录交给提炼会话）
@@ -8,7 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, sleepSyncMs } from './atomic-fs.mjs';
 import { getAntigravityRoot } from './antigravity-db.mjs';
@@ -18,6 +18,10 @@ import {
   isNoiseErrorCategory
 } from './error-fingerprint.mjs';
 import { EVOLVE_SIGNAL_TYPES } from './evolution-contract.mjs';
+import { annotateRecurrences, readScanMemories } from './evolution-attribution.mjs';
+import { correctionLabel, degradeReasonLabel } from './evolution-feedback.mjs';
+import { noiseEditSql } from './evolution-noise.mjs';
+import { failedTestFile } from './evolution-test-failure.mjs';
 import { evaluateSingleMemoryAnchors } from './evolution-engine.mjs';
 import {
   getEvolutionDbPath,
@@ -29,11 +33,13 @@ import {
   canonicalEditFileKey,
   extractCommandOutcome,
   extractToolCallsFromEntry,
-  isAgentScratchPath
+  isAgentScratchPath,
+  transcriptEntryHash
 } from './friction-collector.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { cleanUserInputText } from './memory-intent.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
-import { resolveTiangongHomeForData } from './tiangong-home.mjs';
+import { assertManagedFile, resolveTiangongHomeForData } from './tiangong-home.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
@@ -68,6 +74,7 @@ const MAX_REVIEW_TICKET_BYTES = 4 * 1024 * 1024;
 const MAX_BUSY_RETRIES = 6;
 
 const SHELL_LEVEL_SET = new Set(SHELL_LEVEL_ERROR_CATEGORIES);
+const SEMANTIC_TYPES = new Set(['user_feedback', 'degrade_event', 'memory_intent']);
 const SCRIPT_RUNNERS = new Set(['node', 'python', 'python3', 'py', 'pwsh', 'powershell', 'bun', 'deno', 'tsx', 'ts-node']);
 const CMD_WRAPPER_RE = /^command exited with code \d+\.?\s*(?:command output:)?\s*/i;
 const HEADER_LINE_RE = /^(?:Created At|Completed At):[^\n]*\n?/gim;
@@ -87,10 +94,17 @@ const CATEGORY_HINTS = Object.freeze({
   timeout: '执行超时',
   git_error: 'Git 操作失败',
   other: '未归类报错（按原始指纹聚合）',
-  repeat_file_edit: '同一文件在单会话内被反复编辑（>=4 次）：需结合取证判断是正常迭代还是反复试错',
+  repeat_file_edit: '反复编辑：跨会话或与失败交替时结合取证判断；旧记录可能缺少交替标记',
   gate_intercept: '天工门禁拦截：反复拦截可能意味着流程习惯需调整或门禁阈值需校准',
   review_defect: '审查发现的缺陷模式'
 });
+
+function topicHint({ type, category }) {
+  if (type === 'user_feedback') return '用户纠正：' + correctionLabel(category);
+  if (type === 'degrade_event') return '降级原因：' + degradeReasonLabel(category);
+  if (type === 'memory_intent') return '显式记忆意图：核对成功回执、已有记录与待审提案，避免重复补记';
+  return Object.hasOwn(CATEGORY_HINTS, category) ? CATEGORY_HINTS[category] : CATEGORY_HINTS[type] || '';
+}
 
 // =============================================================================
 // 1. 通用辅助
@@ -121,15 +135,6 @@ function safeParseObject(raw) {
     return val && typeof val === 'object' && !Array.isArray(val) ? val : {};
   } catch {
     return {};
-  }
-}
-
-function safeParseArray(raw) {
-  try {
-    const val = JSON.parse(String(raw || '[]'));
-    return Array.isArray(val) ? val : [];
-  } catch {
-    return [];
   }
 }
 
@@ -176,14 +181,6 @@ function resolveCommandTool(command, program) {
   return prog;
 }
 
-function extractTestTarget(command, program) {
-  const text = String(command || '');
-  const m = /([\w.-]+\.test\.[cm]?[jt]sx?)/i.exec(text);
-  if (m) return m[1].toLowerCase();
-  if (/\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b/i.test(text)) return 'npm-test';
-  return String(program || '').trim().toLowerCase() || 'unknown';
-}
-
 // =============================================================================
 // 2. 主题聚类与确定性线索选取
 // =============================================================================
@@ -195,16 +192,17 @@ function safeIdentifier(raw, clean = redactCredentialText(raw)) {
   return 'redacted-' + createHash('sha256').update(String(raw)).digest('hex').slice(0, 24);
 }
 
-function clusterInput(source, payload) {
-  const raw = payload && typeof payload === 'object' ? payload : safeParseObject(source?.payload_json);
+export function prepareEvolutionSignal(source, payload = null) {
+  const input = payload ?? source?.payload;
+  const raw = input && typeof input === 'object' ? input : safeParseObject(source?.payload_json);
   const checked = redactCredentialsDeep(raw);
   const data = checked.failed ? {} : checked.value;
-  for (const key of ['program', 'filePath', 'rule']) {
+  for (const key of ['program', 'filePath', 'testFile', 'rule', 'category', 'trigger']) {
     if (!checked.failed && typeof raw[key] === 'string') data[key] = safeIdentifier(raw[key], data[key]);
   }
-  const conv = String(source?.conversation_id || '');
+  const conv = String(source?.conversation_id ?? source?.conversationId ?? '');
   const row = {
-    id: source?.id, ts: source?.ts,
+    id: source?.id, ts: source?.ts, noiseEdit: source?.noiseEdit === 1,
     signal_type: safeIdentifier(String(source?.signal_type ?? source?.signalType ?? '')),
     fingerprint: safeIdentifier(String(source?.fingerprint || '')),
     target: redactCredentialText(source?.target),
@@ -218,18 +216,25 @@ function clusterInput(source, payload) {
  * 计算单条原始线索的聚类描述（噪声线索返回 { noise: true }）
  */
 export function deriveSignalCluster(row, payload = null) {
-  return describeCluster(clusterInput(row, payload));
+  return describeCluster(prepareEvolutionSignal(row, payload));
 }
 
 function describeCluster({ row, payload: data }) {
   const type = row.signal_type.trim();
   const fp = row.fingerprint.trim();
 
+  if (SEMANTIC_TYPES.has(type)) {
+    const category = clip(data.category || (type === 'memory_intent' && data.trigger) || row.target, 80) || 'unknown';
+    return { key: type + ':' + category, type, category, tool: '' };
+  }
+
   if (type === 'cmd_fail') {
     const errText = [data.errorSummary, data.normalizedError].filter(Boolean).join('\n') || String(row?.target || '');
-    const category = classifyErrorCategory(errText);
-    if (isNoiseErrorCategory(category)) return { noise: true, category };
+    const original = typeof data.category === 'string' && data.category || classifyErrorCategory(errText);
+    if (isNoiseErrorCategory(original)) return { noise: true, category: original };
     const command = String(data.command || row?.target || '');
+    const testFile = typeof data.testFile === 'string' ? data.testFile : failedTestFile(command, errText, original);
+    const category = testFile === null ? original : 'test_failure';
     const program = String(data.program || '').trim().toLowerCase() ||
       String(extractCommandProgram(command.replace(/^[\s"'`]+/, '')) || '').trim().toLowerCase() ||
       'unknown';
@@ -240,7 +245,8 @@ function describeCluster({ row, payload: data }) {
       return { key: `cmd_fail:${category}`, type, category, tool: '' };
     }
     if (category === 'test_failure') {
-      const target = extractTestTarget(command, program);
+      // 沿用 test/ 直属文件的既有主题键，其他目录保留相对路径，避免不同子包同名测试合并。
+      const target = (testFile || 'unknown').replace(/^test\/(?=[^/]+$)/, '');
       return { key: `cmd_fail:test_failure:${target}`, type, category, tool: target };
     }
     if (category === 'unknown_cli_option') {
@@ -251,6 +257,7 @@ function describeCluster({ row, payload: data }) {
   }
 
   if (type === 'repeat_file_edit') {
+    if (row.noiseEdit) return { noise: true, category: 'noise_development_iteration' };
     const filePath = String(data.filePath || row?.target || '');
     if (isAgentScratchPath(filePath)) return { noise: true, category: 'noise_agent_scratch' };
     const fileKey = fp || canonicalEditFileKey(filePath) || 'unknown';
@@ -273,24 +280,25 @@ function compareClusters(a, b) {
     (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 
-function loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed = false }) {
+function loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs }) {
   const types = [...EVOLVE_SIGNAL_TYPES];
   const placeholders = types.map(() => '?').join(', ');
   const processedClause = includeProcessed ? '' : 'AND processed = 0';
   const rows = db.prepare(`
-    SELECT id, ts, conversation_id, signal_type, target, fingerprint, payload_json
+    SELECT id, ts, conversation_id, signal_type, target, fingerprint, payload_json,
+           ${noiseEditSql({ cutoffTs, untilId, untilTs: nowMs })} AS noiseEdit
     FROM friction_signals
     WHERE workspace_hash = ? ${processedClause}
-      AND id <= ? AND ts >= ?
+      AND id <= ? AND ts BETWEEN ? AND ? ${signalId ? 'AND id = ?' : ''}
       AND signal_type IN (${placeholders})
     ORDER BY ts ASC, id ASC
-  `).all(wsHash, untilId, cutoffTs, ...types);
+  `).all(wsHash, untilId, cutoffTs, nowMs, ...(signalId ? [signalId] : []), ...types);
 
   const clusterMap = new Map();
   const noiseIds = [];
   const noiseByCategory = {};
   for (const source of rows) {
-    const input = clusterInput(source);
+    const input = prepareEvolutionSignal(source);
     const { row, payload } = input;
     const desc = describeCluster(input);
     if (desc.noise) {
@@ -357,7 +365,28 @@ function pickSampleRows(rows, limit) {
 }
 
 function renderSample({ row, payload }, type, compact, normRoot) {
-  const base = { conv: String(row.conversation_id || ''), at: toIso(row.ts) };
+  const base = { signalId: row.id, conv: String(row.conversation_id || ''), at: toIso(row.ts) };
+  if (SEMANTIC_TYPES.has(type)) {
+    const sample = {
+      ...base, quote: clip(payload.quote, 480), contextSummary: clip(payload.contextSummary, 280)
+    };
+    if (type === 'degrade_event') {
+      sample.source = clip(payload.source || 'transcript', 40);
+      if (payload.reasonCode) sample.reasonCode = clip(payload.reasonCode, 100);
+    } else {
+      sample.saved = typeof payload.saved === 'boolean' ? payload.saved : null;
+      if (Array.isArray(payload.writes)) sample.writes = payload.writes.slice(0, 8).map(w => clip(w, 240));
+      if (Array.isArray(payload.receipts)) {
+        sample.receipts = payload.receipts.filter(r => r?.status === 'ok').map(r => ({
+          ...(Number.isSafeInteger(r.id) && r.id > 0 ? { id: r.id } : {}),
+          ...(Number.isSafeInteger(r.proposalId) && r.proposalId > 0 ? { proposalId: r.proposalId } : {}),
+          ...(r.scope ? { scope: clip(r.scope, 40) } : {}),
+          ...(r.governance ? { governance: clip(r.governance, 40) } : {})
+        }));
+      }
+    }
+    return sample;
+  }
   if (type === 'cmd_fail') {
     return {
       ...base,
@@ -382,18 +411,18 @@ function renderSample({ row, payload }, type, compact, normRoot) {
   return { ...base, target: clip(row.target, 160) };
 }
 
-function buildFixIndex(db, { wsHash, cutoffTs, untilId }) {
+function buildFixIndex(db, { wsHash, cutoffTs, untilId, nowMs }) {
   const index = new Map();
   try {
     const rows = db.prepare(`
       SELECT conversation_id, fingerprint, payload_json
       FROM friction_signals
-      WHERE workspace_hash = ? AND signal_type = 'cmd_fail_then_fix' AND ts >= ? AND id <= ?
+      WHERE workspace_hash = ? AND signal_type = 'cmd_fail_then_fix' AND ts BETWEEN ? AND ? AND id <= ?
       ORDER BY ts DESC, id DESC
       LIMIT 400
-    `).all(wsHash, cutoffTs, untilId);
+    `).all(wsHash, cutoffTs, nowMs, untilId);
     for (const source of rows) {
-      const { row: r, payload: p } = clusterInput(source);
+      const { row: r, payload: p } = prepareEvolutionSignal(source);
       const fp = r.fingerprint.trim();
       if (!fp) continue;
       if (!p.failedCommand || !p.successCommand) continue;
@@ -447,7 +476,55 @@ function renderCluster(cluster, fixIndex, normRoot) {
   return out;
 }
 
-function loadCoverage(db, wsHash) {
+// 仅同一窗口的类别频数能跨工作区流转。其他工作区不取对话编号、不暴露样本。
+// 本工作区已审阅的行只参与复发统计，不进入样本、排序或审阅票据。
+function annotateTopics(db, presented, memories, opts) {
+  if (!presented.length) return;
+  const { wsHash, cutoffTs, untilId, nowMs, normRoot } = opts;
+  const counts = new Map();
+  const topics = new Map();
+  const categoryKey = d => d.type + ':' + d.category;
+  for (const c of presented) {
+    counts.set(categoryKey(c), { otherWorkspaces: 0, noWorkspace: 0 });
+    topics.set(c.key, { ...c, rows: [...c.rows] });
+  }
+  const types = [...new Set(presented.map(c => c.type))];
+  const history = db.prepare(`
+    SELECT id, ts, workspace_hash = ? AS local, workspace_hash = '' AS unassigned,
+           CASE WHEN workspace_hash = ? THEN conversation_id ELSE '' END AS conversation_id,
+           signal_type, target, fingerprint, payload_json, ${noiseEditSql({ cutoffTs, untilId, untilTs: nowMs })} AS noiseEdit
+    FROM friction_signals
+    WHERE id <= ? AND ts BETWEEN ? AND ?
+      AND (workspace_hash <> ? OR processed <> 0)
+      AND signal_type IN (${types.map(() => '?').join(',')})
+  `);
+  for (const source of history.iterate(wsHash, wsHash, untilId, cutoffTs, nowMs, wsHash, ...types)) {
+    const input = prepareEvolutionSignal(source);
+    const desc = describeCluster(input);
+    if (desc.noise) continue;
+    if (source.local) {
+      topics.get(desc.key)?.rows.push(input);
+    } else {
+      const count = counts.get(categoryKey(desc));
+      if (count) count[source.unassigned ? 'noWorkspace' : 'otherWorkspaces']++;
+    }
+  }
+  for (const topic of topics.values()) {
+    topic.rows.sort((a, b) => a.row.ts - b.row.ts || a.row.id - b.row.id);
+    if (topic.type === 'repeat_file_edit') {
+      for (const input of topic.rows) {
+        input.relativePath = displayPathForWorkspace(input.payload.filePath || input.row.target, normRoot);
+      }
+    }
+  }
+  annotateRecurrences(db, [...topics.values()], memories, opts);
+  for (const c of presented) {
+    c.crossWorkspace = counts.get(categoryKey(c));
+    c.relatedMemories = topics.get(c.key).relatedMemories;
+  }
+}
+
+function loadCoverage(db, wsHash, memories) {
   const seen = new Set();
   const out = [];
   try {
@@ -456,8 +533,19 @@ function loadCoverage(db, wsHash) {
       WHERE workspace_hash = ? AND status IN ('pending', 'approved')
       ORDER BY created_ms DESC LIMIT ?
     `).all(wsHash, MAX_COVERAGE_INBOX);
-    for (const r of inboxRows) {
-      const title = String(r.title || '').trim();
+    // 其他项目仅提供全局待审标题。单独限量，避免被本项目较新的记录挤掉。
+    const globalRows = db.prepare(`
+      SELECT title, target_kind, status FROM evolution_inbox
+      WHERE workspace_hash <> ? AND status = 'pending' AND (
+        target_kind IN ('memory_global', 'skill_draft', 'tiangong_calibration') OR
+        (target_kind = 'memory_update' AND CASE WHEN json_valid(draft_payload_json) THEN
+          json_extract(draft_payload_json, '$.memoryId') IN (SELECT id FROM project_memories WHERE scope = 'global')
+        ELSE 0 END)
+      )
+      ORDER BY created_ms DESC LIMIT ?
+    `).all(wsHash, MAX_COVERAGE_INBOX);
+    for (const r of [...inboxRows, ...globalRows]) {
+      const title = redactCredentialText(r.title).trim();
       if (!title || seen.has(title)) continue;
       seen.add(title);
       out.push({ title, kind: `${r.target_kind}/${r.status}` });
@@ -465,20 +553,11 @@ function loadCoverage(db, wsHash) {
   } catch {
     // 覆盖清单为辅助信息，失败时返回已收集部分
   }
-  try {
-    const memRows = db.prepare(`
-      SELECT title, scope FROM project_memories
-      WHERE status = 'active' AND (workspace_hash = ? OR scope IN ('global', 'stack'))
-      ORDER BY updated_ms DESC LIMIT ?
-    `).all(wsHash, MAX_COVERAGE_MEMORIES);
-    for (const r of memRows) {
-      const title = String(r.title || '').trim();
-      if (!title || seen.has(title)) continue;
-      seen.add(title);
-      out.push({ title, kind: `memory/${r.scope}` });
-    }
-  } catch {
-    // 同上
+  for (const r of [...memories.values()].slice(0, MAX_COVERAGE_MEMORIES)) {
+    const title = r.title.trim();
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    out.push({ title, kind: `memory/${r.scope}` });
   }
   return out;
 }
@@ -592,12 +671,14 @@ function runBusyRetry(fn) {
 
 /**
  * 只读扫描工作区近 N 天待审阅摩擦线索，聚类为主题并附样本、修复示例、已覆盖清单与锚点健康度
- * （绝不建库、绝不写库；仅在插件数据目录写入本轮审阅票据）
+ * （不创建数据库、不改动线索；审阅票据写入天工目录）
  */
 export function scanWorkspaceEvolution({
   dataDir,
+  appDataDir,
   workspaceRoot,
   sinceDays = 7,
+  evidenceLimit = 0,
   now = Date.now()
 } = {}) {
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
@@ -627,14 +708,16 @@ export function scanWorkspaceEvolution({
   let db = null;
   try {
     db = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
-    if (!db) return result;
+    if (!db) return redactCredentialsDeep(result).value;
     result.dbExists = true;
 
+    db.exec('BEGIN');
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const selection = loadEvolveSelection(db, { wsHash, cutoffTs, untilId });
+    const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs };
+    const selection = loadEvolveSelection(db, opts);
     const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
     const expiredIds = loadExpiredIds(db, { wsHash, cutoffTs, untilId });
-    const fixIndex = buildFixIndex(db, { wsHash, cutoffTs, untilId });
+    const fixIndex = buildFixIndex(db, opts);
 
     const sessions = new Set();
     for (const c of selection.clusters) {
@@ -653,12 +736,18 @@ export function scanWorkspaceEvolution({
       truncatedClusters: Math.max(0, selection.clusters.length - presented.length),
       noiseByCategory: selection.noiseByCategory
     };
-    result.clusters = presented.map((c) => renderCluster(c, fixIndex, normRoot));
+    const memories = readScanMemories(db, opts);
+    annotateTopics(db, presented, memories, opts);
+    result.clusters = presented.map(c => ({
+      ...renderCluster(c, fixIndex, normRoot),
+      relatedMemories: c.relatedMemories, crossWorkspace: c.crossWorkspace
+    }));
     for (const c of presented) {
-      const hint = CATEGORY_HINTS[c.category] || CATEGORY_HINTS[c.type];
+      const hint = topicHint(c);
       if (hint && !result.hints[c.category]) result.hints[c.category] = hint;
     }
-    result.coverage = loadCoverage(db, wsHash);
+    result.coverage = loadCoverage(db, wsHash, memories);
+    db.exec('COMMIT');
     result.review = { untilId, cutoffTs };
     writeReviewTicket(resolvedDataDir, {
       schemaVersion: 1,
@@ -672,27 +761,35 @@ export function scanWorkspaceEvolution({
       truncatedClusters: result.totals.truncatedClusters
     }, nowMs);
 
-    const memRows = db.prepare(`
-      SELECT id, title, code_anchors_json
-      FROM project_memories
-      WHERE workspace_hash = ? AND status = 'active'
-    `).all(wsHash);
     const absRoot = resolve(normRoot);
     const pkgDepsCache = { value: undefined };
-    for (const m of memRows) {
-      const anchors = safeParseArray(m.code_anchors_json);
+    for (const m of memories.values()) {
+      const anchors = m.codeAnchors;
       if (anchors.length === 0) continue;
       result.anchorsChecked += anchors.length;
       const evalRes = evaluateSingleMemoryAnchors({ codeAnchors: anchors }, absRoot, pkgDepsCache);
       if (evalRes.stale) {
         result.staleAnchors.push({
-          memoryId: Number(m.id),
+          memoryId: m.memoryId,
           title: String(m.title || ''),
           reasons: evalRes.reasons
         });
       }
     }
     result.staleAnchorCount = result.staleAnchors.length;
+    // Sidecar 的本轮导出复用本次扫描选中的行。重复查询可能混入稍后到达的线索，
+    // 还会对同一批原文做几十遍脱敏和分类。普通 scan 不打开任何会话转录。
+    if (Number.isInteger(evidenceLimit) && evidenceLimit > 0) {
+      result.evidenceByCluster = {};
+      for (const cluster of presented) {
+        try {
+          const items = evidenceItems(cluster, appDataDir, normRoot, Math.min(evidenceLimit, EVIDENCE_MAX_ITEMS));
+          result.evidenceByCluster[cluster.key] = { found: true, items };
+        } catch {
+          result.evidenceByCluster[cluster.key] = { found: false, items: [], error: '本轮取证失败' };
+        }
+      }
+    }
     // 输出整体再脱敏一次：路径、覆盖清单与锚点标题等不经截断的字段同样不带凭据（经命令输出与本轮目录交给提炼会话）
     return redactCredentialsDeep(result).value;
   } finally {
@@ -750,8 +847,19 @@ export function markWorkspaceEvolveReviewed({
           let truncatedClusters;
           if (ticket) {
             ({ presentedIds, noiseIds, expiredIds, truncatedClusters } = ticket);
+            // 采集器可在同一行补记后续失败交替，另一会话也可能刚编辑了同一文件。
+            // 持有写事务后重验本轮噪声，不消费 scan 当时没展示过的有效证据。
+            if (noiseIds.length) {
+              const current = db.prepare(`SELECT signal_type, fingerprint, target, payload_json
+                FROM friction_signals WHERE id = ? AND signal_type = 'repeat_file_edit'
+                  AND ${noiseEditSql({ cutoffTs: safeCutoffTs, untilTs: nowMs })} = 0`);
+              noiseIds = noiseIds.filter(id => {
+                const row = current.get(id);
+                return !row || deriveSignalCluster(row).noise;
+              });
+            }
           } else {
-            const selection = loadEvolveSelection(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId });
+            const selection = loadEvolveSelection(db, { wsHash, cutoffTs: safeCutoffTs, untilId: safeUntilId, nowMs });
             const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
             presentedIds = presented.flatMap((c) => c.ids);
             noiseIds = selection.noiseIds;
@@ -801,15 +909,17 @@ export function markWorkspaceEvolveReviewed({
 // 5. evidence：按聚类键定点抽取 transcript 上下文
 // =============================================================================
 
-function readTranscriptEntries(transcriptPath) {
+function readTranscriptEntries(root, transcriptPath) {
   let fd = null;
   try {
-    const st = statSync(transcriptPath);
-    if (!st.isFile() || st.size <= 0) return [];
+    const st = assertManagedFile(root, transcriptPath);
+    if (!st?.isFile() || st.size <= 0) return [];
     const size = Number(st.size);
     const start = size > MAX_TRANSCRIPT_READ_BYTES ? size - MAX_TRANSCRIPT_READ_BYTES : 0;
     const buf = Buffer.allocUnsafe(size - start);
     fd = openSync(transcriptPath, 'r');
+    const actual = fstatSync(fd);
+    if (actual.dev !== st.dev || actual.ino !== st.ino || actual.nlink > 1) return [];
     const bytesRead = readSync(fd, buf, 0, buf.length, start);
     let text = buf.subarray(0, bytesRead).toString('utf8');
     if (start > 0) {
@@ -876,13 +986,14 @@ function summarizeToolCalls(entry) {
 
 function describeEntry(entry, maxChars = EVIDENCE_STEP_CHARS, { full = false } = {}) {
   const type = redactCredentialText(entry?.type).toUpperCase();
+  if (type === 'USER_INPUT') return dialogueText(entry, maxChars);
   if (type === 'PLANNER_RESPONSE') {
     const calls = summarizeToolCalls(entry);
     if (calls.length > 0) return `调用: ${calls.join(' | ')}`;
     return `说明: ${clip(entry?.content, maxChars)}`;
   }
   if (type === 'GENERIC') {
-    const content = String(entry?.content || '');
+    const content = redactCredentialText(entry?.content);
     const outcome = extractCommandOutcome(content);
     if (outcome.kind === 'fail' || outcome.kind === 'success') {
       const label = outcome.kind === 'fail' ? '失败输出' : '成功输出';
@@ -893,12 +1004,38 @@ function describeEntry(entry, maxChars = EVIDENCE_STEP_CHARS, { full = false } =
   return `${type || 'STEP'}: ${clip(entry?.content, maxChars)}`;
 }
 
-function findAnchorIndex(entries, signalTs, preferType) {
+function findCommandAnchor(entries, signalTs, payload) {
+  const candidates = [];
+  const summary = clip(stripCommandWrapper(payload.errorSummary), Infinity);
+  let exact = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (String(entry.type).toUpperCase() !== 'GENERIC') continue;
+    if (payload.entryHash) {
+      if (transcriptEntryHash(entry) !== payload.entryHash) continue;
+      if (exact !== -1) return -1;
+      exact = i;
+      continue;
+    }
+    // W1 记录没有转录摘要。同刻批量输出优先核对完整报错，无法消歧时不借用其他步骤。
+    if (entryTsMs(entry) !== signalTs) continue;
+    const content = redactCredentialText(entry.content);
+    const outcome = extractCommandOutcome(content);
+    if (summary && clip(stripCommandWrapper(content), Infinity) === summary) {
+      if (exact !== -1) return -1;
+      exact = i;
+    } else if (outcome.exitCode > 0 && (!payload.exitCode || payload.exitCode === outcome.exitCode)) {
+      candidates.push(i);
+    }
+  }
+  return exact !== -1 ? exact : candidates.length === 1 ? candidates[0] : -1;
+}
+
+function findAnchorIndex(entries, signalTs) {
   let bestIdx = -1;
   let bestDiff = Number.POSITIVE_INFINITY;
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i];
-    if (preferType && String(e?.type || '').toUpperCase() !== preferType) continue;
     const diff = Math.abs(entryTsMs(e) - signalTs);
     if (diff < bestDiff) {
       bestDiff = diff;
@@ -925,7 +1062,7 @@ function buildEditTimeline(entries, filePath) {
         if (call.kind === 'command' && call.command) pendingCommand = call.command;
       }
     } else if (type === 'GENERIC' && pendingCommand) {
-      const outcome = extractCommandOutcome(String(entry?.content || ''));
+      const outcome = extractCommandOutcome(redactCredentialText(entry?.content));
       if (outcome.kind === 'fail' || outcome.kind === 'success') {
         const tail = outcome.kind === 'fail' ? ` -> 失败: ${clip(stripCommandWrapper(outcome.cleanText), 160)}` : ' -> 成功';
         timeline.push(`${toIso(entryTsMs(entry))} 命令 ${clip(pendingCommand, 120)}${tail}`);
@@ -939,7 +1076,67 @@ function buildEditTimeline(entries, filePath) {
   return timeline;
 }
 
-function buildEvidenceItem({ row, payload }, cluster, brainDir, transcriptCache, normRoot) {
+// 语义线索只展示显式用户消息与可见回复，不把工具参数、系统消息和宿主附加信息捎进证据。
+function dialogueText(entry, maxChars) {
+  if (typeof entry.content !== 'string') return '';
+  const original = redactCredentialText(entry.content);
+  const type = String(entry.type || '').toUpperCase();
+  if (type === 'USER_INPUT' && (!entry.source || String(entry.source).toUpperCase() === 'USER_EXPLICIT')) {
+    const clean = cleanUserInputText(original);
+    if (/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i.test(clean)) return '';
+    return clip(clean, maxChars);
+  }
+  if (type === 'PLANNER_RESPONSE') return clip(original, maxChars);
+  return '';
+}
+
+function addDialogue(item, entries, type, payload, signalTs) {
+  const structured = type === 'degrade_event' && ['stop', 'blueprint'].includes(payload.source);
+  let index = -1;
+  if (structured) {
+    // 门禁与蓝图不是对话消息。用事件本身作焦点，前后只取同时段的对话，不冒认邻近回复。
+    item.focus = item.quote || item.reasonCode;
+  } else {
+    const role = type === 'degrade_event' ? 'PLANNER_RESPONSE' : 'USER_INPUT';
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (String(e.type || '').toUpperCase() !== role) continue;
+      const ts = entryTsMs(e);
+      if (ts && ts !== signalTs) continue;
+      // 旧线索没有摘要，只接受时间与清洗后完整原话均一致的唯一一条。
+      if (payload.entryHash ? transcriptEntryHash(e) !== payload.entryHash
+        : !ts || !item.quote || dialogueText(e, Infinity) !== item.quote) continue;
+      if (index !== -1) return;
+      index = i;
+    }
+    if (index < 0) return;
+    const text = dialogueText(entries[index], EVIDENCE_FOCUS_CHARS);
+    if (!text) return;
+    item.focus = text;
+  }
+  item.before = [];
+  item.after = [];
+  function add(i, output, before) {
+    const entry = entries[i];
+    if (structured) {
+      const delta = entryTsMs(entry) - signalTs;
+      if (!delta || Math.abs(delta) > 10 * 60_000 || (delta < 0) !== before) return;
+    }
+    const text = dialogueText(entry, EVIDENCE_STEP_CHARS);
+    if (!text) return;
+    const label = String(entry.type).toUpperCase() === 'USER_INPUT' ? '用户：' : '回复：';
+    if (before) output.unshift(label + text);
+    else output.push(label + text);
+  }
+  for (let i = structured ? entries.length - 1 : index - 1; i >= 0 && item.before.length < 2; i--) {
+    add(i, item.before, true);
+  }
+  for (let i = index + 1; i < entries.length && item.after.length < 2; i++) {
+    add(i, item.after, false);
+  }
+}
+
+function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, normRoot) {
   const conv = String(row.conversation_id || '').trim();
   const signalTs = Number(row.ts) || 0;
   const item = {
@@ -949,19 +1146,26 @@ function buildEvidenceItem({ row, payload }, cluster, brainDir, transcriptCache,
   if (row.skipTranscript || !conv || !isSafeConversationId(conv)) return item;
 
   if (!transcriptCache.has(conv)) {
-    const transcriptPath = join(brainDir, conv, '.system_generated', 'logs', 'transcript.jsonl');
-    transcriptCache.set(conv, existsSync(transcriptPath) ? readTranscriptEntries(transcriptPath) : []);
+    const transcriptPath = join(root, 'brain', conv, '.system_generated', 'logs', 'transcript.jsonl');
+    transcriptCache.set(conv, readTranscriptEntries(root, transcriptPath));
   }
   const entries = transcriptCache.get(conv);
   if (!entries || entries.length === 0) return item;
   item.transcriptFound = true;
+
+  if (SEMANTIC_TYPES.has(cluster.type)) {
+    addDialogue(item, entries, cluster.type, payload, signalTs);
+    return item;
+  }
 
   if (cluster.type === 'repeat_file_edit') {
     item.timeline = buildEditTimeline(entries, payload.filePath || row.target);
     return item;
   }
 
-  const anchorIdx = findAnchorIndex(entries, signalTs, cluster.type === 'cmd_fail' ? 'GENERIC' : '');
+  const anchorIdx = cluster.type === 'cmd_fail'
+    ? findCommandAnchor(entries, signalTs, payload)
+    : findAnchorIndex(entries, signalTs);
   if (anchorIdx < 0) return item;
   const before = [];
   for (let i = anchorIdx - 1; i >= 0 && before.length < EVIDENCE_BEFORE_STEPS; i -= 1) {
@@ -981,6 +1185,13 @@ function buildEvidenceItem({ row, payload }, cluster, brainDir, transcriptCache,
   return item;
 }
 
+function evidenceItems(cluster, appDataDir, normRoot, limit) {
+  const root = getAntigravityRoot(appDataDir);
+  const transcriptCache = new Map();
+  return pickSampleRows(cluster.rows, limit)
+    .map(item => buildEvidenceItem(item, cluster, root, transcriptCache, normRoot));
+}
+
 /**
  * 按聚类键定点抽取对应会话的 transcript 上下文（失败输出、前序调用与随后的处置步骤）
  */
@@ -989,12 +1200,16 @@ export function collectClusterEvidence({
   appDataDir,
   workspaceRoot,
   clusterKey,
+  signalId = null,
   sinceDays = 7,
   limit = EVIDENCE_DEFAULT_ITEMS,
   now = Date.now()
 } = {}) {
   const key = redactCredentialText(clusterKey).trim();
   if (!key) throw new Error('缺少必需参数：--cluster <聚类键>');
+  if (signalId !== null && (!Number.isSafeInteger(signalId) || signalId <= 0)) {
+    throw new Error('--signal-id 必须为正整数');
+  }
   const { normRoot, wsHash } = resolveWorkspace(workspaceRoot);
   const safeSinceDays = resolveSinceDays(sinceDays);
   const nowMs = normalizeNowMs(now);
@@ -1013,10 +1228,10 @@ export function collectClusterEvidence({
       return { workspaceHash: wsHash, cluster: key, found: false, items: [], availableKeys: [] };
     }
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const pending = loadEvolveSelection(db, { wsHash, cutoffTs, untilId });
+    const pending = loadEvolveSelection(db, { wsHash, cutoffTs, untilId, nowMs, signalId, includeProcessed: signalId !== null });
     cluster = pending.clusters.find((c) => c.key === key) || null;
-    if (!cluster) {
-      const all = loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed: true });
+    if (!cluster && signalId === null) {
+      const all = loadEvolveSelection(db, { wsHash, cutoffTs, untilId, nowMs, includeProcessed: true });
       cluster = all.clusters.find((c) => c.key === key) || null;
       availableKeys = pending.clusters.slice(0, 15).map((c) => c.key);
     }
@@ -1028,10 +1243,7 @@ export function collectClusterEvidence({
     return { workspaceHash: wsHash, cluster: key, found: false, items: [], availableKeys };
   }
 
-  const brainDir = join(getAntigravityRoot(appDataDir), 'brain');
-  const transcriptCache = new Map();
-  const items = pickSampleRows(cluster.rows, safeLimit)
-    .map((item) => buildEvidenceItem(item, cluster, brainDir, transcriptCache, normRoot));
+  const items = evidenceItems(cluster, appDataDir, normRoot, safeLimit);
   // 取证片段逐段已先脱敏再截断；整体再脱敏一次，经命令输出或导出文件交给提炼会话的内容都不带凭据原文
   return redactCredentialsDeep({
     workspaceHash: wsHash,
@@ -1041,7 +1253,7 @@ export function collectClusterEvidence({
     category: cluster.category,
     count: cluster.ids.length,
     sessions: cluster.convLast.size,
-    hint: CATEGORY_HINTS[cluster.category] || CATEGORY_HINTS[cluster.type] || '',
+    hint: topicHint(cluster),
     items
   }).value;
 }

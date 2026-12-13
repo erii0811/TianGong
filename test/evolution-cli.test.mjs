@@ -138,7 +138,8 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
   assert.equal(populatedScan.exitCode, 0);
   assert.equal(populatedScan.json.sessions, 2);
   assert.equal(populatedScan.json.clusters.length, 1);
-  assert.equal(populatedScan.json.clusters[0].key, 'cmd_fail:npm:fp:fp-err-1');
+  assert.equal(populatedScan.json.clusters[0].key, 'cmd_fail:test_failure:unknown');
+  assert.deepEqual(populatedScan.json.clusters[0].fingerprints, ['fp-err-1']);
   assert.equal(populatedScan.json.clusters[0].count, 2);
   assert.equal(populatedScan.json.clusters[0].sessions, 2);
   assert.equal(populatedScan.json.totals.expiredSignals, 1);
@@ -166,9 +167,9 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
     { now }
   );
   assert.equal(evMissing.exitCode, 1);
-  assert.ok(evMissing.json.availableKeys.includes('cmd_fail:npm:fp:fp-err-1'));
+  assert.ok(evMissing.json.availableKeys.includes('cmd_fail:test_failure:unknown'));
   const evFound = await execCliCapture(
-    ['evidence', '--workspace', wsRoot, '--cluster', 'cmd_fail:npm:fp:fp-err-1', '--limit', '1', '--data-dir', dataDir, '--app-data-dir', appDataDir, '--json'],
+    ['evidence', '--workspace', wsRoot, '--cluster', 'cmd_fail:test_failure:unknown', '--limit', '1', '--data-dir', dataDir, '--app-data-dir', appDataDir, '--json'],
     { now }
   );
   assert.equal(evFound.exitCode, 0);

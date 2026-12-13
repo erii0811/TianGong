@@ -75,6 +75,7 @@ const VALUE_FLAGS = new Set([
   'data-dir',
   'app-data-dir',
   'cluster',
+  'signal-id',
   'limit',
   'until-id',
   'cutoff-ts',
@@ -181,7 +182,7 @@ function emitJson(writeOut, payload) {
 }
 
 /**
- * 输出顶层缩进、指定数组逐项单行的 JSON（控制体积，同时保证逐行可读、不产生超长单行）
+ * 输出顶层缩进、指定数组逐项单行的 JSON。复发明细较长时展开该项，保留每笔证据。
  */
 function emitJsonCompactArrays(writeOut, raw, compactKeys) {
   const payload = redactCredentialsDeep(raw).value;
@@ -193,7 +194,10 @@ function emitJsonCompactArrays(writeOut, raw, compactKeys) {
     if (compactKeys.has(key) && Array.isArray(value) && value.length > 0) {
       lines.push(`  ${JSON.stringify(key)}: [`);
       value.forEach((item, i) => {
-        lines.push(`    ${JSON.stringify(item)}${i < value.length - 1 ? ',' : ''}`);
+        const compact = JSON.stringify(item);
+        const text = Buffer.byteLength(compact) < 8192 - 5
+          ? compact : JSON.stringify(item, null, 2).replaceAll('\n', '\n    ');
+        lines.push(`    ${text}${i < value.length - 1 ? ',' : ''}`);
       });
       lines.push(`  ]${tail}`);
     } else {
@@ -228,8 +232,8 @@ function emitUsage(writeOut) {
     '用法：node dist/evolution-cli.mjs <command> [选项]',
     '',
     '子命令：',
-    '  scan              --workspace <abs> [--since-days 7] [--data-dir <dir>] [--json]',
-    '  evidence          --workspace <abs> --cluster <聚类键> [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
+    '  scan              --workspace <abs> [--since-days 7] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
+    '  evidence          --workspace <abs> --cluster <聚类键> [--signal-id <线索编号>] [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  import-proposals  --workspace <abs> --file <proposals.json> [--data-dir <dir>] [--json]',
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
@@ -357,11 +361,17 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
 
   try {
     if (unsafeMemoryPath(dataDir)) throw new Error('数据目录含疑似凭据，已取消操作');
+    const appRoot = flags['app-data-dir'] || opts?.appDataDir;
+    const appDataDir = typeof appRoot === 'string' && appRoot.trim() ? resolve(appRoot.trim()) : undefined;
+    if ((command === 'scan' || command === 'evidence') && appDataDir && unsafeMemoryPath(appDataDir)) {
+      throw new Error('会话目录含疑似凭据，已取消操作');
+    }
     if (command === 'scan') {
       const { normRoot } = resolveRequiredWorkspace(flags);
       const sinceDays = parseSinceDaysFlag(flags);
       const scanRes = scanWorkspaceEvolution({
         dataDir,
+        appDataDir,
         workspaceRoot: normRoot,
         sinceDays,
         now: nowMs
@@ -371,6 +381,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const dataDirArg = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim()
         ? ` --data-dir "${dataDir.replace(/\\/g, '/')}"`
         : '';
+      const appArg = flags['app-data-dir'] ? ` --app-data-dir "${appDataDir.replace(/\\/g, '/')}"` : '';
       const review = scanRes.review
         ? {
             ...scanRes.review,
@@ -383,7 +394,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
           ok: true,
           ...scanRes,
           review,
-          evidenceCommand: `node "${cliPath}" evidence --workspace "${scanRes.workspaceRoot}" --since-days ${scanRes.sinceDays} --cluster "<聚类键>"${dataDirArg} --json`
+          evidenceCommand: `node "${cliPath}" evidence --workspace "${scanRes.workspaceRoot}" --since-days ${scanRes.sinceDays} --cluster "<聚类键>"${appArg}${dataDirArg} --json`
         },
         new Set(['clusters', 'coverage', 'staleAnchors'])
       );
@@ -404,12 +415,10 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
           throw new Error(`--limit 必须为正整数，收到：${String(flags.limit)}`);
         }
       }
-      const appDataDir = typeof flags['app-data-dir'] === 'string' && flags['app-data-dir'].trim()
-        ? resolve(flags['app-data-dir'].trim())
-        : (typeof opts?.appDataDir === 'string' && opts.appDataDir.trim() ? resolve(opts.appDataDir.trim()) : undefined);
       const evidence = collectClusterEvidence({
         dataDir,
         appDataDir,
+        signalId: flags['signal-id'] === undefined ? null : Number(flags['signal-id']),
         workspaceRoot: normRoot,
         clusterKey,
         sinceDays,

@@ -10,12 +10,11 @@ import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
 import { MAX_EVOLVE_RUN_DIRS } from './evolution-contract.mjs';
-import { collectClusterEvidence, scanWorkspaceEvolution } from './evolution-scan.mjs';
+import { scanWorkspaceEvolution } from './evolution-scan.mjs';
 import { getEvolveRunsRoot } from './evolve-workspace.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const EVIDENCE_ITEMS_PER_CLUSTER = 4;
-const MAX_EVIDENCE_CLUSTERS = 80;
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -68,7 +67,9 @@ export function exportEvolveRound({
 } = {}) {
   try {
     const nowMs = Math.trunc(Number(now) || Date.now());
-    const scan = scanWorkspaceEvolution({ dataDir, workspaceRoot, sinceDays, now: nowMs });
+    const { evidenceByCluster = {}, ...scan } = scanWorkspaceEvolution({
+      dataDir, appDataDir, workspaceRoot, sinceDays, now: nowMs, evidenceLimit: EVIDENCE_ITEMS_PER_CLUSTER
+    });
     const review = scan.review
       ? { ...scan.review, command: typeof reviewCommandFor === 'function' ? reviewCommandFor(scan) : '' }
       : null;
@@ -76,36 +77,17 @@ export function exportEvolveRound({
     const runDir = join(root, runDirName(nowMs, scan.workspaceHash));
     ensureRunDirectory(root);
     ensureRunDirectory(runDir);
-    const evidence = {};
     const clusters = Array.isArray(scan.clusters) ? scan.clusters : [];
-    for (const cluster of clusters.slice(0, MAX_EVIDENCE_CLUSTERS)) {
-      const key = String(cluster?.key || '').trim();
-      if (!key) continue;
-      try {
-        const ev = collectClusterEvidence({
-          dataDir,
-          appDataDir,
-          workspaceRoot: scan.workspaceRoot,
-          clusterKey: key,
-          sinceDays: scan.sinceDays,
-          limit: EVIDENCE_ITEMS_PER_CLUSTER,
-          now: nowMs
-        });
-        evidence[key] = { found: Boolean(ev.found), items: Array.isArray(ev.items) ? ev.items : [] };
-      } catch (err) {
-        evidence[key] = { found: false, items: [], error: redactCredentialText(String(err?.message || err)).slice(0, 200) };
-      }
-    }
     const scanFile = join(runDir, 'scan.json');
     const evidenceFile = join(runDir, 'evidence.json');
     // 落盘前整体脱敏（天工目录可查看、可备份、可纳入 Git）：scan 与 evidence 已逐段先脱敏再截断，这里兜住其余字段
     const scanDoc = redactCredentialsDeep({ ok: true, exportedAt: nowMs, ...scan, review }).value;
-    const evidenceDoc = redactCredentialsDeep({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidence }).value;
+    const evidenceDoc = redactCredentialsDeep({ exportedAt: nowMs, workspaceRoot: scan.workspaceRoot, clusters: evidenceByCluster }).value;
     atomicWriteFileSync(scanFile, JSON.stringify(scanDoc, null, 2) + '\n');
     atomicWriteFileSync(evidenceFile, JSON.stringify(evidenceDoc, null, 2) + '\n');
     const skippedLinks = pruneOldRuns(root, MAX_EVOLVE_RUN_DIRS, runDir);
     return { ok: true, runDir, clusters: clusters.length, scanFile, evidenceFile, skippedLinks, review: scanDoc.review ?? review };
   } catch (err) {
-    return { ok: false, runDir: '', clusters: 0, error: String(err?.message || err) };
+    return { ok: false, runDir: '', clusters: 0, error: redactCredentialText(String(err?.message || err)) };
   }
 }
