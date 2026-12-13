@@ -1,11 +1,13 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { CREDENTIAL_RULES, SECRET_PATTERNS } from '../src/core/privacy-redact.mjs';
 import { ensureSearchFtsDb } from '../src/core/session-search-fts.mjs';
 import { redactSearchCacheEntry } from '../src/core/search-cache-maintenance.mjs';
@@ -213,6 +215,7 @@ test('更新后索引完整性核对或提交失败时正文和实际索引一�
     });
     try { refused(args, 'transaction_failed'); } finally { mock.mock.restore(); }
     assertOriginal(dbPath);
+    assert.equal(readPending(dbPath), undefined);
   }
 });
 
@@ -224,6 +227,7 @@ test('提交后整理失败不可报成功，须核对新摘要并在零改写�
     return original.call(this, sql);
   });
   try { refused(args, 'cleanup_failed', 1); } finally { mock.mock.restore(); }
+  assert.equal(readPending(dbPath), pendingValue);
   refused(args, 'target_mismatch');
   withDb(dbPath, db => {
     // 只在合成库中制造内容表干净、倒排索引仍包含旧命令的情形。
@@ -244,4 +248,233 @@ test('检查点返回非零 busy 时不报完成，也不将已提交的改动�
     return original.call(this, sql);
   });
   refused(args, 'cleanup_failed', 1);
+});
+
+const pendingKey = 'host_redaction_pending_v1';
+const pendingValue = JSON.stringify({ kind: 'search', id: 1 });
+
+function readPending(path) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return db.prepare('SELECT value FROM schema_meta WHERE key=?').get(pendingKey)?.value;
+  } finally { db.close(); }
+}
+
+// 子进程完成真实 SQLite 提交，随后直接退出，不经过 finally 或正常关闭连接时的自动检查点。
+function interruptAfterCommit({ args, dbPath }, setupSql, stage = 'commit') {
+  const moduleUrl = new URL('../src/core/search-cache-maintenance.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    import { redactSearchCacheEntry } from ${JSON.stringify(moduleUrl)};
+    const { args, dbPath, setupSql, stage } = JSON.parse(process.argv[1]);
+    if (setupSql) {
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;' + setupSql + '; COMMIT');
+      process.exit(72);
+    }
+    const exec = DatabaseSync.prototype.exec;
+    let committed = false;
+    DatabaseSync.prototype.exec = function (sql) {
+      if (committed && stage === 'checkpoint' && /^BEGIN EXCLUSIVE/i.test(sql)) process.exit(72);
+      const result = exec.call(this, sql);
+      if (/^COMMIT/i.test(sql)) committed = true;
+      if ((stage === 'commit' && committed) || (stage === 'vacuum' && /^VACUUM/i.test(sql))) process.exit(72);
+      return result;
+    };
+    redactSearchCacheEntry(args);
+  `, JSON.stringify({ args, dbPath, setupSql, stage })], { timeout: 15000, windowsHide: true });
+  assert.equal(child.status, 72);
+  assert.equal(readFileSync(dbPath + '-wal').length > 0, stage !== 'checkpoint');
+}
+
+function fileDigests(path) {
+  return ['', '-wal'].map(suffix => existsSync(path + suffix) && sha(readFileSync(path + suffix)));
+}
+
+test('跨进程提交后中断，读占用与错误目标或旧摘要不能写回 WAL', t => {
+  const f = fixture(t);
+  const { args, dbPath } = f;
+  const other = snapshot(dbPath)[0][1].cmd_or_err;
+  interruptAfterCommit(f);
+  assert.ok(readFileSync(dbPath).includes(sample));
+  const before = fileDigests(dbPath);
+  const retry = { ...args, expectedSha256: sha(masked) };
+  refused(args, 'target_mismatch');
+  refused({ ...args, id: 2, expectedSha256: sha(other) }, 'busy');
+  assert.deepEqual(fileDigests(dbPath), before);
+  assert.equal(readPending(dbPath), pendingValue);
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    reader.exec('BEGIN; SELECT * FROM search_docs');
+    refused(retry, 'busy');
+    assert.deepEqual(fileDigests(dbPath), before);
+  } finally { reader.close(); }
+  assert.equal(readPending(dbPath), pendingValue);
+});
+
+test('跨进程提交后中断，直接用命令当前摘要恢复，清除旧字节并保持范围', t => {
+  const f = fixture(t);
+  const { args, dbPath } = f;
+  const expected = snapshot(dbPath);
+  expected[0][0].cmd_or_err = masked;
+  interruptAfterCommit(f);
+  assert.ok(readFileSync(dbPath).includes(sample));
+  const retry = { ...args, expectedSha256: sha(masked) };
+  assert.deepEqual(redactSearchCacheEntry(retry), { ok: true, changed: 0, verified: true });
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    if (existsSync(dbPath + suffix)) assert.equal(readFileSync(dbPath + suffix).includes(sample), false);
+  }
+  assert.deepEqual(snapshot(dbPath), expected);
+  withDb(dbPath, db => {
+    assert.equal(matches(db, sample), 0);
+    assert.equal(matches(db, 'safehold'), 1);
+    assert.equal(matches(db, 'KeepOtherRow77'), 1);
+    assert.equal(matches(db, 'OtherField66'), 1);
+    db.exec("INSERT INTO docs_fts(docs_fts, rank) VALUES ('integrity-check', 1)");
+  });
+});
+
+test('真实 VACUUM 完成后及首次截断后中断，重开均能识别待整理状态并重试', t => {
+  for (const stage of ['vacuum', 'checkpoint']) {
+    const f = fixture(t);
+    interruptAfterCommit(f, undefined, stage);
+    assert.equal(readPending(f.dbPath), pendingValue);
+    refused(f.args, 'target_mismatch');
+    const retry = { ...f.args, expectedSha256: sha(masked) };
+    assert.deepEqual(redactSearchCacheEntry(retry), { ok: true, changed: 0, verified: true });
+    assert.equal(readPending(f.dbPath), undefined);
+    assert.equal(readFileSync(f.dbPath).includes(sample), false);
+  }
+});
+
+test('定向提交中断后全量命令必须拒绝接管，定向恢复后独立复扫才可确认干净', t => {
+  const f = fixture(t);
+  const { dataDir } = f.args;
+  // 本例只留一个命中，确保看到的失败来自待整理状态。
+  withDb(f.dbPath, db => db.exec("UPDATE search_docs SET body='body'; UPDATE search_docs SET cmd_or_err='keep' WHERE id=2"));
+  interruptAfterCommit(f);
+  const before = fileDigests(f.dbPath);
+  const cli = fileURLToPath(new URL('../src/cli/evolution-cli.mjs', import.meta.url));
+  const run = (name, code, ...extra) => {
+    const child = spawnSync(process.execPath, [cli, name, '--data-dir', dataDir, '--json', ...extra], {
+      env: { ...process.env, PLUGIN_DATA: dataDir, TIANGONG_HOME: join(f.root, 'home') },
+      encoding: 'utf8', windowsHide: true, timeout: 20000
+    });
+    assert.equal(child.status, code);
+    for (const value of [sample, sha(masked), f.args.expectedSha256]) {
+      assert.equal((child.stdout + child.stderr).includes(value), false);
+    }
+    return JSON.parse(child.stdout);
+  };
+  for (const name of ['scan-secrets', 'redact-secrets']) {
+    const result = run(name, 1);
+    const verification = result.verification ?? result;
+    assert.equal(verification.ok, false);
+    assert.equal(verification.clean, false);
+    assert.equal(verification.total, 0);
+    assert.equal(result.hostDatabases.files[0].reason, 'search_cleanup_pending');
+    assert.deepEqual(fileDigests(f.dbPath), before);
+    assert.equal(readPending(f.dbPath), pendingValue);
+  }
+  const retry = run('redact-search-cache', 0, '--id', '1', '--expected-sha256', sha(masked));
+  assert.deepEqual(retry, { ok: true, changed: 0, verified: true });
+  assert.equal(readFileSync(f.dbPath).includes(sample), false);
+  const after = run('scan-secrets', 0);
+  assert.equal(after.clean, true);
+  assert.equal(after.total, 0);
+});
+
+test('有真实提交的 WAL 缺标记、标记无效、属于全量或其他目标时绝不接管', t => {
+  for (const state of [null, 'unknown', '{"kind":"full"}', '{"kind":"search","id":2}']) {
+    const f = fixture(t, masked);
+    const insert = state ? `INSERT INTO schema_meta VALUES ('${pendingKey}','${state}')` : '';
+    interruptAfterCommit(f, 'UPDATE search_files SET updated_ms=99;' + insert);
+    const before = fileDigests(f.dbPath);
+    refused(f.args, 'busy');
+    assert.deepEqual(fileDigests(f.dbPath), before);
+  }
+});
+
+test('标记在合法前缀后还有零字节和未知值时不能接管 WAL', t => {
+  const f = fixture(t, masked);
+  interruptAfterCommit(f, `INSERT INTO schema_meta VALUES ('${pendingKey}','${pendingValue}' || char(0) || 'tail')`);
+  const before = fileDigests(f.dbPath);
+  refused(f.args, 'busy');
+  assert.deepEqual(fileDigests(f.dbPath), before);
+});
+
+test('同一标记下布局不符或命令又被改写，不能接管非空 WAL', t => {
+  for (const [value, extra, reason] of [
+    [masked, 'CREATE TABLE unexpected(x)', 'unsupported_schema'],
+    [command, '', 'unsafe_redaction']
+  ]) {
+    const f = fixture(t, value);
+    interruptAfterCommit(f, `INSERT INTO schema_meta VALUES ('${pendingKey}','${pendingValue}');${extra}`);
+    const before = fileDigests(f.dbPath);
+    refused(f.args, reason);
+    assert.deepEqual(fileDigests(f.dbPath), before);
+  }
+});
+
+test('主库已含待整理标记，也不能删除来历不明的 WAL', t => {
+  const { dbPath, args } = fixture(t, masked);
+  withDb(dbPath, db => db.prepare('INSERT INTO schema_meta VALUES (?,?)').run(pendingKey, pendingValue));
+  writeFileSync(dbPath + '-wal', 'invalid-wal');
+  const before = fileDigests(dbPath);
+  refused(args, 'busy');
+  assert.deepEqual(fileDigests(dbPath), before);
+});
+
+test('完整标记后还带截断帧时拒绝接管，保留 WAL 原件', t => {
+  const f = fixture(t, masked);
+  interruptAfterCommit(f, `INSERT INTO schema_meta VALUES ('${pendingKey}','${pendingValue}')`);
+  appendFileSync(f.dbPath + '-wal', Buffer.alloc(24));
+  const before = fileDigests(f.dbPath);
+  refused(f.args, 'busy');
+  assert.deepEqual(fileDigests(f.dbPath), before);
+});
+
+test('无 WAL 时也不能覆盖全量或无关文档的待整理标记', t => {
+  for (const state of ['unknown', '{"kind":"full"}', '{"kind":"search","id":2}']) {
+    const { args, dbPath } = fixture(t);
+    withDb(dbPath, db => db.prepare('INSERT INTO schema_meta VALUES (?,?)').run(pendingKey, state));
+    const before = sha(readFileSync(dbPath));
+    refused(args, 'busy');
+    assert.equal(sha(readFileSync(dbPath)), before);
+    assert.equal(readPending(dbPath), state);
+  }
+});
+
+test('首次或最终截断失败均保留标记，重开后以新摘要重试才能成功', t => {
+  for (const failAt of [1, 2]) {
+    const { args, dbPath } = fixture(t);
+    let checkpoints = 0;
+    const prepare = DatabaseSync.prototype.prepare;
+    const mock = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+      if (/wal_checkpoint\(TRUNCATE\)/i.test(sql) && ++checkpoints === failAt) return { get: () => ({ busy: 1 }) };
+      return prepare.call(this, sql);
+    });
+    try { refused(args, 'cleanup_failed', 1); } finally { mock.mock.restore(); }
+    assert.equal(checkpoints, failAt);
+    assert.equal(readPending(dbPath), pendingValue);
+    refused(args, 'target_mismatch');
+    assert.deepEqual(redactSearchCacheEntry({ ...args, expectedSha256: sha(masked) }), {
+      ok: true, changed: 0, verified: true
+    });
+    assert.equal(readPending(dbPath), undefined);
+  }
+});
+
+test('检查点没有报忙但未核实全部截断时，不清除待整理标记', t => {
+  const { args, dbPath } = fixture(t);
+  const prepare = DatabaseSync.prototype.prepare;
+  let first = true;
+  const mock = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    const stmt = prepare.call(this, sql);
+    if (!first || !/wal_checkpoint\(TRUNCATE\)/i.test(sql)) return stmt;
+    first = false;
+    return { get: () => ({ ...stmt.get(), log: 1 }) };
+  });
+  try { refused(args, 'cleanup_failed', 1); } finally { mock.mock.restore(); }
+  assert.equal(readPending(dbPath), pendingValue);
 });

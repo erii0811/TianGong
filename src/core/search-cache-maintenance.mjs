@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { requireIntegrity } from './backup-integrity.mjs';
+import { requireIntegrity, verifyHostWal } from './backup-integrity.mjs';
+import { clearCleanupState, readCleanupState, setCleanupState } from './host-cleanup-state.mjs';
 import { findCredentials, redactIndexSecrets, REDACTION_ERROR_ID } from './privacy-redact.mjs';
 import { checkDatabasePaths, compactDatabase, requirePlainPath } from './secret-scan.mjs';
 import { getSearchFtsDbPath, initSearchFtsSchema, SEARCH_FTS_SCHEMA_VERSION } from './session-search-fts.mjs';
@@ -21,7 +22,7 @@ function validDirectory(path) {
     (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(path));
 }
 
-// 主库、祖先和伴随文件均不得是链接。拒绝接管回滚日志或有待恢复的 WAL。
+// 主库、祖先和伴随文件均不得是链接。回滚日志始终拒绝接管。
 function checkPaths(path, original) {
   const main = checkDatabasePaths(path);
   if (main.size < 100 || requirePlainPath(path + '-journal', { optional: true }) ||
@@ -33,6 +34,21 @@ function checkPaths(path, original) {
 
 function walSize(path) {
   return requirePlainPath(path + '-wal', { optional: true })?.size ?? 0;
+}
+
+// 只读连接也可能新建空 WAL 和共享内存。已存在的非空 WAL 不得在取锁前被更换或改写。
+function sourceFiles(path, original) {
+  const main = checkPaths(path, original?.main);
+  const wal = requirePlainPath(path + '-wal', { optional: true });
+  if (original) {
+    const old = original.wal;
+    if (main.size !== original.main.size || main.mtimeMs !== original.main.mtimeMs ||
+        (wal?.size ?? 0) !== (old?.size ?? 0) ||
+        (old?.size && (wal.dev !== old.dev || wal.ino !== old.ino || wal.mtimeMs !== old.mtimeMs))) {
+      throw new Error('搜索库或日志已变化');
+    }
+  }
+  return { main, wal };
 }
 
 // 直接用正式建表函数在内存生成基准，覆盖同名替换的触发器、外部内容表、索引和 FTS 影子表。
@@ -89,6 +105,39 @@ function verify(db, id, expected) {
   requireIntegrity(db);
 }
 
+function checkTarget(db, id, digest, hasWal) {
+  let pending;
+  try { pending = readCleanupState(db); } catch { return { reason: 'busy' }; }
+  if (pending ? pending.kind !== 'search' || pending.id !== id : hasWal) return { reason: 'busy' };
+  if (!supported(db)) return { reason: 'unsupported_schema' };
+  const raw = readCommand(db, id);
+  if (raw === null) return { reason: 'unsafe_redaction' };
+  if (raw === undefined || createHash('sha256').update(raw).digest('hex') !== digest) {
+    return { reason: 'target_mismatch' };
+  }
+  const clean = replacement(raw);
+  // 已提交的任务只能整理原来那一格，不能顺便替换后来写入的新命中。
+  if (clean === null || (pending && raw !== clean)) return { reason: 'unsafe_redaction' };
+  return { raw, clean, pending: Boolean(pending) };
+}
+
+function finishCleanup(db, path, main, state) {
+  clearCleanupState(db, state);
+  try {
+    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    checkPaths(path, main);
+    if (checkpoint?.busy !== 0 || checkpoint.log !== 0 || checkpoint.checkpointed !== 0 ||
+        walSize(path) || readCleanupState(db)) throw new Error('清洗标记未完成截断');
+  } catch (error) {
+    // 已清除标记但最后一次截断失败，仍在独占锁内，尽可能恢复待整理状态。
+    checkPaths(path, main);
+    db.exec('BEGIN EXCLUSIVE');
+    setCleanupState(db, state);
+    db.exec('COMMIT');
+    throw error;
+  }
+}
+
 /**
  * verified 只覆盖指定命令及搜索索引。提交后的整理失败会保留实际 changed 值，不宣称已完成。
  */
@@ -104,29 +153,45 @@ export function redactSearchCacheEntry(options) {
 
     reason = 'unsafe_path';
     const path = getSearchFtsDbPath({ dataDir });
-    const main = checkPaths(path);
-    if (walSize(path)) return fail('busy');
-    db = new DatabaseSync(pathToFileURL(path).href + '?mode=rw');
+    const files = sourceFiles(path);
+    const { main, wal } = files;
+    const hasWal = Boolean(wal?.size);
+    const uri = pathToFileURL(path).href;
+    const digest = expectedSha256.toLowerCase();
+    const state = { kind: 'search', id };
+
+    // 可写连接即使仅回滚、关闭，也可能将旧 WAL 写回主库。先在只读快照内核对归属和当前字段。
+    reason = hasWal ? 'busy' : 'transaction_failed';
+    db = new DatabaseSync(uri + '?mode=ro', { readOnly: true });
+    db.exec('PRAGMA busy_timeout=0; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN');
+    const before = checkTarget(db, id, digest, hasWal);
+    if (before.reason) return fail(before.reason);
+    if (hasWal) {
+      verifyHostWal(path, files);
+      requireIntegrity(db);
+    }
+    db.close();
+    db = null;
+    reason = 'unsafe_path';
+    sourceFiles(path, files);
+    db = new DatabaseSync(uri + '?mode=rw');
     // WAL 下仅 BEGIN EXCLUSIVE 仍可能与读者共存。必须在首次读库之前请求连接级独占。
     reason = 'transaction_failed';
     db.exec('PRAGMA busy_timeout=0; PRAGMA temp_store=MEMORY;');
     if (db.prepare('PRAGMA locking_mode=EXCLUSIVE').get()?.locking_mode !== 'exclusive') return fail('busy');
+    // 大索引重建可能超出自动检查点阈值。让 COMMIT 与 VACUUM 仍在同一代 WAL，整理后再显式截断。
+    db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0');
     db.exec('BEGIN EXCLUSIVE');
     reason = 'unsafe_path';
-    checkPaths(path, main);
-    if (walSize(path)) return fail('busy');
+    sourceFiles(path, files);
+    reason = 'busy';
+    if (hasWal) verifyHostWal(path, files);
+    const locked = checkTarget(db, id, digest, hasWal);
+    if (locked.reason) return fail(locked.reason);
+    if (locked.pending !== before.pending || locked.clean !== before.clean) return fail('busy');
+    const { raw, clean } = locked;
 
-    reason = 'unsupported_schema';
-    if (!supported(db)) return fail(reason);
     reason = 'transaction_failed';
-    const raw = readCommand(db, id);
-    if (raw === null) return fail('unsafe_redaction');
-    if (raw === undefined || createHash('sha256').update(raw).digest('hex') !== expectedSha256.toLowerCase()) {
-      return fail('target_mismatch');
-    }
-    const clean = replacement(raw);
-    if (clean === null) return fail('unsafe_redaction');
-
     requireIntegrity(db);
     db.exec('PRAGMA secure_delete=ON');
     if (raw !== clean) {
@@ -135,18 +200,18 @@ export function redactSearchCacheEntry(options) {
     }
     db.exec("INSERT INTO docs_fts(docs_fts) VALUES ('rebuild')");
     verify(db, id, clean);
+    setCleanupState(db, state);
     checkPaths(path, main);
     db.exec('COMMIT');
     changed = raw === clean ? 0 : 1;
 
     reason = 'cleanup_failed';
     // 仍持有连接级独占锁。不能用复扫零命中替代 VACUUM 与成功的截断检查点。
-    const compact = compactDatabase(db);
-    if (!compact.vacuumed || !compact.checkpointed || !supported(db)) return fail(reason);
+    const compact = compactDatabase(db, { strictWal: true });
+    if (!compact.vacuumed || !compact.checkpointed || walSize(path) || !supported(db)) return fail(reason);
     verify(db, id, clean);
-    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
     checkPaths(path, main);
-    if (checkpoint?.busy !== 0 || checkpoint.log !== 0 || checkpoint.checkpointed !== 0 || walSize(path)) return fail(reason);
+    finishCleanup(db, path, main, state);
     db.close();
     db = null;
     return { ok: true, changed, verified: true };
