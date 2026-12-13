@@ -123,6 +123,7 @@ const REPO_SKIP_LABELS: Record<string, string> = {
   tiangong_dir_outside_repo: '仓库的 .tiangong 实际位于仓库之外，天工没有把文件移进去；改成普通目录后会自动迁移',
   symlink: '是符号链接，没有移动',
   target_link: '迁移目标是链接，已保留原文件，请检查目标后重试',
+  target_ignored: '迁移目标被 Git 忽略，已保留原文件。请检查忽略规则，解除后天工会自动重试',
   outside_repo: '实际位置在仓库之外，没有移动',
   not_file: '不是普通文件，没有移动',
   error: '移动失败（文件被占用或没有权限），稍后自动重试'
@@ -401,6 +402,7 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
 
   function repoSkipText(s: Record<string, unknown>): string {
     const reason = String(s.reason || '');
+    if (s.code === 'EXCLUDE_INEFFECTIVE') return `${String(s.from || '')}：目标排除规则未生效，已保留原文件`;
     const label = REPO_SKIP_LABELS[reason] || reason || '已跳过';
     if (reason.endsWith('_dir_link') || reason.endsWith('_dir_outside_repo')) return label;
     return `${String(s.from || '')}：${label}${s.code && reason === 'error' ? `（${String(s.code)}）` : ''}`;
@@ -479,10 +481,17 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
           sec.appendChild(ul);
         }
         if (pendingExcludes.length > 0) {
-          const reason = r.excludeError === 'EXCLUDE_NOT_UTF8'
-            ? 'Git 排除文件不是 UTF-8，请将 .git/info/exclude 另存为 UTF-8 后重试，或手工添加排除项。'
-            : '写入 .git/info/exclude 失败，天工会在下次检查时补写，也可手工添加排除项。';
-          const note = createEl('p', 'evo-error-text', `${reason}以下文件移到 .tiangong/ 后当前没有被忽略，请不要提交。 ${pendingExcludes.join('、')}`);
+          const reason = r.excludeError === 'EXCLUDE_INEFFECTIVE'
+            ? '排除规则未生效，请检查反向规则或目标是否已跟踪。'
+            : r.excludeError === 'EXCLUDE_NOT_UTF8'
+              ? 'Git 排除文件不是 UTF-8，请将 .git/info/exclude 另存为 UTF-8 后重试，或手工添加排除项。'
+              : '写入 .git/info/exclude 失败，天工会在下次检查时补写，也可手工添加排除项。';
+          const held = pendingExcludes.filter(path => skipped.some(s => s.to === path));
+          const movedPaths = pendingExcludes.filter(path => !held.includes(path));
+          const notes = [reason];
+          if (held.length) notes.push(`已保留原文件，以下目标当前没有被忽略，暂缓迁移。 ${held.join('、')}`);
+          if (movedPaths.length) notes.push(`以下路径当前没有被忽略，请不要提交。 ${movedPaths.join('、')}`);
+          const note = createEl('p', 'evo-error-text', notes.join(' '));
           note.setAttribute('data-mi-repo-exclude-pending', String(r.workspaceHash || ''));
           sec.appendChild(note);
         }

@@ -210,16 +210,17 @@ function gitIgnoredPaths(root, relPaths) {
   }
 }
 
-function detectGitIgnored(root, relPaths) {
+function inspectGitPaths(root, relPaths) {
   if (!isInsideGitWorkTree(root)) {
     // 有仓库标记却无法调用 Git 时不能把所有文件都当作普通文件迁走。
     for (let dir = root; ; dir = dirname(dir)) {
       if (lstatSync(join(dir, '.git'), { throwIfNoEntry: false })) throw new Error('无法确认 Git 忽略状态，保留原件');
       if (dir === dirname(dir)) break;
     }
-    return { isRepo: false, ignored: new Set() };
+    return { isRepo: false, ignored: new Set(), tracked: new Set() };
   }
-  return { isRepo: true, ignored: gitIgnoredPaths(root, relPaths) };
+  const tracked = new Set(git(root, ['ls-files', '-z', '--', ...relPaths]).split('\0').filter(Boolean));
+  return { isRepo: true, ignored: gitIgnoredPaths(root, relPaths), tracked };
 }
 
 function isInsideGitWorkTree(root) {
@@ -434,7 +435,7 @@ export function migrateRepoTiangongFiles(workspaceRoot, { tiangongHome, now = Da
       excludePending: result.excludePending || [],
       ...(result.excludeError ? { excludeError: result.excludeError.code } : {}),
       excludeSettled: result.excludeSettled || [],
-      needsCommit: (result.moved || []).some((m) => m.gitTracked),
+      needsCommit: Boolean(result.needsCommit),
       ...(result.error ? { error: result.error } : {})
     }, tiangongHome);
     if ((result.excludePending || []).length > 0) {
@@ -480,7 +481,8 @@ function moveLegacyFilesLocked(absRoot) {
       const skipped = [];
       const prepared = [];
       const realRootKey = pathKeyOf(safeRealpath(absRoot) || absRoot);
-      const gitInfo = detectGitIgnored(absRoot, fresh.map((c) => `${LEGACY_DIRNAME}/${c.legacy}`));
+      const gitInfo = inspectGitPaths(absRoot, fresh.flatMap((c) => [`${LEGACY_DIRNAME}/${c.legacy}`, REPO_REL[c.key]]));
+      let needsCommit = false;
       let excluded = [];
       let excludePending = [];
       let excludeSettled = [];
@@ -523,6 +525,11 @@ function moveLegacyFilesLocked(absRoot) {
             conflicts.push({ from: legacyRel, to: targetRel });
             continue;
           }
+          // 已跟踪的源和可见的未跟踪源都不能静默消失。即使目标内容相同，也不能只留下源删除。
+          if (!wasIgnored && gitInfo.ignored.has(targetRel)) {
+            skipped.push({ from: legacyRel, to: targetRel, reason: 'target_ignored' });
+            continue;
+          }
           prepared.push({ c, legacyRel, targetRel, target, wasIgnored, original, duplicate: Boolean(dest) });
         } catch (err) {
           skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
@@ -544,6 +551,8 @@ function moveLegacyFilesLocked(absRoot) {
           skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: excludeError.code });
           continue;
         }
+        const gitTracked = gitInfo.tracked.has(legacyRel);
+        const visibleTarget = gitInfo.isRepo && !wasIgnored && !gitInfo.tracked.has(targetRel);
         try {
           assertManagedFile(absRoot, c.src);
           if (!readFileSync(c.src).equals(original)) throw new Error('迁移源文件已变化');
@@ -552,6 +561,7 @@ function moveLegacyFilesLocked(absRoot) {
             if (!readFileSync(target).equals(original)) throw new Error('迁移目标已变化');
             unlinkSync(c.src);
             deduplicated.push({ from: legacyRel, to: targetRel });
+            if (gitTracked || visibleTarget) needsCommit = true;
             continue;
           }
           if (existsSync(target)) throw new Error('迁移目标已被占用');
@@ -560,7 +570,8 @@ function moveLegacyFilesLocked(absRoot) {
           skipped.push({ from: legacyRel, to: targetRel, reason: 'error', code: String(err?.code || 'ERROR') });
           continue;
         }
-        moved.push({ from: legacyRel, to: targetRel, gitTracked: gitInfo.isRepo && !wasIgnored });
+        moved.push({ from: legacyRel, to: targetRel, gitTracked });
+        if (gitTracked || visibleTarget) needsCommit = true;
         if (c.key === 'relayState' || c.key === 'blueprint') {
           try {
             rewriteMovedPathsInJson(target, original);
@@ -578,6 +589,7 @@ function moveLegacyFilesLocked(absRoot) {
       return {
         ok: true,
         state: conflicts.length > 0 || skipped.length > 0 || excludePending.length > 0 ? 'partial' : 'migrated',
+        needsCommit,
         moved,
         deduplicated,
         conflicts,
@@ -968,7 +980,7 @@ export function ensureRepoTiangongMigrated(workspaceRoot, opts = {}) {
     if (result.ok) {
       // 迁移后（含仍有冲突或跳过项的 partial）记下新的检查戳：内容没变就不再重跑；因出错跳过的文件 10 分钟后重试
       const after = probeLegacyDir(absRoot);
-      const errorSkips = (result.skipped || []).some((s) => s?.reason === 'error' || s?.reason === 'target_link');
+      const errorSkips = (result.skipped || []).some((s) => ['error', 'target_link', 'target_ignored'].includes(s?.reason));
       updateFollowUps(opts.tiangongHome, (doc) => {
         if (after.hasCandidate) doc.repos[key] = after.stamp;
         else delete doc.repos[key];

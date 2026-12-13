@@ -246,12 +246,14 @@ export function mergeRepoMigrationStatus(workspaceHash, value, tiangongHome) {
     const newMoved = (incoming.moved || []).filter((m) => !itemKeys(prev.moved).has(String(m.from)));
     const newDedup = (incoming.deduplicated || []).filter((m) => !itemKeys(prev.deduplicated).has(String(m.from)));
     const newConflicts = (incoming.conflicts || []).filter((m) => !itemKeys(prev.conflicts).has(String(m.from)));
-    const newSkipped = (incoming.skipped || []).filter((m) => !itemKeys(prev.skipped).has(String(m.from)));
+    const sameSkip = (a, b) => a.from === b.from && a.to === b.to && a.reason === b.reason && a.code === b.code;
+    const newSkipped = (incoming.skipped || []).filter((m) => !(prev.skipped || []).some((p) => sameSkip(p, m)));
     const newExcluded = (incoming.excluded || []).filter((x) => !itemKeys(prev.excluded, '').has(String(x)));
     const prevPending = uniqueExcludes(prev.excludePending);
     const newPending = pending.filter((p) => !prevPending.includes(p));
     const unchanged = newMoved.length === 0 && newDedup.length === 0 && newExcluded.length === 0 &&
-      sameKeySet(prev.conflicts, incoming.conflicts) && sameKeySet(prev.skipped, incoming.skipped) &&
+      sameKeySet(prev.conflicts, incoming.conflicts) && !newSkipped.length && sameKeySet(prev.skipped, incoming.skipped) &&
+      (!incoming.needsCommit || prev.needsCommit) &&
       sameKeySet(prevPending, pending, '') && (!incoming.excludeError || incoming.excludeError === prev.excludeError) &&
       String(prev.state || '') === mergedState && !incoming.error === !prev.error;
     if (unchanged) return status;
