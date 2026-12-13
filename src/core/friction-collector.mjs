@@ -66,6 +66,7 @@ import {
   cleanUserInputText,
   detectCorrections,
   detectMemoryIntent,
+  intentTurnKey,
   isMemoryWriteToolName,
   isTiangongServer,
   memoryWriteReceipt,
@@ -83,7 +84,7 @@ const MAX_EVENTS_CHUNK_BYTES = 512 * 1024;
 const MAX_STORED_SESSIONS = 200;
 const SESSION_STATE_TTL_MS = 7 * 24 * 3600 * 1000;
 const FAILED_CMD_TTL_MS = 2 * 3600 * 1000;
-const MAX_PENDING_TOOL_CALLS = 32;
+const MAX_PENDING_TOOL_DETAILS = 32;
 const MAX_RECENT_FAILED_CMDS = 16;
 const MAX_EDIT_TRACKED_FILES = 120;
 const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
@@ -287,15 +288,18 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
 
   const calls = [];
   for (const tc of entry.tool_calls) {
-    if (!tc || typeof tc !== 'object') continue;
-    const rawName = String(tc.name || '').trim();
-    if (!rawName) continue;
+    const rawName = String(tc?.name || '').trim();
     // 有调用编号时按编号配对，只保存不可逆摘要。入参仅在回放的内存中使用。
-    const callKey = toolCallKey(tc.id ?? tc.tool_call_id ?? tc.toolCallId);
+    const callKey = toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId);
     const addCall = (call) => {
       if (callKey) call.callKey = callKey;
       calls.push(call);
     };
+    if (!rawName) {
+      // 缺名的调用也要保留原始顺序，不能把它的回执当成后面一次保存的结果。
+      addCall({ kind: 'other', toolName: '', command: '', program: '', cwd: '', editPaths: [] });
+      continue;
+    }
     const memoryWrite = (toolName, params) => {
       const id = Number(params.id);
       addCall({
@@ -474,6 +478,33 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false } = {}) {
 
 function toolCallKey(id) {
   return id == null || id === '' ? '' : createHash('sha256').update(String(id)).digest('hex');
+}
+
+/** 同一批的回执优先认编号，缺编号时按剩余顺序认领。未知编号不会推进顺序，已配对的调用不会再次命中。 */
+export function pendingToolBatch(calls) {
+  const remaining = new Set(calls);
+  const ordered = remaining.values();
+  const keyed = new Map();
+  for (const call of remaining) {
+    if (call.callKey) keyed.set(call.callKey, keyed.has(call.callKey) ? null : call);
+  }
+  return {
+    take(entry) {
+      const key = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
+      const call = key ? keyed.get(key) : ordered.next().value;
+      return call && remaining.delete(call) ? call : null;
+    },
+    remaining
+  };
+}
+
+// 跨扫描只保存最近 32 项的完整详情，更早的调用仍占一个回执位置。记忆写入只含工具名、摘要及编号，
+// 必须保留判定所需信息。整批的输入已受 transcript 单次读取字节上限约束。
+function compactPendingCalls(calls) {
+  const cutoff = calls.length - MAX_PENDING_TOOL_DETAILS;
+  return calls.map((item, i) => i < cutoff && item.kind !== 'memory_save'
+    ? { kind: 'other', callKey: item.callKey }
+    : item);
 }
 
 function stripLeadingCommandPrefix(rawCmd) {
@@ -662,7 +693,7 @@ export function sanitizeSessionState(raw, convId) {
     if (safe && typeof safe === 'object' && 'program' in safe) safe.program = extractCommandProgram(safe.command || '');
     return safe;
   };
-  base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? raw.pendingToolCalls.slice(-MAX_PENDING_TOOL_CALLS).map(scrubCommandItem) : [];
+  base.pendingToolCalls = Array.isArray(raw.pendingToolCalls) ? compactPendingCalls(raw.pendingToolCalls).map(scrubCommandItem) : [];
   base.lastCommand = raw.lastCommand && typeof raw.lastCommand === 'object' ? scrubCommandItem(raw.lastCommand) : null;
   base.recentFailedCmds = Array.isArray(raw.recentFailedCmds) ? raw.recentFailedCmds.slice(-MAX_RECENT_FAILED_CMDS).map(scrubCommandItem) : [];
   if (raw.editCounts && typeof raw.editCounts === 'object' && !Array.isArray(raw.editCounts)) {
@@ -680,12 +711,15 @@ export function sanitizeSessionState(raw, convId) {
   base.evolveExcluded = raw.evolveExcluded === true;
   base.evolvePending = sanitizeEvolvePending(raw.evolvePending);
   base.userTurns = Number.isFinite(Number(raw.userTurns)) && Number(raw.userTurns) > 0 ? Math.trunc(Number(raw.userTurns)) : 0;
+  base.latestIntentTs = Number(raw.latestIntentTs || raw.openIntent?.ts) || 0;
+  base.latestIntentTurn = Number.isSafeInteger(raw.latestIntentTurn) && raw.latestIntentTurn > 0 ? raw.latestIntentTurn : 1;
   base.lastAssistantSummary = typeof raw.lastAssistantSummary === 'string'
     ? redactCredentialText(raw.lastAssistantSummary).slice(0, MAX_CONTEXT_SUMMARY_CHARS)
     : '';
   base.openIntent = raw.openIntent && typeof raw.openIntent === 'object' && !Array.isArray(raw.openIntent)
     ? {
         ts: Number(raw.openIntent.ts) || 0,
+        turn: Number.isSafeInteger(raw.openIntent.turn) && raw.openIntent.turn > 0 ? raw.openIntent.turn : 1,
         lastActivityTs: Number(raw.openIntent.lastActivityTs) || 0,
         quote: redactCredentialText(String(raw.openIntent.quote || '')),
         intent: redactCredentialText(String(raw.openIntent.intent || '')),
@@ -724,7 +758,7 @@ function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHa
     ...(open.contextSummary ? { contextSummary: open.contextSummary } : {})
   };
   if (open.intent) {
-    const fp = createHash('sha256').update(`memory_intent|${conversationId}|${open.ts}`, 'utf8').digest('hex').slice(0, 16);
+    const fp = createHash('sha256').update(`memory_intent|${conversationId}|${intentTurnKey(open.ts, open.turn)}`, 'utf8').digest('hex').slice(0, 16);
     signals.push({
       uid: computeSignalUid({ ts: open.ts, conversationId, signalType: 'memory_intent', target: open.intent, fingerprint: fp }),
       ts: open.ts,
@@ -733,7 +767,7 @@ function finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHa
       signalType: 'memory_intent',
       target: open.intent,
       fingerprint: fp,
-      payload: { ...common, trigger: open.intent }
+      payload: { ...common, trigger: open.intent, ...(open.turn > 1 ? { turn: open.turn } : {}) }
     });
   }
   for (const category of open.corrections) {
@@ -772,7 +806,7 @@ export function extractTranscriptFrictionSignals(
 
   const fallbackTs = normalizeNowMs(now);
   const emittedSet = new Set(sessionState.emittedRepeats || []);
-  const pendingQueue = Array.isArray(sessionState.pendingToolCalls) ? sessionState.pendingToolCalls : [];
+  let pendingBatch = pendingToolBatch(sessionState.pendingToolCalls || []);
   const pendingTrace = writeTrace ? new WeakMap() : null;
   const failedList = Array.isArray(sessionState.recentFailedCmds) ? sessionState.recentFailedCmds : [];
 
@@ -825,15 +859,23 @@ export function extractTranscriptFrictionSignals(
       const source = String(entry.source || '').toUpperCase();
       if (source && source !== 'USER_EXPLICIT') continue;
       finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
-      pendingQueue.length = 0;
+      pendingBatch = pendingToolBatch([]);
       sessionState.userTurns = (Number(sessionState.userTurns) || 0) + 1;
       const text = cleanUserInputText(entry.content);
       if (!text) continue;
       const intent = detectMemoryIntent(text);
       const corrections = detectCorrections(text, { isFollowUp: sessionState.userTurns > 1 });
       if (intent || corrections.length > 0) {
+        // 同刻序号与更早的普通轮数无关。时钟回退时用用户总轮数，必然大于这个时刻之前用过的序号。
+        let turn = sessionState.userTurns;
+        if (entryTs >= (sessionState.latestIntentTs || 0)) {
+          turn = entryTs === sessionState.latestIntentTs ? sessionState.latestIntentTurn + 1 : 1;
+          sessionState.latestIntentTs = entryTs;
+          sessionState.latestIntentTurn = turn;
+        }
         sessionState.openIntent = {
           ts: entryTs,
+          turn,
           lastActivityTs: entryTs,
           quote: quoteForEvidence(text),
           intent,
@@ -853,7 +895,7 @@ export function extractTranscriptFrictionSignals(
       if (summary) sessionState.lastAssistantSummary = summary;
       const calls = extractToolCallsFromEntry(entry, { traceWrites: Boolean(writeTrace) });
       // 新一批调用产生后，上一批没有回执的调用保持未确认，不占用新一批回执的位置。
-      if (calls.length) pendingQueue.length = 0;
+      const pendingQueue = [];
       const open = sessionState.openIntent;
       if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
@@ -875,11 +917,11 @@ export function extractTranscriptFrictionSignals(
           pendingQueue.push(pending);
           if (open && writeTrace) {
             const item = { tool: /memory_update$/i.test(call.toolName) ? 'memory_update' : 'memory_save', args: call.args, ts: entryTs, status: 'unknown' };
-            if (!writeTrace.has(open.ts)) writeTrace.set(open.ts, []);
-            writeTrace.get(open.ts).push(item);
+            const key = intentTurnKey(open.ts, open.turn);
+            if (!writeTrace.has(key)) writeTrace.set(key, []);
+            writeTrace.get(key).push(item);
             pendingTrace.set(pending, item);
           }
-          if (pendingQueue.length > MAX_PENDING_TOOL_CALLS) pendingQueue.shift();
           continue;
         }
         if (!workspaceHash && call.cwd) {
@@ -914,18 +956,15 @@ export function extractTranscriptFrictionSignals(
           truncatedBatchEdit: Boolean(call.truncatedBatchEdit),
           ts: entryTs
         });
-        if (pendingQueue.length > MAX_PENDING_TOOL_CALLS) {
-          pendingQueue.shift();
-        }
       }
+      if (calls.length) pendingBatch = pendingToolBatch(pendingQueue);
       continue;
     }
 
-    if (typeUpper === 'GENERIC' && typeof entry.content === 'string') {
-      const key = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
-      const idx = key ? pendingQueue.findIndex((c) => c.callKey === key) : 0;
-      let matchedCall = idx >= 0 && pendingQueue.length ? pendingQueue.splice(idx, 1)[0] : null;
+    if (typeUpper === 'GENERIC') {
+      let matchedCall = pendingBatch.take(entry);
       if (sessionState.openIntent) sessionState.openIntent.lastActivityTs = entryTs;
+      if (typeof entry.content !== 'string') continue;
 
       if (matchedCall?.kind === 'memory_save') {
         const open = sessionState.openIntent;
@@ -952,23 +991,8 @@ export function extractTranscriptFrictionSignals(
       // 仅在输出以命令结果头开头时才视为命令输出，避免 read_file 等工具返回的文件正文中恰好含有该字样时被错配
       const looksLikeCommandOutput =
         COMMAND_EXIT_CODE_HEAD_RE.test(contentNoHeaders) || COMMAND_BACKGROUND_RE.test(contentNoHeaders);
-      if (matchedCall && matchedCall.kind !== 'command') {
-        if (looksLikeCommandOutput) {
-          const cmdIdx = pendingQueue.findIndex((item) => item.kind === 'command');
-          if (cmdIdx >= 0) {
-            matchedCall = pendingQueue.splice(cmdIdx, 1)[0];
-          } else {
-            matchedCall = sessionState.lastCommand
-              ? { kind: 'command', ...sessionState.lastCommand }
-              : null;
-          }
-        } else {
-          // 非命令工具（如 read_file/grep_search）返回正文，绝不误判为 cmd_fail
-          continue;
-        }
-      }
-
-      if (!matchedCall && looksLikeCommandOutput && sessionState.lastCommand) {
+      // 读到的文件也可能以退出码起头，已配对的非命令结果不可再消费另一条调用。
+      if (!matchedCall && !entry.tool_call_id && !entry.toolCallId && looksLikeCommandOutput && sessionState.lastCommand) {
         matchedCall = { kind: 'command', ...sessionState.lastCommand };
       }
       if (!matchedCall || matchedCall.kind !== 'command' || !matchedCall.command) {
@@ -1081,7 +1105,7 @@ export function extractTranscriptFrictionSignals(
     finalizeOpenIntent(sessionState, signals, { conversationId, workspaceHash });
   }
 
-  sessionState.pendingToolCalls = pendingQueue.slice(-MAX_PENDING_TOOL_CALLS);
+  sessionState.pendingToolCalls = compactPendingCalls([...pendingBatch.remaining]);
   sessionState.recentFailedCmds = failedList.slice(-MAX_RECENT_FAILED_CMDS);
   sessionState.emittedRepeats = Array.from(emittedSet).slice(-MAX_EDIT_TRACKED_FILES);
   if (workspaceHash && !sessionState.workspaceHash) {
@@ -1990,7 +2014,7 @@ export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked =
       }
     }
     const proposal = type === 'memory_intent'
-      ? buildIntentProposal({ ...base, workspaceRoot, writes: Array.isArray(payload.writes) ? payload.writes : [], knownWorkspaces: knownWorkspaces || [] })
+      ? buildIntentProposal({ ...base, turn: payload.turn, workspaceRoot, writes: Array.isArray(payload.writes) ? payload.writes : [], knownWorkspaces: knownWorkspaces || [] })
       : buildCorrectionProposal({ ...base, category: String(payload.category || sig.target || '') });
     const res = createInboxProposal(proposal, { dataDir, skipIfLocked, now });
     if (res?.deduplicated) out.merged += 1;
@@ -2153,6 +2177,15 @@ export function collectFrictionSignalsOnce({
       }
 
       const chunk = readTranscriptIncrementalChunk(item.transcriptPath, prev.offset);
+      if (chunk.fileSize < prev.offset && chunk.nextOffset !== prev.offset) {
+        // 文件截短后从头重读，不让上次结尾的轮次、未收口意图或回执队列接到开头。
+        prev.latestIntentTs = 0;
+        prev.latestIntentTurn = 0;
+        prev.openIntent = null;
+        prev.pendingToolCalls = [];
+        prev.lastAssistantSummary = '';
+        prev.userTurns = 0;
+      }
       if (chunk.nextOffset !== prev.offset || item.mtimeMs !== prev.lastMtimeMs) {
         stateDirty = true;
       }

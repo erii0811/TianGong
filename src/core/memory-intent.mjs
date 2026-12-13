@@ -98,6 +98,12 @@ export function memoryWriteReceipt(tool, content) {
   if (!(update ? /^记忆已修订(?:[：:\s]|$)/ : /^记忆已保存(?:为待批提案|[：:\s]|$)/).test(text)) return { status: 'unknown' };
   const receipt = { status: 'ok' };
   const body = text.slice(5).replace(/^[：:\s]+/, '');
+  // 旧版存在无编号回执。显式给出编号时必须完整有效，不能取小数或混合文本的数字前缀。
+  const marker = body.indexOf('#');
+  if (marker >= 0) {
+    const id = Number(/^(\d+)(?=[（(，,\s]|$)/.exec(body.slice(marker + 1))?.[1]);
+    if (!Number.isSafeInteger(id) || id <= 0) return { status: 'unknown' };
+  }
   const direct = /^项目记忆\s*#(\d+)(?:\s+已修订)?(?:[（(\s]|$)/.exec(body);
   if (direct) return { ...receipt, id: Number(direct[1]), scope: 'project_private', governance: 'immediate' };
   const scopes = { 全局记忆: 'global', 技术栈记忆: 'stack', 仓库共享经验: 'project_shared' };
@@ -135,7 +141,7 @@ function isScratchWritePath(p) {
 
 function canonicalPathKey(p) {
   const s = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  return /^[a-z]:\//i.test(s) ? s.toLowerCase() : s;
+  return /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+)/i.test(s) ? s.toLowerCase() : s;
 }
 
 function isAbsolutePathText(p) {
@@ -241,7 +247,7 @@ const PRACTICE_RE = /以后|下次|避免|别再|不要再|注意/;
  * - 有一处写在工作区内、没有写入或不知道工作区根目录时：项目内提项目记忆（大段资料留文档、记忆留指针），否则提全局记忆
  * 附脱敏原话、上一条回复摘要与本轮写入的文件
  */
-export function buildIntentProposal({ conversationId = '', workspaceHash = '', workspaceRoot = '', ts = 0, quote = '', contextSummary = '', writes = [], knownWorkspaces = [] }) {
+export function buildIntentProposal({ conversationId = '', workspaceHash = '', workspaceRoot = '', ts = 0, turn = 1, quote = '', contextSummary = '', writes = [], knownWorkspaces = [] }) {
   const body = stripIntentWords(quote);
   const writeList = (Array.isArray(writes) ? writes : []).slice(0, 8);
   const subject = Array.from(body).length >= 6 ? body : (contextSummary || body || quote);
@@ -289,6 +295,7 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
       source: 'memory_intent_fallback',
       conversationId,
       at: ts,
+      ...(turn > 1 ? { turn } : {}),
       quote,
       route,
       ...(writesAt !== 'unknown' ? { writesAt } : {}),
@@ -306,8 +313,13 @@ export function buildIntentProposal({ conversationId = '', workspaceHash = '', w
       why: `用户原话：${quote}`,
       howToApply: global ? '跨项目做相关工作时' : '在本项目里做相关工作时'
     },
-    dedupeKey: `memory_intent:${conversationId}:${ts}`
+    dedupeKey: `memory_intent:${conversationId}:${intentTurnKey(ts, turn)}`
   }).value;
+}
+
+/** 时间递增时沿用历史键，同刻或时钟回退时附加序号，完全相同的原话也各占一轮。 */
+export function intentTurnKey(ts, turn) {
+  return Number.isSafeInteger(turn) && turn > 1 ? `${ts}:${turn}` : ts;
 }
 
 /**

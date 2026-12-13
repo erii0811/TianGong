@@ -17,11 +17,11 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statS
 import { join } from 'node:path';
 import { readConversationSummaries } from '../../src/core/antigravity-db.mjs';
 import { listInboxProposals } from '../../src/core/evolution-store.mjs';
-import { createFallbackMemoryProposals, extractTranscriptFrictionSignals } from '../../src/core/friction-collector.mjs';
+import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, pendingToolBatch } from '../../src/core/friction-collector.mjs';
 import { getPendingSignalsPath } from '../../src/core/friction-log.mjs';
 import { unwrapJsonString } from '../../src/core/insights-contract.mjs';
 import { estimateInjectionTokens } from '../../src/core/memory-delivery-format.mjs';
-import { buildIntentProposal, cleanUserInputText } from '../../src/core/memory-intent.mjs';
+import { buildIntentProposal, cleanUserInputText, intentTurnKey, quoteForEvidence } from '../../src/core/memory-intent.mjs';
 import { MEMORY_ROUTES, routeMemorySaveInput, validateMemoryPatch, validateMemorySaveInput } from '../../src/core/memory-routing.mjs';
 import { redactCredentialsDeep } from '../../src/core/privacy-redact.mjs';
 import { workspaceHash as computeWorkspaceHash } from '../../src/core/workspace-key.mjs';
@@ -34,6 +34,7 @@ import {
 const ID_MARK = (id) => new RegExp(`(^|[^0-9])#${id} \\[`);
 /** ④ 样本时间与线索时间对齐的容差 */
 const INTENT_ALIGN_TOLERANCE_MS = 2 * 60 * 1000;
+const FAILURE_ALIGN_TOLERANCE_MS = 5000;
 
 
 function readJsonl(filePath) {
@@ -105,36 +106,55 @@ export function isCommandFailureEntry(entry) {
   return collectLastStepCommandErrors([entry]).length > 0;
 }
 
-/**
- * 找到样本事件对应的失败输出条目（同一命令前缀、时间最近），返回其在 transcript 里的下标
- */
-export function locateFailureIndex(entries, event) {
-  const target = Date.parse(String(event?.at || ''));
-  const prefix = String(event?.command || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-  let best = -1;
-  let bestGap = Infinity;
-  let pendingCommand = '';
+/** 先按调用编号或同批顺序建立真实命令失败列表，成功和非命令结果也各占自己的位置。 */
+function commandFailures(entries) {
+  const failures = [];
+  let batch = pendingToolBatch([]);
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i];
     const type = String(e?.type || '').toUpperCase();
-    if (type === 'PLANNER_RESPONSE' && Array.isArray(e.tool_calls)) {
-      for (const tc of e.tool_calls) {
-        const args = parseArgs(tc?.args ?? tc?.arguments);
-        const cmd = String(args.CommandLine ?? args.command ?? '');
-        if (cmd) pendingCommand = cmd;
-      }
+    if (isExplicitUserInput(e)) batch = pendingToolBatch([]);
+    if (type === 'PLANNER_RESPONSE') {
+      const calls = extractToolCallsFromEntry(e);
+      if (calls.length) batch = pendingToolBatch(calls);
       continue;
     }
-    if (!isCommandFailureEntry(e)) continue;
-    const cmdNorm = pendingCommand.replace(/\s+/g, ' ').trim();
-    if (prefix && cmdNorm && !cmdNorm.startsWith(prefix.slice(0, 20)) && !prefix.startsWith(cmdNorm.slice(0, 20))) continue;
-    const gap = Number.isFinite(target) ? Math.abs(entryTs(e) - target) : 0;
-    if (gap < bestGap) {
-      bestGap = gap;
-      best = i;
+    if (type !== 'GENERIC') continue;
+    const call = batch.take(e);
+    if (call?.kind === 'command' && entryTs(e) && isCommandFailureEntry(e)) {
+      failures.push({ index: i, ts: entryTs(e), command: call.command.replace(/\s+/g, ' ').trim() });
     }
   }
-  return best;
+  return failures;
+}
+
+/** 样本命令可能截断。优先认领时间最近的记录，禁止两个事件认领同一条或用远处的重试替代首次失败。 */
+function alignFailureIndices(entries, events) {
+  const candidates = commandFailures(entries);
+  const matches = [];
+  const indices = events.map(() => -1);
+  events.forEach((event, row) => {
+    const target = Date.parse(String(event?.at || ''));
+    if (!Number.isFinite(target)) return;
+    const prefix = String(event?.command || '').replace(/\s+/g, ' ').trim();
+    for (const { index, ts, command } of candidates) {
+      const gap = Math.abs(ts - target);
+      if (gap > FAILURE_ALIGN_TOLERANCE_MS) continue;
+      if (!command.startsWith(prefix) && !prefix.startsWith(command)) continue;
+      matches.push({ row, index, gap });
+    }
+  });
+  const used = new Set();
+  for (const { row, index } of matches.sort((a, b) => a.gap - b.gap)) {
+    if (indices[row] >= 0 || used.has(index)) continue;
+    indices[row] = index;
+    used.add(index);
+  }
+  return indices;
+}
+
+export function locateFailureIndex(entries, event) {
+  return alignFailureIndices(entries, [event])[0];
 }
 
 function firstEntryTs(entries) {
@@ -150,9 +170,9 @@ function firstEntryTs(entries) {
  * 同批工具返回全部到齐后才有下一次模型调用，不能把这一批的报错提醒算在同批另一次失败之前。
  */
 function replayMainTimeline({ entries, convEvents, base, ctx, mark, adoptedAt, startedAfterAdoption }) {
-  const indices = convEvents.map((ev) => locateFailureIndex(entries, ev));
+  const indices = alignFailureIndices(entries, convEvents);
   const last = indices.reduce((max, i) => Math.max(max, i), -1);
-  const sessionStartMs = firstEntryTs(entries);
+  let startIndex = -1;
   const fired = new Set();
   let startText = '';
   let lastUserInput = '';
@@ -168,8 +188,10 @@ function replayMainTimeline({ entries, convEvents, base, ctx, mark, adoptedAt, s
     }, ctx, { nowPerf: () => 0 });
     for (const step of res.injectSteps || []) {
       const text = step.systemMessage.systemMessage;
-      if (text.startsWith('【天工记忆索引】')) startText = text;
-      else if (mark.test(text)) {
+      if (text.startsWith('【天工记忆索引】')) {
+        startText = text;
+        startIndex = index;
+      } else if (mark.test(text)) {
         fired.add(index);
         firstReminder = Math.min(firstReminder, index);
       }
@@ -219,8 +241,10 @@ function replayMainTimeline({ entries, convEvents, base, ctx, mark, adoptedAt, s
   const startIncludes = mark.test(startText);
   const covered = indices.map((idx, i) => {
     const at = Date.parse(convEvents[i].at);
-    if (startedAfterAdoption && startIncludes && at > sessionStartMs) return true;
-    return idx >= 0 && firstReminder < idx && (!adoptedAt || entryTs(entries[idx]) > adoptedAt);
+    const before = Math.min(at, idx >= 0 ? entryTs(entries[idx]) : Infinity);
+    if (startedAfterAdoption && startIncludes && (idx < 0 || startIndex < idx) && entryTs(entries[startIndex]) < before) return true;
+    const sent = entryTs(entries[firstReminder]);
+    return idx >= 0 && firstReminder < idx && sent > adoptedAt && sent < before;
   });
   return { startText, startIncludes, reminders, covered };
 }
@@ -455,10 +479,10 @@ function isExplicitUserInput(entry) {
 /**
  * 回放只在内存中记录本轮写入，直接复用采集器的显式输入、闲置收口与回执配对。
  */
-export function findTurnMemoryWrites(entries, intentTs) {
+export function findTurnMemoryWrites(entries, intentTs, turn = 1) {
   const writeTrace = new Map();
   extractTranscriptFrictionSignals(entries, freshCollectorState(), { writeTrace });
-  return writeTrace.get(intentTs) || [];
+  return writeTrace.get(intentTurnKey(intentTs, turn)) || [];
 }
 
 function verifiedWriteRoute({ tool, status, args, receipt }) {
@@ -480,18 +504,20 @@ function verifiedWriteRoute({ tool, status, args, receipt }) {
 
 /**
  * 把样本按时间对齐到采集器产出的记忆意图线索：取时间差最小、且在容差内的线索，每条线索只对齐一次
- * （同一会话多次「记一下」各自对齐，不按原话前缀匹配）
+ * （同刻并列时以脱敏后的完整原话消歧，原话也相同时按记录顺序）
  */
 export function alignIntentSignals(intents, signals, { toleranceMs = INTENT_ALIGN_TOLERANCE_MS } = {}) {
   const used = new Set();
   return intents.map((intent) => {
     const target = Date.parse(String(intent?.at || ''));
+    const quote = quoteForEvidence(cleanUserInputText(intent?.text));
     let best = null;
     let bestGap = Infinity;
     for (const s of signals) {
       if (s.signalType !== 'memory_intent' || used.has(s)) continue;
       const gap = Number.isFinite(target) ? Math.abs(Number(s.ts) - target) : Infinity;
-      if (gap <= toleranceMs && gap < bestGap) {
+      const sameTimeMatch = best && s.ts === best.ts && quote && s.payload?.quote === quote && best.payload?.quote !== quote;
+      if (gap <= toleranceMs && (gap < bestGap || sameTimeMatch)) {
         best = s;
         bestGap = gap;
       }
@@ -538,17 +564,19 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
       if (hit) {
         row.saved = hit.payload.saved === true;
         // 原话按兜底补记的同一套规则归入的 §2.5 类别（本轮写入落点 + 语气与内容），供人工对照去向
-        const quoteRoute = buildIntentProposal({
+        const inferred = buildIntentProposal({
           conversationId,
           workspaceHash: wsHash,
           workspaceRoot: wsRoot,
           ts: Number(hit.ts) || 0,
+          turn: hit.payload.turn,
           quote: String(hit.payload.quote || ''),
           writes: Array.isArray(hit.payload.writes) ? hit.payload.writes : []
-        }).evidence.route;
+        });
+        const quoteRoute = inferred.evidence.route;
         row.quoteRoute = quoteRoute;
         row.quoteRouteLabel = MEMORY_ROUTES[quoteRoute]?.label || '';
-        const writes = (writeTrace.get(hit.ts) || []).filter((w) => w.status !== 'failed');
+        const writes = (writeTrace.get(intentTurnKey(hit.ts, hit.payload.turn)) || []).filter((w) => w.status !== 'failed');
         row.turnWrites = writes.map((w) => ({ tool: w.tool, status: w.status, ...(w.tool === 'memory_update' ? { id: Number(w.args.id) || 0 } : {}) }));
         if (row.saved) {
           const routes = writes.map(verifiedWriteRoute).filter(Boolean);
@@ -558,8 +586,7 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
           if (!row.pass) row.review = '写入参数或回执无法核实';
         } else {
           const res = createFallbackMemoryProposals([hit], { dataDir, skipIfLocked: false, now, resolveWorkspaceRoot: () => wsRoot });
-          const dedupeKey = `memory_intent:${conversationId}:${Number(hit.ts) || 0}`;
-          const proposal = listInboxProposals({ dataDir, status: 'pending' }).find((p) => p.dedupeKey === dedupeKey) || null;
+          const proposal = listInboxProposals({ dataDir, status: 'pending' }).find((p) => p.dedupeKey === inferred.dedupeKey) || null;
           row.inbox = res.created > 0 ? 'created' : (res.merged > 0 ? 'merged' : 'rejected');
           row.proposalId = proposal?.id || 0;
           row.destination = proposal ? `inbox:${proposal.targetKind}` : '';
