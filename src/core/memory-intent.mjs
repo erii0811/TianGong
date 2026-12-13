@@ -1,73 +1,63 @@
 /**
- * 天工（TianGong）显式记忆意图与纠正识别（兜底补记 §5.2 的识别层）
- * - 纯函数、零 I/O：采集器、回放工具与单测共用
- * - 记忆意图：「记一下」「记下来」「记住」「帮我记」「免得下次」「避免以后再犯」「下次…注意/别/不要」「以后都…」
- * - 纠正：按 §5.3 的纠正类别粗分（召回优先；精调与误报控制在 W2 按标注样本完成）
+ * 天工（TianGong）显式记忆意图、纠正与兜底补记（§5.2）。识别纯函数与回放共用。
  */
-
 import { createHash } from 'node:crypto';
 import { claudeSourceAdapter } from './claude-source.mjs';
 import { findCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
+import { correctionLabel } from './evolution-feedback.mjs';
 
-/**
- * 只看清洗后不超过该长度的用户消息：更长的消息多为任务说明，其中的同类词通常是任务要求
- */
+export { CORRECTION_CATEGORIES, correctionLabel, detectCorrections } from './evolution-feedback.mjs';
+
 export const MAX_INTENT_MESSAGE_CHARS = 300;
-const MAX_CORRECTION_PROBE_CHARS = 400;
 const MAX_QUOTE_CHARS = 300;
 
-export const MEMORY_INTENT_RE = /记一下|记下来|记住|帮我记|免得下次|避免以后再犯|下次.{0,6}(?:注意|别|不要)|以后都/;
+// 触发词也会持久化。不要把「下次」和「注意」之间任意一段用户原文作为触发词。
+export const MEMORY_INTENT_RE = /(?:帮我)?(?:记一下|记下来|记住|记下吧|记到(?:项目|全局|个人)?记忆)|帮我记(?!录)|(?:存|写|加|放)到(?:项目|全局|个人)?记忆|免得下次|避免以后再犯|下次(?:你|要|请|务必|一定|也|记得|可|千万|再){0,4}(?:注意|别|不要)|(?:以后|今后)都/;
 
 /**
- * 纠正类别（§5.3）：漏给结论、未答先做、验证存疑、反复没改对、理解偏差、界面退化、要求改回、写死不够动态、降级未披露
- */
-export const CORRECTION_CATEGORIES = Object.freeze([
-  Object.freeze({ id: 'missing_conclusion', label: '漏给结论', re: /(?:忘了|忘记|没有|没)(?:输出|给我看|告诉我)?(?:结论|结果)|结果告诉我|没有输出|没给我看/ }),
-  Object.freeze({ id: 'acted_before_answer', label: '未答先做', re: /先别动|先回答|你先等一下|先等一下|先暂停/ }),
-  Object.freeze({ id: 'verification_doubt', label: '验证存疑', re: /如何验证|怎么验证|蒙混|没有?实际测试|没看到你跑|没跑/ }),
-  Object.freeze({ id: 'still_wrong', label: '反复没改对', re: /(?:还是|又|依然|仍然)(?:有问题|不对|不太对|不清晰|没|不行|出现)/ }),
-  Object.freeze({ id: 'misunderstood', label: '理解偏差', re: /不对|不是这个|我说的不是|我的意思是|理解错|搞错|是错了|不是的/ }),
-  Object.freeze({ id: 'ui_regression', label: '界面退化', re: /遮挡|挡住|丑|排版|布局都有问题|错位/ }),
-  Object.freeze({ id: 'revert_requested', label: '要求改回', re: /改回去|撤回|恢复原样/ }),
-  Object.freeze({ id: 'hardcoded', label: '写死不够动态', re: /写死|固定不变|不是固定/ }),
-  Object.freeze({ id: 'degrade_undisclosed', label: '降级未披露', re: /(?:没说|没有说明|没告诉我|为什么不说).{0,8}(?:降级|简化|没测|没验证|没跑)/ })
-]);
-
-/**
- * 清洗 transcript 里的 USER_INPUT 正文：去掉宿主附加的元数据块与标签，合并空白
+ * 先移除宿主元数据，再按原行检查凭据。缺失结束标签时忽略后续元数据，
+ * 避免重复开标签导致非贪婪匹配反复扫描余下全文。
  */
 export function cleanUserInputText(content) {
-  const raw = typeof content === 'string' ? content : '';
-  return raw
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-    .replace(/<\/?USER_REQUEST>/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  if (typeof content !== 'string') return '';
+  const metadata = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
+  const parts = [];
+  let start = 0;
+  for (let match; (match = metadata.exec(content));) {
+    parts.push(content.slice(start, match.index));
+    const endTag = '</' + match[1] + '>';
+    const end = content.indexOf(endTag, metadata.lastIndex);
+    if (end < 0) {
+      start = content.length;
+      break;
+    }
+    start = metadata.lastIndex = end + endTag.length;
+  }
+  parts.push(content.slice(start));
+  const raw = parts.join('\n').replace(/<\/?USER_REQUEST>/g, '');
+  return redactCredentialText(raw).replace(/\s+/g, ' ').trim();
 }
 
-/**
- * 识别显式记忆意图（返回命中的触发词，未命中返回空串）
- */
+function findIntent(text) {
+  const probe = text.replace(/「[^」]*」|“[^”]*”|"[^"]*"|\x60[^\x60]*\x60|@\[[^\]]*\]/g, (s) => ' '.repeat(s.length));
+  for (const match of probe.matchAll(new RegExp(MEMORY_INTENT_RE, 'g'))) {
+    const head = probe.slice(0, match.index).trimEnd();
+    const tail = probe.slice(match.index + match[0].length).trimStart();
+    if (/(?:标|登|笔|手|忘|铭|日|摘|速|注|备忘|已|已经|刚才|自己|我|我来|我会|我先|还能|是否|没有|能不能|能否|可以|没能|无法|不能|怎么|如何|能|会|没|不|未)$/.test(head)) continue;
+    if (/(?:不用|无需|请勿|不必|别|不想|不需要|不要|不要再|不允许|禁止|暂不|没让你|不想让你|不希望你)(?:你|再|去|给我|帮我|把.{1,16})?$/.test(head)) continue;
+    if (/(?:示例|例子|例句|用例|文案|状态|提示词|例如|比如|提到|用户说|引用|如果|假如|假设|是不是|要是)[^，。！？]{0,25}$/.test(head)) continue;
+    if (/^(?:了吗|了没|了吧|过吗|密码|账号|用户名|登录|选项|按钮|勾选框|功能|我[，。！？]|[吗么]|\?)/.test(tail)) continue;
+    if (/(?:以后|今后)都/.test(match[0]) && /^(?:能|会|有|是|可以|没法|无法|不会|不能|得|要)[^。！]{0,60}(?:吗|么|吧[?？]|[?？])/.test(tail)) continue;
+    return match;
+  }
+  return null;
+}
+
+/** 只识别清洗后不超过 300 个码点的用户请求；长消息通常是任务说明。 */
 export function detectMemoryIntent(text) {
-  const clean = String(text || '').trim();
-  if (!clean || Array.from(clean).length > MAX_INTENT_MESSAGE_CHARS) return '';
-  const m = MEMORY_INTENT_RE.exec(clean);
-  return m ? m[0] : '';
-}
-
-/**
- * 识别纠正类别（只看会话中的追问；返回命中的类别编号数组）
- */
-export function detectCorrections(text, { isFollowUp = true } = {}) {
-  if (!isFollowUp) return [];
-  const probe = Array.from(String(text || '').trim()).slice(0, MAX_CORRECTION_PROBE_CHARS).join('');
-  if (!probe) return [];
-  return CORRECTION_CATEGORIES.filter((c) => c.re.test(probe)).map((c) => c.id);
-}
-
-export function correctionLabel(id) {
-  return CORRECTION_CATEGORIES.find((c) => c.id === id)?.label || String(id || '');
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (!clean || clean.length > MAX_INTENT_MESSAGE_CHARS * 2 || Array.from(clean).length > MAX_INTENT_MESSAGE_CHARS) return '';
+  return findIntent(clean)?.[0] || '';
 }
 
 /**
@@ -122,9 +112,11 @@ export function memoryWriteReceipt(tool, content) {
  * 由记忆意图原话推断要记的内容主体：去掉触发词与语气词后过短时返回空串（由上文摘要补足）
  */
 export function stripIntentWords(text) {
-  return String(text || '')
+  const raw = String(text || '');
+  const match = findIntent(raw.slice(0, MAX_INTENT_MESSAGE_CHARS * 2));
+  const body = match ? raw.slice(0, match.index) + ' ' + raw.slice(match.index + match[0].length) : raw;
+  return body
     .replace(/@\[[^\]]*\]/g, ' ')
-    .replace(MEMORY_INTENT_RE, ' ')
     .replace(/^[\s，,。.!！?？、:：；;]*(?:你|请|帮我|帮忙|对了|好的|嗯|那)?[\s，,]*/, '')
     .replace(/[\s，,。.!！?？、:：；;吧呀啊哈]+$/g, '')
     .replace(/\s+/g, ' ')
