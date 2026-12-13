@@ -281,7 +281,37 @@ function compareClusters(a, b) {
     (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 
-function loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs }) {
+// 蓝图的工作区只证明阶段事件归属。旧记录曾将这个哈希误作对话证明，
+// 所以要求采集时独立核实且当前仍能核实。缺摘要或换项目时不关联对话和派工。
+function restrictBlueprintContext(inputs, wsHash, appDataDir) {
+  const blueprints = inputs.filter(({ row, payload }) =>
+    row.signal_type === 'degrade_event' && payload.source === 'blueprint');
+  if (!blueprints.length) return;
+  const ids = new Set();
+  for (const { row, payload } of blueprints) {
+    if (payload.blueprintConversationVerified === true && payload.verifiedWorkspaceHash === wsHash &&
+        !row.skipTranscript && isSafeConversationId(row.conversation_id)) ids.add(row.conversation_id);
+  }
+  let scopes;
+  try {
+    const root = getAntigravityRoot(appDataDir);
+    if (ids.size && assertManagedFile(root, join(root, 'conversation_summaries.db'))) {
+      scopes = readConversationWorkspaceScopes([...ids], { appDataDir: root });
+    }
+  } catch { /* 无法复核时仅保留阶段事实 */ }
+  for (const { row, payload } of blueprints) {
+    const current = scopes?.get(row.conversation_id);
+    if (current && !current.pending && current.workspaceHash === wsHash &&
+        payload.blueprintConversationVerified === true && payload.verifiedWorkspaceHash === wsHash) continue;
+    row.skipTranscript = true;
+    row.conversation_id = '';
+    delete payload.contextSummary;
+    delete payload.isChild;
+    delete payload.parentConversationId;
+  }
+}
+
+function loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, includeProcessed = false, signalId = null, nowMs }) {
   const types = [...EVOLVE_SIGNAL_TYPES];
   const placeholders = types.map(() => '?').join(', ');
   const processedClause = includeProcessed ? '' : 'AND processed = 0';
@@ -298,8 +328,9 @@ function loadEvolveSelection(db, { wsHash, cutoffTs, untilId, includeProcessed =
   const clusterMap = new Map();
   const noiseIds = [];
   const noiseByCategory = {};
-  for (const source of rows) {
-    const input = prepareEvolutionSignal(source);
+  const inputs = rows.map(source => prepareEvolutionSignal(source));
+  restrictBlueprintContext(inputs, wsHash, appDataDir);
+  for (const input of inputs) {
     const { row, payload } = input;
     const desc = describeCluster(input);
     if (desc.noise) {
@@ -499,17 +530,23 @@ function annotateTopics(db, presented, memories, opts) {
       AND (workspace_hash <> ? OR processed <> 0)
       AND signal_type IN (${types.map(() => '?').join(',')})
   `);
+  const historical = [];
   for (const source of history.iterate(wsHash, wsHash, untilId, cutoffTs, nowMs, wsHash, ...types)) {
     const input = prepareEvolutionSignal(source);
     const desc = describeCluster(input);
     if (desc.noise) continue;
     if (source.local) {
-      topics.get(desc.key)?.rows.push(input);
+      const topic = topics.get(desc.key);
+      if (topic) {
+        topic.rows.push(input);
+        if (input.payload.source === 'blueprint') historical.push(input);
+      }
     } else {
       const count = counts.get(categoryKey(desc));
       if (count) count[source.unassigned ? 'noWorkspace' : 'otherWorkspaces']++;
     }
   }
+  restrictBlueprintContext(historical, wsHash, opts.appDataDir);
   for (const topic of topics.values()) {
     topic.rows.sort((a, b) => a.row.ts - b.row.ts || a.row.id - b.row.id);
     if (topic.type === 'repeat_file_edit') {
@@ -1204,6 +1241,9 @@ function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, nor
     ...renderSample({ row, payload }, cluster.type, false, normRoot),
     transcriptFound: false
   };
+  if (cluster.type === 'degrade_event' && payload.source === 'blueprint') {
+    item.focus = item.quote || item.reasonCode;
+  }
   if (row.skipTranscript || !conv || !isSafeConversationId(conv)) return item;
   if (cluster.type === 'gate_intercept' && !gateTranscriptAllowed(root, conv, wsHash, payload)) return item;
 
@@ -1291,10 +1331,10 @@ export function collectClusterEvidence({
       return { workspaceHash: wsHash, cluster: key, found: false, items: [], availableKeys: [] };
     }
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const pending = loadEvolveSelection(db, { wsHash, cutoffTs, untilId, nowMs, signalId, includeProcessed: signalId !== null });
+    const pending = loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, nowMs, signalId, includeProcessed: signalId !== null });
     cluster = pending.clusters.find((c) => c.key === key) || null;
     if (!cluster && signalId === null) {
-      const all = loadEvolveSelection(db, { wsHash, cutoffTs, untilId, nowMs, includeProcessed: true });
+      const all = loadEvolveSelection(db, { wsHash, appDataDir, cutoffTs, untilId, nowMs, includeProcessed: true });
       cluster = all.clusters.find((c) => c.key === key) || null;
       availableKeys = pending.clusters.slice(0, 15).map((c) => c.key);
     }

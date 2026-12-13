@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
 import {
@@ -56,6 +57,48 @@ function fixture(t) {
   }
   return { ctx, hash, other, signal, transcript, memory };
 }
+
+test('蓝图属于当前项目不代表相关对话也属于该项目，摘要缺失或变动时只展示阶段事实', t => {
+  const { ctx, hash, signal, transcript } = fixture(t);
+  const cid = 'blueprint-owner';
+  const key = 'degrade_event:missing_device';
+  const lines = [
+    { type: 'USER_INPUT', ts: adopted + 1, content: '不可跨项目的前问' },
+    { type: 'PLANNER_RESPONSE', ts: adopted + 4, content: '不可跨项目的后文' }
+  ];
+  transcript(cid, lines);
+  const fact = {
+    source: 'blueprint', category: 'missing_device', quote: '阶段缺少设备',
+    verifiedWorkspaceHash: hash, contextSummary: '不可跨项目的旧摘要'
+  };
+  insertFrictionSignals([signal('degrade_event', 2, cid, fact),
+    signal('degrade_event', 3, cid, { ...fact, blueprintConversationVerified: true })], ctx);
+  const check = (allowed) => {
+    const scan = scanWorkspaceEvolution({ ...ctx, evidenceLimit: 4 });
+    const evidence = collectClusterEvidence({ ...ctx, clusterKey: key });
+    for (const result of [scan, evidence]) {
+      const raw = JSON.stringify(result);
+      assert.match(raw, /阶段缺少设备/);
+      if (allowed) assert.match(raw, /不可跨项目的前问/);
+      else assert.doesNotMatch(raw, /不可跨项目|blueprint-owner/);
+    }
+    assert.equal(evidence.count, 2);
+    assert.ok(evidence.items.every(item => item.focus === '阶段缺少设备'));
+    assert.equal(evidence.items.filter(item => item.transcriptFound).length, allowed ? 1 : 0);
+  };
+  check(false);
+  const db = new DatabaseSync(join(ctx.appDataDir, 'conversation_summaries.db'));
+  try {
+    db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, project_id TEXT, workspace_uris TEXT)');
+    const put = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)');
+    put.run(cid, 'project', pathToFileURL(ctx.workspaceRoot).href);
+    check(true);
+    put.run(cid, 'other', pathToFileURL(join(ctx.workspaceRoot, '..', 'other')).href);
+    check(false);
+    put.run(cid, 'outside-of-project', '');
+    check(false);
+  } finally { db.close(); }
+});
 
 test('语义类按类别而非指纹聚合，跨工作区仅计数，覆盖包含其他项目全局待审且审阅不越界', t => {
   const { ctx, hash, other, signal } = fixture(t);
@@ -315,7 +358,7 @@ test('按已采纳主题、门禁证据和逐条账本关联，保留同窗已�
 });
 
 test('结构化降级用事件作焦点，收尾用实际模型消息；只导出定点用户与模型对话', t => {
-  const { ctx, signal, transcript } = fixture(t);
+  const { ctx, hash, signal, transcript } = fixture(t);
   const quote = 'BLOCKED 当前没有设备。';
   const exposed = '不会出现在对话里的工具内容';
   transcript('talk', [
@@ -326,8 +369,18 @@ test('结构化降级用事件作焦点，收尾用实际模型消息；只导�
     { type: 'USER_INPUT', ts: adopted + 5, content: '换台设备' },
     { type: 'USER_INPUT', ts: adopted + 6, source: 'AGENT', content: exposed }
   ]);
+  // 同项目对话要有采集和取证两次独立的归属证明。
+  const db = new DatabaseSync(join(ctx.appDataDir, 'conversation_summaries.db'));
+  try {
+    db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, project_id TEXT, workspace_uris TEXT)');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)')
+      .run('talk', 'project', pathToFileURL(ctx.workspaceRoot).href);
+  } finally { db.close(); }
   insertFrictionSignals([
-    signal('degrade_event', 3, 'talk', { category: 'missing_device', source: 'blueprint', quote: '未找到设备 ' + sensitive }),
+    signal('degrade_event', 3, 'talk', {
+      category: 'missing_device', source: 'blueprint', quote: '未找到设备 ' + sensitive,
+      verifiedWorkspaceHash: hash, blueprintConversationVerified: true
+    }),
     signal('degrade_event', 4, 'talk', { category: 'missing_device', source: 'transcript', quote })
   ], ctx);
   const key = 'degrade_event:missing_device';
