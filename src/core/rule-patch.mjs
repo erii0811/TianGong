@@ -13,6 +13,7 @@ import {
 } from './evolution-store.mjs';
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { flushMemoryHealthIndexes, isMemoryHealthFileCurrent } from './memory-service.mjs';
+import { getResidentRuleStatus } from './resident-rule-link.mjs';
 import {
   GLOBAL_TEMPLATE, PATCH_NOTICE, PatchError, backupOriginal, backupPath, buildPatch, changeFile, check,
   destinations, digest, guardFile, readPatchFile, validateRulePatchDraft
@@ -44,7 +45,7 @@ const nowOf = opts => Number.isSafeInteger(opts.now) && opts.now > 0 ? opts.now 
 const keyFor = path => digest(residentPathKey(path));
 const hashOf = object => digest(JSON.stringify(object));
 const activeStatus = plan => plan.target === 'plugin' ? 'exported' : 'applied';
-const pending = row => ['queued', 'undo_queued'].includes(row.status);
+const pending = row => ['queued', 'undo_queued', 'rollback_queued'].includes(row.status);
 
 function failure(err) {
   return err instanceof PatchError
@@ -132,7 +133,7 @@ function describe(db, row) {
     'SELECT ts, status, reason, immediate FROM rule_patch_events WHERE proposal_id=? ORDER BY id DESC LIMIT 50'
   ).all(row.proposal_id).reverse();
   return {
-    ...view(plan, row.approval_hash), status: row.status, reason: row.reason, history,
+    ...view(plan, row.approval_hash), seq: row.seq, status: row.status, reason: row.reason, history,
     createdMs: row.created_ms, updatedMs: row.updated_ms, revisionId: row.revision_id, undoRevisionId: row.undo_revision_id,
     queued: pending(row)
   };
@@ -186,7 +187,7 @@ function confirm(plan, opts) {
 
 function assertVacant(db, plan) {
   if (!plan.outputPath) return;
-  const busy = db.prepare("SELECT 1 FROM rule_patch_jobs WHERE target_hash=? AND status IN ('queued','undo_queued')")
+  const busy = db.prepare("SELECT 1 FROM rule_patch_jobs WHERE target_hash=? AND status IN ('queued','undo_queued','rollback_queued')")
     .get(keyFor(plan.outputPath));
   check(!busy, 'patch_pending', '同一规则文件仍有待执行的补丁，请完成或取消后再预览。');
 }
@@ -204,13 +205,23 @@ export function listRulePatches(opts = {}) {
   try {
     return read(opts, db => {
       if (!hasQueue(db)) return [];
-      const rows = opts.proposalId !== undefined
-        ? db.prepare('SELECT * FROM rule_patch_jobs WHERE proposal_id=?').all(idOf(opts))
-        : db.prepare('SELECT * FROM rule_patch_jobs ORDER BY updated_ms DESC, seq DESC LIMIT ?')
-          .all(Number.isSafeInteger(opts.limit) && opts.limit > 0 ? Math.min(500, opts.limit) : 100);
+      // 采用不变的批准序号翻页。翻页间的撤销或重试会刷新 updated_ms，不能据此排序。
+      const where = [], params = [];
+      for (const [field, clause] of [
+        ['proposalId', 'proposal_id=?'], ['beforeSeq', 'seq<?'],
+        ['memoryId', "json_extract(CASE WHEN json_valid(plan_json) THEN plan_json END, '$.memoryId')=?"]
+      ]) {
+        if (opts[field] === undefined) continue;
+        if (!Number.isSafeInteger(opts[field]) || opts[field] <= 0) return [];
+        where.push(clause);
+        params.push(opts[field]);
+      }
+      const filter = where.length ? ' WHERE ' + where.join(' AND ') : '';
+      const limit = Number.isSafeInteger(opts.limit) && opts.limit > 0 ? Math.min(500, opts.limit) : 100;
+      const rows = db.prepare('SELECT * FROM rule_patch_jobs' + filter + ' ORDER BY seq DESC LIMIT ?').all(...params, limit);
       return rows.map(row => {
         try { return describe(db, row); }
-        catch { return { ok: false, proposalId: row.proposal_id, status: 'conflict', reason: 'plan_changed' }; }
+        catch { return { ok: false, seq: row.seq, proposalId: row.proposal_id, status: 'conflict', reason: 'plan_changed' }; }
       });
     });
   } catch { return []; }
@@ -270,6 +281,7 @@ export function cancelPendingRulePatch(opts = {}) {
     return write(opts, db => {
       const { row, plan } = job(db, opts, true);
       check(pending(row), 'not_pending', '补丁不在队列中。');
+      check(row.status !== 'rollback_queued', 'recovery_required', '关联记忆已变化，请先安全回退已写入的规则。');
       if (row.intent) {
         verifyLocation(plan, opts);
         const expected = row.status === 'queued' ? plan.beforeHash : plan.afterHash;
@@ -283,7 +295,7 @@ export function cancelPendingRulePatch(opts = {}) {
 export function processPendingRulePatches(opts = {}) {
   try {
     const rows = read(opts, db => hasQueue(db)
-      ? db.prepare("SELECT proposal_id,status FROM rule_patch_jobs WHERE status IN ('queued','undo_queued') ORDER BY updated_ms,seq LIMIT 16").all()
+      ? db.prepare("SELECT proposal_id,status FROM rule_patch_jobs WHERE status IN ('queued','undo_queued','rollback_queued') ORDER BY updated_ms,seq LIMIT 16").all()
       : []);
     const results = rows.map(row => execute({ ...opts, proposalId: row.proposal_id, immediate: false }, row.status));
     return { ok: results.every(r => r.ok), results };
@@ -309,10 +321,26 @@ function ensureCold(opts, plan) {
   throw new PatchError(reason, '宿主仍有热缓存或无法确认缓存状态，已保留在队列。');
 }
 
-function verifyMemory(db, plan, opts, undo) {
+function verifyMemory(db, row, plan, opts, undo) {
   const mem = memoryFor(db, plan, opts, undo);
-  check(!mem || (undo ? mem.createdMs === plan.memoryCreatedMs : memoryStamp(mem) === plan.memoryStamp),
-    'memory_changed', '关联记忆已经变化，请重新核对。');
+  if (!mem) return null;
+  let original = mem;
+  if (undo) {
+    const revision = db.prepare(`
+      SELECT json_extract(after_json, '$.contentHash') AS contentHash,
+             json_extract(after_json, '$.description') AS description,
+             json_extract(after_json, '$.memoryType') AS memoryType
+      FROM memory_revisions WHERE id=? AND memory_id=? AND action='rule_patch' AND rolled_back_ms IS NULL
+        AND json_extract(evidence_json, '$.approvalHash')=?
+    `).get(row.revision_id, mem.id, row.approval_hash);
+    check(revision, 'revision_changed', '原升档修订已变化，无法安全撤销。');
+    // 手改经对账后，文件可能与库内一致，但已不是审批时的内容。置顶会刷新日期，换行格式也会
+    // 改变字节哈希。先由 memoryFor 验证当前原件，再剔除这两项和本任务升档的影响比对内容。
+    check(mem.description === revision.description && mem.memoryType === revision.memoryType,
+      'memory_changed', '关联记忆已经变化，请重新核对。');
+    original = { ...mem, tier: plan.priorTier, contentHash: revision.contentHash };
+  }
+  check(memoryStamp(original) === plan.memoryStamp, 'memory_changed', '关联记忆已经变化，请重新核对。');
   return mem;
 }
 
@@ -320,9 +348,7 @@ function recordTier(db, row, plan, opts, mem, undo) {
   if (!mem) return;
   const now = nowOf(opts);
   const tier = undo ? plan.priorTier : 'T4';
-  check(!undo || (['T0', 'T1', 'T2'].includes(tier) && db.prepare(
-    "SELECT 1 FROM memory_revisions WHERE id=? AND memory_id=? AND action='rule_patch' AND rolled_back_ms IS NULL"
-  ).get(row.revision_id, mem.id) && markRevisionRolledBackInTx(db, row.revision_id, now)),
+  check(!undo || (['T0', 'T1', 'T2'].includes(tier) && markRevisionRolledBackInTx(db, row.revision_id, now)),
   'revision_changed', '原升档修订已变化，无法安全撤销。');
   const after = writeMemoryHealthInTx(db, mem, { ...mem, tier }, { now });
   const action = undo ? 'rule_patch_undo' : 'rule_patch';
@@ -338,46 +364,87 @@ function recordTier(db, row, plan, opts, mem, undo) {
   db.prepare('UPDATE rule_patch_jobs SET ' + column + '=? WHERE proposal_id=?').run(id, plan.proposalId);
 }
 
-// 每次尝试都从收件箱和原件重建实际写入内容，不执行外部传入或记录里拼出的任意文件操作。
-function prepareFile(db, row, plan, opts, undo) {
+// 先核对已发布的字节，再处理关联记忆。提交失败后，记忆可能已经被另外的面板操作修改。
+function inspectFile(db, row, plan, opts, restoring) {
   const location = verifyLocation(plan, opts);
   const { draft, stamp } = proposal(db, opts, 'approved');
   check(stamp === plan.stamp, 'proposal_changed', '提案已变化。');
   const current = readPatchFile(plan.outputPath);
-  const expected = undo ? plan.afterHash : plan.beforeHash;
-  const finalHash = undo ? plan.beforeHash : plan.afterHash;
-  if (row.intent && current.hash === finalHash) return { recovered: true, expected, finalHash };
-  check(current.hash === expected, 'file_changed', '规则文件已变化，请核对原件。');
-  assertOwner(db, plan.outputPath, current, plan.target, undo ? plan.proposalId : 0);
-  if (undo) {
-    if (!plan.beforeHash) return { expected, finalHash, text: null };
-    const saved = readPatchFile(backupPath(plan, row.approval_hash, opts));
-    check(saved.hash === finalHash, 'backup_changed', '原件备份缺失或已变化，不能撤销。');
-    return { expected, finalHash, text: saved.text };
+  const expected = restoring ? plan.afterHash : plan.beforeHash;
+  const original = current.hash === plan.beforeHash ||
+    (plan.target === 'global' && !plan.beforeHash && current.text === GLOBAL_TEMPLATE);
+  if ((row.intent || row.status === 'rollback_queued') && (restoring ? original : current.hash === plan.afterHash)) {
+    return { recovered: true, finalHash: current.hash };
   }
+  check(current.hash === expected || (!restoring && row.intent < 0 && original),
+    'file_changed', '规则文件已变化，请核对原件。');
+  return { expected, location, draft, current };
+}
+
+function checkOwner(db, row, plan, file) {
+  if (row.status === 'rollback_queued') {
+    // 升档事务没有提交，登记在册的所有者仍是上一个补丁，必须与即将恢复的备份一致。
+    assertOwner(db, plan.outputPath, { hash: plan.beforeHash, text: file.text }, plan.target);
+  } else {
+    assertOwner(db, plan.outputPath, file.current, plan.target, row.status === 'undo_queued' ? plan.proposalId : 0);
+  }
+}
+
+// 每次尝试都从收件箱和原件重建实际写入内容，不执行外部传入或记录里拼出的任意文件操作。
+function prepareChange(db, row, plan, opts, file, restoring) {
+  const { current, draft, location } = file;
+  if (restoring && plan.beforeHash) {
+    const saved = readPatchFile(backupPath(plan, row.approval_hash, opts));
+    check(saved.hash === plan.beforeHash, 'backup_changed', '原件备份缺失或已变化，不能撤销。');
+    file.text = saved.text;
+  }
+  checkOwner(db, row, plan, file);
+  if (restoring) return;
   const built = buildPatch(draft, location);
   check(built.sourceHash === plan.sourceHash && built.afterHash === plan.afterHash && built.diff === plan.diff,
     'file_changed', '实际差异与已批准版本不一致。');
   backupOriginal(plan, row.approval_hash, current.text, opts);
-  return { expected, finalHash, text: built.output };
+  file.text = built.output;
+}
+
+function replacement(plan, file, opts) {
+  if (file.text !== undefined) return file.text;
+  // 初次接入可能在补丁之后发生。持有接入锁时核对宿主，引用仍在或不可判定时保留空模板。
+  if (plan.target === 'global') {
+    const status = getResidentRuleStatus(opts);
+    if (status.connected || status.linkBlocked || !status.rulesFileReadable) return GLOBAL_TEMPLATE;
+  }
+  return null;
 }
 
 function execute(opts, status) {
   const undo = status === 'undo_queued';
-  let attempt = 0, published = false;
+  const rollback = status === 'rollback_queued';
+  const restoring = undo || rollback;
+  let attempt = 0, observed, published = false, unresolved = false;
   try {
     const prepared = write(opts, db => {
       const { row, plan } = job(db, opts);
       if (row.status !== status) return { result: describe(db, row) };
-      if (!row.intent) ensureCold(opts, plan);
-      verifyMemory(db, plan, opts, undo);
-      const file = prepareFile(db, row, plan, opts, undo);
+      observed = row.intent;
+      unresolved = !!row.intent;
+      if (!row.intent && !rollback) ensureCold(opts, plan);
+      const file = inspectFile(db, row, plan, opts, restoring);
       if (file.recovered) {
         published = true;
         attempt = row.intent;
+        if (!rollback) verifyMemory(db, row, plan, opts, undo);
       } else {
+        // 正数仅表示已准备，负数表示上轮明确见到发布成功。若之后又回到原件，不能再次发布。
+        if (row.intent < 0) {
+          check(!rollback, 'file_changed', '回退后文件又有变化，请核对原件。');
+          return { result: transition(db, row, undo ? activeStatus(plan) : 'cancelled', 'cancelled', opts) };
+        }
+        unresolved = false;
+        if (row.intent || rollback) ensureCold(opts, plan);
+        if (!rollback) verifyMemory(db, row, plan, opts, undo);
+        prepareChange(db, row, plan, opts, file, restoring);
         // 并发消费者只能完成自己这一轮准备的操作，不能用前一次的立即写入许可接管后一次。
-        if (row.intent) ensureCold(opts, plan);
         attempt = randomInt(1, 2 ** 46);
         transition(db, row, status, 'prepared', opts, attempt);
       }
@@ -389,23 +456,24 @@ function execute(opts, status) {
       const { row } = job(db, opts);
       if (row.status !== status || row.intent !== attempt) return describe(db, row);
       check(row.approval_hash === hashOf(plan), 'plan_changed', '批准的补丁记录已变化。');
-      const mem = verifyMemory(db, plan, opts, undo);
       verifyLocation(plan, opts);
       check(proposal(db, opts, 'approved').stamp === plan.stamp, 'proposal_changed', '提案已变化。');
       const current = readPatchFile(plan.outputPath);
       const recovered = file.recovered && current.hash === file.finalHash;
       check(recovered || (!file.recovered && current.hash === file.expected), 'file_changed', '规则文件已变化。');
+      const mem = rollback ? null : verifyMemory(db, row, plan, opts, undo);
       if (!recovered) {
-        assertOwner(db, plan.outputPath, current, plan.target, undo ? plan.proposalId : 0);
+        checkOwner(db, row, plan, file);
         if (plan.beforeHash) {
           check(readPatchFile(backupPath(plan, row.approval_hash, opts)).hash === plan.beforeHash,
             'backup_changed', '原件备份缺失或已变化。');
         }
       }
       recordTier(db, row, plan, opts, mem, undo);
-      const result = transition(db, row, undo ? 'undone' : activeStatus(plan), recovered ? 'recovered' : '', opts);
+      const result = rollback ? transition(db, row, 'cancelled', 'rolled_back', opts)
+        : transition(db, row, undo ? 'undone' : activeStatus(plan), recovered ? 'recovered' : '', opts);
       if (!recovered) {
-        changeFile(plan.outputPath, file.expected, file.text, () => {
+        changeFile(plan.outputPath, file.expected, replacement(plan, file, opts), () => {
           if (mem) check(isMemoryHealthFileCurrent(db, mem, opts), 'memory_changed', '记忆文件有未同步的变化。');
           if (plan.target === 'plugin' && !undo) {
             check(readPatchFile(plan.path, undefined, false).hash === plan.sourceHash, 'file_changed', '插件规则已变化。');
@@ -425,25 +493,34 @@ function execute(opts, status) {
     } else {
       result = finish();
     }
-    if (result.memoryId && !result.queued) result.indexPending = !flushMemoryHealthIndexes(opts);
+    if (!rollback && result.memoryId && !result.queued) result.indexPending = !flushMemoryHealthIndexes(opts);
     return result;
   } catch (err) {
     const error = failure(err);
+    if (observed === undefined) return { proposalId: opts.proposalId, ...error };
     const warm = ['warm', 'running', 'read_failed'].includes(error.reason);
     try {
-      return write(opts, db => {
+      const result = write(opts, db => {
         const { row } = job(db, opts);
         if (row.status !== status) return describe(db, row);
-        if (attempt && row.intent !== attempt) return describe(db, row);
-        // 临时 I/O 或提交失败保留操作意图，下轮核对原始字节后继续。内容冲突停在可见状态。
-        const retry = warm || !(err instanceof PatchError);
+        if (row.intent !== (attempt || observed)) return describe(db, row);
+        if (published && status === 'queued' && error.reason === 'memory_changed') {
+          // 先持久化独立的回退意图。此后就算进程中断或记忆再次变化，也不会重新套用原档位。
+          return transition(db, row, 'rollback_queued', error.reason, opts);
+        }
+        // 尚未确认的发布、撤销或回退不能丢失管理入口。手改、路径或备份冲突保留到核对通过。
+        const retry = rollback || unresolved || published || warm || !(err instanceof PatchError);
         const next = retry ? status : undo ? 'undo_conflict' : 'conflict';
         // 最终检查转热或发布前失败时已明确没有动过文件，撤销本次操作意图。
         // 否则下次可能把用户后来创建的同内容原件误认为天工在提交前中断的产物。
-        const keepIntent = retry && (published || !attempt);
-        const result = transition(db, row, next, error.reason, opts, keepIntent ? row.intent : 0);
+        const intent = published ? -Math.abs(row.intent) : retry && !attempt ? row.intent : 0;
+        const result = transition(db, row, next, error.reason, opts, intent);
         return warm ? result : { ...result, ...error };
       });
+      if (status === 'queued' && result.status === 'rollback_queued') {
+        return execute({ ...opts, immediate: false }, 'rollback_queued');
+      }
+      return result;
     } catch { return { proposalId: opts.proposalId, ...error }; }
   }
 }
