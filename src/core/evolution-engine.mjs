@@ -2073,6 +2073,23 @@ export function auditMemoryAnchors({
 // 4. D4 四类幂等落盘动作（供面板 RPC 与审批流程统一调用）
 // =============================================================================
 
+// 送达策略和锚点变化不应改写正文更新时间。筛选时只查编号，不读取修订快照。
+export function recentlyChangedMemoryIds(dataDir, sinceMs) {
+  const ids = new Set();
+  let db;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return ids;
+    for (const row of db.prepare(`
+      SELECT DISTINCT memory_id FROM memory_revisions WHERE ts >= ? OR rolled_back_ms >= ?
+      UNION SELECT memory_id FROM memory_events WHERE ts >= ?
+        AND (event_type='used' OR (event_type='delivered' AND channel='memory_get'))
+    `).iterate(sinceMs, sinceMs, sinceMs)) ids.add(row.memory_id);
+  } catch { /* 不可读时仍按正文时间和原命中时间筛选 */ }
+  finally { db?.close(); }
+  return ids;
+}
+
 function getProposalById(dataDir, proposalId) {
   const idNum = Math.trunc(Number(proposalId));
   if (!Number.isInteger(idNum) || idNum <= 0) return null;

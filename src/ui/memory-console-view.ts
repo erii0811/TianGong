@@ -469,7 +469,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       makeSelect('evo-mem-health', '健康状态', [['', '全部'], ...Object.entries(HEALTH_LABELS).map(([k, m]) => [k, m.label] as [string, string])],
         filters.health, (v) => { filters.health = v; void loadMemories(); }),
       makeSelect('evo-mem-recent', '最近变化', [['', '不限'], ['1', '1 天内'], ['7', '7 天内'], ['30', '30 天内']],
-        filters.recent, (v) => { filters.recent = v; void loadMemories(); }, '按更新时间或最近用到时间筛选'),
+        filters.recent, (v) => { filters.recent = v; void loadMemories(); }, '按正文更新、送达调整或最近使用时间筛选'),
       makeSelect('evo-mem-source', '来源', [['', '全部来源'], ['native', '天工'], ['external', '外部导入']],
         filters.source, (v) => { filters.source = v; void loadMemories(); }),
       makeSelect('evo-mem-status', '状态', [
@@ -783,6 +783,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   }
 
   function renderList() {
+    if (editingId && listBox.querySelector(`#evo-mc-edit-${editingId}`)) return;
     listBox.textContent = '';
     if (showLoading && !loadedOnce) {
       listBox.appendChild(renderStateBox('正在加载记忆台…'));
@@ -938,6 +939,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
   function toggleDetail(id: number) {
     if (expanded.has(id)) {
       expanded.delete(id);
+      details.delete(id);
       if (editingId === id) editingId = 0;
       renderList();
       return;
@@ -953,14 +955,15 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       filters.status = '';
     }
     expanded.add(id);
-    void loadMemories().then(() => loadDetail(id));
+    void loadMemories();
   }
 
-  async function loadDetail(id: number) {
-    details.set(id, { loading: true, error: '', data: details.get(id)?.data || null });
+  async function loadDetail(id: number, redraw = true) {
+    const request: DetailSlot = { loading: true, error: '', data: details.get(id)?.data || null };
+    details.set(id, request);
     try {
       const res = await deps.callHost('evolution.getMemoryDetail', { id }) as Partial<MemoryDetail> | null;
-      if (disposed) return;
+      if (disposed || details.get(id) !== request) return;
       if (!res || !res.memory) {
         details.set(id, { loading: false, error: '记忆详情为空', data: null });
       } else {
@@ -978,10 +981,10 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         });
       }
     } catch (err) {
-      if (disposed) return;
+      if (disposed || details.get(id) !== request) return;
       details.set(id, { loading: false, error: errorMessage(err, '读取记忆详情失败'), data: null });
     }
-    if (!disposed && expanded.has(id)) renderList();
+    if (redraw && !disposed && expanded.has(id)) renderList();
   }
 
   function renderDetail(mem: EvolutionMemoryItem): HTMLElement {
@@ -1363,7 +1366,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       if (disposed || !res) return;
       editingId = 0;
       deps.onStatus?.(`已保存 #${m.id} 的修改`);
-      await afterChange(m.id);
+      await afterChange();
     } catch (err) {
       if (disposed) return;
       errLine.textContent = errorMessage(err, '保存失败');
@@ -1426,7 +1429,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       await deps.callHost(method, params);
       if (disposed) return;
       deps.onStatus?.(okText);
-      await afterChange(id);
+      await afterChange();
     } catch (err) {
       if (!disposed) deps.onStatus?.(`操作失败：${errorMessage(err, '请重试')}`, true);
     } finally {
@@ -1442,16 +1445,15 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       await deps.callHost('evolution.rollbackRevision', { revisionId, memoryId });
       if (disposed) return;
       deps.onStatus?.(`已撤销修订 #${revisionId}`);
-      await afterChange(memoryId);
+      await afterChange();
     } catch (err) {
       if (!disposed) deps.onStatus?.(`撤销失败：${errorMessage(err, '请重试')}`, true);
     }
   }
 
-  async function afterChange(memoryId: number) {
+  async function afterChange() {
     deps.onDataChanged?.();
     await Promise.all([loadMemories(), loadConsoleState()]);
-    if (expanded.has(memoryId)) await loadDetail(memoryId);
   }
 
   // ---------------- 加载 ----------------
@@ -1493,6 +1495,9 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       }) as { items?: EvolutionMemoryItem[]; memories?: EvolutionMemoryItem[] } | EvolutionMemoryItem[] | null;
       if (disposed || mySeq !== seq) return;
       items = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res!.items! : (Array.isArray(res?.memories) ? res!.memories! : []));
+      const open = items.filter(m => expanded.has(m.id) && editingId !== m.id);
+      if (open.length) await Promise.all(open.map(m => loadDetail(m.id, false)));
+      if (disposed || mySeq !== seq) return;
       loadedOnce = true;
       loadError = '';
     } catch (err) {

@@ -32,6 +32,7 @@ import {
 import {
   EVOLVE_SUGGEST_THRESHOLD,
   applyInboxProposalDecision,
+  recentlyChangedMemoryIds,
   auditMemoryAnchors,
   formatDeterministicMiningSummary,
   getRecentSemanticEvolveLaunchMs,
@@ -2857,11 +2858,13 @@ export function createCdpBridge(options = {}) {
             excludeArchived
           });
         }
+        const changedIds = changedSinceMs ? recentlyChangedMemoryIds(dataDir, changedSinceMs) : null;
         let items = baseItems
           .filter((m) => !memoryTypeFilter || m.memoryType === memoryTypeFilter)
           .filter((m) => !healthFilter || m.health === healthFilter)
           .filter((m) => !sourceFilter || (sourceFilter === 'external' ? m.sourceType === 'external' : m.sourceType !== 'external'))
-          .filter((m) => !changedSinceMs || Number(m.updatedMs || 0) >= changedSinceMs || Number(m.lastHitMs || 0) >= changedSinceMs)
+          .filter((m) => !changedIds || changedIds.has(m.id) ||
+            Number(m.updatedMs || 0) >= changedSinceMs || Number(m.lastHitMs || 0) >= changedSinceMs)
           .map((m) => enrichEvolutionWorkspaceMeta(m, wsLookup));
 
         if (stackTag) {

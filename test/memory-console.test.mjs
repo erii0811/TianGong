@@ -12,6 +12,7 @@ import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { createInboxProposal, listProjectMemories, recordWorkspaceMeta, upsertProjectMemory, updateMemoryContent } from '../src/core/evolution-store.mjs';
 import { reconcileMemoryFiles, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
+import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { setMigrationSection, setRepoMigrationStatus } from '../src/core/migration-status.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
@@ -142,6 +143,26 @@ test('记忆台：最近记下与撤销、详情（文件、修订、事件）�
     const forgetRev = listMemoryRevisions(saved.id, { dataDir }).find((r) => r.action === 'forget');
     await bridge.dispatchRpc('evolution.rollbackRevision', { revisionId: forgetRev.id });
     assert.equal(listProjectMemories({ dataDir, ids: [saved.id] }).length, 1);
+  });
+});
+
+test('记忆台最近变化包含健康调整，不篡改正文更新时间', async () => {
+  await withBridge(async ({ dataDir, wsHash, bridge }) => {
+    const now = Date.now();
+    const created = now - 31 * 86_400_000;
+    const { id } = upsertProjectMemory({
+      workspaceHash: wsHash, scope: 'project_private', title: '校验运行参数', guidance: '检查端口'
+    }, { dataDir, now: created });
+    const list = query => bridge.dispatchRpc('evolution.listMemories', { changedSinceMs: now - 1000, query });
+    assert.equal((await list('')).total, 0);
+    const result = runMemoryHealthAdjustment({ dataDir, now });
+    assert.equal(result.adjustments[0].memoryId, id);
+    for (const query of ['', '运行参数']) {
+      const matches = await list(query);
+      assert.equal(matches.total, 1);
+      assert.equal(matches.items[0].id, id);
+      assert.equal(matches.items[0].updatedMs, created);
+    }
   });
 });
 
