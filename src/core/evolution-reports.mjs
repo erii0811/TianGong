@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { INBOX_TARGET_KINDS } from './evolution-contract.mjs';
+import { INBOX_TARGET_KINDS, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
 import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
 import { canRetireInTx } from './memory-review.mjs';
@@ -356,7 +356,7 @@ function linkEvidence(run, refs) {
   };
 }
 
-function validateProposal(db, run, raw, refs, ctx) {
+function validateProposal(db, run, raw, refs, ctx, index) {
   const ws = refs[0].topic.workspaceHash;
   scope(only(raw, ['workspaceHash', 'targetKind', 'title', 'rationale', 'draftPayload', 'evidence']) &&
     (raw.workspaceHash === undefined || raw.workspaceHash === ws) && refs.every(r => r.topic.workspaceHash === ws) &&
@@ -366,7 +366,17 @@ function validateProposal(db, run, raw, refs, ctx) {
     ? { ...raw, draftPayload: { ...raw.draftPayload, operation: raw.draftPayload?.action === 'forget' ? 'retire' : 'rewrite' } }
     : raw;
   const result = validateProposalInput(normalized);
-  check(result.ok, 'invalid_proposal', '本轮包含无效提案，请核对目标类型、草案字段和守卫校准要求。');
+  if (!result.ok) {
+    // 只显示固定格式和数组位置，不回显未经验证的原文、命令、字段名或凭据。
+    const at = 'proposals[' + index + ']';
+    const patch = normalized.draftPayload?.patch;
+    const triggerError = normalized.targetKind === 'memory_update' && object(patch) &&
+      (Object.hasOwn(patch, 'triggers') || Object.hasOwn(patch, 'triggerKinds')) &&
+      (!Array.isArray(patch.triggers) || result.reason?.includes('触发器'));
+    throw new ReportError('invalid_proposal', triggerError
+      ? '请核对 ' + at + '.draftPayload.patch.triggers。' + REVIEW_TRIGGER_GUIDE
+      : at + ' 无效，请核对目标类型、草案字段和守卫校准要求。');
+  }
   const proposal = result.value;
   const draft = proposal.draftPayload;
   if (review) scope(['memory_update', 'tier_change', 'rule_patch'].includes(proposal.targetKind) && validId(draft.memoryId));
@@ -442,7 +452,7 @@ function submit(db, opts, run, record) {
   check(run.conversation_id, 'not_attached', '强模型会话尚未绑定，不能提交。');
   const { rows, owners } = bindDecisions(db, run, input);
   const now = nowMs(opts);
-  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], { dataDir: opts.dataDir, now }));
+  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], { dataDir: opts.dataDir, now }, i));
   for (const row of rows) {
     if (row.memoryId && row.proposalIndexes.length) {
       decision(row.proposalIndexes.some(index => {

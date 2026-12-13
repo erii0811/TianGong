@@ -8,6 +8,12 @@
  */
 export const EVOLUTION_SCHEMA_VERSION = 1;
 
+/** 专用工作区协议和导入失败提示共用，不拼接模型提交的字段值。 */
+export const REVIEW_TRIGGER_GUIDE = '只改正文、标题、原因或适用条件时省略 patch.triggers 和 triggerKinds。' +
+  '确需修改触发器时，只用数组，例如 [{"kind":"keyword","value":"关键词"}]。' +
+  '可编辑类别仅有 keyword、command、path、error_category、behavior。提交某类别会替换该类别的值，须保留仍有效的值。' +
+  '不得回填 fingerprint、证据、内部编号或按类别分组的对象。未提交的类别由天工保留。';
+
 /**
  * evolution.db 的库结构版本（v2：统一记忆索引、触发器、证据账本、修订历史、提炼报告；
  * v3：外部记忆的来源状态 external_state，记忆唯一键加入 external_ref，外部记忆与同名天工记忆互不覆盖）

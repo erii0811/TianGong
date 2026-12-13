@@ -39,6 +39,8 @@ node "<PLUGIN_ROOT>/dist/evolution-cli.mjs" report --json
 
 ### 复审操作
 
+改写正文时省略 `patch.triggers` 和 `triggerKinds`。不要从记忆快照回填触发器。确需调整时，`patch.triggers` 只接受数组，例如 `[{"kind":"keyword","value":"关键词"}]`。只可提交 `keyword`、`command`、`path`、`error_category`、`behavior`，同一类别会整组替换。不得写入 `fingerprint`、证据或内部编号。天工保留未提交的类别。
+
 `events` 提供脱敏样本，`counts` 是完整统计。`candidates` 是按反例生成的候选草案，先核对根因、适用边界和准确写法，再由强模型裁决。没有核实依据时不得延长复核期或声称根因已消除。
 
 复审使用 `memory_update`。其 `draftPayload` 为 `{memoryId,operation,action,reason,patch}`，主编号取 `memory.id`，只用本题 `operations` 允许的操作。除退役外 `action` 为 `update`。所有修订说明变更原因、依据与日期，保留原件历史。

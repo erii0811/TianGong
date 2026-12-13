@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
-import { getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
+import { buildEvolveRulesText, getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
 import {
   attachEvolutionRun, failEvolutionRun, getEvolutionDecision, getEvolutionReport, importEvolutionReport,
   listEvolutionReports, startEvolutionRun
@@ -277,6 +277,40 @@ test('重审不采纳保留原判，证据缺失时不发起，原判断仍能�
   const detail = getEvolutionDecision({ ...ctx, decisionId: second.id });
   assert.equal(detail.decision.reconsiderReason, 'insufficient_evidence');
   assert.equal(detail.decision.reason, '待核实');
+});
+
+test('具名复审提示明确触发器格式和保留项，拒绝时指出提案下标而不回显输入', async t => {
+  const { ctx, ws, start, inbox, cli } = fixture(t);
+  const { id } = upsertProjectMemory({ workspaceHash: ws, title: '合成条目', guidance: '检查参数' }, ctx);
+  const topic = { topicKey: 'review:' + id, memoryIds: [id], allowedTargets: ['memory_update'] };
+  const run = start({ kind: 'review', topics: [topic] });
+  assert.ok(run.attach().ok);
+  const marker = 'never-echo-this-input';
+  const submit = triggers => {
+    const patch = { body: '先核对参数', ...(triggers !== undefined ? { triggers } : {}) };
+    const proposals = [{ targetKind: 'memory_update', title: '补充检查方法',
+      draftPayload: { memoryId: id, operation: 'rewrite', action: 'update', reason: '补充', patch } }];
+    run.save({ decisions: [{ topicKey: topic.topicKey, verdict: 'accepted', reason: '核对', proposalIndexes: [0] }], proposals });
+    return cli('import-proposals', '--run-id', String(run.runId), '--file', run.file);
+  };
+  for (const shape of [{ keywords: [marker] }, [{ kind: 'fingerprint', value: marker }]]) {
+    const { result, code } = await submit(shape);
+    assert.equal(code, 1);
+    assert.equal(result.reason, 'invalid_proposal');
+    assert.match(result.error, /proposals\[0\]\.draftPayload\.patch\.triggers/);
+    assert.match(result.error, /数组/);
+    assert.match(result.error, /fingerprint/);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
+    assert.deepEqual(inbox(), []);
+    assert.equal(getEvolutionReport(run.call).decisions.length, 0);
+  }
+  assert.equal((await submit(undefined)).code, 0);
+  assert.equal(inbox().length, 1);
+  assert.equal(inbox()[0].status, 'pending');
+  const text = buildEvolveRulesText();
+  assert.match(text, /patch\.triggers.*省略/);
+  assert.match(text, /数组.*kind.*value/);
+  assert.match(text, /不得.*fingerprint/);
 });
 
 test('记忆复审核对事件主体和升档校准，一条判断可同时提交内容修订与命令守卫', t => {
