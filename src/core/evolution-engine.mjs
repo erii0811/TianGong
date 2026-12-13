@@ -2272,8 +2272,9 @@ function writeSharedMemoryMirror({ workspaceRoot, entry, remove = false, approva
       if (doc.entries.some((e, i) => i !== idx && sharedMemoryTitle(e.title) === normTitle)) {
         return { ok: false, reason: 'duplicate_title', error: '共享文件含与同步标题等价的记录，请先核对原件。' };
       }
-      if (idx >= 0 && approval?.proposal.evidence.source === 'evolve_report') {
-        return { ok: false, reason: 'duplicate_title', error: '共享文件已有同名记忆，已保留原件。' };
+      // 审批新增从不表示授权覆盖。修改已有共享条目须走带原记忆编号的修订路径。
+      if (idx >= 0 && approval) {
+        return { ok: false, reason: 'duplicate_title', error: '共享文件已有同名记忆，已保留原件。请在记忆台核对后编辑原条目。' };
       }
       if (remove) {
         if (idx < 0) return { ok: true, filePath: targetPath, removed: false };
@@ -3159,6 +3160,7 @@ function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDi
     quotaSamplesPath,
     dataDir,
     appDataDir,
+    forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });

@@ -55,7 +55,7 @@ function checkProposal(db, proposal) {
 function decide(db, proposal, input, now) {
   let memoryId;
   if (input) {
-    if (proposal.evidence.source === 'evolve_report' && findMemoryUniqueKeyOwnerInTx(db, input)) {
+    if (findMemoryUniqueKeyOwnerInTx(db, input)) {
       throw failure('duplicate_title', '已有同名共享记忆，请核对原件，不会自动覆盖');
     }
     try { memoryId = upsertNormalizedMemoryInTx(db, input, false, now).id; }
