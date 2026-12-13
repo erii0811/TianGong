@@ -437,6 +437,21 @@ function hasPasswordStem(value) {
   return mixedPassword(stem) && !VERSION_WORD_RE.test(stem);
 }
 
+// 标准 Base64 末尾的一个或两个等号是填充。属性赋值里的等号不在此列。
+function hasBase64Padding(value) {
+  return value.endsWith('=') && value.length % 4 === 0 && /^[A-Za-z0-9+/]+={1,2}$/.test(value);
+}
+
+// &&、|| 也能连接布尔表达式。只放宽明确的 export、PowerShell 环境变量和命令开头的大写变量赋值。
+function isShellAssignment(text, offset, assignment) {
+  if (/^\$env:[A-Z_]\w*=$/i.test(assignment)) return true;
+  if (!/^[A-Za-z_]\w*=$/.test(assignment)) return false;
+  let i = offset;
+  while (i && (text[i - 1] === ' ' || text[i - 1] === '\t')) i -= 1;
+  if (i < offset && /(?:^|[^\w.-])export$/.test(text.slice(Math.max(0, i - 7), i))) return true;
+  return /^[A-Z_][A-Z0-9_]*=$/.test(assignment) && (!i || /[;\r\n|&"'`>$：，。]/.test(text[i - 1]));
+}
+
 /**
  * 判断赋值/参数中的取值是否像真实凭据（排除占位符、变量引用、代码表达式、路径、标识符与常见非凭据词）
  * - kind 为 password（口令类键名）：纯数字也算（如 7166766）；字母取值要求大小写混合或至少 10 个字符
@@ -450,6 +465,8 @@ function looksLikeSecretValue(rawValue, { kind = 'secret', minLength = 6, strong
   const passwordLiteral = kind === 'password' && quoted;
   const literalStem = passwordLiteral && hasPasswordStem(value);
   if (isReferenceOrPlaceholder(value, literalStem)) return false;
+  // 较长的编码串也可能全是字母或以斜杠开头，不要按模板属性或文件路径排除。
+  if (value.length >= 24 && hasBase64Padding(value)) return true;
   if (CJK_CHAR_RE.test(value) && !(passwordLiteral && mixedChinesePassword(value))) return false;
   if (/\s/.test(value)) {
     // 只在边界已知的字面量中接受空白。保留普通说明、变量、比较和调用表达式；
@@ -668,7 +685,7 @@ function tokenizeArgs(text, from, to, max = 40) {
     while (i < to && /\s/.test(text[i])) i += 1;
     if (i >= to) break;
     const arg = readArgValue(text, i, { raw: true });
-    if (arg && arg.end <= to && arg.end > i) {
+    if (arg && (arg.end <= to || arg.quoted) && arg.end > i) {
       tokens.push(arg);
       i = arg.end;
       continue;
@@ -1067,7 +1084,7 @@ export const CREDENTIAL_RULES = Object.freeze([
         // 逗号分隔的连接串（Redis：主机:端口,password=X,defaultDatabase=0）取值在逗号处截止
         if (m[3] !== undefined && text[m.index - 1] === ',') raw = raw.split(',')[0];
         // 去掉二次转义引号留下的结尾反斜杠（Password=X\";）
-        const value = raw.replace(/\\+$/, '');
+        const value = trimTokenEnd(raw, '\\');
         if (value.length < 3) continue;
         // 取值是代码（Password = request.Password、Password = password）时不算
         if (isReferenceOrPlaceholder(value) || /[()[\]{}|$\\]/.test(value) || /\s{2,}/.test(value) || value.trim().split(/\s+/).length > 3 || IDENTIFIER_VALUE_RE.test(value)) continue;
@@ -1112,7 +1129,8 @@ export const CREDENTIAL_RULES = Object.freeze([
           // 裸写的 pass / pwd 加冒号多见于测试报告。URL 不是凭据值，继续检查 URL 内部的赋值。
           if (/^(?:pass|pwd)$/i.test(m[1]) && !/=/.test(m[0].slice(m[1].length + m[2].length))) continue;
           if (URL_VALUE_RE.test(text.slice(start, start + 35))) continue;
-          value = /^[^\s"'`;,&)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/.exec(text.slice(start))?.[0];
+          // 紧贴取值的 || 也要留下，单个竖线仍按原有裸值语法处理。
+          value = /^(?:[^\s"'`;,&|)}\]\\\u2018-\u201f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]|\|(?!\|))+/.exec(text.slice(start))?.[0];
           if (!value) continue;
           // 连续的 password=password=… 同属一个裸值，排除时也只检查一次。
           re.lastIndex = start + value.length;
@@ -1129,9 +1147,10 @@ export const CREDENTIAL_RULES = Object.freeze([
               literal = true;
             }
           }
-          // 取值后紧跟运算符的是代码表达式（auditPass = violations === 0 && ...）
+          // 普通比较与布尔表达式仍跳过。Shell 环境变量赋值后，&& 和 || 分隔的是下一条命令。
           const after = text.slice(valueEnd, valueEnd + 4);
-          if (/^[ \t]*(?:&&|\|\||[=!<>]=|[?+<>]|\.[A-Za-z_])/.test(after)) continue;
+          if (/^[ \t]*(?:&&|\|\|)/.test(after) && !isShellAssignment(text, matchIndex, m[0])) continue;
+          if (/^[ \t]*(?:[=!<>]=|[?+<>]|\.[A-Za-z_])/.test(after)) continue;
         }
         if (!looksLikeSecretValue(value, { kind, quoted: literal })) continue;
         out.push({ start, end: valueEnd });
@@ -1170,7 +1189,7 @@ export const CREDENTIAL_RULES = Object.freeze([
         const arg = readArgValue(text, m.index + m[0].length);
         if (!arg) continue;
         if (!arg.quoted) slashRe.lastIndex = arg.end;
-        if (arg.value.includes('=')) continue;
+        if (arg.value.includes('=') && !hasBase64Padding(arg.value)) continue;
         if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong: true, quoted: arg.quoted })) continue;
         out.push({ start: arg.start, end: arg.start + arg.value.length });
       }
@@ -1212,13 +1231,14 @@ export const CREDENTIAL_RULES = Object.freeze([
           re.lastIndex = Math.max(re.lastIndex, to);
           flagRe.lastIndex = 0;
           for (const f of commandFlags(segment, flagRe)) {
-            const arg = readArgValue(segment, f.index + f[0].length);
+            // 语句边界只限定选项位置。明确的口令从原行读取，截断的引号内仍可能有 ;、| 或 &&。
+            const arg = readArgValue(text, from + f.index + f[0].length);
             if (!arg) continue;
-            if (!arg.quoted) flagRe.lastIndex = arg.end;
+            if (!arg.quoted) flagRe.lastIndex = arg.end - from;
             const separated = f[1].length > 0;
             const strong = !(separated && spec.weakSeparated);
             if (!looksLikeSecretValue(arg.value, { kind: 'password', minLength: 4, strong, quoted: arg.quoted })) continue;
-            out.push({ start: from + arg.start, end: from + arg.start + arg.value.length });
+            out.push({ start: arg.start, end: arg.start + arg.value.length });
           }
           re.lastIndex = Math.max(re.lastIndex, to);
         }
@@ -1236,20 +1256,20 @@ export const CREDENTIAL_RULES = Object.freeze([
         const isSmb = /^(?:smbclient|rpcclient)/i.test(m[0]);
         const optRe = isSmb ? /(?<![\w-])(?:-U|--user)(?:[ \t]+|=)(?=\S)/g : /(?<![\w-])(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?(?=[^\s-])/g;
         for (const f of commandFlags(segment, optRe)) {
-          const arg = readArgValue(segment, f.index + f[0].length, { raw: true });
+          const arg = readArgValue(text, from + f.index + f[0].length, { raw: true });
           if (!arg) continue;
-          if (!arg.quoted) optRe.lastIndex = arg.end;
+          if (!arg.quoted) optRe.lastIndex = arg.end - from;
           const sepIdx = arg.value.indexOf(isSmb ? '%' : ':');
           if (sepIdx <= 0) continue;
           let pwd = arg.value.slice(sepIdx + 1);
           if (!arg.quoted) pwd = trimTokenEnd(pwd, ',:]}');
-          let start = from + arg.start + sepIdx + 1;
+          let start = arg.start + sepIdx + 1;
           // -u svc:"口令" 仅在口令部分有引号，用户名与冒号应原样保留。
           if (!pwd && !arg.quoted) {
-            const inner = readArgValue(segment, arg.end);
+            const inner = readArgValue(text, arg.end);
             if (!inner?.quoted) continue;
             pwd = inner.value;
-            start = from + inner.start;
+            start = inner.start;
           }
           if (pwd.length < 3 || isReferenceOrPlaceholder(pwd) || /^\$/.test(pwd)) continue;
           out.push({ start, end: start + pwd.length });
@@ -1343,9 +1363,8 @@ export const CREDENTIAL_RULES = Object.freeze([
           const run = /^[A-Za-z0-9!@#$%^&*_+.~?=:/-]+/.exec(text.slice(pos));
           if (!run) continue;
           value = trimTokenEnd(run[0], '.:,?');
-          if (value.includes('=')) continue;
         }
-        if (!value || (!/^[A-Za-z0-9!@#$%^&*_+~-]/.test(value) && !(quoted && /^[\u3400-\u4dbf\u4e00-\u9fff]/.test(value)))) continue;
+        if (!value || (!/^[A-Za-z0-9!@#$%^&*_+~-]/.test(value) && !(quoted && /^[\u3400-\u4dbf\u4e00-\u9fff]/.test(value)) && !hasBase64Padding(value))) continue;
         // 以斜杠结尾的是目录（.vscode/、dist/），@scope/包名是依赖包，不是取值
         if (/[\\/]$/.test(value) || /^@[a-z0-9-]+\//i.test(value)) continue;
         if (value.includes('/')) {
@@ -1357,6 +1376,8 @@ export const CREDENTIAL_RULES = Object.freeze([
             continue;
           }
         }
+        // 账号和斜杠不参与 Base64 长度校验。
+        if (!quoted && value.includes('=') && !hasBase64Padding(value)) continue;
         if (!connected && !/\d/.test(value)) continue;
         const kind = m[1] === '密码' || m[1] === '口令' ? 'password' : 'secret';
         if (!looksLikeSecretValue(value, { kind, quoted })) continue;
