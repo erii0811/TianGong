@@ -482,7 +482,8 @@ test('v2.39.0 Fork 解码与守卫隔离：顶层分叉与链式 Worktree 分叉
 test('v2.39.0 Fork 零双倍记账：账本、缓存监控、单会话详情、编队与本地消费统计仅计分叉后增量', () => {
   const env = createIsolatedEnv('tg-v239-fork-acct-');
   try {
-    const now = Date.now();
+    // 总览的 1d 按本地自然日统计，固定在正午让分叉前后的四次调用落在同一天。
+    const now = new Date(2026, 11, 1, 12).getTime();
     const tPre1 = now - 900_000;
     const tPre2 = now - 840_000;
     const tFork = now - 300_000;
@@ -549,8 +550,8 @@ test('v2.39.0 Fork 零双倍记账：账本、缓存监控、单会话详情、�
 
     createSummariesDb(env.appDataDir, {
       summaries: [
-        { id: parentId, title: '父会话', stepCount: 4, lastModifiedMs: tPre2, workspaceUris: [wsUri] },
-        { id: forkId, title: '分叉会话', stepCount: 9, lastModifiedMs: tPost2, workspaceUris: [wsUri], forkParentId: parentId }
+        { id: parentId, title: '父会话', stepCount: 4, createdMs: tPre1 - 5000, lastModifiedMs: tPre2, workspaceUris: [wsUri] },
+        { id: forkId, title: '分叉会话', stepCount: 9, createdMs: tFork, lastModifiedMs: tPost2, workspaceUris: [wsUri], forkParentId: parentId }
       ],
       parents: [{ parentId, childId: forkId }]
     });
