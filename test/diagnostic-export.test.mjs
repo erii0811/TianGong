@@ -23,6 +23,7 @@ import { appendEvent } from '../src/core/events.mjs';
 import {
   acquireExclusiveLock,
   createInboxProposal,
+  insertFrictionSignals,
   listInboxProposals,
   listMemoryEvents,
   listProjectMemories,
@@ -51,6 +52,83 @@ async function postRpc(port, token, method, params = {}) {
   const data = await res.json();
   return { status: res.status, data };
 }
+
+test('手动语义提炼从面板到诊断包区分启动失败和跳过，保留失败回合，不带工作区与宿主错误原文', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-diag-evolve-'));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'app');
+  const workspaceRoot = join(root, 'private-repo-marker');
+  for (const path of [dataDir, appDataDir, workspaceRoot]) mkdirSync(path);
+  const env = {};
+  let reject = '';
+  const projects = [];
+  const methods = [];
+  const bridge = createCdpBridge({
+    dataDir, appDataDir, env, portFile: join(root, 'missing'), supervisor: {},
+    fetchImpl: async (url, init) => {
+      const method = url.split('/').at(-1);
+      methods.push(method);
+      if (method === reject) return { ok: false, status: 403, text: async () => 'private-response-marker' };
+      if (method === 'CreateProject') projects.push(JSON.parse(init.body).project);
+      const body = { ReadProjects: { projects }, ListConversations: { conversations: [] } }[method] || {};
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    }
+  });
+  t.after(async () => {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const launch = () => bridge.dispatchRpc('evolution.runSemanticEvolveNow', { kind: 'semantic', workspaceRoot });
+  const read = async () => {
+    const { filePath } = await bridge.dispatchRpc('panel.exportDiagnostics');
+    const text = readFileSync(filePath, 'utf8');
+    assert.doesNotMatch(text, /private-(repo|response|csrf|command)-marker/);
+    return JSON.parse(text);
+  };
+  assert.equal((await launch()).code, 'LS_UNAVAILABLE');
+  assert.deepEqual(methods, []);
+  Object.assign(env, { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:54321', ANTIGRAVITY_CSRF_TOKEN: 'private-csrf-marker' });
+  reject = 'CreateProject';
+  assert.equal((await launch()).code, 'EVOLVE_PROJECT_UNAVAILABLE');
+  reject = 'ReadProjects';
+  assert.equal((await launch()).code, 'EVOLVE_PROJECT_UNAVAILABLE');
+  reject = '';
+  assert.equal((await launch()).code, 'NO_TOPICS');
+  assert.deepEqual((await read()).evolution.recentRuns, []);
+  assert.equal(insertFrictionSignals([{
+    uid: 'diag', ts: Date.now() - 100, signalType: 'cmd_fail', workspaceHash: workspaceHash(workspaceRoot),
+    payload: { command: 'node private-command-marker', category: 'unknown_cli_option' }
+  }], { dataDir }).inserted, 1);
+  reject = 'CreateConversation';
+  const failed = await launch();
+  assert.equal(failed.code, 'CREATE_FAILED');
+  assert.ok(failed.runId > 0);
+  const diag = await read();
+  const events = diag.recentEvents.filter(e => e.rule === 'evolution_semantic_evolve_launch');
+  assert.equal(events.length, 5);
+  assert.ok(events.every(e => e.target === 'semantic' && !e.conversationId));
+  for (const code of ['LS_UNAVAILABLE', 'CREATE_PROJECT_FAILED', 'READ_PROJECTS_FAILED', 'NO_TOPICS', 'CREATE_FAILED']) {
+    const event = events.find(e => e.reason.includes(code));
+    assert.equal(event?.action, code === 'NO_TOPICS' ? 'skipped' : 'failed', code);
+    if (code.endsWith('_FAILED')) assert.match(event.reason, /HTTP 403/);
+  }
+  const [run] = diag.evolution.recentRuns;
+  assert.equal(run.runId, failed.runId);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.reason, 'create_failed');
+  assert.equal(run.automatic, false);
+  assert.equal(methods.filter(m => m === 'CreateConversation').length, 1);
+  reject = '';
+  const unknown = await launch();
+  assert.equal(unknown.code, 'CREATE_UNCONFIRMED');
+  assert.match(unknown.summary, /HTTP 200，未返回有效的会话编号/);
+  const latest = await read();
+  assert.equal(latest.evolution.recentRuns[0].reason, 'create_unconfirmed');
+  assert.equal(latest.evolution.recentRuns[0].bound, false);
+  assert.match(latest.recentEvents[0].reason, /CREATE_UNCONFIRMED missing_or_invalid_id HTTP 200/);
+  assert.equal((await launch()).code, 'RECENTLY_UNCONFIRMED');
+  assert.equal(methods.filter(m => m === 'CreateConversation').length, 2);
+});
 
 test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断包全量脱敏落盘', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tg-diag-export-'));

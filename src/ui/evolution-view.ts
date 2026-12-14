@@ -104,6 +104,13 @@ const INBOX_STATUS_META: Record<EvolutionInboxStatus, { label: string; tone: str
 
 const DEFAULT_EVOLVE_SUGGEST_THRESHOLD = 20;
 
+const LAUNCH_PROBLEMS: Record<string, string> = {
+  LS_UNAVAILABLE: '本地会话接口不可用', EVOLVE_PROJECT_UNAVAILABLE: '准备演进项目失败',
+  EVOLVE_EXPORT_FAILED: '导出提炼证据失败', RUN_REGISTRATION_FAILED: '登记提炼回合失败',
+  CREATE_FAILED: '创建提炼会话失败', CREATE_UNCONFIRMED: '提炼会话未确认，请先查看演进项目',
+  RECENTLY_UNCONFIRMED: '上一轮会话未确认，暂缓重复创建', ATTACH_FAILED: '会话已创建，绑定报告失败'
+};
+
 const POLICY_SOURCE_META: Record<PolicySourceLayer, { label: string; tone: string }> = {
   global: { label: '全局默认', tone: 'is-muted' },
   profile: { label: '项目画像', tone: 'is-info' },
@@ -2169,7 +2176,9 @@ export function mountEvolutionView(
           taskFeedbackEl.appendChild(link);
         }
         const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : success);
-        const shortStatus = feedbackText.length > 36 ? fallbackShort : feedbackText;
+        const problem = launch && LAUNCH_PROBLEMS[String(res?.code)];
+        const shortStatus = problem ? problem + (res?.httpStatus ? `（HTTP ${res.httpStatus}）` : '')
+          : feedbackText.length > 36 ? fallbackShort : feedbackText;
         options.onStatus?.(shortStatus, isFailed);
       }
       if (!launch) await refreshAllData();

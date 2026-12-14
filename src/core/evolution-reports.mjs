@@ -210,13 +210,16 @@ export function startEvolutionRun(opts = {}) {
   });
 }
 
+export function validEvolutionConversationId(id) {
+  return typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id) && redactCredentialText(id) === id;
+}
+
 export function attachEvolutionRun(opts = {}) {
   const { runId, conversationId } = opts;
   return write(opts, db => {
     const run = loadRun(db, runId);
     running(run);
-    check(typeof conversationId === 'string' && /^[a-z0-9_-]{1,128}$/i.test(conversationId) &&
-      redactCredentialText(conversationId) === conversationId && (!run.conversation_id || run.conversation_id === conversationId) &&
+    check(validEvolutionConversationId(conversationId) && (!run.conversation_id || run.conversation_id === conversationId) &&
       !db.prepare('SELECT 1 FROM evolve_runs WHERE conversation_id=? AND id<>?').get(conversationId, runId),
     'invalid_conversation', '每轮提炼都必须绑定独立创建的强模型会话。');
     db.prepare('UPDATE evolve_runs SET conversation_id=? WHERE id=?').run(conversationId, runId);
@@ -554,6 +557,24 @@ function decisionView(db, original) {
     evidence: { workspaceHash: topic.workspaceHash, memoryIds: topic.memoryIds, signalIds: topic.signalIds,
       eventIds: topic.eventIds, sessions }
   };
+}
+
+// 诊断包不读取整份证据、会话编号或工作区。历史 reason 可能是自由文本，只导出已知原因。
+export function recentRunDiagnostics({ dataDir } = {}) {
+  const reasons = ['launch_failed', 'create_failed', 'create_unconfirmed', 'attach_failed', 'protocol_unavailable',
+    'preparation_timeout', 'report_timeout', 'low_quota', 'auto_paused', 'host_busy', 'evidence_changed'];
+  const result = read({ dataDir }, db => db?.prepare(`
+    SELECT id, kind, status, started_ms, conversation_id <> '' AS bound,
+      json_extract(summary_json, '$.automatic') AS automatic, json_extract(summary_json, '$.reason') AS reason
+    FROM evolve_runs WHERE json_valid(summary_json) ORDER BY id DESC LIMIT 5
+  `).all().map(row => ({
+    runId: row.id, startedMs: validId(row.started_ms) ? row.started_ms : 0,
+    automatic: Boolean(row.automatic), bound: Boolean(row.bound),
+    kind: KINDS.includes(row.kind) ? row.kind : 'unknown',
+    status: ['running', 'failed', 'completed'].includes(row.status) ? row.status : 'unknown',
+    reason: reasons.includes(row.reason) ? row.reason : row.reason ? 'other' : ''
+  })) || []);
+  return Array.isArray(result) ? result : [];
 }
 
 export function listEvolutionReports({ dataDir, workspaceHash, beforeId, limit = 30 } = {}) {

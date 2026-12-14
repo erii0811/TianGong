@@ -4019,8 +4019,12 @@ test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态
               ok: false,
               skipped: false,
               code: 'LS_UNAVAILABLE',
-              summary: '当前 Sidecar 未接通 Antigravity 本地会话接口（缺少会话凭据），请在对话窗口中手动输入 /evolve 执行语义提炼。'
+              summary: '缺少本地会话凭据。请重启 Antigravity 后重试，在普通会话输入 /evolve 可查看只读检查方法。'
             };
+          }
+          if (evolveMode === 'create-failed') {
+            return { ok: false, code: 'CREATE_FAILED', httpStatus: 403, runId: 8,
+              summary: '创建提炼会话失败（HTTP 403）。请先检查「天工演进」项目中是否已经出现本轮会话。' };
           }
           return {
             ok: true,
@@ -4073,11 +4077,17 @@ test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态
       assert.equal(session.rpcCalls.find(c => c.method === 'evolution.runSemanticEvolveNow').params.kind, 'semantic');
       assert.equal(sr.getElementById('evo-task-feedback').classList.contains('is-error'), false);
 
-      // 未接通本地会话接口降级时显红提示手动 /evolve
+      // 长提示在状态栏也应保留失败阶段。创建会话失败后可以直达已登记的回合。
       evolveMode = 'unavailable';
       semBtn.click();
       await waitFor(() => sr.getElementById('evo-task-feedback').classList.contains('is-error'));
-      assert.match(sr.getElementById('evo-task-feedback').textContent, /手动输入 \/evolve/);
+      assert.match(sr.getElementById('evo-task-feedback').textContent, /缺少本地会话凭据/);
+      assert.match(sr.getElementById('save-status').textContent, /本地会话接口/);
+      evolveMode = 'create-failed';
+      semBtn.click();
+      await waitFor(() => sr.getElementById('btn-evo-launched-report'));
+      assert.match(sr.getElementById('save-status').textContent, /创建.*会话.*HTTP 403/);
+      assert.match(sr.getElementById('btn-evo-launched-report').textContent, /#8/);
 
       // 切换记忆库检验作用域 tooltip 与新增表单作用域实时说明
       sr.getElementById('evo-subtab-memories').click();

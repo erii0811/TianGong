@@ -1524,6 +1524,10 @@ export interface DiagnosticsBundlePayload {
   cdp: Record<string, unknown>;
   evolution: {
     dbExists: boolean;
+    recentRuns?: Array<{
+      runId: number; startedMs: number; automatic: boolean; bound: boolean;
+      kind: string; status: string; reason: string;
+    }>;
     signalsTotal: number;
     signalsUnprocessed: number;
     memoriesByStatus: Record<string, number>;

@@ -51,6 +51,7 @@ import { MAX_MEMORY_BODY_CHARS } from '../src/core/evolution-contract.mjs';
 import { runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
 import { applyMemoryPatch } from '../src/core/memory-service.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
+import { getEvolutionReport } from '../src/core/evolution-reports.mjs';
 import { getEvolveRulesPath, readEvolveProjectId } from '../src/core/evolve-workspace.mjs';
 import { resolveTiangongHomeForData } from '../src/core/tiangong-home.mjs';
 
@@ -1415,6 +1416,110 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
     mining: { ok: false, skipped: false, reason: 'disk_io_error' }
   });
   assert.equal(failMsg, '演进挖掘失败（disk_io_error）');
+});
+
+function createReplyFixture(t, response, lookup = () => []) {
+  resetSemanticEvolveLaunchState();
+  t.after(resetSemanticEvolveLaunchState);
+  const dataDir = makeTempDir(), workspaceRoot = makeTempDir(), appDataDir = makeTempDir();
+  const now = Date.now();
+  const projects = [], creates = [], lookups = [];
+  insertFrictionSignals([{
+    uid: 'sample', ts: now - 10, signalType: 'cmd_fail', workspaceHash: computeWorkspaceHash(workspaceRoot),
+    payload: { category: 'unknown_cli_option', command: 'node --bad-arg' }
+  }], { dataDir, now });
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const reply = value => ({ ok: true, status: 200, text: async () => typeof value === 'string' ? value : JSON.stringify(value) });
+    if (url.endsWith('/ReadProjects')) return reply({ projects });
+    if (url.endsWith('/CreateProject')) {
+      projects.push(body.project);
+      return reply({});
+    }
+    if (url.endsWith('/ListConversations')) {
+      if (!creates.length) return reply({ conversations: [] });
+      lookups.push(body);
+      return reply({ conversations: lookup(creates.at(-1), lookups.length) });
+    }
+    if (!url.endsWith('/CreateConversation')) throw new Error('未知请求');
+    creates.push(body);
+    return reply(response);
+  };
+  return {
+    creates, lookups,
+    launch: (offset = 0) => triggerSemanticEvolveSession({
+      dataDir, workspaceRoot, appDataDir, now: now + offset, skipQuotaCheck: true,
+      env: {}, lsAddress: '127.0.0.1:54321', csrfToken: 'test-only', exportRound: exportEvolveRound, fetchImpl
+    }),
+    report: runId => getEvolutionReport({ dataDir, runId }).report
+  };
+}
+
+test('语义提炼 HTTP 200 兼容嵌套和直接返回的会话编号，报告与实际编号一致', async t => {
+  for (const response of [{ conversation: { id: 'fresh' } }, { id: 'fresh' },
+    { conversationId: 'fresh' }, { conversation_id: 'fresh' }]) {
+    const f = createReplyFixture(t, response);
+    const launch = await f.launch();
+    assert.equal(launch.code, 'LAUNCHED');
+    assert.equal(f.report(launch.runId).conversationId, 'fresh');
+    assert.equal(f.creates.length, 1);
+    assert.equal(f.lookups.length, 0);
+  }
+});
+
+test('语义提炼 HTTP 200 未带编号、索引有延迟时仅按本轮唯一标签回查，不重复创建', async t => {
+  const f = createReplyFixture(t, {}, ({ tags, projectId }, count) => count === 1 ? [] : [
+    { id: 'old', metadata: { tags: tags.slice(0, 2) }, projectId },
+    { id: 'new', annotations: { tags }, projectId }
+  ]);
+  const launch = await f.launch();
+  assert.equal(launch.code, 'LAUNCHED');
+  assert.equal(f.report(launch.runId).conversationId, 'new');
+  assert.equal(f.lookups.length, 2);
+  assert.deepEqual(f.lookups[0].tags, f.creates[0].tags);
+  assert.equal(f.creates[0].tags.length, 3);
+  assert.equal((await f.launch(1000)).code, 'RECENTLY_LAUNCHED');
+  assert.equal(f.creates.length, 1);
+});
+
+test('语义提炼 HTTP 200 无有效编号、回查有歧义或项目不符时不绑定，也不因连点重发', async t => {
+  for (const [response, issue, lookup] of [
+    ['', 'empty_response', () => [{ id: 'unrelated' }]],
+    ['<html>private-marker</html>', 'html_response'],
+    ['private-marker', 'non_json'],
+    [{}, 'missing_or_invalid_id', ({ tags }) => [{ id: 'first', tags }, { id: 'second', tags }]],
+    [{ id: 'a', conversation: { id: 'b' } }, 'missing_or_invalid_id', ({ tags }) => [{ id: 'other', tags, projectId: 'other' }]],
+    [{ id: 'private-marker', projectId: 'other' }, 'missing_or_invalid_id'],
+    [{ id: ['private-marker'] }, 'missing_or_invalid_id'],
+    [{ conversation: { id: '../private-marker' } }, 'missing_or_invalid_id']
+  ]) {
+    const f = createReplyFixture(t, response, lookup);
+    const launch = await f.launch();
+    assert.equal(launch.code, 'CREATE_UNCONFIRMED');
+    assert.equal(launch.httpStatus, 200);
+    assert.equal(launch.detailCode, issue);
+    assert.doesNotMatch(JSON.stringify(launch), /private-marker/);
+    const report = f.report(launch.runId);
+    assert.equal(report.status, 'failed');
+    assert.equal(report.summary.reason, 'create_unconfirmed');
+    assert.equal(report.conversationId, '');
+    assert.equal(getRecentSemanticEvolveLaunchMs(launch.workspaceHash), 0);
+    assert.equal((await f.launch(1000)).code, 'RECENTLY_UNCONFIRMED');
+    assert.equal(f.creates.length, 1);
+  }
+});
+
+test('语义提炼 HTTP 200 携带业务错误时不把请求编号当会话，不回显宿主正文', async t => {
+  for (const [code, detail] of [['private-marker', 'host_error'], ['PERMISSION_DENIED', 'permission_denied']]) {
+    const f = createReplyFixture(t, { id: 'private-marker', error: { code, message: 'private-marker' } });
+    const launch = await f.launch();
+    assert.equal(launch.code, 'CREATE_FAILED');
+    assert.equal(launch.detailCode, detail);
+    assert.equal(f.report(launch.runId).summary.reason, 'create_failed');
+    assert.doesNotMatch(JSON.stringify(launch), /private-marker/);
+    assert.equal(f.lookups.length, 0);
+    assert.equal(f.creates.length, 1);
+  }
 });
 
 test('triggerSemanticEvolveSession: 归入「天工演进」项目启动强模型、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {

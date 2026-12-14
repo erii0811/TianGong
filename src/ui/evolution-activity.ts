@@ -58,6 +58,7 @@ const failures: Record<string, string> = {
   protocol_unavailable: '会话未加载提炼规则，已停止，未提交任何提案',
   dashboard_unavailable: '看板暂时无法读取', invalid_workspace: '工作区不可用', run_not_found: '未找到该回合',
   launch_failed: '未能启动会话', create_failed: '会话创建失败', attach_failed: '会话已创建，未能绑定报告',
+  create_unconfirmed: '未能确认新会话编号，未绑定本轮。请先查看「天工演进」是否已有新会话。',
   host_busy: '宿主仍有活跃会话', idle_unknown: '无法确认宿主空闲', low_quota: '剩余配额不足',
   quota_unknown: '无法核实可用配额', auto_paused: '自动提炼条件已变化', disabled: '自动提炼已关闭',
   insufficient_evidence: '原始证据已变化或不足，无法定点重审', already_reconsidered: '已发起定点重审',

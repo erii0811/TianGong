@@ -332,7 +332,8 @@ async function ensureEvolveProjectOnce({
     const verdict = interpretReadProjects(read, projectId);
     // 读失败（含 200 但 failedIds / errorMessages 带该编号或部分失败）不等于不存在：不盲目创建，本次不拉起
     if (verdict.state === 'failed') {
-      return { ok: false, projectId, code: 'READ_PROJECTS_FAILED', message: `ReadProjects 失败（${verdict.reason}）` };
+      return { ok: false, projectId, code: 'READ_PROJECTS_FAILED', httpStatus: read.status,
+        message: `ReadProjects 失败（${verdict.reason}）` };
     }
     if (verdict.state === 'found') return { ok: true, projectId, created: false, reused: true };
   } else {
@@ -360,7 +361,8 @@ async function ensureEvolveProjectOnce({
 
   const created = await callLanguageServer(origin, csrfToken, 'CreateProject', buildProjectBody(projectId, home), { fetchImpl });
   if (!created.ok) {
-    return { ok: false, projectId, code: 'CREATE_PROJECT_FAILED', message: `CreateProject 失败（${created.status ? `HTTP ${created.status}` : created.text}）` };
+    return { ok: false, projectId, code: 'CREATE_PROJECT_FAILED', httpStatus: created.status,
+      message: `CreateProject 失败（${created.status ? `HTTP ${created.status}` : created.text}）` };
   }
   // 复核：建完再读一次。明确查不到（CreateProject 返回成功却没有建出来）时不拉起，避免提炼会话落在项目之外；
   // 复核本身读失败（含部分失败）时分不清，按已创建继续、只标记未复核

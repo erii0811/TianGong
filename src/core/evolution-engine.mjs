@@ -5,11 +5,12 @@
  * - UTF-8 无 BOM
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { parseLosslessJson } from './checked-json.mjs';
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   readFileSyncWithRetry,
@@ -68,7 +69,8 @@ import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import {
-  attachEvolutionRun, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun
+  attachEvolutionRun, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
+  validEvolutionConversationId
 } from './evolution-reports.mjs';
 import {
   applyMemoryForget, applyMemoryPatch, applyReviewOperation, materializeMemoryFile, isMemoryHealthFileCurrent, flushMemoryHealthIndexes
@@ -3146,6 +3148,16 @@ function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDi
   };
 }
 
+// 只投影固定协议错误，不把宿主返回的任意键名、消息或正文带进诊断包。
+const CONVERSATION_ERRORS = {
+  unauthenticated: '宿主未通过身份验证', permission_denied: '宿主拒绝访问', invalid_argument: '宿主不接受请求参数',
+  failed_precondition: '宿主未满足创建条件', not_found: '宿主未找到请求的资源', unimplemented: '宿主不支持该接口',
+  resource_exhausted: '宿主资源已耗尽', unavailable: '宿主服务不可用', internal: '宿主内部错误',
+  host_error: '宿主返回错误', http_error: '宿主请求失败', timeout: '请求超时', connection_failed: '连接失败',
+  empty_response: '响应为空', html_response: '返回了网页', non_json: '响应不是 JSON',
+  missing_or_invalid_id: '未返回有效的会话编号'
+};
+
 async function callLocalConversationService(origin, csrfToken, method, body, {
   fetchImpl = globalThis.fetch,
   timeoutMs = SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS
@@ -3165,25 +3177,72 @@ async function callLocalConversationService(origin, csrfToken, method, body, {
       body: JSON.stringify(body),
       signal: controller.signal
     });
-    const text = await res.text();
+    const text = (await res.text()).trim();
     let json = null;
+    let issue = '';
     try {
       json = JSON.parse(text);
     } catch {
-      // 保留原始文本供报错诊断
+      issue = !text ? 'empty_response' : /^<(?:!doctype html|html)\b/i.test(text) ? 'html_response' : 'non_json';
     }
-    return { ok: res.ok, status: res.status, text: redactCredentialText(text), json };
+    const code = json?.error?.code ?? json?.code;
+    const name = typeof code === 'string' ? code.toLowerCase() : '';
+    const hostError = Boolean(json?.error || json?.errorMessage || json?.ok === false || json?.success === false ||
+      (code && ![200, '200', '0', 'ok', 'success'].includes(name || code)));
+    if (hostError) issue = Object.hasOwn(CONVERSATION_ERRORS, name) ? name : 'host_error';
+    else if (!res.ok) issue = 'http_error';
+    return { ok: res.ok && !issue, status: res.status, json, issue, rejected: hostError || !res.ok };
   } catch (err) {
-    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
       status: 0,
-      text: isAbort ? 'timeout' : redactCredentialText(String(err?.message || 'fetch_error')),
-      json: null,
-      networkError: true
+      rejected: false,
+      issue: err?.name === 'AbortError' ? 'timeout' : 'connection_failed',
+      json: null
     };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// 不同宿主可返回会话本身或带 conversation 的响应。编号冲突或格式异常时不猜测。
+function conversationIdOf(value, projectId) {
+  if (projectId) {
+    const sources = [value, value?.conversation, value?.metadata, value?.annotations, value?.conversation?.metadata];
+    if (sources.some(source => [source?.projectId, source?.project_id].some(id => id != null && id !== projectId))) return '';
+  }
+  const ids = [value?.conversation?.id, value?.conversationId, value?.conversation_id, value?.id]
+    .filter(id => id != null && id !== '').map(id => typeof id === 'string' ? id.trim() : '');
+  return ids.length && ids.every(id => id === ids[0]) && validEvolutionConversationId(ids[0]) ? ids[0] : '';
+}
+
+function conversationTags(conv) {
+  const groups = [conv?.metadata?.tags, conv?.annotations?.tags, conv?.tags].filter(Array.isArray);
+  return groups.length ? new Set(groups.flat()) : null;
+}
+
+// 创建只发一次。仅在本轮随机标签被明确回传时认领，不能凭标题、时间或服务端声称已过滤认领旧会话。
+async function findCreatedConversation(origin, token, { tags, projectId }, fetchImpl) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await delay(500); // 仅在首查未命中时等待宿主更新索引
+    const result = await callLocalConversationService(origin, token, 'ListConversations',
+      { pageSize: 10, tags, includeArchived: false }, { fetchImpl, timeoutMs: SEMANTIC_EVOLVE_LIST_TIMEOUT_MS });
+    if (!result.ok || !isPlainObject(result.json)) return '';
+    const conversations = result.json.conversations ?? [];
+    if (!Array.isArray(conversations)) return '';
+    const matches = conversations.filter(conv => {
+      const actual = conversationTags(conv);
+      return actual && tags.every(tag => actual.has(tag));
+    });
+    if (matches.length) return matches.length === 1 ? conversationIdOf(matches[0], projectId) : '';
+  }
+  return '';
+}
+
+function rememberSemanticLaunch(key, record) {
+  recentSemanticEvolveLaunches.set(key, record);
+  if (recentSemanticEvolveLaunches.size > 64) {
+    recentSemanticEvolveLaunches.delete(recentSemanticEvolveLaunches.keys().next().value);
   }
 }
 
@@ -3200,7 +3259,8 @@ export function resetSemanticEvolveLaunchState() {
  */
 export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
   const rec = recentSemanticEvolveLaunches.get(String(workspaceHash || '').trim());
-  return Number(rec?.startedAt || 0);
+  // 未确认时仅阻止连点，不能让「全部观察工作区」下次点击转而启动其他项目。
+  return rec?.unconfirmed ? 0 : Number(rec?.startedAt || 0);
 }
 
 /**
@@ -3208,7 +3268,7 @@ export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
  * - 三重护栏：独占锁检查 + 同工作区运行态防并发 + 非 BYOK 低配额保护
  * - 会话归入「天工演进」专用工作区（§7.5）：首次自动创建 AG 项目并写工作区规则（提炼协议），
  *   本轮证据由 exportRound 预先导出到天工目录下的本轮目录，启动提示只保留本轮参数
- * - 环境未注入 LS 凭据或非环回地址、项目或证据准备失败时诚实降级提示手动 /evolve
+ * - 准备失败时说明失败阶段。创建结果不明时只回查，不重发创建请求。
  */
 export async function triggerSemanticEvolveSession({
   workspaceRoot = '',
@@ -3335,7 +3395,7 @@ export async function triggerSemanticEvolveSession({
         workspaceRoot: absRoot,
         workspaceHash: wsHash,
         workspaceName: wsLabel,
-        summary: `当前处于低配额保护区（${quotaGate.reason}），已暂缓拉起语义提炼会话；请在配额恢复后重试或在会话手动运行 /evolve。`
+        summary: `当前处于低配额保护区（${quotaGate.reason}），已暂缓启动提炼会话。请在配额恢复后重试。`
       };
     }
   }
@@ -3351,7 +3411,9 @@ export async function triggerSemanticEvolveSession({
       workspaceRoot: absRoot,
       workspaceHash: wsHash,
       workspaceName: wsLabel,
-      summary: '当前 Sidecar 未接通 Antigravity 本地会话接口（缺少会话凭据），请在对话窗口中手动输入 /evolve 执行语义提炼。'
+      detailCode: !token ? 'missing_credentials' : 'invalid_address',
+      summary: (!token ? '缺少本地会话凭据。' : '本地会话接口地址缺失或无效。') +
+        '请重启 Antigravity 后重试，在普通会话输入 /evolve 可查看只读检查方法。'
     };
   }
 
@@ -3363,7 +3425,7 @@ export async function triggerSemanticEvolveSession({
       workspaceRoot: absRoot,
       workspaceHash: wsHash,
       workspaceName: wsLabel,
-      summary: '当前运行环境不支持 HTTP 请求，请在对话窗口中手动输入 /evolve 执行语义提炼。'
+      summary: '当前运行环境不支持 HTTP 请求，请检查 Node.js 版本。'
     };
   }
 
@@ -3372,6 +3434,11 @@ export async function triggerSemanticEvolveSession({
   let pendingRun = null;
   let failure = 'launch_failed';
   try {
+    const recent = recentSemanticEvolveLaunches.get(key);
+    if (recent?.unconfirmed && Math.abs(nowMs - recent.startedAt) < SEMANTIC_EVOLVE_COOLDOWN_MS) {
+      return { ok: false, skipped: true, runId: recent.runId, code: 'RECENTLY_UNCONFIRMED',
+        summary: '上一轮会话未确认，60 秒内不会重复创建。请先查看「天工演进」项目。' };
+    }
     // 1) 通过本地 ListConversations 检测同工作区是否已有正在运行的语义提炼会话（含客户端 tags 二次核验）
     const listRes = await callLocalConversationService(
       origin,
@@ -3385,14 +3452,9 @@ export async function triggerSemanticEvolveSession({
       { fetchImpl, timeoutMs: SEMANTIC_EVOLVE_LIST_TIMEOUT_MS }
     );
     const hasMatchingTags = (conv) => {
-      const metaTags = Array.isArray(conv?.metadata?.tags) ? conv.metadata.tags : null;
-      const annTags = Array.isArray(conv?.annotations?.tags) ? conv.annotations.tags : null;
-      if (!metaTags && !annTags) {
-        // 服务端精简对象未回传 tags 时，信任服务端按 tags 过滤结果
-        return true;
-      }
-      const all = new Set([...(metaTags || []), ...(annTags || [])]);
-      return all.has(EVOLVE_CONVERSATION_TAG) && all.has(wsTag);
+      // 仅防重允许服务端按标签过滤后省略 tags。认领新会话必须有本轮标签。
+      const all = conversationTags(conv);
+      return !all || all.has(EVOLVE_CONVERSATION_TAG) && all.has(wsTag);
     };
     const listedConvs = listRes.ok && Array.isArray(listRes.json?.conversations)
       ? listRes.json.conversations
@@ -3404,14 +3466,15 @@ export async function triggerSemanticEvolveSession({
           String(c?.state?.runState || '').toUpperCase() === 'RUN_STATE_RUNNING' &&
           hasMatchingTags(c)
       );
-      if (running?.id) {
-        const shortId = String(running.id).slice(0, 8);
+      const runningId = conversationIdOf(running);
+      if (runningId) {
+        const shortId = runningId.slice(0, 8);
         return {
           ok: true,
           skipped: false,
           alreadyRunning: true,
           code: 'ALREADY_RUNNING',
-          conversationId: String(running.id),
+          conversationId: runningId,
           workspaceRoot: absRoot,
           workspaceHash: wsHash,
           workspaceName: wsLabel,
@@ -3422,10 +3485,9 @@ export async function triggerSemanticEvolveSession({
     }
 
     // 无论 ListConversations 是否返回 200，只要 60s 冷却期内刚拉起过且未确认完成/取消，均防连点重拉（防刚创建尚未进入 RUN_STATE_RUNNING 的索引延迟窗）
-    const recent = recentSemanticEvolveLaunches.get(key);
     if (recent && Math.abs(nowMs - recent.startedAt) < SEMANTIC_EVOLVE_COOLDOWN_MS) {
       const matchedRecent = listedConvs && recent.conversationId
-        ? listedConvs.find((c) => String(c?.id || '') === recent.conversationId)
+        ? listedConvs.find((c) => conversationIdOf(c) === recent.conversationId)
         : null;
       const recentRunState = String(matchedRecent?.state?.runState || '').toUpperCase();
       const confirmedEnded =
@@ -3467,12 +3529,14 @@ export async function triggerSemanticEvolveSession({
         ok: false,
         skipped: false,
         code: configBroken ? project.code : 'EVOLVE_PROJECT_UNAVAILABLE',
+        detailCode: project.code,
+        httpStatus: project.httpStatus,
         workspaceRoot: absRoot,
         workspaceHash: wsHash,
         workspaceName: wsLabel,
         summary: configBroken
           ? `「天工演进」项目编号读不到：${project.message || project.code}。`
-          : `未能准备「天工演进」工作区（${project.message || project.code}），请在对话窗口中手动输入 /evolve。`
+          : `未能准备「天工演进」工作区（${project.message || project.code}）。`
       };
     }
 
@@ -3498,7 +3562,7 @@ export async function triggerSemanticEvolveSession({
         workspaceRoot: absRoot,
         workspaceHash: wsHash,
         workspaceName: wsLabel,
-        summary: `导出本轮提炼证据失败（${round?.error || '未知原因'}），请在对话窗口中手动输入 /evolve。`
+        summary: `导出本轮提炼证据失败（${round?.error || '未知原因'}）。`
       };
     }
 
@@ -3524,11 +3588,11 @@ export async function triggerSemanticEvolveSession({
       sinceDays,
       rulesPath
     });
-    if (!promptText) return unsafeLaunch;
+    if (!promptText) return { ...unsafeLaunch, runId };
     const createBody = {
       title: `${EVOLVE_CONVERSATION_TITLE_PREFIX}${wsLabel}`,
       model: EVOLVE_MODEL,
-      tags: [EVOLVE_CONVERSATION_TAG, wsTag],
+      tags: [EVOLVE_CONVERSATION_TAG, wsTag, 'tg-run:' + randomUUID()],
       prompt: [{ text: promptText }],
       projectId: project.projectId
     };
@@ -3559,26 +3623,32 @@ export async function triggerSemanticEvolveSession({
       { fetchImpl, timeoutMs: SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS }
     );
 
-    const newConvId = String(createRes.json?.conversation?.id || '').trim();
-    if (!createRes.ok || !newConvId) {
-      failure = 'create_failed';
-      const detail = createRes.status ? `HTTP ${createRes.status}` : '连接失败';
+    const { status: httpStatus, issue, rejected } = createRes;
+    let newConvId = createRes.ok ? conversationIdOf(createRes.json, project.projectId) : '';
+    if (!newConvId && !rejected) {
+      newConvId = await findCreatedConversation(origin, token, createBody, fetchImpl);
+    }
+    if (!newConvId) {
+      failure = rejected ? 'create_failed' : 'create_unconfirmed';
+      const detailCode = issue || 'missing_or_invalid_id';
+      const detail = CONVERSATION_ERRORS[detailCode];
+      if (!rejected) rememberSemanticLaunch(key, { unconfirmed: true, runId, startedAt: nowMs });
+      const status = httpStatus ? `HTTP ${httpStatus}，` : '';
       return {
         ok: false,
         skipped: false,
-        code: 'CREATE_FAILED',
+        code: rejected ? 'CREATE_FAILED' : 'CREATE_UNCONFIRMED',
+        runId, httpStatus, detailCode,
         workspaceRoot: absRoot,
         workspaceHash: wsHash,
         workspaceName: wsLabel,
-        summary: `拉起语义提炼会话失败（${detail}），请在对话窗口中手动输入 /evolve。`
+        summary: rejected
+          ? `创建提炼会话失败（${status}${detail}）。请查看提炼报告，或导出脱敏诊断包。`
+          : `未能确认提炼会话（${status}${detail}）。请先查看「天工演进」是否已有新会话，60 秒内不会重复创建。`
       };
     }
 
-    recentSemanticEvolveLaunches.set(key, { conversationId: newConvId, startedAt: nowMs });
-    if (recentSemanticEvolveLaunches.size > 64) {
-      const oldestKey = recentSemanticEvolveLaunches.keys().next().value;
-      if (oldestKey !== undefined) recentSemanticEvolveLaunches.delete(oldestKey);
-    }
+    rememberSemanticLaunch(key, { conversationId: newConvId, startedAt: nowMs });
 
     const attached = attachEvolutionRun({ ...run, runId, conversationId: newConvId });
     if (!attached.ok) {

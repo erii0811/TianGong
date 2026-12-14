@@ -16,7 +16,7 @@ import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
-import { clearEvents, readEvents } from '../core/events.mjs';
+import { appendEvent, clearEvents, readEvents } from '../core/events.mjs';
 import {
   INBOX_STATUSES,
   INBOX_TARGET_KINDS,
@@ -43,7 +43,7 @@ import {
 } from '../core/evolution-engine.mjs';
 import { orderSemanticEvolveCandidates } from '../core/evolution-scan.mjs';
 import { exportEvolveRound } from '../core/evolve-round-export.mjs';
-import { getEvolutionReport, listEvolutionReports } from '../core/evolution-reports.mjs';
+import { getEvolutionReport, listEvolutionReports, recentRunDiagnostics } from '../core/evolution-reports.mjs';
 import { getEvolutionDashboard } from '../core/evolution-scheduler.mjs';
 import { readEvolutionPolicy } from '../core/evolution-policy.mjs';
 import { reviewMemories } from '../core/memory-review.mjs';
@@ -3369,6 +3369,15 @@ export function createCdpBridge(options = {}) {
           exportRound: exportEvolveRound,
           now
         });
+        if (!evolveRes.ok) {
+          // 仅记录面板操作的固定分类，不记录工作区、提示、宿主响应或请求参数。
+          const { code, detailCode, httpStatus, runId, skipped } = evolveRes;
+          appendEvent({
+            event: 'Sidecar', rule: 'evolution_semantic_evolve_launch', action: skipped ? 'skipped' : 'failed',
+            target: kind, reason: [code, detailCode !== code && detailCode, httpStatus && `HTTP ${httpStatus}`,
+              runId && `#${runId}`].filter(Boolean).join(' ')
+          }, { dataDir });
+        }
         if (evolveRes.runId) broadcastEvolutionUpdated({ action: 'evolveRun', runId: evolveRes.runId });
         return {
           ...evolveRes,
@@ -3631,6 +3640,7 @@ export function createCdpBridge(options = {}) {
           },
           evolution: {
             dbExists: Boolean(evoSummary.dbExists),
+            recentRuns: evoSummary.dbExists ? recentRunDiagnostics({ dataDir }) : [],
             signalsTotal: Number(evoSummary.signalsTotal || 0),
             signalsUnprocessed: Number(evoSummary.signalsUnprocessed || 0),
             ...(evoSummary.signalsBreakdown ? { signalsBreakdown: evoSummary.signalsBreakdown } : {}),
