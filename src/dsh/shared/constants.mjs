@@ -1,5 +1,5 @@
 /**
- * 天工 DSH（@erii0811/tiangong-dsh）共享常量、默认配置与轻量 Schema 工具（Wave 0 冻结契约）
+ * 天工 DSH（@erii0811/tiangong-dsh）共享常量、默认配置与轻量 Schema 工具（M1 Wave 0 冻结契约）
  * - Host 与 Client 共用，零第三方依赖
  */
 
@@ -19,9 +19,29 @@ export const RPC_CHANNELS = Object.freeze({
   usage: '/usage',
 });
 
+/** M1 RPC 方法契约常量 */
+export const MEMORY_RPC_METHODS = Object.freeze({
+  list: 'memory.list',
+  get: 'memory.get',
+  save: 'memory.save',
+  update: 'memory.update',
+  forget: 'memory.forget',
+  search: 'memory.search',
+  pin: 'memory.pin',
+  setDisabled: 'memory.setDisabled',
+  stats: 'memory.stats',
+});
+
+export const SETTINGS_RPC_METHODS = Object.freeze({
+  get: 'settings.get',
+  update: 'settings.update',
+  reset: 'settings.reset',
+});
+
 /** DSH Client 槽位与面板标识 */
 export const SLOTS = Object.freeze({
   sidebarPanelId: 'tiangong',
+  sidebarTrailingId: 'tiangong',
   sidebarOrder: 20,
   mainPanelKey: 'tiangong',
   settingsSectionId: 'tiangong',
@@ -35,6 +55,11 @@ export const SLOTS = Object.freeze({
 /** DSH Host 投影与存储域标识 */
 export const STORAGE_DOMAIN_NAME = 'tiangong_dsh';
 export const STORAGE_DOMAIN_VERSION = 1;
+export const STORAGE_TABLES = Object.freeze({
+  memoryMeta: 'memoryMeta',
+  usageSummary: 'usageSummary',
+});
+
 export const USAGE_PROJECTION_KEY = 'tiangongUsage';
 export const USAGE_PROJECTION_VERSION = 1;
 export const MEMORY_PROMPT_SECTION_NAME = 'tiangong:memory-index';
@@ -47,6 +72,38 @@ export const GLOBAL_MEMORY_REL_DIR = 'tiangong/memory';
 
 export const MEMORY_TYPES = Object.freeze(['user', 'feedback', 'project', 'reference', 'lesson']);
 export const MEMORY_SCOPES = Object.freeze(['project', 'global']);
+export const MEMORY_SOURCE_KINDS = Object.freeze(['project', 'global', 'legacy-global', 'legacy-project']);
+export const MEMORY_TRIGGER_KINDS_V1 = Object.freeze(['error_category', 'path', 'keyword']);
+export const SIDEBAR_TRAILING_MODES = Object.freeze(['todayTokens', 'memoryCount', 'none']);
+
+/** M1 暴露给模型的 5 个记忆工具名称 */
+export const MEMORY_TOOL_NAMES = Object.freeze([
+  'memory_save',
+  'memory_update',
+  'memory_forget',
+  'memory_get',
+  'memory_search',
+]);
+
+/** 记忆读写、注入与查询硬上限 */
+export const MEMORY_LIMITS = Object.freeze({
+  defaultMaxIndexTokens: 2000,
+  minMaxIndexTokens: 200,
+  maxMaxIndexTokens: 8000,
+  maxTitleChars: 80,
+  maxDescriptionChars: 200,
+  maxBodyChars: 4000,
+  maxWhyChars: 1000,
+  maxHowChars: 1000,
+  maxTriggerValues: 10,
+  maxTriggerValueChars: 160,
+  maxHosts: 4,
+  maxReasonChars: 300,
+  defaultSearchLimit: 10,
+  maxSearchLimit: 50,
+  maxGetIds: 10,
+  maxSessionCacheEntries: 500,
+});
 
 /** 默认参考模型价格表（CNY / 1M tokens；仅作用户可编辑预设，默认关闭） */
 export const DEFAULT_PRICE_TABLE = Object.freeze({
@@ -76,7 +133,7 @@ export function createDefaultSettings() {
     memory: {
       enabled: true,
       injectIndex: true,
-      maxIndexTokens: 2000,
+      maxIndexTokens: MEMORY_LIMITS.defaultMaxIndexTokens,
       remindersEnabled: true,
       mountLegacyTiangong: false,
       legacyTiangongPath: '',

@@ -1,0 +1,779 @@
+/**
+ * 天工 DSH 持久化配置与元数据仓库（M1 Wave 0 冻结契约）
+ * - 优先复用 DSH 原生 `storageDomain.open(TIANGONG_STORAGE_SPEC)`（布局 `single`，底层原子写至 `~/.dsh/storages/`）
+ * - 在无宿主环境（单测/独立进程）下自动回退至基于 `src/upstream/atomic-fs.mjs` 的原子 JSON 文件存储或纯内存模式
+ * - 对接 M1 记忆元数据（置顶/禁用/触发器/命中统计）与 M2 跨会话用量摘要缓存
+ */
+
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  DEFAULT_PRICE_TABLE,
+  MEMORY_LIMITS,
+  SIDEBAR_TRAILING_MODES,
+  STORAGE_DOMAIN_NAME,
+  STORAGE_DOMAIN_VERSION,
+  STORAGE_TABLES,
+  createDefaultSettings,
+  createSchema,
+} from '../shared/constants.mjs';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync,
+} from '../../upstream/atomic-fs.mjs';
+import {
+  assertNoSecretsInMemoryInput,
+  findCredentialsWithBidiCuts,
+  stripControlAndBidi,
+} from '../memory/types.mjs';
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_LEGACY_PATH_CHARS = 512;
+const MAX_CURRENCY_CHARS = 12;
+const MAX_PRICE_MODELS = 64;
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function clampInt(value, fallback, min, max) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+function sanitizeStringList(list, maxItems, maxChars) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const cleaned = stripControlAndBidi(item).replace(/\s+/g, ' ').trim();
+    if (!cleaned || cleaned.length > maxChars) continue;
+    const dedupKey = cleaned.toLowerCase();
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(cleaned);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function sanitizePriceEntry(entry, fallback) {
+  if (!isPlainRecord(entry)) return fallback ? { ...fallback } : null;
+  const pick = (key, def) => {
+    const n = Number(entry[key]);
+    return Number.isFinite(n) && n >= 0 && n <= 1e6 ? n : def;
+  };
+  return {
+    inputPer1M: pick('inputPer1M', fallback?.inputPer1M ?? 0),
+    cacheHitPer1M: pick('cacheHitPer1M', fallback?.cacheHitPer1M ?? 0),
+    cacheWritePer1M: pick('cacheWritePer1M', fallback?.cacheWritePer1M ?? 0),
+    outputPer1M: pick('outputPer1M', fallback?.outputPer1M ?? 0),
+  };
+}
+
+function sanitizePriceTable(raw, baseTable, { strict = false } = {}) {
+  const base = isPlainRecord(baseTable) ? baseTable : DEFAULT_PRICE_TABLE;
+  if (!isPlainRecord(raw)) return structuredClone(base);
+  const out = {};
+  let count = 0;
+  for (const [modelName, spec] of Object.entries(raw)) {
+    if (FORBIDDEN_KEYS.has(modelName)) continue;
+    const key = stripControlAndBidi(modelName).trim();
+    if (!key || key.length > 120) continue;
+    if (
+      findCredentialsWithBidiCuts(String(modelName)).length > 0
+      || findCredentialsWithBidiCuts(key).length > 0
+    ) {
+      if (strict) {
+        const err = new Error('priceTable model name contains suspected credentials and was rejected.');
+        err.code = 'tiangong/secret-detected';
+        throw err;
+      }
+      continue;
+    }
+    const normalized = sanitizePriceEntry(spec, base[key]);
+    if (!normalized) continue;
+    out[key] = normalized;
+    count += 1;
+    if (count >= MAX_PRICE_MODELS) break;
+  }
+  return Object.keys(out).length > 0 ? out : structuredClone(DEFAULT_PRICE_TABLE);
+}
+
+/**
+ * 校验并归一化插件配置。
+ * - `strict: true` 时遇非法路径/凭据抛错（用于写操作拦截）；
+ * - `strict: false` 时宽容兜底（用于读取旧配置与 schema 校验）。
+ */
+export function normalizeSettings(input, base = createDefaultSettings(), { strict = false } = {}) {
+  const defaults = createDefaultSettings();
+  const baseMem = isPlainRecord(base?.memory) ? base.memory : defaults.memory;
+  const baseUi = isPlainRecord(base?.ui) ? base.ui : defaults.ui;
+  const baseUsage = isPlainRecord(base?.usage) ? base.usage : defaults.usage;
+
+  if (input === null || !isPlainRecord(input)) {
+    if (strict) {
+      const err = new Error('Settings payload must be a plain object.');
+      err.code = 'tiangong/invalid-argument';
+      throw err;
+    }
+    return structuredClone(defaults);
+  }
+
+  const memIn = isPlainRecord(input.memory) ? input.memory : {};
+  const uiIn = isPlainRecord(input.ui) ? input.ui : {};
+  const usageIn = isPlainRecord(input.usage) ? input.usage : {};
+
+  const rawLegacyPath = typeof memIn.legacyTiangongPath === 'string'
+    ? memIn.legacyTiangongPath.trim()
+    : '';
+  let legacyPath = typeof memIn.legacyTiangongPath === 'string'
+    ? stripControlAndBidi(memIn.legacyTiangongPath).trim()
+    : String(baseMem.legacyTiangongPath ?? '');
+
+  if (legacyPath.includes('\0') || rawLegacyPath.includes('\0') || legacyPath.length > MAX_LEGACY_PATH_CHARS) {
+    if (strict) {
+      const err = new Error('Invalid legacyTiangongPath.');
+      err.code = 'tiangong/invalid-argument';
+      throw err;
+    }
+    legacyPath = '';
+  } else if (
+    (rawLegacyPath && findCredentialsWithBidiCuts(rawLegacyPath).length > 0)
+    || (legacyPath && findCredentialsWithBidiCuts(legacyPath).length > 0)
+  ) {
+    if (strict) {
+      const err = new Error('legacyTiangongPath contains suspected credentials and was rejected.');
+      err.code = 'tiangong/secret-detected';
+      throw err;
+    }
+    legacyPath = '';
+  }
+
+  let sidebarTrailing = typeof uiIn.sidebarTrailing === 'string'
+    ? uiIn.sidebarTrailing
+    : baseUi.sidebarTrailing;
+  if (!SIDEBAR_TRAILING_MODES.includes(sidebarTrailing)) {
+    if (strict && uiIn.sidebarTrailing !== undefined) {
+      const err = new Error('Invalid sidebarTrailing mode.');
+      err.code = 'tiangong/invalid-argument';
+      throw err;
+    }
+    sidebarTrailing = defaults.ui.sidebarTrailing;
+  }
+
+  let currency = typeof usageIn.currency === 'string'
+    ? stripControlAndBidi(usageIn.currency).trim().toUpperCase().slice(0, MAX_CURRENCY_CHARS)
+    : String(baseUsage.currency || defaults.usage.currency);
+  if (!currency) currency = defaults.usage.currency;
+
+  const nextMaxTokens = memIn.maxIndexTokens !== undefined
+    ? clampInt(
+        memIn.maxIndexTokens,
+        baseMem.maxIndexTokens ?? defaults.memory.maxIndexTokens,
+        MEMORY_LIMITS.minMaxIndexTokens,
+        MEMORY_LIMITS.maxMaxIndexTokens,
+      )
+    : clampInt(
+        baseMem.maxIndexTokens,
+        defaults.memory.maxIndexTokens,
+        MEMORY_LIMITS.minMaxIndexTokens,
+        MEMORY_LIMITS.maxMaxIndexTokens,
+      );
+
+  return {
+    memory: {
+      enabled: typeof memIn.enabled === 'boolean' ? memIn.enabled : Boolean(baseMem.enabled ?? defaults.memory.enabled),
+      injectIndex: typeof memIn.injectIndex === 'boolean'
+        ? memIn.injectIndex
+        : Boolean(baseMem.injectIndex ?? defaults.memory.injectIndex),
+      maxIndexTokens: nextMaxTokens,
+      remindersEnabled: typeof memIn.remindersEnabled === 'boolean'
+        ? memIn.remindersEnabled
+        : Boolean(baseMem.remindersEnabled ?? defaults.memory.remindersEnabled),
+      mountLegacyTiangong: typeof memIn.mountLegacyTiangong === 'boolean'
+        ? memIn.mountLegacyTiangong
+        : Boolean(baseMem.mountLegacyTiangong ?? defaults.memory.mountLegacyTiangong),
+      legacyTiangongPath: legacyPath,
+    },
+    ui: {
+      sidebarTrailing,
+      showTurnTail: typeof uiIn.showTurnTail === 'boolean'
+        ? uiIn.showTurnTail
+        : Boolean(baseUi.showTurnTail ?? defaults.ui.showTurnTail),
+    },
+    usage: {
+      costEnabled: typeof usageIn.costEnabled === 'boolean'
+        ? usageIn.costEnabled
+        : Boolean(baseUsage.costEnabled ?? defaults.usage.costEnabled),
+      currency,
+      priceTable: usageIn.priceTable !== undefined
+        ? sanitizePriceTable(usageIn.priceTable, baseUsage.priceTable, { strict })
+        : sanitizePriceTable(baseUsage.priceTable, DEFAULT_PRICE_TABLE, { strict: false }),
+    },
+  };
+}
+
+/**
+ * 归一化单条记忆的扩展元数据记录（存储在 `memoryMeta` 表中）。
+ */
+export function normalizeMemoryMeta(input, keyFallback = '') {
+  if (!isPlainRecord(input)) return null;
+  const key = typeof input.key === 'string' && input.key.trim() ? input.key.trim() : String(keyFallback || '').trim();
+  if (!key) return null;
+  const triggersIn = isPlainRecord(input.triggers) ? input.triggers : {};
+  const maxVals = MEMORY_LIMITS.maxTriggerValues;
+  const maxChars = MEMORY_LIMITS.maxTriggerValueChars;
+
+  const errorCategories = sanitizeStringList(triggersIn.errorCategories, maxVals, maxChars)
+    .map((v) => v.toLowerCase());
+  const paths = sanitizeStringList(triggersIn.paths, maxVals, maxChars);
+  const keywords = sanitizeStringList(triggersIn.keywords, maxVals, maxChars);
+
+  return {
+    key,
+    pinned: Boolean(input.pinned),
+    disabled: Boolean(input.disabled),
+    triggers: {
+      errorCategories,
+      paths,
+      keywords,
+    },
+    hitCount: clampInt(input.hitCount, 0, 0, 1e9),
+    lastHitMs: clampInt(input.lastHitMs, 0, 0, Number.MAX_SAFE_INTEGER),
+    updatedMs: clampInt(input.updatedMs, Date.now(), 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
+/**
+ * DSH `storageDomain` 全局配置 Schema（严格拒绝 null，满足 defineDomain 哨兵不变量）。
+ */
+export const SETTINGS_SCHEMA = createSchema((input) => {
+  if (!isPlainRecord(input)) {
+    return { ok: false, error: 'settings must be a non-null plain object' };
+  }
+  return { ok: true, value: normalizeSettings(input, createDefaultSettings(), { strict: false }) };
+}, 'tiangong settings');
+
+/**
+ * DSH `storageDomain` 记忆元数据表 Schema。
+ */
+export const MEMORY_META_SCHEMA = createSchema((input) => {
+  const normalized = normalizeMemoryMeta(input);
+  if (!normalized) {
+    return { ok: false, error: 'memoryMeta record must be an object with a non-empty key' };
+  }
+  return { ok: true, value: normalized };
+}, 'tiangong memoryMeta');
+
+/**
+ * DSH `storageDomain` 跨会话用量摘要表 Schema（供 M2 复用，避免升版迁移）。
+ */
+export const USAGE_SUMMARY_SCHEMA = createSchema((input) => {
+  if (!isPlainRecord(input) || typeof input.sessionId !== 'string' || !input.sessionId.trim()) {
+    return { ok: false, error: 'usageSummary record must contain non-empty sessionId' };
+  }
+  return { ok: true, value: structuredClone(input) };
+}, 'tiangong usageSummary');
+
+/**
+ * DSH `ctx.storageDomain.open(TIANGONG_STORAGE_SPEC)` 冻结规范。
+ */
+export const TIANGONG_STORAGE_SPEC = Object.freeze({
+  name: STORAGE_DOMAIN_NAME,
+  version: STORAGE_DOMAIN_VERSION,
+  layout: 'single',
+  invalidRecords: 'backup-and-skip',
+  tables: Object.freeze({
+    [STORAGE_TABLES.memoryMeta]: Object.freeze({ valueSchema: MEMORY_META_SCHEMA }),
+    [STORAGE_TABLES.usageSummary]: Object.freeze({ valueSchema: USAGE_SUMMARY_SCHEMA }),
+  }),
+  global: Object.freeze({
+    schema: SETTINGS_SCHEMA,
+    initial: createDefaultSettings(),
+  }),
+});
+
+/**
+ * 解析当前 DSH 用户主目录（环境变量 DSH_HOME > 显式 options.dshHome > ~/.dsh）。
+ */
+export function resolveDshHome(options = {}) {
+  const explicit = typeof options?.dshHome === 'string' ? options.dshHome.trim() : '';
+  if (explicit) return resolve(explicit);
+  const envHome = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : '';
+  if (envHome) return resolve(envHome);
+  return join(homedir(), '.dsh');
+}
+
+function resolveStorageDomainService(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null;
+  if (typeof ctx.get === 'function') {
+    try {
+      return ctx.get('storageDomain') ?? null;
+    } catch {
+      return null;
+    }
+  }
+  return ctx.storageDomain ?? null;
+}
+
+function createJsonFallbackDomain(filePath, { memoryOnly = false } = {}) {
+  let globalValue = createDefaultSettings();
+  const tables = new Map([
+    [STORAGE_TABLES.memoryMeta, new Map()],
+    [STORAGE_TABLES.usageSummary, new Map()],
+  ]);
+  let closed = false;
+  let chain = Promise.resolve();
+
+  const loadFromDisk = () => {
+    if (memoryOnly || !filePath) return;
+    try {
+      const raw = readFileSyncWithRetry(filePath, { encoding: 'utf8' });
+      if (!raw || !raw.trim()) return;
+      const parsed = JSON.parse(raw);
+      if (!isPlainRecord(parsed)) return;
+      if (isPlainRecord(parsed.global)) {
+        const res = SETTINGS_SCHEMA.safeParse(parsed.global);
+        if (res.success) globalValue = res.data;
+      }
+      if (isPlainRecord(parsed.tables)) {
+        const metaRaw = parsed.tables[STORAGE_TABLES.memoryMeta];
+        if (isPlainRecord(metaRaw)) {
+          const metaMap = tables.get(STORAGE_TABLES.memoryMeta);
+          for (const [k, v] of Object.entries(metaRaw)) {
+            if (FORBIDDEN_KEYS.has(k)) continue;
+            const parsedRec = MEMORY_META_SCHEMA.safeParse({ ...v, key: v?.key || k });
+            if (parsedRec.success) metaMap.set(k, parsedRec.data);
+          }
+        }
+        const usageRaw = parsed.tables[STORAGE_TABLES.usageSummary];
+        if (isPlainRecord(usageRaw)) {
+          const usageMap = tables.get(STORAGE_TABLES.usageSummary);
+          for (const [k, v] of Object.entries(usageRaw)) {
+            if (FORBIDDEN_KEYS.has(k)) continue;
+            const parsedRec = USAGE_SUMMARY_SCHEMA.safeParse(v);
+            if (parsedRec.success) usageMap.set(k, parsedRec.data);
+          }
+        }
+      }
+    } catch {
+      // 损坏或暂不可读时回退默认内存态，避免阻断插件启动
+    }
+  };
+
+  const persistToDisk = () => {
+    if (memoryOnly || !filePath) return;
+    const payload = {
+      version: STORAGE_DOMAIN_VERSION,
+      global: globalValue,
+      tables: {
+        [STORAGE_TABLES.memoryMeta]: Object.fromEntries(tables.get(STORAGE_TABLES.memoryMeta).entries()),
+        [STORAGE_TABLES.usageSummary]: Object.fromEntries(tables.get(STORAGE_TABLES.usageSummary).entries()),
+      },
+    };
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    withFileLockSync(`${filePath}.lock`, () => {
+      atomicWriteFileSync(filePath, text);
+    }, { timeoutMs: 2500, staleMs: 15000 });
+  };
+
+  loadFromDisk();
+
+  const enqueue = (fn) => {
+    if (closed) {
+      const err = new Error('TianGong store is closed');
+      err.code = 'tiangong/store-closed';
+      return Promise.reject(err);
+    }
+    const next = chain.then(fn);
+    chain = next.then(() => {}, () => {});
+    return next;
+  };
+
+  const makeTableHandle = (tableName) => {
+    const map = tables.get(tableName);
+    return {
+      get: (key) => map.get(key),
+      entries: () => [...map.entries()][Symbol.iterator](),
+      keys: () => [...map.keys()][Symbol.iterator](),
+      get size() {
+        return map.size;
+      },
+      put: (key, value) => enqueue(async () => {
+        map.set(key, value);
+        persistToDisk();
+      }),
+      delete: (key) => enqueue(async () => {
+        if (!map.has(key)) return false;
+        map.delete(key);
+        persistToDisk();
+        return true;
+      }),
+      deleteMany: (keys) => enqueue(async () => {
+        let count = 0;
+        for (const k of new Set(keys)) {
+          if (map.delete(k)) count += 1;
+        }
+        if (count > 0) persistToDisk();
+        return count;
+      }),
+    };
+  };
+
+  const tableHandles = new Map([
+    [STORAGE_TABLES.memoryMeta, makeTableHandle(STORAGE_TABLES.memoryMeta)],
+    [STORAGE_TABLES.usageSummary, makeTableHandle(STORAGE_TABLES.usageSummary)],
+  ]);
+
+  return {
+    backend: memoryOnly ? 'memory' : 'json-file',
+    global: {
+      get: () => globalValue,
+      set: (value) => enqueue(async () => {
+        globalValue = value;
+        persistToDisk();
+      }),
+    },
+    table: (name) => {
+      const h = tableHandles.get(name);
+      if (!h) throw new Error(`Unknown table: ${name}`);
+      return h;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      await chain;
+    },
+  };
+}
+
+function wrapDomainAsStore(domain, backend) {
+  const settingsListeners = new Set();
+  let closed = false;
+  let settingsChain = Promise.resolve();
+  let metaChain = Promise.resolve();
+
+  const enqueueSettings = (fn) => {
+    const next = settingsChain.then(fn);
+    settingsChain = next.then(() => {}, () => {});
+    return next;
+  };
+
+  const enqueueMeta = (fn) => {
+    const next = metaChain.then(fn);
+    metaChain = next.then(() => {}, () => {});
+    return next;
+  };
+
+  const notifySettings = (settings) => {
+    for (const listener of [...settingsListeners]) {
+      try {
+        listener(structuredClone(settings));
+      } catch {
+        // 单个订阅者异常不影响其他订阅者与已持久化状态
+      }
+    }
+  };
+
+  const getSettings = () => {
+    const raw = domain.global.get();
+    return structuredClone(normalizeSettings(raw, createDefaultSettings(), { strict: false }));
+  };
+
+  const updateSettings = (patch) => enqueueSettings(async () => {
+    const current = getSettings();
+    const next = normalizeSettings(patch, current, { strict: true });
+    await domain.global.set(next);
+    notifySettings(next);
+    return structuredClone(next);
+  });
+
+  const resetSettings = () => enqueueSettings(async () => {
+    const defaults = createDefaultSettings();
+    await domain.global.set(defaults);
+    notifySettings(defaults);
+    return structuredClone(defaults);
+  });
+
+  const metaTable = domain.table(STORAGE_TABLES.memoryMeta);
+  const usageTable = domain.table(STORAGE_TABLES.usageSummary);
+
+  const getMemoryMeta = (key) => {
+    if (typeof key !== 'string' || !key.trim()) return null;
+    const raw = metaTable.get(key.trim());
+    return raw ? structuredClone(normalizeMemoryMeta(raw, key.trim())) : null;
+  };
+
+  const listMemoryMeta = () => {
+    const map = new Map();
+    for (const [key, value] of metaTable.entries()) {
+      const normalized = normalizeMemoryMeta(value, key);
+      if (normalized) map.set(key, normalized);
+    }
+    return map;
+  };
+
+  const putMemoryMeta = (key, patch) => enqueueMeta(async () => {
+    const cleanKey = String(key ?? '').trim();
+    if (!cleanKey) {
+      const err = new Error('Memory metadata key is required.');
+      err.code = 'tiangong/invalid-argument';
+      throw err;
+    }
+    const existing = getMemoryMeta(cleanKey);
+    const mergedTriggers = isPlainRecord(patch?.triggers)
+      ? {
+          errorCategories: patch.triggers.errorCategories ?? patch.triggers.error_categories ?? existing?.triggers?.errorCategories ?? [],
+          paths: patch.triggers.paths ?? existing?.triggers?.paths ?? [],
+          keywords: patch.triggers.keywords ?? existing?.triggers?.keywords ?? [],
+        }
+      : (existing?.triggers ?? { errorCategories: [], paths: [], keywords: [] });
+
+    // 必须在 MEMORY_META_SCHEMA.parse 剥离 Bidi 与截断 >160 字之前扫描原始触发器，联合 Bidi 切点与触发器口令规则拒收明文凭据
+    if (isPlainRecord(patch?.triggers)) {
+      assertNoSecretsInMemoryInput({ triggers: patch.triggers });
+    }
+    assertNoSecretsInMemoryInput({ triggers: mergedTriggers });
+
+    const candidate = {
+      key: cleanKey,
+      pinned: patch?.pinned !== undefined ? Boolean(patch.pinned) : Boolean(existing?.pinned),
+      disabled: patch?.disabled !== undefined ? Boolean(patch.disabled) : Boolean(existing?.disabled),
+      triggers: mergedTriggers,
+      hitCount: patch?.hitCount !== undefined ? patch.hitCount : (existing?.hitCount ?? 0),
+      lastHitMs: patch?.lastHitMs !== undefined ? patch.lastHitMs : (existing?.lastHitMs ?? 0),
+      updatedMs: patch?.updatedMs !== undefined ? patch.updatedMs : Date.now(),
+    };
+
+    const parsed = MEMORY_META_SCHEMA.parse(candidate);
+    assertNoSecretsInMemoryInput({ triggers: parsed.triggers });
+
+    await metaTable.put(cleanKey, parsed);
+    return structuredClone(parsed);
+  });
+
+  const deleteMemoryMeta = (key) => enqueueMeta(async () => {
+    const cleanKey = String(key ?? '').trim();
+    if (!cleanKey) return false;
+    return metaTable.delete(cleanKey);
+  });
+
+  const getUsageSummary = (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+    const raw = usageTable.get(sessionId.trim());
+    return raw ? structuredClone(raw) : null;
+  };
+
+  const listUsageSummaries = () => {
+    const map = new Map();
+    for (const [k, v] of usageTable.entries()) {
+      map.set(k, structuredClone(v));
+    }
+    return map;
+  };
+
+  const putUsageSummary = async (sessionId, summary) => {
+    const cleanId = String(sessionId ?? '').trim();
+    const parsed = USAGE_SUMMARY_SCHEMA.parse({ ...summary, sessionId: cleanId });
+    await usageTable.put(cleanId, parsed);
+    return structuredClone(parsed);
+  };
+
+  const deleteUsageSummary = async (sessionId) => {
+    const cleanId = String(sessionId ?? '').trim();
+    if (!cleanId) return false;
+    return usageTable.delete(cleanId);
+  };
+
+  return {
+    backend,
+    getSettings,
+    updateSettings,
+    resetSettings,
+    onSettingsChange(listener) {
+      if (typeof listener !== 'function') return () => {};
+      settingsListeners.add(listener);
+      return () => {
+        settingsListeners.delete(listener);
+      };
+    },
+    getMemoryMeta,
+    listMemoryMeta,
+    putMemoryMeta,
+    deleteMemoryMeta,
+    getUsageSummary,
+    listUsageSummaries,
+    putUsageSummary,
+    deleteUsageSummary,
+    async close() {
+      if (closed) return;
+      closed = true;
+      settingsListeners.clear();
+      await Promise.all([settingsChain, metaChain]);
+      if (typeof domain.close === 'function') {
+        await domain.close();
+      }
+    },
+  };
+}
+
+/**
+ * 异步打开天工配置与元数据仓库（优先 DSH `storageDomain`，缺失时原子 JSON 回退）。
+ */
+export async function openTiangongStore(ctx, options = {}) {
+  const safeOpts = isPlainRecord(options) ? options : {};
+  const logger = safeOpts.logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-store') : ctx?.logger);
+  const storageDomain = safeOpts.forceJsonFallback ? null : resolveStorageDomainService(ctx);
+
+  if (storageDomain && typeof storageDomain.open === 'function') {
+    try {
+      const domain = await storageDomain.open(TIANGONG_STORAGE_SPEC);
+      return wrapDomainAsStore(domain, 'storageDomain');
+    } catch (err) {
+      if (err?.code === 'already-open' && typeof storageDomain.get === 'function') {
+        const existing = storageDomain.get(STORAGE_DOMAIN_NAME);
+        if (existing) {
+          return wrapDomainAsStore({
+            global: existing.global,
+            table: (name) => existing.table(name),
+            async close() {},
+          }, 'storageDomain');
+        }
+      }
+      logger?.warn?.(`[tiangong-store] storageDomain.open failed, falling back to JSON store: ${err?.message ?? err}`);
+    }
+  }
+
+  const fallbackFile = safeOpts.memoryOnly
+    ? ''
+    : (typeof safeOpts.fallbackFilePath === 'string' && safeOpts.fallbackFilePath.trim()
+      ? resolve(safeOpts.fallbackFilePath.trim())
+      : join(resolveDshHome(safeOpts), 'tiangong', 'store.json'));
+
+  const fallbackDomain = createJsonFallbackDomain(fallbackFile, { memoryOnly: Boolean(safeOpts.memoryOnly) });
+  return wrapDomainAsStore(fallbackDomain, fallbackDomain.backend);
+}
+
+/**
+ * 同步可挂载的 Store 控制器（适配 `host/index.mjs` 同步 `apply(ctx)` 与 `ctx.effect` 清理契约）。
+ * - 构造后立即启动 `openTiangongStore`，就绪前同步读返回默认配置；
+ * - 若在 `open` 完成前触发 `dispose()`，则待 `open` 完成后自动关闭域句柄，杜绝泄漏。
+ */
+export function createTiangongStoreController(ctx, options = {}) {
+  let activeStore = null;
+  let disposed = false;
+  let disposePromise = null;
+  const listeners = new Set();
+  let unsubscribeInner = null;
+
+  const readyPromise = openTiangongStore(ctx, options)
+    .then(async (store) => {
+      if (disposed) {
+        await store.close();
+        return null;
+      }
+      activeStore = store;
+      unsubscribeInner = store.onSettingsChange((settings) => {
+        for (const listener of [...listeners]) {
+          try {
+            listener(structuredClone(settings));
+          } catch {
+            // ignore
+          }
+        }
+      });
+      return store;
+    })
+    .catch(() => null);
+
+  const ensureStore = async () => {
+    if (disposed) {
+      const err = new Error('TianGong store controller is disposed.');
+      err.code = 'tiangong/store-closed';
+      throw err;
+    }
+    if (activeStore) return activeStore;
+    const store = await readyPromise;
+    if (!store || disposed) {
+      const err = new Error('TianGong store is unavailable.');
+      err.code = 'tiangong/store-unavailable';
+      throw err;
+    }
+    return store;
+  };
+
+  return {
+    get backend() {
+      return activeStore?.backend ?? 'initializing';
+    },
+    async ready() {
+      return ensureStore();
+    },
+    getSettings() {
+      return activeStore ? activeStore.getSettings() : createDefaultSettings();
+    },
+    async updateSettings(patch) {
+      const store = await ensureStore();
+      return store.updateSettings(patch);
+    },
+    async resetSettings() {
+      const store = await ensureStore();
+      return store.resetSettings();
+    },
+    onSettingsChange(listener) {
+      if (typeof listener !== 'function') return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getMemoryMeta(key) {
+      return activeStore ? activeStore.getMemoryMeta(key) : null;
+    },
+    listMemoryMeta() {
+      return activeStore ? activeStore.listMemoryMeta() : new Map();
+    },
+    async putMemoryMeta(key, patch) {
+      const store = await ensureStore();
+      return store.putMemoryMeta(key, patch);
+    },
+    async deleteMemoryMeta(key) {
+      const store = await ensureStore();
+      return store.deleteMemoryMeta(key);
+    },
+    getUsageSummary(sessionId) {
+      return activeStore ? activeStore.getUsageSummary(sessionId) : null;
+    },
+    listUsageSummaries() {
+      return activeStore ? activeStore.listUsageSummaries() : new Map();
+    },
+    async putUsageSummary(sessionId, summary) {
+      const store = await ensureStore();
+      return store.putUsageSummary(sessionId, summary);
+    },
+    async deleteUsageSummary(sessionId) {
+      const store = await ensureStore();
+      return store.deleteUsageSummary(sessionId);
+    },
+    dispose() {
+      if (disposePromise) return disposePromise;
+      disposed = true;
+      listeners.clear();
+      const unsub = unsubscribeInner;
+      unsubscribeInner = null;
+      if (typeof unsub === 'function') unsub();
+      disposePromise = (async () => {
+        const store = activeStore ?? (await readyPromise);
+        activeStore = null;
+        if (store) {
+          await store.close();
+        }
+      })();
+      return disposePromise;
+    },
+  };
+}

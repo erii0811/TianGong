@@ -1,6 +1,6 @@
 /**
- * 天工 DSH Client 最小入口（M0 探针阶段）
- * - 注册双语字典、Theme Token 样式、侧栏/主面板/详情页槽位与设置页摘要。
+ * 天工 DSH Client 入口（M1 记忆管理与设置集成）
+ * - 注册双语字典、Theme Token 样式、侧栏/行尾角标/主面板/详情页槽位与完整设置页。
  * - 通过 React.useSyncExternalStore 订阅 `locale/change` 实现切换语言即时重渲染。
  */
 
@@ -18,6 +18,12 @@ import { callTiangongRpc } from '../rpc/carrier.mjs';
 import { createTranslator, registerTiangongLocale } from './i18n.js';
 import { installTiangongStyles } from './styles.js';
 import { installTiangongPluginPage, TiangongSidebarIcon } from './slots/PluginPage.js';
+import { MemoryTab } from './panels/MemoryTab.js';
+import { SettingsSection, createSettingsController } from './panels/SettingsSection.js';
+import {
+  createMemoryStatsController,
+  installSidebarTrailingSlot,
+} from './slots/SidebarTrailing.js';
 
 const h = React.createElement;
 
@@ -522,19 +528,32 @@ function ProbeStatusCard({ connection, probeController, t }) {
   );
 }
 
-function TiangongMainView({ connection, probeController, t }) {
-  const [activeTab, setActiveTab] = React.useState('usage');
+function TiangongMainView({
+  connection,
+  probeController,
+  settingsController,
+  memoryStatsController,
+  t,
+}) {
+  const [activeTab, setActiveTab] = React.useState('memory');
+  const settingsState = React.useSyncExternalStore(
+    settingsController.subscribe,
+    settingsController.getSnapshot,
+    settingsController.getSnapshot,
+  );
+
+  React.useEffect(() => {
+    settingsController.ensureLoaded();
+  }, [settingsController]);
+
   const tabs = [
-    { id: 'usage', label: t('tabs.usage') },
     { id: 'memory', label: t('tabs.memory') },
+    { id: 'usage', label: t('tabs.usage') },
   ];
 
-  const isUsage = activeTab === 'usage';
-  const placeholderBadge = isUsage ? t('placeholder.usage.badge') : t('placeholder.memory.badge');
-  const placeholderTitle = isUsage ? t('placeholder.usage.title') : t('placeholder.memory.title');
-  const placeholderDesc = isUsage
-    ? t('placeholder.usage.description')
-    : t('placeholder.memory.description');
+  const handleMemoriesMutated = () => {
+    void memoryStatsController.refresh();
+  };
 
   return h(
     'div',
@@ -587,146 +606,39 @@ function TiangongMainView({ connection, probeController, t }) {
           tab.label,
         )),
     ),
-    h(
-      'section',
-      {
-        className: 'tg-dsh-card',
-        role: 'tabpanel',
-        id: `tg-dsh-tabpanel-${activeTab}`,
-        'aria-labelledby': `tg-dsh-tab-${activeTab}`,
-      },
-      h(
-        'div',
-        { className: 'tg-dsh-cardHeader' },
-        h(
-          'div',
-          { className: 'tg-dsh-cardHeading' },
+    activeTab === 'memory'
+      ? h(MemoryTab, {
+          connection,
+          t,
+          settings: settingsState?.data,
+          onMemoriesMutated: handleMemoriesMutated,
+          onStatsLoaded: (stats) => memoryStatsController?.syncStats?.(stats),
+        })
+      : h(
+          'section',
+          {
+            className: 'tg-dsh-card',
+            role: 'tabpanel',
+            id: 'tg-dsh-tabpanel-usage',
+            'aria-labelledby': 'tg-dsh-tab-usage',
+          },
           h(
             'div',
-            { className: 'tg-dsh-cardTitleRow' },
-            h('h2', { className: 'tg-dsh-cardTitle' }, placeholderTitle),
-            h('span', { className: 'tg-dsh-placeholderBadge' }, placeholderBadge),
+            { className: 'tg-dsh-cardHeader' },
+            h(
+              'div',
+              { className: 'tg-dsh-cardHeading' },
+              h(
+                'div',
+                { className: 'tg-dsh-cardTitleRow' },
+                h('h2', { className: 'tg-dsh-cardTitle' }, t('placeholder.usage.title')),
+                h('span', { className: 'tg-dsh-placeholderBadge' }, t('placeholder.usage.badge')),
+              ),
+              h('p', { className: 'tg-dsh-cardSubtitle' }, t('placeholder.usage.description')),
+            ),
           ),
-          h('p', { className: 'tg-dsh-cardSubtitle' }, placeholderDesc),
         ),
-      ),
-    ),
     h(ProbeStatusCard, { connection, probeController, t }),
-  );
-}
-
-function TiangongSettingsView({ ctx, close, probeController, t }) {
-  const probeState = React.useSyncExternalStore(
-    probeController.subscribe,
-    probeController.getSnapshot,
-    probeController.getSnapshot,
-  );
-
-  React.useEffect(() => {
-    probeController.ensureLoaded();
-  }, [probeController]);
-
-  const data = probeState.data;
-  const services = summarizeServices(data?.dshServices);
-  const nodeVersion = data?.nodeVersion ? `v${String(data.nodeVersion).replace(/^v/, '')}` : '—';
-
-  let probeSummaryText = t('settings.probeSummaryLoading');
-  let summaryTone = 'loading';
-  if (probeState.status === 'ready' && data) {
-    probeSummaryText = t('settings.probeSummaryReady', {
-      node: nodeVersion,
-      available: services.available,
-      total: services.total,
-    });
-    summaryTone = 'ready';
-  } else if (probeState.status === 'error') {
-    probeSummaryText = t('settings.probeSummaryError', {
-      error: probeState.error?.message || t('probe.status.error'),
-    });
-    summaryTone = 'error';
-  }
-
-  const handleOpenPanel = () => {
-    const layout = typeof ctx?.get === 'function' ? ctx.get('layout') : ctx?.layout;
-    if (typeof layout?.selectPanel === 'function') {
-      if (typeof close === 'function') {
-        close();
-      }
-      layout.selectPanel(SLOTS.mainPanelKey);
-    }
-  };
-
-  return h(
-    'section',
-    { className: 'tg-dsh-settings', 'aria-label': t('settings.heading') },
-    h(
-      'div',
-      { className: 'tg-dsh-card' },
-      h(
-        'div',
-        { className: 'tg-dsh-cardHeader' },
-        h(
-          'div',
-          { className: 'tg-dsh-cardHeading' },
-          h(
-            'div',
-            { className: 'tg-dsh-cardTitleRow' },
-            h('h2', { className: 'tg-dsh-cardTitle' }, t('settings.heading')),
-            h('span', { className: 'tg-dsh-version' }, `v${data?.version || PLUGIN_VERSION}`),
-          ),
-          h('p', { className: 'tg-dsh-cardSubtitle' }, t('settings.subtitle')),
-        ),
-        h(
-          'div',
-          { className: 'tg-dsh-cardActions' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'tg-dsh-button',
-              disabled: probeState.status === 'loading',
-              onClick: () => { void probeController.refresh(); },
-            },
-            probeState.status === 'error' ? t('probe.retry') : t('probe.refresh'),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'tg-dsh-button tg-dsh-buttonPrimary',
-              onClick: handleOpenPanel,
-            },
-            t('settings.openPanelButton'),
-          ),
-        ),
-      ),
-      h(
-        'div',
-        { className: 'tg-dsh-settingsRows' },
-        h(
-          'div',
-          { className: 'tg-dsh-settingsRow' },
-          h('span', { className: 'tg-dsh-settingsKey' }, t('settings.versionLabel')),
-          h('span', { className: 'tg-dsh-settingsVal' }, `v${data?.version || PLUGIN_VERSION}`),
-        ),
-        h(
-          'div',
-          { className: 'tg-dsh-settingsRow' },
-          h('span', { className: 'tg-dsh-settingsKey' }, t('settings.packageLabel')),
-          h('span', { className: 'tg-dsh-settingsVal' }, data?.packageName || PACKAGE_NAME),
-        ),
-        h(
-          'div',
-          { className: 'tg-dsh-settingsRow' },
-          h('span', { className: 'tg-dsh-settingsKey' }, t('settings.probeSummaryLabel')),
-          h(
-            'span',
-            { className: 'tg-dsh-settingsVal', 'data-tone': summaryTone },
-            probeSummaryText,
-          ),
-        ),
-      ),
-    ),
   );
 }
 
@@ -795,7 +707,14 @@ function createLocaleSubscription(ctx) {
   return { subscribe, getSnapshot, dispose };
 }
 
-function TiangongMainRoot({ connection, probeController, t, localeStore }) {
+function TiangongMainRoot({
+  connection,
+  probeController,
+  settingsController,
+  memoryStatsController,
+  t,
+  localeStore,
+}) {
   React.useSyncExternalStore(
     localeStore.subscribe,
     localeStore.getSnapshot,
@@ -804,11 +723,24 @@ function TiangongMainRoot({ connection, probeController, t, localeStore }) {
   return h(
     TiangongErrorBoundary,
     { t },
-    h(TiangongMainView, { connection, probeController, t }),
+    h(TiangongMainView, {
+      connection,
+      probeController,
+      settingsController,
+      memoryStatsController,
+      t,
+    }),
   );
 }
 
-function TiangongSettingsRoot({ ctx, close, probeController, t, localeStore }) {
+function TiangongSettingsRoot({
+  ctx,
+  close,
+  probeController,
+  settingsController,
+  t,
+  localeStore,
+}) {
   React.useSyncExternalStore(
     localeStore.subscribe,
     localeStore.getSnapshot,
@@ -817,7 +749,13 @@ function TiangongSettingsRoot({ ctx, close, probeController, t, localeStore }) {
   return h(
     TiangongErrorBoundary,
     { t },
-    h(TiangongSettingsView, { ctx, close, probeController, t }),
+    h(SettingsSection, {
+      ctx,
+      close,
+      probeController,
+      settingsController,
+      t,
+    }),
   );
 }
 
@@ -850,6 +788,12 @@ export function apply(ctx) {
       const probeController = createProbeController(ctx?.connection);
       disposers.push(() => probeController.dispose());
 
+      const settingsController = createSettingsController(ctx?.connection);
+      disposers.push(() => settingsController.dispose());
+
+      const memoryStatsController = createMemoryStatsController(ctx?.connection);
+      disposers.push(() => memoryStatsController.dispose());
+
       const localeStore = createLocaleSubscription(ctx);
       disposers.push(() => localeStore.dispose());
 
@@ -861,6 +805,8 @@ export function apply(ctx) {
       const renderMainPanel = () => h(TiangongMainRoot, {
         connection: ctx?.connection,
         probeController,
+        settingsController,
+        memoryStatsController,
         t,
         localeStore,
       });
@@ -869,6 +815,7 @@ export function apply(ctx) {
         ctx,
         close: props?.close,
         probeController,
+        settingsController,
         t,
         localeStore,
       });
@@ -879,6 +826,15 @@ export function apply(ctx) {
           renderPanel: renderMainPanel,
           getLabel: () => t('sidebar.title'),
           getOpenLabel: () => t('action.openPanel'),
+        }),
+      );
+
+      disposers.push(
+        installSidebarTrailingSlot(ctx, {
+          settingsController,
+          memoryStatsController,
+          t,
+          localeStore,
         }),
       );
 
@@ -907,7 +863,7 @@ export function apply(ctx) {
   };
 
   if (typeof ctx?.effect === 'function') {
-    ctx.effect(installAll, 'tiangong-dsh: client probe');
+    ctx.effect(installAll, 'tiangong-dsh: client');
     return undefined;
   }
   return installAll();

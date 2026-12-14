@@ -634,7 +634,7 @@ describe('M0 Host Plugin Entry', () => {
       return baseEffect(fn, label);
     };
 
-    const ret = applyHostPlugin(mockCtx);
+    const ret = applyHostPlugin(mockCtx, { memoryOnly: true });
     assert.equal(ret, undefined, 'apply with ctx.effect must return undefined');
 
     const route = mockCtx.routes.get('/api/tiangong-dsh/probe');
@@ -671,7 +671,7 @@ describe('M0 Host Plugin Entry', () => {
 
   it('supports fallback synchronous cleanup when ctx.effect is absent and custom internals injection', async () => {
     const mockCtx = createMockHostContext({ withEffect: false });
-    const dispose = applyHostPlugin(mockCtx);
+    const dispose = applyHostPlugin(mockCtx, { memoryOnly: true });
 
     assert.equal(typeof dispose, 'function');
     assert.ok(mockCtx.routes.has('/api/tiangong-dsh/probe'));
@@ -699,7 +699,7 @@ describe('M0 Host Plugin Entry', () => {
         };
       },
     });
-    const disposeCustom = customPlugin.apply(mockCtx, { loopbackOnly: true });
+    const disposeCustom = customPlugin.apply(mockCtx, { loopbackOnly: true, memoryOnly: true });
     assert.equal(customDisposed, false);
     disposeCustom();
     assert.equal(customDisposed, true);

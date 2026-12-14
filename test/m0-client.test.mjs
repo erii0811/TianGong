@@ -12,6 +12,7 @@ import {
   PACKAGE_NAME,
   PLUGIN_VERSION,
   SLOTS,
+  createDefaultSettings,
 } from '../src/dsh/shared/constants.mjs';
 import {
   en as enDict,
@@ -369,6 +370,15 @@ function loadClientBundleInVm({ mockReact, mockDocument }) {
     Boolean,
     JSON,
     Math,
+    URL,
+    URLSearchParams,
+    structuredClone,
+    setTimeout(fn, delayMs, ...args) {
+      const handle = setTimeout(fn, delayMs, ...args);
+      if (typeof handle?.unref === 'function') handle.unref();
+      return handle;
+    },
+    clearTimeout,
     console,
   };
   sandbox.globalThis = sandbox;
@@ -414,6 +424,61 @@ function createMockClientContext({
         rpcCalls.push({ carrierPath, endpoint, payload, signal });
         if (typeof rpcHandler === 'function') {
           return rpcHandler(carrierPath, endpoint, payload, signal);
+        }
+        const rpcMethod = payload?.method;
+        if (
+          rpcMethod === 'settings.get'
+          || rpcMethod === 'settings.update'
+          || rpcMethod === 'settings.reset'
+        ) {
+          return {
+            ok: true,
+            value: {
+              settings: createDefaultSettings(),
+              legacyStatus: {
+                exists: false,
+                readable: false,
+                globalCount: 0,
+                projectCount: 0,
+              },
+            },
+          };
+        }
+        if (rpcMethod === 'memory.list') {
+          return {
+            ok: true,
+            value: {
+              items: [],
+              stats: {
+                total: 0,
+                active: 0,
+                disabled: 0,
+                pinned: 0,
+                projectCount: 0,
+                globalCount: 0,
+                legacyCount: 0,
+                legacyMounted: false,
+              },
+              legacyMounted: false,
+              legacyPath: '',
+              workspaceRoot: '',
+            },
+          };
+        }
+        if (rpcMethod === 'memory.stats') {
+          return {
+            ok: true,
+            value: {
+              total: 0,
+              active: 0,
+              disabled: 0,
+              pinned: 0,
+              projectCount: 0,
+              globalCount: 0,
+              legacyCount: 0,
+              legacyMounted: false,
+            },
+          };
         }
         return {
           ok: true,
@@ -678,6 +743,7 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
 
     assert.equal(ctx.registeredSlots.get('main')?.length, 1);
     assert.equal(ctx.registeredSlots.get('sidebar.panellist')?.length, 1);
+    assert.equal(ctx.registeredSlots.get('sidebar.panellist.trailing')?.length, 1);
     assert.equal(ctx.registeredSlots.get('plugins.detail.actions')?.length, 1);
     assert.equal(ctx.registeredSlots.get('settings.section')?.length, 1);
     assert.ok(mockDom.document.getElementById(TIANGONG_STYLE_ID));
@@ -688,6 +754,7 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
     assert.equal(ctx.registeredSlots.has('main'), false);
     assert.equal(ctx.registeredSlots.has('sidebar.panellist'), false);
     assert.equal(ctx.registeredSlots.has('plugins.detail.actions'), false);
+    assert.equal(ctx.registeredSlots.get('sidebar.panellist.trailing')?.length, 1);
     assert.equal(ctx.registeredSlots.get('settings.section')?.length, 1);
 
     // 卸载整个插件清理剩余资源
@@ -712,7 +779,17 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
 
     const cleanup = exportsObj.apply(fallbackCtx);
     assert.equal(typeof cleanup, 'function');
-    assert.equal(fallbackCtx.registeredSlots.size, 4);
+    const expectedSlots = [
+      'main',
+      'sidebar.panellist',
+      'sidebar.panellist.trailing',
+      'plugins.detail.actions',
+      'settings.section',
+    ];
+    assert.ok(fallbackCtx.registeredSlots.size >= 4);
+    for (const slotName of expectedSlots) {
+      assert.equal(fallbackCtx.registeredSlots.get(slotName)?.length, 1, `slot ${slotName} must be registered`);
+    }
 
     cleanup();
     cleanup();
@@ -748,20 +825,34 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
     const healthyCtx = createMockClientContext({ withEffect: true });
     healthyCtx.localeNamespaces.clear();
     exportsObj.apply(healthyCtx);
-    assert.equal(healthyCtx.registeredSlots.size, 4);
+    assert.ok(healthyCtx.registeredSlots.size >= 4);
+    for (const slotName of [
+      'main',
+      'sidebar.panellist',
+      'sidebar.panellist.trailing',
+      'plugins.detail.actions',
+      'settings.section',
+    ]) {
+      assert.equal(healthyCtx.registeredSlots.get(slotName)?.length, 1);
+    }
 
     const mainEntry = healthyCtx.registeredSlots.get('main')[0];
     const mainTree = mount(() => mainEntry.meta.inject().renderPanel());
-    assert.ok(healthyCtx.rpcCalls.length >= 1, 'fresh probeController must trigger probe.status RPC');
+    assert.ok(
+      healthyCtx.rpcCalls.some((c) => c.payload?.method === 'probe.status'),
+      'fresh probeController must trigger probe.status RPC',
+    );
     mainTree.unmount();
     healthyCtx.dispose();
+    assert.equal(healthyCtx.registeredSlots.size, 0);
 
     // ctx.effect 重跑也必须生成全新未 disposed 的 probeController
     const rerunCleanup = healthyCtx.effectRunners[0]();
     const mainEntryAfterRerun = healthyCtx.registeredSlots.get('main')[0];
-    const beforeCalls = healthyCtx.rpcCalls.length;
+    const beforeProbeCalls = healthyCtx.rpcCalls.filter((c) => c.payload?.method === 'probe.status').length;
     const mainTreeAfter = mount(() => mainEntryAfterRerun.meta.inject().renderPanel());
-    assert.ok(healthyCtx.rpcCalls.length > beforeCalls, 'effect rerun must create fresh probeController');
+    const afterProbeCalls = healthyCtx.rpcCalls.filter((c) => c.payload?.method === 'probe.status').length;
+    assert.ok(afterProbeCalls > beforeProbeCalls, 'effect rerun must create fresh probeController');
     mainTreeAfter.unmount();
     rerunCleanup();
   });
@@ -867,7 +958,7 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
     const { $locale: enMarker, ...enRest } = enDict;
     assert.equal(zhMarker, 'zh');
     assert.equal(enMarker, 'en');
-    assert.equal(Object.keys(zhRest).length, 53);
+    assert.ok(Object.keys(zhRest).length >= 53);
     assert.deepEqual(zhRest, zhJson);
     assert.deepEqual(enRest, enJson);
     assert.equal(enMeta.meta?.detail, 'docs/DETAIL.md');
