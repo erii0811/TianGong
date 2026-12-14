@@ -1,0 +1,256 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" fill="none">
+  <style>
+    .tg-bg { fill: #f4f7fb; }
+    .tg-frame { fill: #ffffff; stroke: #d8e0eb; }
+    .tg-header { fill: #f8fafc; }
+    .tg-divider { stroke: #e2e8f0; }
+    .tg-card { fill: #f8fafc; stroke: #e2e8f0; }
+    .tg-row { fill: #ffffff; stroke: #e2e8f0; }
+    .tg-chip { fill: #eef2f7; stroke: #d8e0eb; }
+    .tg-chip-accent { fill: #e0f2fe; stroke: #bae6fd; }
+    .tg-tab-active { fill: #0284c7; }
+    .tg-tab-text-active { fill: #ffffff; }
+    .tg-text-primary { fill: #0f172a; }
+    .tg-text-secondary { fill: #475569; }
+    .tg-text-muted { fill: #64748b; }
+    .tg-text-accent { fill: #0369a1; }
+    .tg-brand { stroke: #0284c7; }
+    .tg-seg-sys { fill: #0284c7; }
+    .tg-seg-tools { fill: #7c3aed; }
+    .tg-seg-msg { fill: #059669; }
+    .tg-seg-free { fill: #e2e8f0; }
+    .tg-heat-0 { fill: #e2e8f0; }
+    .tg-heat-1 { fill: #bae6fd; }
+    .tg-heat-2 { fill: #38bdf8; }
+    .tg-heat-3 { fill: #0284c7; }
+    .tg-heat-4 { fill: #0369a1; }
+    .tg-badge-fb { fill: #fef3c7; }
+    .tg-badge-fb-tx { fill: #92400e; }
+    .tg-badge-us { fill: #e0f2fe; }
+    .tg-badge-us-tx { fill: #075985; }
+    .tg-badge-ls { fill: #ede9fe; }
+    .tg-badge-ls-tx { fill: #5b21b6; }
+    .tg-badge-pj { fill: #dcfce7; }
+    .tg-badge-pj-tx { fill: #166534; }
+    .tg-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .tg-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    @media (prefers-color-scheme: dark) {
+      .tg-bg { fill: #0b1018; }
+      .tg-frame { fill: #111824; stroke: #253042; }
+      .tg-header { fill: #151d2b; }
+      .tg-divider { stroke: #253042; }
+      .tg-card { fill: #162030; stroke: #253042; }
+      .tg-row { fill: #111824; stroke: #253042; }
+      .tg-chip { fill: #1d283a; stroke: #2f3d54; }
+      .tg-chip-accent { fill: #0c2d48; stroke: #1e4e79; }
+      .tg-tab-active { fill: #38bdf8; }
+      .tg-tab-text-active { fill: #082f49; }
+      .tg-text-primary { fill: #f1f5f9; }
+      .tg-text-secondary { fill: #cbd5e1; }
+      .tg-text-muted { fill: #94a3b8; }
+      .tg-text-accent { fill: #7dd3fc; }
+      .tg-brand { stroke: #38bdf8; }
+      .tg-seg-sys { fill: #38bdf8; }
+      .tg-seg-tools { fill: #a78bfa; }
+      .tg-seg-msg { fill: #34d399; }
+      .tg-seg-free { fill: #253042; }
+      .tg-heat-0 { fill: #1e293b; }
+      .tg-heat-1 { fill: #0c4a6e; }
+      .tg-heat-2 { fill: #0284c7; }
+      .tg-heat-3 { fill: #38bdf8; }
+      .tg-heat-4 { fill: #7dd3fc; }
+      .tg-badge-fb { fill: #451a03; }
+      .tg-badge-fb-tx { fill: #fcd34d; }
+      .tg-badge-us { fill: #0c4a6e; }
+      .tg-badge-us-tx { fill: #7dd3fc; }
+      .tg-badge-ls { fill: #2e1065; }
+      .tg-badge-ls-tx { fill: #c4b5fd; }
+      .tg-badge-pj { fill: #052e16; }
+      .tg-badge-pj-tx { fill: #6ee7b7; }
+    }
+  </style>
+
+  <!-- Outer background -->
+  <rect class="tg-bg" width="960" height="540" rx="18"/>
+  <rect class="tg-frame" x="18" y="18" width="924" height="504" rx="14" stroke-width="1.5"/>
+
+  <!-- Top Header -->
+  <path class="tg-header" d="M32 18 H928 A14 14 0 0 1 942 32 V80 H18 V32 A14 14 0 0 1 32 18 Z"/>
+  <line class="tg-divider" x1="18" y1="80" x2="942" y2="80" stroke-width="1"/>
+
+  <!-- Astrolabe Icon Mark -->
+  <g transform="translate(36 33)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <circle class="tg-brand" cx="16" cy="16" r="11"/>
+    <path class="tg-brand" d="M16 2V5M16 27V30M2 16H5M27 16H30"/>
+    <path class="tg-brand" d="M21 6.5A15 5.5 -42 0 1 26.5 12.5"/>
+    <path class="tg-brand" d="M11 25.5A15 5.5 -42 0 1 5.5 19.5"/>
+    <path class="tg-brand" d="M16 11.5L20.5 16L16 20.5L11.5 16Z"/>
+  </g>
+
+  <text class="tg-sans tg-text-primary" x="80" y="47" font-size="16" font-weight="700">天工 · TianGong</text>
+  <text class="tg-mono tg-text-muted" x="80" y="65" font-size="11.5">@erii0811/tiangong-dsh · DSH 0.3.0-rc.1</text>
+
+  <!-- Header Tabs & Badges -->
+  <rect class="tg-chip" x="506" y="34" width="212" height="30" rx="8" stroke-width="1"/>
+  <rect class="tg-tab-active" x="510" y="38" width="102" height="22" rx="6"/>
+  <text class="tg-sans tg-tab-text-active" x="561" y="53" font-size="11.5" font-weight="600" text-anchor="middle">用量洞察</text>
+  <text class="tg-sans tg-text-secondary" x="664" y="53" font-size="11.5" font-weight="600" text-anchor="middle">记忆管理</text>
+
+  <rect class="tg-chip-accent" x="734" y="36" width="96" height="26" rx="13" stroke-width="1"/>
+  <text class="tg-mono tg-text-accent" x="782" y="53" font-size="11" font-weight="600" text-anchor="middle">GPL-3.0-only</text>
+
+  <rect class="tg-chip" x="840" y="36" width="82" height="26" rx="13" stroke-width="1"/>
+  <text class="tg-mono tg-text-secondary" x="881" y="53" font-size="11" font-weight="600" text-anchor="middle">Probe OK</text>
+
+  <!-- Left Column: Dual-Root Memory Card -->
+  <rect class="tg-card" x="38" y="100" width="430" height="402" rx="12" stroke-width="1"/>
+  <text class="tg-sans tg-text-primary" x="58" y="130" font-size="14.5" font-weight="700">双根 Markdown 记忆与触发注入</text>
+  <text class="tg-sans tg-text-muted" x="58" y="149" font-size="11.5">Dual-Root Memory · First-Turn Index &amp; Triggered Recall</text>
+
+  <rect class="tg-chip-accent" x="58" y="164" width="186" height="24" rx="6" stroke-width="1"/>
+  <text class="tg-mono tg-text-accent" x="68" y="180" font-size="10.5">.tiangong-dsh/memory</text>
+  <rect class="tg-chip" x="252" y="164" width="196" height="24" rx="6" stroke-width="1"/>
+  <text class="tg-mono tg-text-secondary" x="262" y="180" font-size="10.5">~/.dsh/tiangong/memory</text>
+
+  <!-- Memory Rows -->
+  <g transform="translate(58 202)">
+    <rect class="tg-row" x="0" y="0" width="390" height="52" rx="8" stroke-width="1"/>
+    <rect class="tg-badge-fb" x="12" y="14" width="66" height="22" rx="5"/>
+    <text class="tg-mono tg-badge-fb-tx" x="45" y="29" font-size="10.5" font-weight="600" text-anchor="middle">feedback</text>
+    <text class="tg-sans tg-text-primary" x="90" y="24" font-size="12" font-weight="600">Dsh Cordis 生命周期严禁残留监听</text>
+    <text class="tg-mono tg-text-muted" x="90" y="40" font-size="10">scope: project · frozen first-turn index</text>
+
+    <rect class="tg-row" x="0" y="62" width="390" height="52" rx="8" stroke-width="1"/>
+    <rect class="tg-badge-us" x="12" y="76" width="66" height="22" rx="5"/>
+    <text class="tg-mono tg-badge-us-tx" x="45" y="91" font-size="10.5" font-weight="600" text-anchor="middle">user</text>
+    <text class="tg-sans tg-text-primary" x="90" y="86" font-size="12" font-weight="600">偏好原生重写与透明性能指标</text>
+    <text class="tg-mono tg-text-muted" x="90" y="102" font-size="10">scope: global · priority #2</text>
+
+    <rect class="tg-row" x="0" y="124" width="390" height="52" rx="8" stroke-width="1"/>
+    <rect class="tg-badge-ls" x="12" y="138" width="66" height="22" rx="5"/>
+    <text class="tg-mono tg-badge-ls-tx" x="45" y="153" font-size="10.5" font-weight="600" text-anchor="middle">lesson</text>
+    <text class="tg-sans tg-text-primary" x="90" y="148" font-size="12" font-weight="600">Windows PowerShell 多行脚本规范</text>
+    <text class="tg-mono tg-text-muted" x="90" y="164" font-size="10">trigger: error_fingerprint · max 1x/session</text>
+
+    <rect class="tg-row" x="0" y="186" width="390" height="52" rx="8" stroke-width="1"/>
+    <rect class="tg-badge-pj" x="12" y="200" width="66" height="22" rx="5"/>
+    <text class="tg-mono tg-badge-pj-tx" x="45" y="215" font-size="10.5" font-weight="600" text-anchor="middle">project</text>
+    <text class="tg-sans tg-text-primary" x="90" y="210" font-size="12" font-weight="600">src/upstream/ 13 个模块零修改复用</text>
+    <text class="tg-mono tg-text-muted" x="90" y="226" font-size="10">trigger: glob src/upstream/**</text>
+  </g>
+
+  <rect class="tg-chip" x="58" y="456" width="390" height="30" rx="8" stroke-width="1"/>
+  <text class="tg-mono tg-text-secondary" x="72" y="475" font-size="11">Secret Guard: privacy-redact · Dedupe &amp; Symlink Safe</text>
+
+  <!-- Right Column Top: Context Breakdown -->
+  <rect class="tg-card" x="488" y="100" width="434" height="192" rx="12" stroke-width="1"/>
+  <text class="tg-sans tg-text-primary" x="508" y="130" font-size="14.5" font-weight="700">单会话上下文构成 · Context Breakdown</text>
+  <rect class="tg-chip-accent" x="836" y="114" width="66" height="22" rx="11" stroke-width="1"/>
+  <text class="tg-mono tg-text-accent" x="869" y="129" font-size="11" font-weight="700" text-anchor="middle">42.1%</text>
+
+  <!-- Stacked Context Bar -->
+  <rect class="tg-seg-free" x="508" y="150" width="394" height="14" rx="7"/>
+  <rect class="tg-seg-sys" x="508" y="150" width="84" height="14" rx="7"/>
+  <rect class="tg-seg-tools" x="586" y="150" width="62" height="14"/>
+  <rect class="tg-seg-msg" x="648" y="150" width="96" height="14"/>
+
+  <!-- Legend -->
+  <circle class="tg-seg-sys" cx="514" cy="182" r="4"/>
+  <text class="tg-sans tg-text-secondary" x="524" y="186" font-size="11">System 14%</text>
+  <circle class="tg-seg-tools" cx="614" cy="182" r="4"/>
+  <text class="tg-sans tg-text-secondary" x="624" y="186" font-size="11">Tools 11%</text>
+  <circle class="tg-seg-msg" cx="702" cy="182" r="4"/>
+  <text class="tg-sans tg-text-secondary" x="712" y="186" font-size="11">Messages 17%</text>
+  <circle class="tg-seg-free" cx="814" cy="182" r="4"/>
+  <text class="tg-sans tg-text-muted" x="824" y="186" font-size="11">Free 58%</text>
+
+  <!-- KPI Trio -->
+  <g transform="translate(508 206)">
+    <rect class="tg-row" x="0" y="0" width="124" height="68" rx="8" stroke-width="1"/>
+    <text class="tg-sans tg-text-muted" x="12" y="22" font-size="11">Cache Hit</text>
+    <text class="tg-mono tg-text-primary" x="12" y="50" font-size="18" font-weight="700">86.4%</text>
+
+    <rect class="tg-row" x="135" y="0" width="124" height="68" rx="8" stroke-width="1"/>
+    <text class="tg-sans tg-text-muted" x="147" y="22" font-size="11">Session Tokens</text>
+    <text class="tg-mono tg-text-primary" x="147" y="50" font-size="18" font-weight="700">44.6K</text>
+
+    <rect class="tg-row" x="270" y="0" width="124" height="68" rx="8" stroke-width="1"/>
+    <text class="tg-sans tg-text-muted" x="282" y="22" font-size="11">Turn Latency</text>
+    <text class="tg-mono tg-text-primary" x="282" y="50" font-size="18" font-weight="700">1.42s</text>
+  </g>
+
+  <!-- Right Column Bottom: Usage Heatmap -->
+  <rect class="tg-card" x="488" y="310" width="434" height="192" rx="12" stroke-width="1"/>
+  <text class="tg-sans tg-text-primary" x="508" y="340" font-size="14.5" font-weight="700">跨会话用量洞察 · 1d / 7d / 30d</text>
+  <text class="tg-mono tg-text-muted" x="902" y="340" font-size="11" text-anchor="end">tiangongUsage</text>
+
+  <!-- 14x4 Heatmap Grid -->
+  <g transform="translate(508 360)">
+    <!-- Row 1 -->
+    <rect class="tg-heat-1" x="0" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="28" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-0" x="56" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="84" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="112" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="140" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="168" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="196" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="224" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-0" x="252" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="280" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="308" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="336" y="0" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="364" y="0" width="22" height="18" rx="4"/>
+
+    <!-- Row 2 -->
+    <rect class="tg-heat-2" x="0" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="28" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="56" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="84" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="112" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="140" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="168" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-0" x="196" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="224" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="252" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="280" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="308" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="336" y="24" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="364" y="24" width="22" height="18" rx="4"/>
+
+    <!-- Row 3 -->
+    <rect class="tg-heat-0" x="0" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="28" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="56" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="84" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="112" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="140" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="168" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="196" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="224" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="252" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="280" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="308" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="336" y="48" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="364" y="48" width="22" height="18" rx="4"/>
+
+    <!-- Row 4 -->
+    <rect class="tg-heat-1" x="0" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="28" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="56" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="84" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-0" x="112" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="140" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="168" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="196" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-2" x="224" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="252" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-4" x="280" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="308" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-1" x="336" y="72" width="22" height="18" rx="4"/>
+    <rect class="tg-heat-3" x="364" y="72" width="22" height="18" rx="4"/>
+  </g>
+
+  <text class="tg-mono tg-text-muted" x="508" y="484" font-size="10.5">Loopback RPC · Theme Adaptive (--dsw-alias-*) · Zero Host Residual</text>
+</svg>

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "天工（TianGong）",
+    "description": "DeepSeek Harness 原生增强插件：双根目录 Markdown 记忆与首轮/触发注入、单会话上下文构成与跨会话用量洞察。",
+    "detail": "docs/DETAIL.md"
+  }
+}

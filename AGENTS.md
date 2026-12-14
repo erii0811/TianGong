@@ -1,44 +1,45 @@
-# 天工（TianGong）项目开发指南
+# AGENTS.md — `@erii0811/tiangong-dsh` 开发协作指南
 
-本文件仅用于指导本源码仓库的日常开发与发版；随插件分发给最终用户的全局常驻规则位于 `rules/AGENTS.md`，修改时注意区分，避免混淆。
+本仓库是 **天工（TianGong）** 面向 **DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`)** 原生重写的插件分支（`GPL-3.0-only`）。请先阅读 [docs/PLAN-dsh.md](docs/PLAN-dsh.md)、[docs/p0-findings.md](docs/p0-findings.md) 与 [docs/REUSE.md](docs/REUSE.md)。
 
-## 发版与版本号定级评估
+## 1. 核心架构原则
 
-每次准备发版前，必须先审视自上个标签以来的全部改动（`git log <上个tag>..HEAD`），综合当前版本累计演进与本次改动体量，评估应升级**修订号（Patch）**、**次版本号（Minor）**还是**主版本号（Major）**，严禁习惯性每次发版都无脑递增二级版本号（`0.x.0`）导致次版本号过快膨胀：
+- **原生重写，而非移植**：所有宿主集成必须使用 DSH 原生 Cordis 服务与客户端槽位，不得引入 Antigravity 专属机制（Sidecar、CDP、`hooks.json`、`plugin.json` 等）。
+- **Host / Client 职责分离**：
+  - `src/dsh/host/` 负责计算、文件系统读写、DSH 服务挂载与 RPC 响应。
+  - `src/dsh/client/` 仅负责 UI 渲染，不直接读盘、不折叠原始会话日志，通过 `callTiangongRpc` 与 Host 通信。
+- **会话日志唯一真相**：遵守 DSH「会话日志是唯一真相」原则，**禁止**向 DSH session 追加自定义事件类型；记忆持久化独立存放在 `<workspace>/.tiangong-dsh/memory/` 与 `~/.dsh/tiangong/memory/`。
 
-- **修订号 Patch（`x.y.Z`，如 `0.7.1`）——日常默认首选**：适用于 Bug 修复、界面/状态机稳定性修正、规则或文案微调、边界加固、测试补齐与局部性能优化；只要未引入全新独立功能模块且无破坏性变更，一律优先升 Patch。
-- **次版本号 Minor（`x.Y.0`，如 `0.8.0`）**：仅当引入完整的新增功能模块、重要新能力或面向用户的显著新特性（且保持向后兼容）时才递增 Minor，并将 Patch 归零。
-- **主版本号 Major（`X.0.0`，如 `1.0.0`）**：发版前需同步评估当前整体功能是否已达到架构稳定里程碑，或本次改动是否包含不兼容的重大演进（如配置结构、协议或目录布局破坏性变更、正式告别 `0.x` 阶段）。天工空闲静默热更新同样支持跨主版本号升级，完成后会在客户端自动弹出更新说明；若存在需人工介入的破坏性迁移步骤，应在 `CHANGELOG.md` 醒目写明并在发版汇报中同步说明。
-- **自主评定并直接发版**：收到发版指令后，按上述三档口径自主评定版本号并直接更新 `package.json`、`plugin.json`、`CHANGELOG.md` 及代码中的 `FALLBACK_VERSION`，完成构建、测试、提交与打标推送，无需发版前停下等待确认版本号；发版结果中说明所选版本号与判定依据即可。其余发版与脱敏硬约束见 `.agents/rules/release-conventions.md`。
+## 2. 目录边界与上游白名单纪律
 
-## 开发与本地部署边界
+- **`src/upstream/`（严禁手工修改）**：从上游 `jlxzl/TianGong` 原样同步的 13 个零第三方依赖模块，受 `docs/REUSE.md` SHA-256 账本约束。任何行为适配必须在 `src/dsh/` 外包实现。需要核验或同步上游时运行：
+  - `npm run verify:upstream`
+  - `npm run sync:upstream`
+- **`src/dsh/`**：DSH 原生实现目录（`shared/`、`rpc/`、`host/`、`client/`）。
 
-- 本仓库是插件源码目录，Antigravity 实际加载的是插件运行目录（`~/.gemini/config/plugins/tiangong`）。
-- **缓存敏感分发项判定口径**：插件分发内容中，会直接进入 Antigravity System Prompt、导致现存热缓存老会话在下一轮重算前缀缓存的改动包括三类——`rules/AGENTS.md` 任意变动、`skills/*/SKILL.md` 的 frontmatter（`name` / `description`）变动或技能增删、`mcp_config.json` 或 MCP 对外工具清单变动；其余纯代码/UI/Hook/Sidecar/文档改动（如 `dist/hook-dispatch.mjs`、`dist/sidecar.mjs`、`sidecars/*`、仅改 `SKILL.md` 正文、`README.md`、`plugin.json`）不影响现存会话缓存。
-- **改动完成后必报缓存影响**：每次优化或功能实现完成后，必须在汇报中明确说明本次变更是否触及上述缓存敏感项、是否会影响现存活跃会话的 Prompt Cache，便于判断是否可直接发版。
-- **勿因过度担忧缓存而降级设计**：正式更新已有空闲热更新守卫避开活跃会话，不会在开发期反复重建缓存。**凡需要最高约束权重且抗上下文压缩的核心长期行为协议，应直接写入 `rules/AGENTS.md`**（仅把动态模型、开关态与运行时状态留在 `SessionStart`），不得为追求「零缓存敏感改动」而将核心规则降级塞入 `SessionStart` 导致遵从度与抗压缩能力下降。
-- **正式更新一律走发版与正常更新渠道**：后续所有面向本机的非测试性质更新，统一通过正式发版（GitHub Release）并由天工自身正常更新渠道（空闲自动热更新或面板点击更新）完成升级，保持本地运行版本与发布版本严格一致，同时自动避开活跃会话保护缓存。
-- **`npm run install:plugin` 仅限无缓存影响的本地测试**：仅在明确属于测试性质验证且经确认时才允许使用，严禁在开发改完后顺手覆盖；**测试性质更新严禁覆盖任何会影响现存会话缓存的内容**（只要本地插件运行目录与工作区之间在上述三类缓存敏感项上存在差异，禁止执行测试性覆盖安装，须等正式发版走正常更新渠道）。
-- 仅在仓库内改代码并运行 `npm run build` / `npm test` 不会影响本机其他活跃会话的 Prompt Cache。
-- 新增面向分发的文件时，须同步检查 `src/core/release-package.mjs`（`DEPLOY_FILES` 与路径白名单）及 `scripts/install.ps1`；本文件（仓库根目录 `AGENTS.md`）不参与插件打包分发。
+## 3. DSH 插件硬性约束
 
-## 目录与模块分工
+1. **禁止声明 DSH 运行时依赖**：`package.json` 的任何依赖段都**不得**出现 `@deepseek-ai/dsh-*`（DSH 运行时通过模块局部 Symbol 检索服务，重复安装实体包会破坏查找）。构建时 Host 将 `@deepseek-ai/*` 外部化，Client 将 `react`、`react-dom`、`@deepseek-ai/*` 外部化。
+2. **Client React 与加载器兼容**：
+   - 使用 `React.createElement`（不写 JSX），兼容 DSH 运行时 React 18/19。
+   - `scripts/build.mjs` 会将 Client 产物包裹在 `window.__ModuleLoader__.load({ id: "@erii0811/tiangong-dsh", factory })` 中。
+   - **严禁**使用 `innerHTML` / `dangerouslySetInnerHTML`，**严禁**直接读取或篡改宿主 DOM（仅允许挂载/清理自身 `<style id="tiangong-dsh-styles">`）。
+3. **主题变量与样式规范**：Client CSS 必须 100% 绑定 DSH `--dsw-alias-*` 主题变量，并使用 `.tg-dsh-` 类名前缀；数字指标使用 `font-variant-numeric: tabular-nums`；禁止硬编码固定浅/深色 hex 色值。
+4. **Cordis 生命周期零残留**：所有路由、工具、`systemPrompt.section`、投影、Client 槽位与样式注入必须挂载在 `ctx.effect` 或对应 cleanup 句柄中，插件禁用或卸载时必须逆序完全注销。
+5. **安全与隐私底线**：
+   - 所有 Host 管理 RPC 必须经 `src/dsh/rpc/carrier.mjs` 注册，强制执行 loopback `Host`/`Origin` 校验。
+   - 记忆写入、索引注入与探针回显必须经过 `src/upstream/privacy-redact.mjs` 进行密钥检测拒绝与脱敏。
+   - 外部源 `~/.tiangong/memory` 即使开启挂载也只允许只读访问，**严禁**向 `~/.tiangong` 写入或删除文件。
+6. **多语言对齐**：`locale/zh-CN.json` 与 `locale/en-US.json` 为扁平 JSON 字典，键集合必须完全一致，并与 `src/dsh/client/i18n.js` 保持同步。
 
-- `src/core/`：配置、状态、审计事件、跨进程原子文件锁、Antigravity 本地数据库解析、额度采样（`quota-sampler.mjs`）、缓存监测（`cache-monitor.mjs`）与静默热更新（`updater.mjs`、`release-package.mjs`）。
-- `src/hooks/`、`src/modules/quota-guard/`：统一钩子调度器与额度守卫、防切 3P、冷启动熔断、Swarm 审改门禁规则。
-- `src/mcp/`、`src/modules/dev-servers/`：MCP 服务端与本地开发服务器托管（双源配置、框架探测、端口顺延、进程树守护、环形日志）。
-- `src/sidecar/`：Native Bridge Sidecar（本地控制服务、CDP 桥接、右侧会话概览注入客户端 `overview-client.js`、左侧栏原生面板 `sidebar-panel.js`）。
-- `src/ui/`：左侧栏主面板界面源码（构建时内联至 Sidecar 产物）。
-- `rules/AGENTS.md`、`skills/`：随插件分发给用户的常驻规则与按需技能。
-- `scripts/`、`test/`：构建/发版/安装脚本及基于 `node:test` 的全量单测。
+## 4. 验证命令
 
-## 常用命令与代码门禁
+```bash
+npm run build            # 构建 lib/index.js 与 lib/client.js
+npm test                 # 运行 node:test 单测
+npm run verify:upstream  # 校验 src/upstream/ SHA-256 账本
+npm run verify:package   # 校验清单、必需文件、加载器外壳、无敏感 API/凭据与字典对齐
+npm run check            # 依次执行以上全部检查
+```
 
-- **构建**：`npm run build`（经 `esbuild` 输出自包含的 `dist/*.mjs`；插件最终分发包零 `node_modules` 运行依赖）
-- **测试**：`npm test`（或针对单文件运行 `node --test test/<name>.test.mjs`）
-- **发版打包**：`npm run build:release`
-- **本地测试部署**：`npm run install:plugin`（仅限明确测试性质验证、且不涉及缓存敏感项差异时使用；正式更新统一走发版与天工正常更新渠道）
-- **实现约束**：
-  - `src/core/`、`src/modules/`、`src/sidecar/` 保持零第三方运行时依赖（仅使用 Node.js 内置模块），全链路遵循 Fail-Open，不阻断宿主正常运行。
-  - `src/sidecar/overview-client.js` 与 `src/sidecar/sidebar-panel.js` 严格禁止 `innerHTML` / `outerHTML` / `insertAdjacentHTML`，禁止 emoji，源码为 UTF-8 无 BOM；`overview-client.js` 样式类名必须统一以 `.tg-srv-` 开头。
-  - 单元测试必须传入独立临时 `dataDir` / `PLUGIN_DATA`，严禁读写或污染本机真实插件数据目录。
+- 实机测试请使用隔离 `dsh` profile（如 `dsh plugin --profile tiangong-dev add .`），禁止直接修改用户日常使用的 DSH Desktop profile。

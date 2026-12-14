@@ -1,7 +1,7 @@
 node_modules/
+lib/
 dist/
 release/
-/references/
 coverage/
 .tmp/
 *.log
@@ -10,7 +10,7 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# 本地 Agent / IDE / 环境配置（不入库）
+# 本地 Agent / IDE / 环境与施工蓝图（不入库）
 .agents/
 .agent/
 .claude/
@@ -18,6 +18,8 @@ Thumbs.db
 .cursor/
 .vscode/
 .idea/
+.tiangong/
+.tiangong-dsh/
 .env
 .env.*
 *.local.md
