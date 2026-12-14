@@ -1,8 +1,9 @@
 /**
- * 天工 DSH Host 插件入口（M0 探针 + M1 记忆运行时）
+ * 天工 DSH Host 插件入口（M0 探针 + M1 记忆运行时 + M2 用量引擎）
  * - 遵循 DSH Cordis 标准插件契约：仅声明最小必需注入 ['connection']，其余可选服务按需 via ctx.get 读取。
  * - 第一个 ctx.effect 保留 M0 探针 RPC（tiangong-dsh: probe rpc），保证 M0 重跑隔离兼容；
- * - 第二个 ctx.effect 挂载 M1 记忆运行时（Store + MemoryService + /memory & /settings RPC + 5 工具 + systemPrompt.section + 3 类提醒）。
+ * - 第二个 ctx.effect 挂载 M1 记忆运行时与 M2 用量运行时（共享同一个 Store + MemoryService + UsageAggregator +
+ *   /memory & /settings & /usage RPC + 5 工具 + systemPrompt.section + 3 类提醒 + tiangongUsage 投影）。
  */
 
 import { HOST_PLUGIN_NAME } from '../shared/constants.mjs';
@@ -15,6 +16,9 @@ import { installMemoryTools } from '../memory/tools.mjs';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
 import { installMemoryAndSettingsRpc } from '../rpc/memory-rpc.mjs';
 import { installProbeRpc } from '../rpc/probe-rpc.mjs';
+import { installUsageRpc } from '../rpc/usage-rpc.mjs';
+import { createUsageAggregator } from '../usage/aggregator.mjs';
+import { installTiangongUsageProjection } from '../usage/projection.mjs';
 
 export const name = HOST_PLUGIN_NAME;
 export const inject = ['connection'];
@@ -182,7 +186,78 @@ function runCleanup(fn) {
 }
 
 /**
- * 挂载天工 M1 后端记忆运行时，并返回幂等卸载函数（按逆序注销路由/工具/提示段/监听并关闭 store）。
+ * 挂载天工 M2 用量引擎运行时（`tiangongUsage` 投影 + `usageAggregator` + `/api/tiangong-dsh/usage` RPC），
+ * 复用同一个 `store` Controller，并返回幂等逆序清理函数。
+ */
+export function installDefaultUsageRuntime(
+  ctx,
+  { store, dshHome, config = {}, logger, isDisposed } = {},
+) {
+  const safeConfig = config && typeof config === 'object' ? config : {};
+  const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-usage') : ctx?.logger);
+  const resolvedDshHome = dshHome || resolveDshHome(safeConfig);
+  const usageAggregator = createUsageAggregator({
+    store,
+    dshHome: resolvedDshHome,
+    ctx,
+    logger: activeLogger,
+    projcacheDir: safeConfig.projcacheDir,
+    liveSessionsProvider: safeConfig.liveSessionsProvider,
+  });
+
+  const disposers = [() => usageAggregator.dispose()];
+  let localDisposed = false;
+  const checkDisposed = () => localDisposed || Boolean(isDisposed?.());
+
+  const rollback = () => {
+    while (disposers.length > 0) {
+      const fn = disposers.pop();
+      try {
+        runCleanup(fn);
+      } catch {
+        // 卸载清理尽力而为
+      }
+    }
+  };
+
+  try {
+    if (typeof ctx?.inject === 'function') {
+      disposers.push(
+        ctx.inject(['sessionProjections'], (spCtx) => {
+          if (checkDisposed()) return () => {};
+          const cleanup = installTiangongUsageProjection(spCtx, { logger: activeLogger });
+          if (spCtx && spCtx !== ctx && typeof spCtx.effect === 'function') {
+            spCtx.effect(() => cleanup);
+          }
+          return cleanup;
+        }),
+      );
+    } else {
+      disposers.push(installTiangongUsageProjection(ctx, { logger: activeLogger }));
+    }
+
+    disposers.push(
+      installUsageRpc(ctx, {
+        usageAggregator,
+        options: safeConfig,
+        logger: activeLogger,
+      }),
+    );
+  } catch (err) {
+    localDisposed = true;
+    rollback();
+    throw err;
+  }
+
+  return () => {
+    if (localDisposed) return;
+    localDisposed = true;
+    rollback();
+  };
+}
+
+/**
+ * 挂载天工 M1 后端记忆运行时与 M2 用量引擎运行时，并返回幂等卸载函数（按逆序注销路由/投影/工具/提示段/监听并关闭 store）。
  */
 export function installDefaultMemoryRuntime(ctx, config = {}) {
   const safeConfig = config && typeof config === 'object' ? config : {};
@@ -308,6 +383,16 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
         onWorkspaceResolved: rememberWorkspaceRoot,
         logger,
+      }),
+    );
+
+    disposers.push(
+      installDefaultUsageRuntime(ctx, {
+        store,
+        dshHome,
+        config: safeConfig,
+        logger,
+        isDisposed: () => disposed,
       }),
     );
   } catch (err) {

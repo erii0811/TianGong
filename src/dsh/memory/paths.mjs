@@ -163,13 +163,27 @@ export function assertSafeMemoryPath(rootDir, targetPath, { allowMissing = true,
   if (rootExists) {
     let realRoot;
     let realLast;
+    let fellBackToParent = false;
     try {
       realRoot = safeRealpath(rootAbs);
-      realLast = safeRealpath(lastExisting || rootAbs);
+      try {
+        realLast = safeRealpath(lastExisting || rootAbs);
+      } catch (leafErr) {
+        // 并发跨进程场景下（例如相邻进程刚释放并删除 .lock 文件），allowMissing 的叶节点可能在 lstatSync 与 realpathSync 之间消失；
+        // 仅在 ENOENT 且允许缺失时回退核验已逐段校验过的直接父目录，不放宽符号链接或越界防护。
+        if (allowMissing && lastExisting && lastExisting === targetAbs && leafErr?.code === 'ENOENT') {
+          const parentPath = dirname(targetAbs);
+          realLast = safeRealpath(parentPath);
+          fellBackToParent = true;
+        } else {
+          throw leafErr;
+        }
+      }
     } catch {
       throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Failed to resolve realpath for memory directory.');
     }
-    const allowEqual = expectDirectory || (parts.length > 0 && lastExisting === rootAbs);
+    const allowEqual = expectDirectory
+      || (parts.length > 0 && (lastExisting === rootAbs || (fellBackToParent && dirname(targetAbs) === rootAbs)));
     if (!isRealPathInside(realRoot, realLast, { allowEqual })) {
       throw createMemoryError(
         MEMORY_ERROR_CODES.PATH_VIOLATION,

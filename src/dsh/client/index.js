@@ -1,6 +1,6 @@
 /**
- * 天工 DSH Client 入口（M1 记忆管理与设置集成）
- * - 注册双语字典、Theme Token 样式、侧栏/行尾角标/主面板/详情页槽位与完整设置页。
+ * 天工 DSH Client 入口（M1 记忆管理 + M2 用量洞察与上下文槽位）
+ * - 注册双语字典、Theme Token 样式、侧栏/行尾角标/主面板/详情页/右侧上下文页签/对话轮次条与完整设置页。
  * - 通过 React.useSyncExternalStore 订阅 `locale/change` 实现切换语言即时重渲染。
  */
 
@@ -19,11 +19,15 @@ import { createTranslator, registerTiangongLocale } from './i18n.js';
 import { installTiangongStyles } from './styles.js';
 import { installTiangongPluginPage, TiangongSidebarIcon } from './slots/PluginPage.js';
 import { MemoryTab } from './panels/MemoryTab.js';
+import { UsageTab } from './panels/UsageTab.js';
 import { SettingsSection, createSettingsController } from './panels/SettingsSection.js';
 import {
   createMemoryStatsController,
+  createTodayUsageController,
   installSidebarTrailingSlot,
 } from './slots/SidebarTrailing.js';
+import { installRightContextTabSlot } from './slots/RightContextTab.js';
+import { installTurnTailBarSlot } from './slots/TurnTailBar.js';
 
 const h = React.createElement;
 
@@ -40,6 +44,18 @@ const DSH_HOST_SERVICE_KEYS = Object.freeze([
   'sessions',
   'agents',
 ]);
+
+function getService(ctx, key) {
+  if (!ctx || typeof ctx !== 'object') return undefined;
+  if (typeof ctx.get === 'function') {
+    try {
+      return ctx.get(key);
+    } catch {
+      return undefined;
+    }
+  }
+  return ctx[key];
+}
 
 function unwrapRpcResult(response, fallbackMessage) {
   if (response && typeof response === 'object') {
@@ -533,9 +549,11 @@ function TiangongMainView({
   probeController,
   settingsController,
   memoryStatsController,
+  todayUsageController,
+  onOpenSession,
   t,
 }) {
-  const [activeTab, setActiveTab] = React.useState('memory');
+  const [activeTab, setActiveTab] = React.useState('usage');
   const settingsState = React.useSyncExternalStore(
     settingsController.subscribe,
     settingsController.getSnapshot,
@@ -547,8 +565,8 @@ function TiangongMainView({
   }, [settingsController]);
 
   const tabs = [
-    { id: 'memory', label: t('tabs.memory') },
     { id: 'usage', label: t('tabs.usage') },
+    { id: 'memory', label: t('tabs.memory') },
   ];
 
   const handleMemoriesMutated = () => {
@@ -606,38 +624,21 @@ function TiangongMainView({
           tab.label,
         )),
     ),
-    activeTab === 'memory'
-      ? h(MemoryTab, {
+    activeTab === 'usage'
+      ? h(UsageTab, {
+          connection,
+          settings: settingsState?.data,
+          t,
+          onTodaySync: (todayData) => todayUsageController?.syncToday?.(todayData),
+          onOpenSession,
+        })
+      : h(MemoryTab, {
           connection,
           t,
           settings: settingsState?.data,
           onMemoriesMutated: handleMemoriesMutated,
           onStatsLoaded: (stats) => memoryStatsController?.syncStats?.(stats),
-        })
-      : h(
-          'section',
-          {
-            className: 'tg-dsh-card',
-            role: 'tabpanel',
-            id: 'tg-dsh-tabpanel-usage',
-            'aria-labelledby': 'tg-dsh-tab-usage',
-          },
-          h(
-            'div',
-            { className: 'tg-dsh-cardHeader' },
-            h(
-              'div',
-              { className: 'tg-dsh-cardHeading' },
-              h(
-                'div',
-                { className: 'tg-dsh-cardTitleRow' },
-                h('h2', { className: 'tg-dsh-cardTitle' }, t('placeholder.usage.title')),
-                h('span', { className: 'tg-dsh-placeholderBadge' }, t('placeholder.usage.badge')),
-              ),
-              h('p', { className: 'tg-dsh-cardSubtitle' }, t('placeholder.usage.description')),
-            ),
-          ),
-        ),
+        }),
     h(ProbeStatusCard, { connection, probeController, t }),
   );
 }
@@ -712,6 +713,8 @@ function TiangongMainRoot({
   probeController,
   settingsController,
   memoryStatsController,
+  todayUsageController,
+  onOpenSession,
   t,
   localeStore,
 }) {
@@ -728,6 +731,8 @@ function TiangongMainRoot({
       probeController,
       settingsController,
       memoryStatsController,
+      todayUsageController,
+      onOpenSession,
       t,
     }),
   );
@@ -785,14 +790,19 @@ export function apply(ctx) {
     };
 
     try {
-      const probeController = createProbeController(ctx?.connection);
+      const connection = getService(ctx, 'connection');
+
+      const probeController = createProbeController(connection);
       disposers.push(() => probeController.dispose());
 
-      const settingsController = createSettingsController(ctx?.connection);
+      const settingsController = createSettingsController(connection);
       disposers.push(() => settingsController.dispose());
 
-      const memoryStatsController = createMemoryStatsController(ctx?.connection);
+      const memoryStatsController = createMemoryStatsController(connection);
       disposers.push(() => memoryStatsController.dispose());
+
+      const todayUsageController = createTodayUsageController(connection);
+      disposers.push(() => todayUsageController.dispose());
 
       const localeStore = createLocaleSubscription(ctx);
       disposers.push(() => localeStore.dispose());
@@ -802,11 +812,41 @@ export function apply(ctx) {
 
       const t = createTranslator(ctx);
 
+      const handleOpenSession = (sessionId) => {
+        const sessions = getService(ctx, 'sessions');
+        if (sessionId && sessions && typeof sessions === 'object') {
+          try {
+            const switchSession = typeof sessions.open === 'function'
+              ? sessions.open(sessionId)
+              : (typeof sessions.select === 'function'
+                  ? sessions.select(sessionId)
+                  : (typeof sessions.selectSession === 'function'
+                      ? sessions.selectSession(sessionId)
+                      : (typeof sessions.setActive === 'function'
+                          ? sessions.setActive(sessionId)
+                          : (typeof sessions.activate === 'function'
+                              ? sessions.activate(sessionId)
+                              : undefined))));
+            if (switchSession && typeof switchSession.then === 'function') {
+              void switchSession.catch(() => {});
+            }
+          } catch {
+            // Ignore session switching errors and still return to conversation view.
+          }
+        }
+        const layout = getService(ctx, 'layout');
+        if (typeof layout?.selectPanel === 'function') {
+          layout.selectPanel(null);
+        }
+      };
+
       const renderMainPanel = () => h(TiangongMainRoot, {
-        connection: ctx?.connection,
+        connection,
         probeController,
         settingsController,
         memoryStatsController,
+        todayUsageController,
+        onOpenSession: handleOpenSession,
         t,
         localeStore,
       });
@@ -833,14 +873,32 @@ export function apply(ctx) {
         installSidebarTrailingSlot(ctx, {
           settingsController,
           memoryStatsController,
+          todayUsageController,
           t,
           localeStore,
         }),
       );
 
-      if (typeof ctx?.slots?.inject === 'function' && typeof ctx?.slots?.register === 'function') {
-        const stopSettings = ctx.slots.inject('settings.section', () =>
-          ctx.slots.register(
+      disposers.push(
+        installRightContextTabSlot(ctx, {
+          settingsController,
+          t,
+          localeStore,
+        }),
+      );
+
+      disposers.push(
+        installTurnTailBarSlot(ctx, {
+          settingsController,
+          t,
+          localeStore,
+        }),
+      );
+
+      const slots = getService(ctx, 'slots');
+      if (typeof slots?.inject === 'function' && typeof slots?.register === 'function') {
+        const stopSettings = slots.inject('settings.section', () =>
+          slots.register(
             {
               name: 'settings.section',
               id: SLOTS.settingsSectionId,

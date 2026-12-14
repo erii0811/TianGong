@@ -61,16 +61,17 @@ function sanitizeStringList(list, maxItems, maxChars) {
 }
 
 function sanitizePriceEntry(entry, fallback) {
-  if (!isPlainRecord(entry)) return fallback ? { ...fallback } : null;
+  const safeFallback = isPlainRecord(fallback) ? fallback : null;
+  if (!isPlainRecord(entry)) return safeFallback ? { ...safeFallback } : null;
   const pick = (key, def) => {
     const n = Number(entry[key]);
     return Number.isFinite(n) && n >= 0 && n <= 1e6 ? n : def;
   };
   return {
-    inputPer1M: pick('inputPer1M', fallback?.inputPer1M ?? 0),
-    cacheHitPer1M: pick('cacheHitPer1M', fallback?.cacheHitPer1M ?? 0),
-    cacheWritePer1M: pick('cacheWritePer1M', fallback?.cacheWritePer1M ?? 0),
-    outputPer1M: pick('outputPer1M', fallback?.outputPer1M ?? 0),
+    inputPer1M: pick('inputPer1M', safeFallback?.inputPer1M ?? 0),
+    cacheHitPer1M: pick('cacheHitPer1M', safeFallback?.cacheHitPer1M ?? 0),
+    cacheWritePer1M: pick('cacheWritePer1M', safeFallback?.cacheWritePer1M ?? 0),
+    outputPer1M: pick('outputPer1M', safeFallback?.outputPer1M ?? 0),
   };
 }
 
@@ -82,7 +83,7 @@ function sanitizePriceTable(raw, baseTable, { strict = false } = {}) {
   for (const [modelName, spec] of Object.entries(raw)) {
     if (FORBIDDEN_KEYS.has(modelName)) continue;
     const key = stripControlAndBidi(modelName).trim();
-    if (!key || key.length > 120) continue;
+    if (!key || key.length > 120 || FORBIDDEN_KEYS.has(key)) continue;
     if (
       findCredentialsWithBidiCuts(String(modelName)).length > 0
       || findCredentialsWithBidiCuts(key).length > 0
@@ -94,7 +95,8 @@ function sanitizePriceTable(raw, baseTable, { strict = false } = {}) {
       }
       continue;
     }
-    const normalized = sanitizePriceEntry(spec, base[key]);
+    const baseSpec = Object.hasOwn(base, key) ? base[key] : undefined;
+    const normalized = sanitizePriceEntry(spec, baseSpec);
     if (!normalized) continue;
     out[key] = normalized;
     count += 1;

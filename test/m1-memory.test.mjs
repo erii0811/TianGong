@@ -121,7 +121,7 @@ async function withTempDir(prefix, fn) {
     return await fn(dir);
   } finally {
     clearProjectDirCache();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
   }
 }
 
@@ -507,8 +507,14 @@ function createMockReactHarness() {
           }
 
           let record = records.get(path);
-          if (!record) {
-            record = { hooks: [], hookIndex: 0, pendingEffects: [], rerender };
+          if (!record || record.componentType !== node.type) {
+            if (record) {
+              for (const hook of record.hooks) {
+                if (typeof hook.cleanup === 'function') hook.cleanup();
+                if (typeof hook.unsubscribe === 'function') hook.unsubscribe();
+              }
+            }
+            record = { componentType: node.type, hooks: [], hookIndex: 0, pendingEffects: [], rerender };
             records.set(path, record);
           }
           record.hookIndex = 0;
@@ -2077,12 +2083,17 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
     const trailingMount = mount(() => React.createElement(trailingEntry.component, trailingProps));
     await flushMicrotasks();
 
-    // 默认激活 memory 页签，并同时保留 ProbeStatusCard 探针
+    // 默认激活 usage 页签，切换至 memory 页签后展示记忆管理，并同时保留 ProbeStatusCard 探针
+    const usageDefaultBtn = mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-usage')[0];
+    assert.equal(usageDefaultBtn.props['aria-selected'], true);
+    assert.ok(mainMount.findAll((n) => n.props?.id === 'tg-dsh-tabpanel-usage')[0]);
     const memTabBtn = mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-memory')[0];
-    assert.equal(memTabBtn.props['aria-selected'], true);
+    memTabBtn.props.onClick();
+    await flushMicrotasks();
+    assert.equal(mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-memory')[0].props['aria-selected'], true);
     assert.ok(mainMount.findAll((n) => n.props?.id === 'tg-dsh-tabpanel-memory')[0]);
     assert.ok(ctx.rpcCalls.some((c) => c.payload?.method === 'probe.status'));
-    assert.equal(trailingMount.getTree(), null, 'todayTokens must stay hidden in M1');
+    assert.equal(trailingMount.getTree(), null, 'todayTokens stays hidden when today usage is 0 or unavailable');
 
     // 验证只读 legacy 记忆严禁渲染任何写删按钮，原生记忆具备行内二次确认删除
     const articles = mainMount.findAll((n) => n.type === 'article');
@@ -2163,13 +2174,13 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
     const badgeAfterDelete = trailingMount.findAll((n) => String(n.props?.className || '').includes('tg-dsh-sidebarBadge'))[0];
     assert.equal(collectText(badgeAfterDelete), '1');
 
-    // 5. 切到用量页签（M2 占位）与切换英文语言重渲染
+    // 5. 切回用量页签（M2 正式用量洞察）与切换英文语言重渲染
     const usageTabBtn = mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-usage')[0];
     usageTabBtn.props.onClick();
     assert.ok(mainMount.findAll((n) => n.props?.id === 'tg-dsh-tabpanel-usage')[0]);
 
     ctx.emitLocaleChange('en');
-    assert.ok(mainMount.getText().includes(enDict['placeholder.usage.title']));
+    assert.ok(mainMount.getText().includes(enDict['usage.title']));
     assert.ok(settingsMount.getText().includes(enDict['settings.heading']));
 
     // 6. 设置页恢复默认（行内二次确认）后侧栏角标恢复隐藏
@@ -2446,6 +2457,8 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
     assert.equal(collectText(badgeHealed), '2');
 
     const mainMount = mount(() => mainEntry.meta.inject().renderPanel());
+    await flushMicrotasks();
+    mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-memory')[0].props.onClick();
     await flushMicrotasks();
 
     // #16 Major-3 (1): 开启 mountLegacyTiangong 后角标即时 2 -> 3，且 #16 Major-4 readable: false 不渲染 ready
@@ -3581,11 +3594,11 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       assert.equal(mockCtx.listeners.size, 0);
       assert.equal(mockDomain.getStats().closeCalls, 1, 'Host dispose() must close storageDomain');
 
-      // M1 ctx.effect 重跑必须完整重建 3 路由、5 工具、prompt section 与 2 监听并在清理时再次 close
+      // M1+M2 ctx.effect 重跑必须完整重建 4 路由（probe/memory/settings/usage）、5 工具、prompt section 与 2 监听并在清理时再次 close
       assert.equal(mockCtx.effectRunners.length, 2);
       const rerunProbeCleanup = mockCtx.effectRunners[0]();
       const rerunMemCleanup = mockCtx.effectRunners[1]();
-      assert.equal(mockCtx.routes.size, 3);
+      assert.equal(mockCtx.routes.size, 4);
       assert.equal(mockCtx.tools.size, 5);
       assert.equal(mockCtx.sections.size, 1);
       assert.equal(mockCtx.listeners.size, 2);
@@ -3625,7 +3638,7 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       const plainCtx = createMockHostRuntimeContext({ withEffect: false, workspaceRoot: wsRoot });
       const disposePlain = applyHostPlugin(plainCtx, { dshHome, defaultWorkspaceRoot: wsRoot });
       assert.equal(typeof disposePlain, 'function');
-      assert.equal(plainCtx.routes.size, 3);
+      assert.equal(plainCtx.routes.size, 4);
       assert.equal(plainCtx.tools.size, 5);
       assert.equal(plainCtx.sections.size, 1);
       assert.equal(plainCtx.listeners.size, 2);
@@ -3880,6 +3893,8 @@ describe('M1 Final Audit Regression Suite (C1-C3, M1-M2, Minor #1-#4)', () => {
       exportsObj.apply(ctx);
       const mainEntry = ctx.registeredSlots.get('main')[0];
       const mainMount = mount(() => mainEntry.meta.inject().renderPanel());
+      await flushMicrotasks();
+      mainMount.findAll((n) => n.props?.id === 'tg-dsh-tab-memory')[0].props.onClick();
       await flushMicrotasks();
 
       const createBtn = mainMount.findAll((n) => n.type === 'button' && collectText(n) === zhDict['memory.actions.create'])[0];

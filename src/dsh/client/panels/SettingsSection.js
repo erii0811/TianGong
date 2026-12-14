@@ -1,7 +1,7 @@
 /**
- * 天工 DSH 设置页签槽位组件与配置控制器（M1）
+ * 天工 DSH 设置页签槽位组件与配置控制器（M1 + M2）
  * - 保留 M0 顶部探针摘要与「打开天工面板」兼容契约（tg-dsh-buttonPrimary + close() 先于 layout.selectPanel）。
- * - 提供记忆系统开关、Token 上限、只读 ~/.tiangong 挂载与路径配置、侧栏角标模式与恢复默认二次确认。
+ * - 提供记忆系统开关、Token 上限、只读 ~/.tiangong 挂载与路径配置、侧栏角标模式、轮次行内条开关、本地成本估算与可配置模型价格表编辑器。
  */
 
 import * as React from 'react';
@@ -17,8 +17,60 @@ import {
   createDefaultSettings,
 } from '../../shared/constants.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
+import { getDeepSeekPricePreset } from '../../usage/pricing.mjs';
 
 const h = React.createElement;
+
+const FORBIDDEN_MODEL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CONTROL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const MAX_PRICE_MODEL_NAME_CHARS = 120;
+const MAX_PRICE_MODELS = 64;
+
+function sanitizeModelName(raw) {
+  return String(raw ?? '').replace(CONTROL_BIDI_RE, '').trim();
+}
+
+const PRICE_RATE_FIELDS = Object.freeze([
+  Object.freeze({ key: 'inputPer1M', labelKey: 'settings.usage.priceTable.colInput' }),
+  Object.freeze({ key: 'cacheHitPer1M', labelKey: 'settings.usage.priceTable.colCacheHit' }),
+  Object.freeze({ key: 'cacheWritePer1M', labelKey: 'settings.usage.priceTable.colCacheWrite' }),
+  Object.freeze({ key: 'outputPer1M', labelKey: 'settings.usage.priceTable.colOutput' }),
+]);
+
+function priceTableToRows(priceTable) {
+  const src = priceTable && typeof priceTable === 'object' ? priceTable : DEFAULT_PRICE_TABLE;
+  const rows = [];
+  for (const [model, spec] of Object.entries(src)) {
+    const cleanModel = sanitizeModelName(model);
+    if (!cleanModel || FORBIDDEN_MODEL_KEYS.has(cleanModel)) continue;
+    rows.push({
+      model: cleanModel,
+      inputPer1M: String(spec?.inputPer1M ?? 0),
+      cacheHitPer1M: String(spec?.cacheHitPer1M ?? spec?.inputPer1M ?? 0),
+      cacheWritePer1M: String(spec?.cacheWritePer1M ?? spec?.inputPer1M ?? 0),
+      outputPer1M: String(spec?.outputPer1M ?? 0),
+    });
+  }
+  return rows.length > 0 ? rows : priceTableToRows(DEFAULT_PRICE_TABLE);
+}
+
+function createEmptyNewModelDraft() {
+  return {
+    model: '',
+    inputPer1M: '0',
+    cacheHitPer1M: '0',
+    cacheWritePer1M: '0',
+    outputPer1M: '0',
+  };
+}
+
+function parsePriceRate(rawValue) {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 1e6) return null;
+  return num;
+}
 
 const DSH_HOST_SERVICE_KEYS = Object.freeze([
   'connection',
@@ -510,8 +562,22 @@ export function SettingsSection({
   const [tokenDraft, setTokenDraft] = React.useState(String(settings.memory.maxIndexTokens));
   const [tokenError, setTokenError] = React.useState('');
   const [pathDraft, setPathDraft] = React.useState(String(settings.memory.legacyTiangongPath || ''));
+  const [currencyDraft, setCurrencyDraft] = React.useState(String(settings.usage?.currency || 'CNY'));
+  const [priceRowsDraft, setPriceRowsDraft] = React.useState(() => priceTableToRows(settings.usage?.priceTable));
+  const [newModelDraft, setNewModelDraft] = React.useState(createEmptyNewModelDraft);
+  const [priceError, setPriceError] = React.useState('');
   const [confirmReset, setConfirmReset] = React.useState(false);
   const [lastFailedAction, setLastFailedAction] = React.useState(null);
+  const mountedRef = React.useRef(true);
+
+  const priceTableKey = JSON.stringify(settings.usage?.priceTable || {});
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     activeProbe.ensureLoaded();
@@ -529,6 +595,16 @@ export function SettingsSection({
   React.useEffect(() => {
     setPathDraft(String(settings.memory.legacyTiangongPath || ''));
   }, [settings.memory.legacyTiangongPath]);
+
+  React.useEffect(() => {
+    setCurrencyDraft(String(settings.usage?.currency || 'CNY'));
+    setPriceError('');
+  }, [settings.usage?.currency]);
+
+  React.useEffect(() => {
+    setPriceRowsDraft(priceTableToRows(settings.usage?.priceTable));
+    setPriceError('');
+  }, [priceTableKey]);
 
   const probeData = probeState.data;
   const services = summarizeServices(probeData?.dshServices);
@@ -560,21 +636,35 @@ export function SettingsSection({
     }
   };
 
-  const handleRefreshAll = () => {
+  const syncAllDraftsFromSettings = (nextSettings) => {
+    if (!nextSettings || typeof nextSettings !== 'object') return;
+    setTokenDraft(String(nextSettings.memory?.maxIndexTokens ?? MEMORY_LIMITS.defaultMaxIndexTokens));
+    setPathDraft(String(nextSettings.memory?.legacyTiangongPath || ''));
+    setCurrencyDraft(String(nextSettings.usage?.currency || 'CNY'));
+    setPriceRowsDraft(priceTableToRows(nextSettings.usage?.priceTable));
+    setNewModelDraft(createEmptyNewModelDraft());
+    setTokenError('');
+    setPriceError('');
+  };
+
+  const handleRefreshAll = async () => {
     void activeProbe.refresh();
-    void activeSettings.refresh();
+    const refreshed = await activeSettings.refresh();
+    if (mountedRef.current && refreshed) {
+      syncAllDraftsFromSettings(refreshed);
+    }
   };
 
   const applyPatch = async (patch) => {
     setLastFailedAction({ type: 'update', patch });
     const updated = await activeSettings.update(patch);
-    if (updated) {
+    if (mountedRef.current && updated) {
       setLastFailedAction(null);
     }
-    return Boolean(updated);
+    return updated ?? null;
   };
 
-  const handleApplyTokens = () => {
+  const handleApplyTokens = async () => {
     const trimmed = tokenDraft.trim();
     const parsed = Number(trimmed);
     if (
@@ -590,35 +680,173 @@ export function SettingsSection({
       return;
     }
     setTokenError('');
-    void applyPatch({ memory: { maxIndexTokens: parsed } });
+    const updated = await applyPatch({ memory: { maxIndexTokens: parsed } });
+    if (mountedRef.current && updated) {
+      setTokenDraft(String(updated.memory?.maxIndexTokens ?? parsed));
+    }
   };
 
-  const handleApplyPath = (nextPath = pathDraft) => {
+  const handleApplyPath = async (nextPath = pathDraft) => {
     const cleaned = String(nextPath ?? '').trim();
-    void applyPatch({ memory: { legacyTiangongPath: cleaned } });
+    const updated = await applyPatch({ memory: { legacyTiangongPath: cleaned } });
+    if (mountedRef.current && updated) {
+      setPathDraft(String(updated.memory?.legacyTiangongPath || ''));
+    }
+  };
+
+  const handleApplyPreset = async (presetCurrency) => {
+    const preset = getDeepSeekPricePreset(presetCurrency);
+    setPriceError('');
+    const updated = await applyPatch({
+      usage: {
+        currency: preset.currency,
+        priceTable: preset.priceTable,
+      },
+    });
+    if (mountedRef.current && updated) {
+      setCurrencyDraft(String(updated.usage?.currency || preset.currency));
+      setPriceRowsDraft(priceTableToRows(updated.usage?.priceTable));
+      setNewModelDraft(createEmptyNewModelDraft());
+      setPriceError('');
+    }
+  };
+
+  const handleUpdatePriceRow = (index, field, value) => {
+    setPriceError('');
+    setPriceRowsDraft((prev) => prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row)));
+  };
+
+  const handleRemovePriceRow = (index) => {
+    if (priceRowsDraft.length <= 1) {
+      setPriceError(t('settings.usage.priceTable.errorAtLeastOne'));
+      return;
+    }
+    setPriceError('');
+    setPriceRowsDraft((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleAddPriceModel = () => {
+    const cleanModel = sanitizeModelName(newModelDraft.model);
+    if (!cleanModel || FORBIDDEN_MODEL_KEYS.has(cleanModel)) {
+      setPriceError(t('settings.usage.priceTable.errorModelRequired'));
+      return;
+    }
+    if (cleanModel.length > MAX_PRICE_MODEL_NAME_CHARS) {
+      setPriceError(t('settings.usage.priceTable.errorModelTooLong', { max: MAX_PRICE_MODEL_NAME_CHARS }));
+      return;
+    }
+    if (priceRowsDraft.some((row) => sanitizeModelName(row.model) === cleanModel)) {
+      setPriceError(t('settings.usage.priceTable.errorModelDuplicate', { model: cleanModel }));
+      return;
+    }
+    if (priceRowsDraft.length >= MAX_PRICE_MODELS) {
+      setPriceError(t('settings.usage.priceTable.errorTooManyModels', { max: MAX_PRICE_MODELS }));
+      return;
+    }
+    const nextRow = { model: cleanModel };
+    for (const field of PRICE_RATE_FIELDS) {
+      const parsed = parsePriceRate(newModelDraft[field.key]);
+      if (parsed === null) {
+        setPriceError(t('settings.usage.priceTable.errorRateInvalid', {
+          model: cleanModel,
+          field: t(field.labelKey),
+        }));
+        return;
+      }
+      nextRow[field.key] = String(parsed);
+    }
+    setPriceError('');
+    setPriceRowsDraft((prev) => [...prev, nextRow]);
+    setNewModelDraft(createEmptyNewModelDraft());
+  };
+
+  const handleSavePriceTable = async () => {
+    const cleanCurrency = currencyDraft.trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,12}$/.test(cleanCurrency)) {
+      setPriceError(t('settings.usage.priceTable.errorCurrencyRequired'));
+      return;
+    }
+    if (priceRowsDraft.length === 0) {
+      setPriceError(t('settings.usage.priceTable.errorAtLeastOne'));
+      return;
+    }
+    if (priceRowsDraft.length > MAX_PRICE_MODELS) {
+      setPriceError(t('settings.usage.priceTable.errorTooManyModels', { max: MAX_PRICE_MODELS }));
+      return;
+    }
+
+    const nextTable = {};
+    for (const row of priceRowsDraft) {
+      const cleanModel = sanitizeModelName(row.model);
+      if (!cleanModel || FORBIDDEN_MODEL_KEYS.has(cleanModel)) {
+        setPriceError(t('settings.usage.priceTable.errorModelRequired'));
+        return;
+      }
+      if (cleanModel.length > MAX_PRICE_MODEL_NAME_CHARS) {
+        setPriceError(t('settings.usage.priceTable.errorModelTooLong', { max: MAX_PRICE_MODEL_NAME_CHARS }));
+        return;
+      }
+      if (Object.hasOwn(nextTable, cleanModel)) {
+        setPriceError(t('settings.usage.priceTable.errorModelDuplicate', { model: cleanModel }));
+        return;
+      }
+      const spec = {};
+      for (const field of PRICE_RATE_FIELDS) {
+        const parsed = parsePriceRate(row[field.key]);
+        if (parsed === null) {
+          setPriceError(t('settings.usage.priceTable.errorRateInvalid', {
+            model: cleanModel,
+            field: t(field.labelKey),
+          }));
+          return;
+        }
+        spec[field.key] = parsed;
+      }
+      nextTable[cleanModel] = spec;
+    }
+
+    setPriceError('');
+    const updated = await applyPatch({
+      usage: {
+        currency: cleanCurrency,
+        priceTable: nextTable,
+      },
+    });
+    if (mountedRef.current && updated) {
+      setCurrencyDraft(String(updated.usage?.currency || cleanCurrency));
+      setPriceRowsDraft(priceTableToRows(updated.usage?.priceTable));
+      setPriceError('');
+    }
   };
 
   const handleConfirmReset = async () => {
     setLastFailedAction({ type: 'reset' });
     const res = await activeSettings.reset();
-    if (res) {
+    if (mountedRef.current && res) {
       setConfirmReset(false);
-      setTokenDraft(String(res.memory.maxIndexTokens));
-      setPathDraft(String(res.memory.legacyTiangongPath || ''));
-      setTokenError('');
+      syncAllDraftsFromSettings(res);
       setLastFailedAction(null);
     }
   };
 
-  const handleRetrySave = () => {
+  const handleRetrySave = async () => {
     if (!lastFailedAction) {
-      void activeSettings.refresh();
+      const refreshed = await activeSettings.refresh();
+      if (mountedRef.current && refreshed) {
+        syncAllDraftsFromSettings(refreshed);
+      }
       return;
     }
     if (lastFailedAction.type === 'reset') {
-      void handleConfirmReset();
+      await handleConfirmReset();
     } else if (lastFailedAction.type === 'update') {
-      void applyPatch(lastFailedAction.patch);
+      const patch = lastFailedAction.patch;
+      const updated = await applyPatch(patch);
+      if (mountedRef.current && updated && patch?.usage?.priceTable) {
+        setCurrencyDraft(String(updated.usage?.currency || 'CNY'));
+        setPriceRowsDraft(priceTableToRows(updated.usage?.priceTable));
+        setPriceError('');
+      }
     }
   };
 
@@ -689,6 +917,11 @@ export function SettingsSection({
   ];
 
   const isSaving = Boolean(settingsState.saving);
+  const isPriceTableSecretError = settingsState.saveStatus === 'error'
+    && settingsState.saveError?.code === 'tiangong/secret-detected'
+    && lastFailedAction?.type === 'update'
+    && Boolean(lastFailedAction?.patch?.usage?.priceTable);
+  const priceTableInlineError = priceError || (isPriceTableSecretError ? t('settings.usage.priceTable.secretError') : '');
 
   return h(
     'section',
@@ -1041,7 +1274,7 @@ export function SettingsSection({
                         }
                         void (async () => {
                           const ok = await applyPatch({ memory: { legacyTiangongPath: '' } });
-                          if (ok) {
+                          if (mountedRef.current && ok) {
                             setPathDraft('');
                           }
                         })();
@@ -1143,12 +1376,303 @@ export function SettingsSection({
           ),
         ),
       ),
+    ),
+    h(
+      'div',
+      { className: 'tg-dsh-card' },
+      h(
+        'div',
+        { className: 'tg-dsh-cardHeader' },
+        h(
+          'div',
+          { className: 'tg-dsh-cardHeading' },
+          h('h3', { className: 'tg-dsh-cardTitle' }, t('settings.usageHeading')),
+          h('p', { className: 'tg-dsh-cardSubtitle' }, t('settings.usageSubtitle')),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-cardActions' },
+          h(
+            'div',
+            {
+              className: 'tg-dsh-saveFeedback',
+              'data-tone': saveFeedbackTone,
+              role: 'status',
+              'aria-live': 'polite',
+            },
+            settingsState.saveStatus === 'saving'
+              ? h('span', { className: 'tg-dsh-spinner', 'aria-hidden': true })
+              : null,
+            h('span', null, saveFeedbackText),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'tg-dsh-settingList' },
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.ui.showTurnTail.label')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.ui.showTurnTail.desc')),
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            renderToggleSwitch({
+              label: t('settings.ui.showTurnTail.label'),
+              checked: Boolean(settings.ui.showTurnTail),
+              disabled: isSaving,
+              onLabel: t('settings.toggleOn'),
+              offLabel: t('settings.toggleOff'),
+              onToggle: () => {
+                void applyPatch({ ui: { showTurnTail: !settings.ui.showTurnTail } });
+              },
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.usage.costEnabled.label')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.usage.costEnabled.desc')),
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            renderToggleSwitch({
+              label: t('settings.usage.costEnabled.label'),
+              checked: Boolean(settings.usage?.costEnabled),
+              disabled: isSaving,
+              onLabel: t('settings.toggleOn'),
+              offLabel: t('settings.toggleOff'),
+              onToggle: () => {
+                void applyPatch({ usage: { costEnabled: !settings.usage?.costEnabled } });
+              },
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('label', {
+              className: 'tg-dsh-settingLabel',
+              htmlFor: 'tg-dsh-usage-currency',
+            }, t('settings.usage.currency.label')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.usage.currency.desc')),
+            h(
+              'div',
+              { className: 'tg-dsh-currencyRow' },
+              h('input', {
+                id: 'tg-dsh-usage-currency',
+                type: 'text',
+                className: 'tg-dsh-input tg-dsh-currencyInput',
+                maxLength: 12,
+                value: currencyDraft,
+                placeholder: t('settings.usage.currency.placeholder'),
+                onChange: (event) => {
+                  setCurrencyDraft(event.target.value);
+                  if (priceError) setPriceError('');
+                },
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && !isSaving) {
+                    void handleSavePriceTable();
+                  }
+                },
+              }),
+              h(
+                'div',
+                { className: 'tg-dsh-currencyPresets' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'tg-dsh-button',
+                    disabled: isSaving,
+                    onClick: () => handleApplyPreset('CNY'),
+                  },
+                  t('settings.usage.presetCny'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'tg-dsh-button',
+                    disabled: isSaving,
+                    onClick: () => handleApplyPreset('USD'),
+                  },
+                  t('settings.usage.presetUsd'),
+                ),
+              ),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.usage.priceTable.label')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.usage.priceTable.desc')),
+            h(
+              'div',
+              { className: 'tg-dsh-priceTableWrap' },
+              h(
+                'div',
+                { className: 'tg-dsh-priceGridHeader' },
+                h('span', null, t('settings.usage.priceTable.colModel')),
+                PRICE_RATE_FIELDS.map((field) =>
+                  h('span', { key: `hdr-${field.key}` }, t(field.labelKey))),
+                h('span', null, t('settings.usage.priceTable.colActions')),
+              ),
+              priceRowsDraft.map((row, rowIndex) =>
+                h(
+                  'div',
+                  { key: `${row.model}-${rowIndex}`, className: 'tg-dsh-priceRow' },
+                  h(
+                    'span',
+                    { className: 'tg-dsh-priceModelName', title: row.model },
+                    row.model,
+                  ),
+                  PRICE_RATE_FIELDS.map((field) =>
+                    h(
+                      'div',
+                      { key: `${row.model}-${field.key}`, className: 'tg-dsh-priceCell' },
+                      h('span', { className: 'tg-dsh-priceCellLabel' }, t(field.labelKey)),
+                      h('input', {
+                        type: 'number',
+                        min: 0,
+                        max: 1000000,
+                        step: 'any',
+                        className: 'tg-dsh-input tg-dsh-priceTableInput',
+                        'aria-label': `${row.model} ${t(field.labelKey)}`,
+                        value: row[field.key],
+                        onChange: (event) => handleUpdatePriceRow(rowIndex, field.key, event.target.value),
+                      }),
+                    )),
+                  h(
+                    'div',
+                    { className: 'tg-dsh-priceRowActions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tg-dsh-button tg-dsh-buttonDanger',
+                        disabled: isSaving,
+                        onClick: () => handleRemovePriceRow(rowIndex),
+                      },
+                      t('settings.usage.priceTable.remove'),
+                    ),
+                  ),
+                )),
+              h(
+                'div',
+                { className: 'tg-dsh-priceAddCard' },
+                h(
+                  'div',
+                  { className: 'tg-dsh-priceAddGrid' },
+                  h(
+                    'div',
+                    { className: 'tg-dsh-priceCell tg-dsh-priceAddModelCell' },
+                    h('span', { className: 'tg-dsh-priceCellLabel' }, t('settings.usage.priceTable.colModel')),
+                    h('input', {
+                      type: 'text',
+                      className: 'tg-dsh-input',
+                      'aria-label': t('settings.usage.priceTable.colModel'),
+                      placeholder: t('settings.usage.priceTable.newModelPlaceholder'),
+                      value: newModelDraft.model,
+                      onChange: (event) => {
+                        setPriceError('');
+                        setNewModelDraft((prev) => ({ ...prev, model: event.target.value }));
+                      },
+                    }),
+                  ),
+                  PRICE_RATE_FIELDS.map((field) =>
+                    h(
+                      'div',
+                      { key: `new-${field.key}`, className: 'tg-dsh-priceCell' },
+                      h('span', { className: 'tg-dsh-priceCellLabel' }, t(field.labelKey)),
+                      h('input', {
+                        type: 'number',
+                        min: 0,
+                        max: 1000000,
+                        step: 'any',
+                        className: 'tg-dsh-input tg-dsh-priceTableInput',
+                        'aria-label': `${t('settings.usage.priceTable.addModel')} ${t(field.labelKey)}`,
+                        value: newModelDraft[field.key],
+                        onChange: (event) => {
+                          setPriceError('');
+                          setNewModelDraft((prev) => ({ ...prev, [field.key]: event.target.value }));
+                        },
+                      }),
+                    )),
+                  h(
+                    'div',
+                    { className: 'tg-dsh-priceRowActions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tg-dsh-button',
+                        disabled: isSaving,
+                        onClick: handleAddPriceModel,
+                      },
+                      t('settings.usage.priceTable.addModel'),
+                    ),
+                  ),
+                ),
+              ),
+              priceTableInlineError
+                ? h(
+                    'span',
+                    { className: 'tg-dsh-pingResult', 'data-tone': 'error', role: 'alert' },
+                    priceTableInlineError,
+                  )
+                : null,
+              h(
+                'div',
+                { className: 'tg-dsh-priceFooter' },
+                h(
+                  'span',
+                  { className: 'tg-dsh-fieldDesc' },
+                  t('settings.usage.priceTable.unitHint'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'tg-dsh-button',
+                    disabled: isSaving,
+                    onClick: handleSavePriceTable,
+                  },
+                  t('settings.usage.priceTable.save'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
       h(
         'div',
         { className: 'tg-dsh-settingsFooter' },
         h(
           'span',
-          { className: 'tg-dsh-saveFeedback', 'data-tone': saveFeedbackTone },
+          {
+            className: 'tg-dsh-saveFeedback',
+            'data-tone': saveFeedbackTone,
+            role: 'status',
+            'aria-live': 'polite',
+          },
           saveFeedbackText,
         ),
         confirmReset

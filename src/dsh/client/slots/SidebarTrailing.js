@@ -1,8 +1,11 @@
 /**
- * 天工 DSH 侧栏行尾角标槽位与记忆统计控制器（M1）
+ * 天工 DSH 侧栏行尾角标槽位与统计控制器（M1 + M2）
  * - 挂载至 `sidebar.panellist.trailing`（id: SLOTS.sidebarTrailingId）。
- * - 仅在侧栏展开（wide）且 `ui.sidebarTrailing === 'memoryCount'` 且已加载到计数时渲染静默角标；
- *   `none` 与 `todayTokens`（M2 用量阶段启用，不显示占位假数字）统一返回 `null`。
+ * - 支持三种模式：
+ *   - `todayTokens`：展示当日汇总紧凑 Token 角标（无数据或 <= 0 时自动隐藏，绝不展示假数字）；
+ *   - `memoryCount`：实时展示可用记忆条数（> 999 显示 999+）；
+ *   - `none`：隐藏角标。
+ * - 窄侧栏（!wide）下统一返回 `null`。
  */
 
 import * as React from 'react';
@@ -15,6 +18,8 @@ import {
   SLOTS,
   createDefaultSettings,
 } from '../../shared/constants.mjs';
+import { USAGE_RPC_METHODS, formatLocalDayKey } from '../../usage/types.mjs';
+import { formatCompactTokens, formatExactTokens } from '../../usage/pricing.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
 import { createTranslator } from '../i18n.js';
 
@@ -50,7 +55,7 @@ const DEFAULT_SETTINGS_SNAPSHOT = Object.freeze({
   status: 'idle',
   data: Object.freeze(buildDefaultSettings()),
 });
-const DEFAULT_STATS_SNAPSHOT = Object.freeze({
+const DEFAULT_RESOURCE_SNAPSHOT = Object.freeze({
   status: 'idle',
   data: null,
   error: null,
@@ -62,12 +67,13 @@ const FALLBACK_SETTINGS_CONTROLLER = Object.freeze({
   ensureLoaded: () => {},
 });
 
-const FALLBACK_STATS_CONTROLLER = Object.freeze({
+const FALLBACK_RESOURCE_CONTROLLER = Object.freeze({
   subscribe: NOOP_SUBSCRIBE,
-  getSnapshot: () => DEFAULT_STATS_SNAPSHOT,
+  getSnapshot: () => DEFAULT_RESOURCE_SNAPSHOT,
   ensureLoaded: () => {},
   refresh: () => Promise.resolve(null),
   syncStats: () => {},
+  syncToday: () => {},
 });
 
 const FALLBACK_LOCALE_STORE = Object.freeze({
@@ -96,10 +102,13 @@ function unwrapRpcResult(response, fallbackMessage) {
   return response;
 }
 
-/**
- * 创建面向 `useSyncExternalStore` 的记忆统计外部存储控制器（调用 `memory.stats`）。
- */
-export function createMemoryStatsController(connection) {
+function createRpcResourceController({
+  connection,
+  channel,
+  method,
+  defaultErrorCode,
+  fallbackErrorMessage,
+}) {
   let state = {
     status: 'idle',
     data: null,
@@ -139,13 +148,13 @@ export function createMemoryStatsController(connection) {
     try {
       const raw = await callTiangongRpc(
         connection,
-        RPC_CHANNELS.memory,
-        MEMORY_RPC_METHODS.stats,
+        channel,
+        method,
         {},
         controller?.signal,
       );
       if (disposed || seq !== requestSeq) return null;
-      const data = unwrapRpcResult(raw, 'Failed to load memory stats');
+      const data = unwrapRpcResult(raw, fallbackErrorMessage);
       const normalized = data && typeof data === 'object' ? data : null;
       setState({
         status: 'ready',
@@ -161,7 +170,7 @@ export function createMemoryStatsController(connection) {
         status: 'error',
         data: state.data,
         error: {
-          code: typeof err?.code === 'string' ? err.code : 'tiangong/memory-stats-failed',
+          code: typeof err?.code === 'string' ? err.code : defaultErrorCode,
           message: err instanceof Error ? err.message : String(err),
         },
       });
@@ -179,14 +188,14 @@ export function createMemoryStatsController(connection) {
     }
   };
 
-  const syncStats = (nextStats) => {
-    if (disposed || !nextStats || typeof nextStats !== 'object') return;
+  const syncData = (nextData) => {
+    if (disposed || !nextData || typeof nextData !== 'object') return;
     requestSeq += 1;
     activeAbort?.abort();
     activeAbort = null;
     setState({
       status: 'ready',
-      data: nextStats,
+      data: nextData,
       error: null,
     });
   };
@@ -213,8 +222,67 @@ export function createMemoryStatsController(connection) {
     getSnapshot,
     ensureLoaded,
     refresh,
-    syncStats,
+    syncData,
     dispose,
+  };
+}
+
+/**
+ * 创建面向 `useSyncExternalStore` 的记忆统计外部存储控制器（调用 `memory.stats`）。
+ */
+export function createMemoryStatsController(connection) {
+  const core = createRpcResourceController({
+    connection,
+    channel: RPC_CHANNELS.memory,
+    method: MEMORY_RPC_METHODS.stats,
+    defaultErrorCode: 'tiangong/memory-stats-failed',
+    fallbackErrorMessage: 'Failed to load memory stats',
+  });
+  return {
+    subscribe: core.subscribe,
+    getSnapshot: core.getSnapshot,
+    ensureLoaded: core.ensureLoaded,
+    refresh: core.refresh,
+    syncStats: core.syncData,
+    dispose: core.dispose,
+  };
+}
+
+/**
+ * 创建面向 `useSyncExternalStore` 的今日用量外部存储控制器（调用 `usage.today`）。
+ */
+export function createTodayUsageController(connection) {
+  const core = createRpcResourceController({
+    connection,
+    channel: RPC_CHANNELS.usage,
+    method: USAGE_RPC_METHODS.today,
+    defaultErrorCode: 'tiangong/usage-today-failed',
+    fallbackErrorMessage: 'Failed to load today usage',
+  });
+  const syncToday = (nextData) => {
+    if (!nextData || typeof nextData !== 'object') return;
+    const { partialFromHeatmap, ...cleanNext } = nextData;
+    const prev = core.getSnapshot()?.data;
+    if (partialFromHeatmap && prev && typeof prev === 'object' && prev.dayKey === cleanNext.dayKey) {
+      core.syncData({
+        ...prev,
+        totals: cleanNext.totals ?? prev.totals,
+        totalTokens: cleanNext.totalTokens ?? prev.totalTokens,
+        sessionCount: cleanNext.sessionCount ?? prev.sessionCount,
+        cacheHitRate: cleanNext.cacheHitRate !== undefined ? cleanNext.cacheHitRate : prev.cacheHitRate,
+        generatedAt: cleanNext.generatedAt ?? prev.generatedAt,
+      });
+      return;
+    }
+    core.syncData(cleanNext);
+  };
+  return {
+    subscribe: core.subscribe,
+    getSnapshot: core.getSnapshot,
+    ensureLoaded: core.ensureLoaded,
+    refresh: core.refresh,
+    syncToday,
+    dispose: core.dispose,
   };
 }
 
@@ -226,11 +294,13 @@ export function SidebarTrailing({
   active,
   settingsController,
   memoryStatsController,
+  todayUsageController,
   t: rawT,
 }) {
   const t = typeof rawT === 'function' ? rawT : defaultTranslate;
   const activeSettings = settingsController ?? FALLBACK_SETTINGS_CONTROLLER;
-  const activeStats = memoryStatsController ?? FALLBACK_STATS_CONTROLLER;
+  const activeStats = memoryStatsController ?? FALLBACK_RESOURCE_CONTROLLER;
+  const activeToday = todayUsageController ?? FALLBACK_RESOURCE_CONTROLLER;
 
   const settingsState = React.useSyncExternalStore(
     activeSettings.subscribe,
@@ -241,6 +311,11 @@ export function SidebarTrailing({
     activeStats.subscribe,
     activeStats.getSnapshot,
     activeStats.getSnapshot,
+  );
+  const todayState = React.useSyncExternalStore(
+    activeToday.subscribe,
+    activeToday.getSnapshot,
+    activeToday.getSnapshot,
   );
 
   const trailingMode = settingsState?.data?.ui?.sidebarTrailing || 'todayTokens';
@@ -257,8 +332,44 @@ export function SidebarTrailing({
     }
   }, [wide, trailingMode, mountLegacy, legacyPath, activeStats]);
 
-  if (!wide) return null;
-  if (trailingMode === 'none' || trailingMode === 'todayTokens') return null;
+  React.useEffect(() => {
+    if (wide && trailingMode === 'todayTokens') {
+      void (activeToday.refresh ? activeToday.refresh() : activeToday.ensureLoaded?.());
+    }
+  }, [wide, trailingMode, activeToday]);
+
+  if (!wide || trailingMode === 'none') return null;
+
+  if (trailingMode === 'todayTokens') {
+    if (todayState?.status === 'error') return null;
+    const todayData = todayState?.data;
+    if (!todayData || typeof todayData !== 'object') return null;
+    if (typeof todayData.dayKey === 'string' && todayData.dayKey && todayData.dayKey !== formatLocalDayKey(Date.now())) {
+      return null;
+    }
+
+    const totalTokens = Number(todayData.totalTokens);
+    if (!Number.isFinite(totalTokens) || totalTokens <= 0) return null;
+
+    const intTokens = Math.trunc(totalTokens);
+    if (intTokens <= 0) return null;
+
+    const label = t('sidebarTrailing.todayTokensLabel', {
+      tokens: formatExactTokens(intTokens),
+    });
+
+    return h(
+      'span',
+      {
+        className: 'tg-dsh-sidebarBadge tg-dsh-tabular',
+        'data-active': active ? 'true' : 'false',
+        title: label,
+        'aria-label': label,
+      },
+      formatCompactTokens(intTokens),
+    );
+  }
+
   if (trailingMode !== 'memoryCount') return null;
 
   const statsData = statsState?.data;
@@ -297,11 +408,13 @@ export function installSidebarTrailingSlot(
   {
     settingsController,
     memoryStatsController,
+    todayUsageController,
     t,
     localeStore,
   } = {},
 ) {
-  if (typeof ctx?.slots?.inject !== 'function' || typeof ctx?.slots?.register !== 'function') {
+  const slots = typeof ctx?.get === 'function' ? ctx.get('slots') : ctx?.slots;
+  if (typeof slots?.inject !== 'function' || typeof slots?.register !== 'function') {
     return () => {};
   }
 
@@ -321,12 +434,13 @@ export function installSidebarTrailingSlot(
       active: Boolean(slotProps?.active),
       settingsController,
       memoryStatsController,
+      todayUsageController,
       t: translate,
     });
   }
 
-  const stop = ctx.slots.inject('sidebar.panellist.trailing', () =>
-    ctx.slots.register(
+  const stop = slots.inject('sidebar.panellist.trailing', () =>
+    slots.register(
       {
         name: 'sidebar.panellist.trailing',
         id: SLOTS.sidebarTrailingId,
