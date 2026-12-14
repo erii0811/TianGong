@@ -447,6 +447,15 @@ function matchQuotedArgument(pattern, input) {
   return false;
 }
 
+export function isBroadCommandPattern(pattern) {
+  // 匹配器在任意相邻 token 上查找。单独的程序名或只有通配参数的模式会命中正常调用。
+  const tokens = tokenizeCommand(pattern);
+  // 保留既有的单独选项精确匹配（例如 -P），不把带通配符的选项当成精确条件。
+  if (tokens.length === 1 && /^--?[a-z][\w-]*$/i.test(tokens[0])) return false;
+  return tokens.length < 2 || tokens[0].endsWith('*') ||
+    !tokens.slice(1).some(token => !/^[-*]+$/.test(token));
+}
+
 /**
  * 命令模式匹配：按空白切词后要求模式词序连续出现在命令里（大小写不敏感）；模式词为 * 时匹配任意一个词，
  * 以 * 结尾时按前缀匹配。末词 :quoted 匹配完整引号参数，:escaped_quote 还要求反斜杠转义引号。

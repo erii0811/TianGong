@@ -986,6 +986,7 @@ export async function runUpdateInstall({
   currentVersion,
   repository,
   triggerSource = 'manual',
+  isBusyFn = hasRunningConversations,
   fetcher = globalThis.fetch,
   restartFn = triggerMcpRestart,
   stopSidecarFn = stopSidecarInstances,
@@ -1068,6 +1069,12 @@ export async function runUpdateInstall({
     }
 
     const bundle = decodeReleaseBundle(gzBytes, targetVersion);
+
+    // 下载和校验期间可能已有新会话启动。紧邻同步覆盖复查，保留候选供下次空闲重试。
+    if (triggerSource === 'auto' && isBusyFn()) {
+      writeUpdateState(dataDir, { status: 'available', latestVersion: targetVersion, canInstall: true }, now);
+      return { skipped: true, updated: false, reason: 'sessions_busy', status: 'available' };
+    }
 
     // 3. 原子覆盖插件安装目录（失败自动回滚）
     writeUpdateState(dataDir, { status: 'installing', latestVersion: targetVersion }, now);
@@ -1300,6 +1307,7 @@ export async function runBackgroundPollOnce({
         currentVersion: version,
         repository: au.repository,
         triggerSource: 'auto',
+        isBusyFn,
         fetcher,
         restartFn,
         stopSidecarFn,

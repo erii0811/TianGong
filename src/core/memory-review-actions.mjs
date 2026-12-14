@@ -10,6 +10,7 @@ import {
   readMemorySnapshotInTx, restoreSnapshotExtrasInTx, writeMemoryHealthInTx
 } from './evolution-store.mjs';
 import { fileGuardError } from './memory-file-guard.mjs';
+import { isBroadCommandPattern } from './memory-delivery-format.mjs';
 import { workspaceHash } from './workspace-key.mjs';
 
 const OPERATIONS = ['rewrite', 'merge', 'split', 'supersede', 'verify', 'retire', 'expand_scope'];
@@ -64,6 +65,8 @@ function loadReview(db, ctx) {
   }
   if (operation === 'expand_scope') {
     const events = evidence.expansionEventIds;
+    requireReview(!primary.triggers.some(t => t.kind === 'command' && isBroadCommandPattern(t.value)),
+      '原命令触发器过宽，请先收窄条件再扩大作用域');
     requireReview(primary.scope === 'project_private' && Object.keys(patch).length === 0 && Array.isArray(events) && events.length > 0);
     const expansion = ctx.checkReviewExpansionInTx?.(db, memoryId, events, { now, dataDir });
     requireReview(expansion?.ok === true && expansion.eligible === true, '扩大作用域缺少有效的跨项目失守或漏送证据');

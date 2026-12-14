@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNoiseErrorCategory } from './error-fingerprint.mjs';
+import { isBroadCommandPattern } from './memory-delivery-format.mjs';
 import { MAX_MEMORY_TRIGGER_VALUE_CHARS } from './evolution-contract.mjs';
 import { normalizeEvolutionPolicy, readEvolutionPolicyInTx } from './evolution-policy.mjs';
 import {
@@ -189,7 +190,7 @@ export function evaluateMemoryHealth(memory, evidence, {
       else proposal = 'downgrade';
     } else if (under) {
       addedTriggers = missingTriggers(memory, missing);
-      if (tier === 'T1') tier = 'T2';
+      if (tier === 'T1' && !memory.triggers?.some(t => t.kind === 'command' && isBroadCommandPattern(t.value))) tier = 'T2';
     } else if (over) {
       removedTriggers = broadTriggers(memory, reminders, wrong);
       if (tier === 'T2') tier = 'T1';

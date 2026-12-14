@@ -10,6 +10,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { sharedMemoryTitle } from './repo-memory-key.mjs';
+import { isBroadCommandPattern } from './memory-delivery-format.mjs';
 import { hasInboxFileIntent } from './inbox-file-intent.mjs';
 import {
   closeSync,
@@ -1921,6 +1922,21 @@ function safeMemoryTriggers(row, triggers) {
   return valid.filter((t) => TRIGGER_RANK.has(t.kind) ? !drop.has(t) : !findTriggerCredentials(t.value).length);
 }
 
+/** 在替换旧条件之前，用合并后的标题、正文和所有类别执行与送达索引相同的安全检查。 */
+export function reminderPatchIssue(before, patch) {
+  const triggers = Array.isArray(patch.triggers)
+    ? mergeTriggerUpdate(before.triggers, patch.triggers, patch.triggerKinds) : before.triggers;
+  if (before.tier === 'T1' && Array.isArray(patch.triggers) && (patch.tier ?? 'T2') === 'T2' &&
+      triggers.some(t => t.kind === 'command' && isBroadCommandPattern(t.value))) {
+    return { code: 'INVALID_PARAMS', message: '原命令提醒过宽，请先收窄条件再启用情境提醒' };
+  }
+  const row = { title: patch.title ?? before.title, guidance: patch.body ?? before.body ?? before.guidance };
+  if (safeMemoryTriggers(row, triggers).length !== triggers.length) {
+    return { code: 'SECRET_DETECTED', message: '合并后的提醒条件含疑似凭据，已保留原件' };
+  }
+  return null;
+}
+
 function buildFtsExtra(row, triggers) {
   const parts = [
     row.description,
@@ -2412,6 +2428,11 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
           return { rejected: true, reason: 'recovery_required' };
         }
         const prior = safeParseJsonObject(existing.evidence_json);
+        // 即时记忆的同名待审项只合并相同草案。改写提醒条件时不能沿用旧稿并回报成功。
+        if (!fromReport && (inEvidence.routeKind || targetKind === 'memory_update') &&
+            existing.draft_payload_json !== draftPayloadJson) {
+          return { rejected: true, reason: 'dedupe_conflict' };
+        }
         if ((prior.source === 'evolve_report') !== fromReport || (fromReport && prior.sourceKind !== inEvidence.sourceKind) ||
             dbInTx && (existing.workspace_hash !== workspaceHash || existing.target_kind !== targetKind ||
             existing.draft_payload_json !== draftPayloadJson)) {
@@ -4305,6 +4326,10 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
   const nowMs = normalizeNowMs(now);
   const before = readSnapshotInTx(db, id);
   if (!before) return null;
+  if (Array.isArray(patch.triggers)) {
+    const issue = reminderPatchIssue(before, patch);
+    if (issue) throw new Error(issue.message);
+  }
   const sets = [];
   const params = [];
   for (const [key, column] of Object.entries(CONTENT_PATCH_FIELDS)) {

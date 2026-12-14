@@ -426,6 +426,29 @@ async function connectInMemoryMcp(options = {}) {
   };
 }
 
+test('MCP 保存和更新拒绝拼错的提醒分组，不回显未知键，不改动正文', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-conditions-'));
+  const { client, close } = await connectInMemoryMcp({ dataDir });
+  t.after(async () => { await close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const save = triggers => client.callTool({ name: 'memory_save', arguments: {
+    title: '构建前检查', type: 'lesson', body: '先核对脚本', workspaceRoot: dataDir, triggers
+  } });
+  const bad = { 'command-never-echo': ['example build'] };
+  const first = await save(bad);
+  assert.equal(first.isError, true);
+  assert.doesNotMatch(JSON.stringify(first), /never-echo/);
+  const saved = await save({ commands: ['example build'] });
+  const id = saved.structuredContent.id;
+  assert.ok(id);
+  const update = await client.callTool({ name: 'memory_update',
+    arguments: { id, body: '被拒绝的正文', reason: '更正', triggers: bad } });
+  assert.equal(update.isError, true);
+  assert.doesNotMatch(JSON.stringify(update), /never-echo/);
+  const result = await client.callTool({ name: 'memory_get', arguments: { ids: [id] } });
+  assert.match(JSON.stringify(result), /先核对脚本/);
+  assert.doesNotMatch(JSON.stringify(result), /被拒绝的正文/);
+});
+
 test('MCP Server dev_server 门控、热更新联动与离线兜底行为', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-gate-'));
   const calls = [];

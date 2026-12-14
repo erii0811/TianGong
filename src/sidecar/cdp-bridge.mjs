@@ -115,7 +115,7 @@ import {
   readSessionOverviewCard,
   readSessionStepDetail
 } from '../core/session-detail.mjs';
-import { getSearchIndexStatus, searchSessions } from '../core/session-search-fts.mjs';
+import { getSearchIndexStatus, replayCommandReminders, searchSessions } from '../core/session-search-fts.mjs';
 import {
   DEFAULT_SETTINGS,
   getPluginDataDir,
@@ -991,6 +991,28 @@ export function createCdpBridge(options = {}) {
       workspaceName: matched?.name || fallbackName,
       workspaceRoot: matched?.workspaceRoot || ''
     };
+  }
+
+  function proposedCommands(item, original) {
+    const draft = item.draftPayload || {};
+    const parts = Array.isArray(draft.parts) ? draft.parts : [];
+    const groups = item.targetKind === 'memory_update' ? [draft.patch, ...parts] :
+      MEMORY_TARGET_KINDS_SET.has(item.targetKind) ? [draft] : [];
+    if (original && (draft.operation === 'expand_scope' ||
+        (original.tier === 'T1' && Array.isArray(draft.patch?.triggers) &&
+          !draft.patch.triggerKinds?.includes('command') && !draft.patch.triggers.some(t => t?.kind === 'command')))) {
+      groups.push(original);
+    }
+    return [...new Set(groups.flatMap(g => Array.isArray(g?.triggers)
+      ? g.triggers.filter(t => t?.kind === 'command').map(t => t.value)
+      : Array.isArray(g?.triggers?.commands) ? g.triggers.commands : []))];
+  }
+
+  function reminderPreview(patterns, scope, workspaceHash) {
+    const global = scope === 'memory_global' || scope === 'global';
+    if (!readSessionSearchRuntimeState().enabled || (!global && !workspaceHash) || !scope ||
+        scope === 'memory_stack' || scope === 'stack') return { available: false, patterns };
+    return { ...replayCommandReminders(patterns, { dataDir, workspaceHash: global ? '' : workspaceHash }), patterns, global };
   }
 
   function readSessionSearchRuntimeState() {
@@ -2591,6 +2613,19 @@ export function createCdpBridge(options = {}) {
         });
       }
 
+      case 'evolution.previewReminders': {
+        const { proposalId, targetKind } = params || {};
+        if (!Number.isSafeInteger(proposalId) || proposalId < 1) throw createInvalidParamsError('请指定提案编号');
+        const [item] = listInboxProposals({ dataDir, proposalId });
+        if (!item || item.status !== 'pending') throw createInvalidParamsError('提案已变化，请刷新收件箱');
+        const source = item.targetKind === 'memory_update'
+          ? listProjectMemories({ dataDir, ids: [item.draftPayload.memoryId] })[0] : null;
+        const patterns = proposedCommands(item, source);
+        const scope = item.targetKind === 'memory_update' ? source?.scope :
+          (MEMORY_TARGET_KINDS_SET.has(targetKind) ? targetKind : item.targetKind);
+        return reminderPreview(patterns, item.draftPayload.operation === 'expand_scope' ? 'global' : scope,
+          source?.workspaceHash || item.workspaceHash);
+      }
       case 'evolution.listInbox': {
         const proposalId = params?.proposalId;
         if (proposalId !== undefined && (!Number.isSafeInteger(proposalId) || proposalId < 1)) {
@@ -2631,8 +2666,10 @@ export function createCdpBridge(options = {}) {
           : []);
         const items = rawItems.map((item) => {
           const enriched = enrichEvolutionWorkspaceMeta(item, wsLookup);
-          if (item.targetKind !== 'memory_update') return enriched;
           const cur = currentById.get(Number(item.draftPayload?.memoryId));
+          const commands = proposedCommands(item, cur);
+          if (commands.length) enriched.commandReminders = commands;
+          if (item.targetKind !== 'memory_update') return enriched;
           return {
             ...enriched,
             memoryBefore: cur
@@ -2719,6 +2756,9 @@ export function createCdpBridge(options = {}) {
         const result = item.targetKind === 'tier_change' ? previewTierChange(opts)
           : item.targetKind === 'rule_patch' ? previewRulePatch(opts) : null;
         if (!result?.ok) throw createInvalidParamsError(result?.error || result?.reason || '该提案不支持预览');
+        if (result.commandReminders?.length) {
+          result.reminderPreview = reminderPreview(result.commandReminders, result.scope, result.workspaceHash);
+        }
         return result;
       }
       case 'evolution.listRulePatches': {

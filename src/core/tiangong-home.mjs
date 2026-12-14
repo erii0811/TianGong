@@ -203,6 +203,7 @@ export function assertManagedFile(root, path, { bigint = false } = {}) {
 
 /** 对用户可能手改的配置与管理记录，在替换前再次比对原始字节，防止覆盖并发修改。 */
 export function readManagedRecord(root, path, { maxBytes = 1024 * 1024, allowBom = true } = {}) {
+  let originalStat;
   const read = () => {
     assertManagedFile(root, path);
     const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -210,6 +211,7 @@ export function readManagedRecord(root, path, { maxBytes = 1024 * 1024, allowBom
     if (stat.size > maxBytes) throw new Error('配置文件超过大小上限，已保留原件');
     const buf = readFileSyncWithRetry(path, { encoding: null });
     if (!buf || stat.size !== buf.length) throw new Error('配置文件读取不完整，已保留原件');
+    originalStat ??= stat;
     return buf;
   };
   const original = read();
@@ -230,7 +232,13 @@ export function readManagedRecord(root, path, { maxBytes = 1024 * 1024, allowBom
     check();
     atomicWriteFileSync(path, content, { beforeReplace: check });
   }
-  return { value, check, write };
+  // 让已确认的产物只能匹配同一份原件，同文重写和替换也需重新核验。
+  function fingerprint() {
+    if (!original) return '';
+    const { dev, ino, birthtimeMs, mtimeMs } = originalStat;
+    return createHash('sha256').update(JSON.stringify([dev, ino, birthtimeMs, mtimeMs])).update(original).digest('hex');
+  }
+  return { value, check, write, fingerprint };
 }
 
 export function getGlobalMemoryDir(opts) {

@@ -13,7 +13,8 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,10 @@ import {
 import { appendEvent } from '../../core/events.mjs';
 import { recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
-import { updateStateKey } from '../../core/state.mjs';
+import { getStateKey, updateStateKey } from '../../core/state.mjs';
+import { readManagedRecord, resolveTiangongHomeForData } from '../../core/tiangong-home.mjs';
+import { EVOLVE_RUNS_DIRNAME } from '../../core/evolution-contract.mjs';
+import { parseWorkspaceUri } from '../../core/insights-contract.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
 import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
@@ -483,10 +487,30 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
   return actions;
 }
 
-/**
- * 分析当前轮 transcript 轨迹，判断是否达到日常代码审查门槛及最后改动后是否已完成有效独立盲审
- */
+/** 仅在专用项目的绑定会话内认领提交成功且仍未改变的产物。 */
+export function confirmedProposalPath(conversationId, projectId, ctx) {
+  if (!projectId || !conversationId) return '';
+  try {
+    const item = getStateKey(conversationId + '::evolveSubmitted', ctx);
+    if (!item || item.conversationId !== conversationId || item.projectId !== projectId ||
+        !Number.isSafeInteger(item.runId) || item.runId < 1 || !/^[a-z0-9_-]{1,120}$/i.test(item.dir?.name)) return '';
+    const home = resolveTiangongHomeForData(ctx);
+    const dir = join(home, EVOLVE_RUNS_DIRNAME, item.dir.name);
+    const file = join(dir, 'proposals.json');
+    const { value, fingerprint } = readManagedRecord(home, file, { maxBytes: 8 * 1024 * 1024, allowBom: false });
+    const st = lstatSync(dir);
+    const digest = obj => createHash('sha256').update(JSON.stringify(obj)).digest('hex');
+    return value?.runId === item.runId && digest([st.dev, st.ino, st.birthtimeMs]) === item.dir.identity &&
+      fingerprint() === item.fingerprint ? file : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 分析当前轮轨迹，判断是否达到日常代码审查门槛及最后改动后是否已完成有效独立盲审。 */
 export function analyzeCurrentTurnDailyReview(entries, {
+  proposalPath = '',
+  workspaceRoots = [],
   minSubstantiveFiles = 3,
   minChangedLines = 60,
   knownReviewSubagentIds = new Set()
@@ -503,6 +527,19 @@ export function analyzeCurrentTurnDailyReview(entries, {
 
   let seq = 0;
   const writes = [];
+  const isProposal = path => {
+    if (!proposalPath) return false;
+    const raw = normalizeRawFilePath(path);
+    if (raw.split('/').includes('..')) return false;
+    // AG 文件工具的相对路径以专用项目根目录为基准，不依赖 Hook 进程的 cwd。
+    const root = dirname(dirname(dirname(proposalPath)));
+    if (!isAbsolute(raw) && workspaceRoots.some(hint => {
+      if (!hint) return false;
+      const base = typeof hint === 'string' && /^file:\/\//i.test(hint) ? parseWorkspaceUri(hint).path : hint;
+      return typeof base !== 'string' || !isAbsolute(base) || relative(root, base) !== '';
+    })) return false;
+    return !relative(proposalPath, resolve(root, raw));
+  };
   const reviews = [];
   const allWrittenFileMap = new Map();
   let pendingTruncatedBatchEdits = 0;
@@ -536,6 +573,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     ) {
       pendingTruncatedBatchEdits -= 1;
       for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+        if (isProposal(p)) continue;
         recordWrittenFile(p);
         if (isSubstantiveCodePath(p)) {
           seq += 1;
@@ -561,6 +599,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
         if (act.type === 'truncated_batch_edit') {
           pendingTruncatedBatchEdits += 1;
         } else if (act.type === 'write') {
+          if (isProposal(act.path)) continue;
           recordWrittenFile(act.path);
           if (isSubstantiveCodePath(act.path)) {
             writes.push({
@@ -964,6 +1003,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   const maxIntercepts = clampInt(dr.maxInterceptsPerBatch, 1, 5, 2);
 
   const analysis = analyzeCurrentTurnDailyReview(entries, {
+    proposalPath: exitKind === 'stop' ? confirmedProposalPath(conversationId, hierarchy?.self?.projectId, { dataDir, now }) : '',
+    workspaceRoots: [payload.cwd, payload.workspaceRoot, ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])],
     minSubstantiveFiles,
     minChangedLines,
     knownReviewSubagentIds

@@ -386,6 +386,19 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、
     assert.equal(restartCalled, false);
     assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.1.0');
 
+    // 下载安装包期间会话转忙，不能沿用开始时的空闲判断。
+    let checks = 0;
+    const lateBusy = await runBackgroundPollOnce({
+      dataDir, pluginRoot, fetcher: mockFetcher, restartFn: mockRestart,
+      isBusyFn: () => ++checks > 1, now: t0 + 60_000
+    });
+    assert.equal(lateBusy.reason, 'sessions_busy');
+    assert.equal(restartCalled, false);
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.1.0');
+    const pending = readUpdateState({ dataDir, currentVersion: '0.1.0', now: t0 + 120_000 });
+    assert.equal(pending.status, 'available');
+    assert.equal(pending.canInstall, true);
+
     // 3. 场景 B：5 分钟后全部会话空闲 -> 不重复请求 GitHub 检查间隔，直接下载校验热更并重启 MCP
     const idleRes = await runBackgroundPollOnce({
       dataDir,

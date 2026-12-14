@@ -39,6 +39,8 @@ node "<PLUGIN_ROOT>/dist/evolution-cli.mjs" report --json
 
 ### 复审操作
 
+新建或拆分记忆时，有明确适用条件才写 `triggers`，用下述数组格式。命令模式须限定程序和具体参数，禁止用 `rg *` 这类会匹配正常操作的宽泛条件。缺少精确的执行前特征时，优先用路径、关键词或报错类别。
+
 改写正文时省略 `patch.triggers` 和 `triggerKinds`。不要从记忆快照回填触发器。确需调整时，`patch.triggers` 只接受数组，例如 `[{"kind":"keyword","value":"关键词"}]`。只可提交 `keyword`、`command`、`path`、`error_category`、`behavior`，同一类别会整组替换。不得写入 `fingerprint`、证据或内部编号。天工保留未提交的类别。
 
 `events` 提供脱敏样本，`counts` 是完整统计。`candidates` 是按反例生成的候选草案，先核对根因、适用边界和准确写法，再由强模型裁决。没有核实依据时不得延长复核期或声称根因已消除。

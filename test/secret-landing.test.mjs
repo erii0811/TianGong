@@ -446,8 +446,8 @@ test('先脱敏再截断：外部导入的标题与描述、门禁事件的目�
     rationale: '补关键词',
     draftPayload: { memoryId: 1, action: 'update', reason: `${'原因'.repeat(240)} ${GH}`, patch: { triggers: [{ kind: 'keyword', value: `${'w'.repeat(150)} ${GH2}` }, { kind: 'keyword', value: 'npm test' }] } }
   });
-  assert.equal(checked.ok, true, checked.reason);
-  assert.deepEqual(leaksIn(JSON.stringify(checked.value)), [], '提案校验后的草案');
+  assert.equal(checked.ok, false, '含凭据或过长的触发器不能只保留同组有效项');
+  assert.deepEqual(leaksIn(JSON.stringify(checked)), [], '提案错误不回显原文');
 });
 
 // =============================================================================

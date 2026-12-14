@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,11 +11,14 @@ import {
 } from '../src/core/evolution-reports.mjs';
 import {
   acquireExclusiveLock, createInboxProposal, createInboxProposalInTx, insertFrictionSignals, listInboxProposals, openEvolutionDb,
-  recordMemoryEvents, releaseExclusiveLock, upsertProjectMemory, withEvolutionWriteTransaction
+  listProjectMemories, readMemoryIndex, recordMemoryEvents, releaseExclusiveLock, upsertProjectMemory, withEvolutionWriteTransaction
 } from '../src/core/evolution-store.mjs';
 import { calibratedGuardPatterns } from '../src/core/guard-calibration.mjs';
 import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
+import { validateMemoryPatch, validateMemorySaveInput } from '../src/core/memory-routing.mjs';
+import { saveMemory } from '../src/core/memory-service.mjs';
+import { analyzeCurrentTurnDailyReview, confirmedProposalPath } from '../src/modules/quota-guard/daily-review-guard.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'tg-reports-'));
@@ -65,6 +68,137 @@ function fixture(t) {
   const inbox = () => listInboxProposals(ctx);
   return { ctx, cli, ws, workspace, other, start, inbox, topics, proposal, decisions };
 }
+
+test('仅本回合已导入的受管提案可免收尾代码审查，混写和链接仍核查', t => {
+  const { ctx, start } = fixture(t);
+  const projectId = 'evolve-project';
+  const conversationId = 'strong-test';
+  const run = start({ projectId });
+  assert.ok(run.attach(conversationId).ok);
+  run.save();
+  const probe = (id = conversationId, project = projectId) => confirmedProposalPath(id, project, ctx);
+  assert.equal(probe(), '');
+  assert.ok(run.submit().ok);
+  assert.equal(probe(), run.file);
+  assert.equal(probe('another'), '');
+  assert.equal(probe(conversationId, 'wrong'), '');
+  const dir = join(process.cwd(), 'repo/evolve-runs/round-1/proposals.json');
+  const entries = (...paths) => [{ type: 'PLANNER_RESPONSE', tool_calls: paths.map(Path => ({
+    name: 'write_file', args: { Path, Content: 'line\n'.repeat(90) }
+  })) }];
+  const check = (...paths) => analyzeCurrentTurnDailyReview(entries(...paths), { proposalPath: dir });
+  assert.equal(analyzeCurrentTurnDailyReview(entries(dir)).needsReview, true);
+  assert.equal(check(dir).needsReview, false);
+  assert.equal(check('evolve-runs/round-1/proposals.json').needsReview, false);
+  assert.equal(analyzeCurrentTurnDailyReview(entries('evolve-runs/round-1/proposals.json'),
+    { proposalPath: dir, workspaceRoots: [join(process.cwd(), 'another')] }).needsReview, true);
+  assert.equal(check(dir, 'repo/src/real.mjs').needsReview, true);
+  assert.equal(check(dir.replace('round-1', 'round-2')).needsReview, true);
+  linkSync(run.file, run.file + '.link');
+  assert.equal(probe(), '');
+  rmSync(run.file + '.link');
+  rmSync(run.file);
+  run.save();
+  assert.equal(probe(), '');
+  run.save({ decisions: [] });
+  assert.equal(probe(), '');
+});
+
+test('项目提炼的分组提醒条件随审批进入 T2 索引', t => {
+  const { ctx, ws, workspace, start, inbox, proposal } = fixture(t);
+  const run = start();
+  assert.ok(run.attach().ok);
+  proposal.draftPayload.triggers = { keywords: ['clipboard', 'dialog'], paths: ['frontend/**'],
+    commands: ['example check *'], errorCategories: ['path_not_found'], behaviors: ['answer_before_act'] };
+  const result = run.submit();
+  assert.ok(result.ok, result.error);
+  const [item] = inbox();
+  assert.equal(item.draftPayload.triggers?.length, 6);
+  const approval = applyInboxProposalDecision({ ...ctx, proposalId: item.id, decision: 'approved', workspaceRoot: workspace });
+  assert.ok(approval.ok, approval.error);
+  const [memory] = listProjectMemories({ ...ctx, ids: [approval.memoryId] });
+  assert.equal(memory.triggers.length, 6);
+  const entry = readMemoryIndex(ws, ctx).entries.find(e => e.id === memory.id);
+  assert.equal(entry.tier, 'T2');
+  assert.deepEqual(entry.commands, ['example check *']);
+  assert.deepEqual(entry.keywords, ['clipboard', 'dialog']);
+  assert.deepEqual(entry.behaviors, ['answer_before_act']);
+  assert.deepEqual(entry.pathGlobs, ['frontend/**']);
+  assert.deepEqual(entry.errorCategories, ['path_not_found']);
+});
+
+test('新建提案有错整批拒绝，不泄露条件原文，修正后可在同一回合重新提交', t => {
+  const { start, inbox, proposal, decisions } = fixture(t);
+  const run = start();
+  assert.ok(run.attach().ok);
+  decisions[0].proposalIndexes = [0, 1];
+  const extra = structuredClone(proposal);
+  extra.title = '第二条';
+  const submit = triggers => {
+    extra.draftPayload.triggers = triggers;
+    return run.submit({ proposals: [proposal, extra] });
+  };
+  const key = { kind: 'keyword', value: 'never-echo-this' };
+  for (const invalid of [[key, { kind: 'unknown', value: 'x' }], [key, null], { keywords: ['ok'], typo: [] },
+    { keywords: [''] }, null, 'x', [key, { ...key, evidence: {} }], [{ kind: 'keyword', value: 'w'.repeat(161) }],
+    { commands: ['rg *'] }, { commands: ['git --*'] }, { keywords: ['[已脱敏:口令]'] },
+    { paths: ['../outside'] }, [{ kind: 'fingerprint', value: 'internal' }]]) {
+    const result = submit(invalid);
+    assert.equal(result.reason, 'invalid_proposal', JSON.stringify(invalid));
+    assert.match(result.error, /proposals\[1\]\.draftPayload\.triggers/);
+    assert.doesNotMatch(result.error, /never-echo-this/);
+    assert.deepEqual(inbox(), []);
+  }
+  extra.draftPayload.errorSignatures = ['0123456789abcdef'];
+  assert.equal(submit([key]).reason, 'invalid_proposal');
+  for (const invalid of ['memory_private ', ['memory_private']]) {
+    extra.targetKind = invalid;
+    assert.equal(submit([key]).ok, false);
+  }
+  extra.targetKind = 'memory_private';
+  assert.deepEqual(inbox(), []);
+  delete extra.draftPayload.errorSignatures;
+  assert.equal(submit([key]).accepted, 2);
+  assert.equal(submit([key]).replayed, true);
+  assert.equal(inbox().length, 2);
+});
+
+test('即时新增和修订同样拒绝过宽的命令模式、脱敏占位符及未知分组', () => {
+  for (const triggers of [{ commands: ['rg *'] }, { commands: ['git --*'] }, { commands: ['rg -*'] },
+    { keywords: ['[已脱敏:口令]'] }, { paths: ['../outside/*'] }, { keyword: ['拼写错误'] }]) {
+    const input = { type: 'lesson', title: '调用工具', body: '先核对参数', triggers };
+    assert.equal(validateMemorySaveInput(input).ok, false);
+    assert.equal(validateMemoryPatch({ reason: '验证', triggers }).ok, false);
+  }
+});
+
+test('同名待审记忆更换提醒条件时明确冲突，原草案不变', t => {
+  const { ctx, inbox } = fixture(t);
+  const save = value => saveMemory({ scope: 'global', title: '提交流程', body: '核对版本', type: 'lesson',
+    triggers: { keywords: [value] } }, ctx);
+  assert.ok(save('第一组条件').ok);
+  assert.ok(save('第一组条件').deduplicated);
+  assert.equal(save('第二组条件').code, 'CONFLICT');
+  assert.equal(inbox()[0].draftPayload.triggers[0].value, '第一组条件');
+});
+
+test('新建用有效标题，修订用原有标题和保留类别合并检查，不让条件被脱敏后静默删除', t => {
+  const { ctx, ws, start, inbox } = fixture(t);
+  const triggers = [{ kind: 'keyword', value: '-P 5432' }];
+  const run = start();
+  assert.ok(run.attach().ok);
+  assert.equal(run.submit({ proposals: [{ targetKind: 'memory_private', title: 'sqlcmd',
+    draftPayload: { guidance: 'Check', triggers } }] }).reason, 'invalid_proposal');
+  const { id } = upsertProjectMemory({ workspaceHash: ws, title: 'sqlcmd', guidance: 'Check', keywords: ['previous'] }, ctx);
+  const topicKey = 'review:' + id;
+  const review = start({ kind: 'review', topics: [{ topicKey, memoryIds: [id], allowedTargets: ['memory_update'] }] });
+  assert.ok(review.attach().ok);
+  const result = review.submit({ decisions: [{ topicKey, verdict: 'accepted', reason: '核对', proposalIndexes: [0] }],
+    proposals: [{ targetKind: 'memory_update', title: '检查参数',
+      draftPayload: { memoryId: id, action: 'update', operation: 'rewrite', reason: '修订', patch: { triggers } } }] });
+  assert.equal(result.reason, 'invalid_proposal');
+  assert.deepEqual(inbox(), []);
+});
 
 test('提炼回合绑定强模型会话，CLI 整批导入，重复调用、跨回合去重与报告查询', async t => {
   const { ctx, cli, workspace, start, inbox, proposal } = fixture(t);

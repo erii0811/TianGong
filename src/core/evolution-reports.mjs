@@ -5,16 +5,18 @@
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { INBOX_TARGET_KINDS, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
+import { INBOX_TARGET_KINDS, NEW_TRIGGER_GUIDE, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
 import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
 import { canRetireInTx } from './memory-review.mjs';
 import {
-  createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb, withEvolutionWriteTransaction, withExclusiveLock
+  reminderPatchIssue, createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb,
+  readMemorySnapshotInTx, withEvolutionWriteTransaction, withExclusiveLock
 } from './evolution-store.mjs';
 import { getEvolveRunsRoot } from './evolve-workspace.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
+import { updateStateKey } from './state.mjs';
 import { readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 const MODEL = 'gemini-4-neon-xhigh';
@@ -199,6 +201,7 @@ export function startEvolutionRun(opts = {}) {
     }
     const grants = topics.map(topic => ({ topic, digest: liveEvidence(db, topic, sourceKind).digest }));
     const summary = { directory: dir, automatic, sourceKind, decisionId, topicCount: grants.length, grants };
+    if (opts.projectId) summary.projectId = opts.projectId;
     const json = JSON.stringify(summary);
     check(Buffer.byteLength(json) <= MAX_BYTES, 'too_large', '主题快照过大，请缩小本轮范围。');
     const result = db.prepare('INSERT INTO evolve_runs(started_ms,workspace_hash,kind,model,summary_json) VALUES(?,?,?,?,?)')
@@ -300,6 +303,10 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row, ctx) {
   if (draft.memoryId) {
     const mem = live.memories.find(m => m.id === draft.memoryId);
     scope(mem && mem.source_type === 'native' && ['project_private', 'global'].includes(mem.scope));
+    if (targetKind === 'memory_update' && draft.action === 'update') {
+      const issue = reminderPatchIssue(readMemorySnapshotInTx(db, mem.id), draft.patch);
+      if (issue) throw new ReportError('invalid_proposal', issue.message);
+    }
     if (kind === 'review') {
       const primary = topic.snapshot?.memory?.id ?? topic.memoryIds[0];
       scope(mem.id === primary);
@@ -359,9 +366,17 @@ function linkEvidence(run, refs) {
 function validateProposal(db, run, raw, refs, ctx, index) {
   const ws = refs[0].topic.workspaceHash;
   scope(only(raw, ['workspaceHash', 'targetKind', 'title', 'rationale', 'draftPayload', 'evidence']) &&
+    INBOX_TARGET_KINDS.includes(raw.targetKind) &&
     (raw.workspaceHash === undefined || raw.workspaceHash === ws) && refs.every(r => r.topic.workspaceHash === ws) &&
     (raw.evidence === undefined || only(raw.evidence, [])));
   const review = run.summary.sourceKind === 'review';
+  // 兼容字段只供旧库及非具名提案使用，强模型不能用 errorSignatures 绕过内部指纹保护。
+  if (TARGET_SCOPES.has(raw.targetKind) && !only(raw.draftPayload, [
+    'title', 'guidance', 'memoryType', 'category', 'why', 'howToApply', 'hosts', 'triggers', 'scopeReason',
+    'description', 'supersedes'
+  ])) {
+    throw new ReportError('invalid_proposal', '请核对 proposals[' + index + '].draftPayload 中的字段。' + NEW_TRIGGER_GUIDE);
+  }
   const normalized = review && raw.targetKind === 'memory_update' && raw.draftPayload?.operation === undefined
     ? { ...raw, draftPayload: { ...raw.draftPayload, operation: raw.draftPayload?.action === 'forget' ? 'retire' : 'rewrite' } }
     : raw;
@@ -369,6 +384,11 @@ function validateProposal(db, run, raw, refs, ctx, index) {
   if (!result.ok) {
     // 只显示固定格式和数组位置，不回显未经验证的原文、命令、字段名或凭据。
     const at = 'proposals[' + index + ']';
+    if (result.field) {
+      const guide = result.field === 'patch.triggers' ? REVIEW_TRIGGER_GUIDE : NEW_TRIGGER_GUIDE;
+      throw new ReportError('invalid_proposal', '请核对 ' + at + '.draftPayload.' + result.field + '。' +
+        (result.broad ? '命令模式过宽，请限定程序及具体参数。' : '') + guide);
+    }
     const patch = normalized.draftPayload?.patch;
     const triggerError = normalized.targetKind === 'memory_update' && object(patch) &&
       (Object.hasOwn(patch, 'triggers') || Object.hasOwn(patch, 'triggerKinds')) &&
@@ -481,16 +501,25 @@ export function importEvolutionReport(opts = {}) {
     const dir = read(opts, db => loadRun(db, opts.runId).summary.directory);
     if (dir?.ok === false) return dir;
     const record = readResultFile(opts, dir);
-    return withExclusiveLock(() => write({ ...opts, skipIfLocked: false }, db => {
+    let receipt;
+    const result = withExclusiveLock(() => write({ ...opts, skipIfLocked: false }, db => {
       const run = loadRun(db, opts.runId);
       scope(isDeepStrictEqual(run.summary.directory, dir));
-      return submit(db, opts, run, record);
+      const submitted = submit(db, opts, run, record);
+      if (run.summary.projectId && !submitted.replayed) {
+        receipt = { projectId: run.summary.projectId, conversationId: run.conversation_id,
+          runId: run.id, dir, fingerprint: record.fingerprint() };
+      }
+      return submitted;
     }), opts);
+    // 提交后只发摘要。Hook 不接触演进数据库，回执写入失败仍按原门禁审查。
+    if (result?.ok && receipt) updateStateKey(receipt.conversationId + '::evolveSubmitted', () => receipt, opts);
+    return result;
   } catch (err) { return failure(err); }
 }
 
 function reportView(row) {
-  const { grants, directory, resultHash, ...summary } = row.summary || JSON.parse(row.summary_json);
+  const { grants, directory, resultHash, projectId, ...summary } = row.summary || JSON.parse(row.summary_json);
   return {
     id: row.id, runId: row.id, kind: row.kind, workspaceHash: row.workspace_hash,
     model: row.model, conversationId: row.conversation_id, status: row.status,

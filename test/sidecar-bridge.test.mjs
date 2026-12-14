@@ -1216,6 +1216,8 @@ test('cdp-bridge: 模拟 CDP 服务发现 Hub 页面、绑定 __tiangongHost、�
     version: '0.5.0-test',
     supervisor,
     portFile,
+    // 模拟宿主不继承本机安装位置，避免为假页面启动 Windows 监听进程核验。
+    env: {},
     pollIntervalMs: 120,
     openUrlFn: async (u) => { openedUrls.push(u); },
     recordDebugPortReadyFn: () => {},
@@ -1388,6 +1390,7 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     version: '0.6.0-panel',
     supervisor,
     portFile,
+    env: {},
     pollIntervalMs: 100,
     openUrlFn: async (u) => { openedExternal.push(u); },
     onSettingsUpdated: () => { settingsSyncCalls += 1; },
@@ -2881,6 +2884,7 @@ test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-sta
       disableSessionSearch: true,
       cdpBridgeOptions: {
         portFile,
+        env: {},
         pollIntervalMs: 100,
         maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
       }

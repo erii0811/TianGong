@@ -98,6 +98,15 @@ function fixture(t, { withGuard = false } = {}) {
   return { ctx, now, home, id, filePath, hash, dir, row, revisions, add, proposal, approve, undo, inbox, event };
 }
 
+test('复审原件中关键词在命令之前时保留数组和类别顺序，可正常批准', t => {
+  const f = fixture(t);
+  const triggers = [{ kind: 'keyword', value: '构建' }, { kind: 'command', value: 'example build' }];
+  const id = f.proposal('rewrite', { body: '先检查项目配置', triggers });
+  assert.deepEqual(f.inbox(id).draftPayload.patch.triggers, triggers);
+  const result = f.approve(id);
+  assert.ok(result.ok, result.error);
+});
+
 test('复审只修改明确提议的触发类别，保留精确指纹、未列出的触发器及其证据', t => {
   const f = fixture(t);
   assert.equal(applyMemoryPatch(f.id, { triggers: [
@@ -207,6 +216,17 @@ test('拆分保存独立文件、继承作用域与必要信息，整组撤销�
     assert.equal(existsSync(child.filePath), false);
     assert.equal(f.revisions(child.id)[0].after, null);
   }
+});
+
+test('旧项目中的过宽命令不能随空补丁扩域到全局', t => {
+  const f = fixture(t);
+  assert.ok(applyMemoryPatch(f.id, { tier: 'T1', triggers: [{ kind: 'command', value: 'rg *' }] }, { actor: 'panel' }, f.ctx).ok);
+  const id = f.proposal('expand_scope', {}, {}, { expansion: { eventIds: [f.event()] } });
+  const result = f.approve(id);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /过宽/);
+  assert.equal(f.inbox(id).status, 'pending');
+  assert.equal(f.row().scope, 'project_private');
 });
 
 test('扩域时按实际反例迁往全局，撤销恢复项目，双向刷新目录索引', t => {

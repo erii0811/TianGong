@@ -1141,6 +1141,7 @@ export type InsightsHostCaller = (
 export type EvolutionRpcMethod =
   | 'evolution.getSummary'
   | 'evolution.listInbox'
+  | 'evolution.previewReminders'
   | 'evolution.previewChange'
   | 'evolution.proposeChange'
   | 'evolution.getGuardOptions'
@@ -1261,6 +1262,7 @@ export interface EvolutionInboxItem {
   rationale: string;
   evidence: Record<string, unknown>;
   draftPayload: Record<string, unknown>;
+  commandReminders?: string[];
   dedupeKey: string;
   estimatedTokenTax: number | null;
   status: EvolutionInboxStatus;

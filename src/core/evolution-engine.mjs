@@ -80,8 +80,8 @@ import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
 import { checkRepositoryText } from './rule-patch-files.mjs';
 import { approveFiles, publishChecked, recoverInboxFileApprovals as recoverFileDecisions } from './inbox-file-approval.mjs';
 import { sharedEditVersion, sharedEntryHash, sharedMemoryTitle } from './repo-memory-key.mjs';
-import { validateTriggerParams } from './memory-routing.mjs';
-import { findTriggerCredentials, redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
+import { isRelativeTriggerPath, normalizeProposalTriggers } from './memory-routing.mjs';
+import { redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import { unsafeMemoryPath } from './tiangong-home.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
 import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
@@ -272,19 +272,7 @@ function isSafeRelativeWorkspacePattern(rawPath) {
   if (typeof rawPath !== 'string') return false;
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.length > 512 || trimmed.includes('\0') || unsafeMemoryPath(trimmed)) return false;
-  const norm = trimmed.replace(/\\/g, '/').replace(/^\.\/+/, '');
-  if (!norm) return false;
-  if (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    isAbsolute(trimmed) ||
-    isAbsolute(norm) ||
-    /^[A-Za-z]:/.test(norm)
-  ) {
-    return false;
-  }
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(norm)) return false;
-  return true;
+  return isRelativeTriggerPath(trimmed);
 }
 
 function computeProposalDedupeKey(workspaceHash, targetKind, title) {
@@ -557,6 +545,25 @@ const MEMORY_PATCH_STRING_FIELDS = Object.freeze({
 });
 const VALID_MEMORY_TYPE_SET = new Set(MEMORY_TYPES);
 
+function checkProposalTriggers(draft, field, internal = false) {
+  const patch = field === 'patch.triggers';
+  const result = normalizeProposalTriggers(draft.triggers, {
+    patch, internal, triggerKinds: draft.triggerKinds, title: draft.title, body: draft.guidance ?? draft.body
+  });
+  if (!result.ok) return { ...result, field };
+  if (!patch && draft.triggerKinds !== undefined) {
+    return { ok: false, field, reason: '请核对触发器及其类别，禁止修改精确指纹或提交内部字段' };
+  }
+  // 旧版即时修订带来源标识。按规范化后的值关联，不能按位置复制到其他类别。
+  if (internal) {
+    for (const t of result.value) {
+      const original = draft.triggers.find(item => item.kind === t.kind && item.value.trim().toLowerCase() === t.value.toLowerCase());
+      if (original?.evidence) t.evidence = { from: safeTruncateChars(original.evidence.from, 40) };
+    }
+  }
+  return result;
+}
+
 /**
  * 校验记忆类提案草案里的即时记忆扩展字段（类型、为什么、适用条件、宿主、触发器、取代）
  */
@@ -582,18 +589,10 @@ function validateMemoryDraftExtras(draft) {
     if (!hostsCheck.ok) return hostsCheck;
     if (hostsCheck.value.length > 0) out.hosts = hostsCheck.value;
   }
-  if (Array.isArray(draft.triggers)) {
-    const grouped = { errorCategories: [], commands: [], paths: [], keywords: [], behaviors: [] };
-    const kindToField = { error_category: 'errorCategories', command: 'commands', path: 'paths', keyword: 'keywords', behavior: 'behaviors' };
-    for (const t of draft.triggers) {
-      const field = kindToField[String(t?.kind || '')];
-      if (Array.isArray(grouped[field]) && typeof t.value === 'string' && !findTriggerCredentials(t.value).length) {
-        grouped[field].push(t.value);
-      }
-    }
-    const trigCheck = validateTriggerParams(grouped);
-    if (!trigCheck.ok) return { ok: false, reason: trigCheck.message };
-    if (trigCheck.value.length > 0) out.triggers = trigCheck.value.map((t) => ({ kind: t.kind, value: t.value }));
+  if (draft.triggers !== undefined || draft.triggerKinds !== undefined) {
+    const checked = checkProposalTriggers(draft, 'triggers');
+    if (!checked.ok) return checked;
+    if (checked.value.length) out.triggers = checked.value;
   }
   if (Array.isArray(draft.supersedes)) {
     const ids = [...new Set(draft.supersedes.map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))].slice(0, 10);
@@ -634,26 +633,11 @@ function validateMemoryUpdatePatch(rawPatch, operation) {
     if (!hostsCheck.ok) return hostsCheck;
     out.hosts = hostsCheck.value;
   }
-  if (Array.isArray(rawPatch.triggers)) {
-    out.triggers = rawPatch.triggers
-      .filter((t) => isPlainObject(t) && typeof t.kind === 'string' && typeof t.value === 'string')
-      // 含凭据的取值不作为触发器：截断前整条丢弃，不留截断后认不出的残片
-      .filter((t) => findTriggerCredentials(t.value).length === 0)
-      .slice(0, 50)
-      .map((t) => ({
-        kind: t.kind,
-        value: t.value.slice(0, 160),
-        ...(isPlainObject(t.evidence) ? { evidence: { from: safeTruncateChars(t.evidence.from || '', 40) } } : {})
-      }));
-    // 模型看不到精确指纹，也无权借新增关键词删除其他类别。整组替换仅用于内部快照恢复。
-    const editable = ['error_category', 'command', 'path', 'keyword', 'behavior'];
-    const kinds = rawPatch.triggerKinds ?? [...new Set(out.triggers.map(t => t.kind))];
-    if (!Array.isArray(kinds) || !kinds.every(k => editable.includes(k)) ||
-        out.triggers.some(t => !kinds.includes(t.kind) || !t.value.trim()) ||
-        operation && out.triggers.length !== rawPatch.triggers.length) {
-      return { ok: false, reason: '请核对触发器及其类别，复审不能修改精确指纹' };
-    }
-    out.triggerKinds = [...new Set(kinds)];
+  if (rawPatch.triggers !== undefined || rawPatch.triggerKinds !== undefined) {
+    const checked = checkProposalTriggers(rawPatch, 'patch.triggers', !operation);
+    if (!checked.ok) return checked;
+    out.triggers = checked.value;
+    out.triggerKinds = checked.kinds;
   }
   if (operation === 'verify') {
     if (!Number.isSafeInteger(rawPatch.reviewDueMs) || rawPatch.reviewDueMs <= 0) {
@@ -700,6 +684,7 @@ function reviewFields(draft, patch) {
       if (!isPlainObject(part) || Object.keys(part).some(k =>
         !['title', 'guidance', 'why', 'howToApply', 'memoryType', 'description', 'triggers'].includes(k))) return invalid;
       const extra = validateMemoryDraftExtras(part);
+      if (!extra.ok && extra.field) return { ...extra, field: `parts[${value.parts.length}].triggers` };
       if (!extra.ok || typeof part.title !== 'string' || !part.title.trim() || part.title.length > MAX_MEMORY_TITLE_CHARS ||
           typeof part.guidance !== 'string' || !part.guidance.trim() || part.guidance.length > MAX_MEMORY_BODY_CHARS) return invalid;
       value.parts.push({ title: part.title.trim(), guidance: part.guidance.trim(), ...extra.value });
@@ -826,7 +811,7 @@ export function validateProposalInput(raw) {
     }
     const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
 
-    const memFields = validateMemoryDraftExtras(draft);
+    const memFields = validateMemoryDraftExtras({ ...draft, title: memTitle });
     if (!memFields.ok) return memFields;
 
     validatedDraft = {
@@ -3523,7 +3508,7 @@ export async function triggerSemanticEvolveSession({
     // 只允许回填这次导出的主题。先登记许可，创建成功后绑定会话，导入时再核验一次。
     const registered = startEvolutionRun({
       ...run, kind, decisionId, workspaceHash: wsHash, automatic, runDir: round.runDir,
-      model: EVOLVE_MODEL, topics: round.topics
+      model: EVOLVE_MODEL, topics: round.topics, projectId: project.projectId
     });
     if (!registered.ok) {
       return { ok: false, skipped: true, code: 'RUN_REGISTRATION_FAILED', reason: registered.reason,

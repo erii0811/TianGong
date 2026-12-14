@@ -18,6 +18,7 @@ import {
   MEMORY_TYPES
 } from './evolution-contract.mjs';
 import { detectCredentialLabel, findContextualTriggerCredentials, findTriggerCredentials } from './privacy-redact.mjs';
+import { isBroadCommandPattern } from './memory-delivery-format.mjs';
 
 const VALID_TYPES = new Set(MEMORY_TYPES);
 const HOST_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -178,7 +179,8 @@ function validateStringList(raw, field, {
     if (typeof item !== 'string') return invalid('INVALID_PARAMS', `${field} 只能包含字符串`, field);
     const v = item.trim();
     if (!v) continue;
-    if (charLength(v) > maxChars) return invalid('TOO_LONG', `${field} 单项不能超过 ${maxChars} 字`, field);
+    if (v.includes('[已脱敏:')) return invalid('INVALID_PARAMS', `${field} 不能包含脱敏占位符`, field);
+    if ((triggerKind ? v.length : charLength(v)) > maxChars) return invalid('TOO_LONG', `${field} 单项不能超过 ${maxChars} 字`, field);
     // 去重、校验和规范化前逐个判断，不能让不同大小写的短选项或标识符绕过拒收。错误仅指出字段。
     const label = triggerKind ? findTriggerCredentials(v)[0]?.label : field === 'hosts' ? detectCredentialLabel(v) : '';
     if (label) {
@@ -197,29 +199,50 @@ function validateStringList(raw, field, {
 
 const BEHAVIOR_CONDITION_SET = new Set(MEMORY_BEHAVIOR_CONDITIONS);
 
+export function isRelativeTriggerPath(value) {
+  const path = value.replace(/\\/g, '/');
+  return Boolean(path && !path.startsWith('/') && !path.includes('\0') &&
+    !/^(?:\.\/+)*[A-Za-z]:/.test(path) && !path.split('/').includes('..') && path.replace(/^\.\/+/, ''));
+}
+
+function checkCommandPatterns(triggers) {
+  if (triggers?.some(t => t.kind === 'command' && isBroadCommandPattern(t.value))) {
+    return invalid('INVALID_PARAMS', '命令触发器过宽，请限定程序及具体参数', 'triggers.commands');
+  }
+}
+const TRIGGER_FIELDS = [
+  ['errorCategories', 'error_category', { pattern: ERROR_CATEGORY_NAME_RE }],
+  ['commands', 'command', {}],
+  ['paths', 'path', {}],
+  ['keywords', 'keyword', {}],
+  ['behaviors', 'behavior', {}]
+];
+
 /**
  * 校验触发器参数：{ errorCategories, commands, paths, keywords, behaviors }
  * 返回 { ok, value: 触发器数组, kinds: 入参里出现过的类别（含空数组，表示清空该类）}；
  * 修订时只替换 kinds 列出的类别，{} 视为不改（见 evolution-store 的 mergeTriggerUpdate）
  */
 export function validateTriggerParams(raw, { from = 'memory_save', rejectSecrets = false } = {}) {
-  if (raw === undefined || raw === null) return { ok: true, value: [], kinds: [] };
-  if (typeof raw !== 'object' || Array.isArray(raw)) return invalid('INVALID_PARAMS', 'triggers 必须为对象', 'triggers');
-  const specs = [
-    ['errorCategories', 'error_category', { pattern: ERROR_CATEGORY_NAME_RE }],
-    ['commands', 'command', {}],
-    ['paths', 'path', {}],
-    ['keywords', 'keyword', {}],
-    ['behaviors', 'behavior', {}]
-  ];
+  if (raw === undefined) return { ok: true, value: [], kinds: [] };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      Object.keys(raw).some(key => !TRIGGER_FIELDS.some(([field]) => field === key))) {
+    return invalid('INVALID_PARAMS', 'triggers 只接受 errorCategories、commands、paths、keywords、behaviors 分组', 'triggers');
+  }
   const out = [];
   const kinds = [];
-  for (const [field, kind, opts] of specs) {
+  for (const [field, kind, opts] of TRIGGER_FIELDS) {
+    if (raw[field] === null || (Array.isArray(raw[field]) && raw[field].some(v => typeof v === 'string' && !v.trim()))) {
+      return invalid('INVALID_PARAMS', `triggers.${field} 请用非空字符串，清空该类别用空数组`, 'triggers.' + field);
+    }
     const res = validateStringList(raw[field], `triggers.${field}`, { ...opts, triggerKind: rejectSecrets ? kind : '' });
     if (!res.ok) return res;
     if (raw[field] !== undefined && raw[field] !== null) kinds.push(kind);
     for (const value of res.value) {
       let clean = value;
+      if (kind === 'path' && !isRelativeTriggerPath(value)) {
+        return invalid('INVALID_PARAMS', 'triggers.paths 仅接受工作区内的相对路径', 'triggers.paths');
+      }
       if (kind === 'error_category') clean = value.toLowerCase();
       if (kind === 'behavior') {
         clean = value.toLowerCase();
@@ -231,6 +254,36 @@ export function validateTriggerParams(raw, { from = 'memory_save', rejectSecrets
     }
   }
   return { ok: true, value: out, kinds };
+}
+
+/** 新建兼容 MCP 的分组写法。修订按显式类别合并，禁止模型提交内部证据与指纹。 */
+export function normalizeProposalTriggers(raw, { patch = false, internal = false, triggerKinds, title, body } = {}) {
+  const bad = { ok: false, reason: '请核对触发器格式、类别和取值' };
+  const grouped = {};
+  if (Array.isArray(raw)) {
+    for (const t of raw) {
+      if (!t || typeof t !== 'object' || typeof t.value !== 'string') return bad;
+      const spec = TRIGGER_FIELDS.find(([, kind]) => t.kind === kind);
+      if (!spec || Object.keys(t).some(k => k !== 'kind' && k !== 'value' &&
+          !(internal && k === 'evidence' && typeof t.evidence?.from === 'string' && Object.keys(t.evidence).length === 1))) return bad;
+      (grouped[spec[0]] ??= []).push(t.value);
+    }
+  } else if (patch) return bad;
+  const result = validateTriggerParams(Array.isArray(raw) ? grouped : raw, { rejectSecrets: true });
+  if (!result.ok || scanTriggerContext(result.value, { title, body })) return bad;
+  const broad = checkCommandPatterns(result.value);
+  if (broad) return { ...bad, reason: broad.message, broad: true };
+  // 复审批准时逐项比对原件。分组只用于校验，不能改变旧版合法数组顺序。
+  let value = result.value.map(({ kind, value }) => ({ kind, value }));
+  if (Array.isArray(raw)) {
+    const key = t => t.kind + '\0' + t.value.trim().toLowerCase();
+    const normalized = new Map(value.map(t => [key(t), t]));
+    value = [...new Set(raw.map(key))].map(k => normalized.get(k));
+  }
+  const kinds = triggerKinds === undefined ? [...new Set(value.map(t => t.kind))] : triggerKinds;
+  if (!Array.isArray(kinds) || kinds.some(k => !TRIGGER_FIELDS.some(([, kind]) => k === kind)) ||
+      result.kinds.some(k => !kinds.includes(k))) return bad;
+  return { ok: true, value, kinds: [...new Set(kinds)] };
 }
 
 function scanSecrets(fields) {
@@ -320,6 +373,8 @@ export function validateMemorySaveInput(raw = {}) {
     return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
   }
 
+  const broad = checkCommandPatterns(triggersRes.value);
+  if (broad) return broad;
   const warnings = [];
   if ((type === 'project' || type === 'feedback') && [body, why, howToApply].some((t) => RELATIVE_DATE_RE.test(t))) {
     warnings.push('内容里有相对日期（如「今天」「下周」），请改写成绝对日期后用 memory_update 修订');
@@ -426,5 +481,7 @@ export function validateMemoryPatch(raw = {}, { currentType = '', currentTitle =
   if (secret) {
     return invalid('SECRET_DETECTED', `检测到疑似${secret.label}（字段 ${secret.field}），记忆里不得保存任何密钥与凭据`, secret.field);
   }
+  const broad = checkCommandPatterns(patch.triggers);
+  if (broad) return broad;
   return { ok: true, value: { patch, reason } };
 }

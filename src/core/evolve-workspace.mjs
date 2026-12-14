@@ -18,6 +18,7 @@ import {
   EVOLVE_PROJECT_NAME,
   EVOLVE_RULES_FILENAME,
   EVOLVE_RUNS_DIRNAME,
+  NEW_TRIGGER_GUIDE,
   REVIEW_TRIGGER_GUIDE
 } from './evolution-contract.mjs';
 import {
@@ -168,6 +169,7 @@ export function buildEvolveRulesText({ skillPath = '' } = {}) {
     '- 其他允许的 draftPayload 为 hygiene_rule {pattern,message,files,severity}，checklist_item {heading,item}，skill_draft {name,content}，tiangong_calibration {settingPath,currentValue,suggestedValue,reason}。rule_patch {target,text,memoryId?} 仅对 global 或 project 受管片段生效，手写项目 project_suggestion 仅建议，插件 plugin 只生成开发待办。不得写手工宿主规则。',
     '- review 按证据中的 memory、events、conditions、counts 和 operations 逐题复审。candidates 是待核对草案，不能照抄或冒充已经得出的结论。失守与漏送分开计数。同一记忆可同时提交改写和升档建议，升档审批必须在改写后有两个不同会话送达后仍失守。T3 沿用候选里已校准的 tier_change 模式，不能自报误拦率或改成 deny。T4 走 rule_patch。蜂群 worker 只能靠派工补注。',
     '- memory_update 的 draftPayload 为 {memoryId,operation,action:"update",reason,patch}。只改主题主记忆。rewrite 用反例补足正文 body 与适用条件，supersede 写入取代后的决定并保留历史，verify 依据已核验事实设置未来的 patch.reviewDueMs（毫秒），无证据时标待核实，不猜测。',
+    '- ' + NEW_TRIGGER_GUIDE,
     '- patch.triggers 为可选字段。' + REVIEW_TRIGGER_GUIDE,
     '- merge 另附同域冗余编号 mergeIds，或仅用 patch.duplicateOf={memoryId} 标注 externalDuplicateIds 内的外部重复。split 以 patch 保留第一条，另附 parts 数组 [{title,guidance,why?,howToApply?,memoryType?,description?,triggers?}]。retire 需根因确已消除，用 action:"forget" 和空 patch 归档。expand_scope 仅有其他项目可核反例时用空 patch 提议扩大到全局。所有变更等待审批。',
     '',

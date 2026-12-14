@@ -28,7 +28,7 @@ import {
 import { mountMemoryConsole } from './memory-console-view';
 import { isReport, requiresReview, reviewDescription, renderMemoryUpdateDiff, REVIEW_GATE } from './evolution-review-view';
 import { mountEvolutionActivity, type LaunchKind } from './evolution-activity';
-import { createChangeReview, changeDescription, INDIVIDUAL_CHANGES } from './evolution-changes';
+import { createChangeReview, changeDescription, INDIVIDUAL_CHANGES, reminderLines } from './evolution-changes';
 import { mountMigrationImport } from './migration-import-view';
 import { mountReviewChecklist } from './review-checklist-view';
 import { mountSkillLibrary } from './skill-library-view';
@@ -225,7 +225,7 @@ function missingSharedVersion(item: EvolutionInboxItem) {
 }
 
 function batchEligible(item: EvolutionInboxItem) {
-  return item.status === 'pending' && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
+  return item.status === 'pending' && !item.commandReminders?.length && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
     item.evidence?.sourceKind !== 'review' && !(item.targetKind === 'stale_cleanup' && item.draftPayload?.action !== 'downgrade') &&
     !(item.targetKind === 'memory_update' && item.draftPayload?.action === 'forget');
 }
@@ -1217,6 +1217,12 @@ export function mountEvolutionView(
       }
 
       const rec = buildRecommendationInfo(item, wsInfo?.name || '');
+      if (MEMORY_TARGET_KINDS.has(item.targetKind) && Array.isArray(item.draftPayload?.triggers)) {
+        const labels: Record<string, string> = { keyword: '关键词', command: '命令', error_category: '报错', path: '路径', behavior: '行为' };
+        for (const t of item.draftPayload.triggers) {
+          if (t && labels[t.kind]) card.appendChild(createEl('p', 'hint', labels[t.kind] + ' · ' + t.value));
+        }
+      }
       const recLine = createEl('div', 'evo-recommend-line');
       recLine.setAttribute('data-proposal-recommendation', item.targetKind);
       recLine.appendChild(createEl('span', 'evo-recommend-label', isReport(item) ? '提案目标：' : '推荐落地：'));
@@ -1609,6 +1615,18 @@ export function mountEvolutionView(
     decidingIds.add(item.id);
     renderInbox();
     try {
+      if (effectiveAction !== 'reject' && item.commandReminders?.length) {
+        const result = await options.callHost('evolution.previewReminders', { proposalId: item.id, targetKind: effectiveKind });
+        if (disposed || choiceDialog.isOpen()) return;
+        if (JSON.stringify(result?.patterns) !== JSON.stringify(item.commandReminders)) {
+          throw new Error('命令条件已变化，请刷新收件箱');
+        }
+        const answer = await choiceDialog.ask({
+          title: '核对命令提醒范围',
+          message: item.title, lines: reminderLines(result), danger: true, okLabel: '确认并批准'
+        });
+        if (!answer.ok || disposed) return;
+      }
       let firstRes: any = await options.callHost('evolution.decideProposal', requestPayload);
       if (disposed) return;
 

@@ -1,7 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -718,6 +718,52 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenRe
     dom
   };
 }
+
+test('命令提醒单独核对七天回放，排除其他工作区、过期和非 AG 命令，取消不写入', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createCdpBridge } = await import('../src/sidecar/cdp-bridge.mjs');
+  const { createInboxProposal, listInboxProposals } = await import('../src/core/evolution-store.mjs');
+  const { initSearchFtsSchema, getSearchFtsDbPath } = await import('../src/core/session-search-fts.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'tg-panel-command-'));
+  const dataDir = join(dir, 'data');
+  const bridge = createCdpBridge({ dataDir, supervisor: {}, appDataDir: join(dir, 'app'),
+    pluginRoot: join(dir, 'plugin'), portFile: join(dir, 'none') });
+  t.after(async () => { await bridge.stop(); rmSync(dir, { recursive: true, force: true }); });
+  const initialSettings = saveSettings({ modules: { devServers: { autoEnableCdp: false } } }, { dataDir });
+  const item = createInboxProposal({ title: '检查构建条件', targetKind: 'memory_private',
+    workspaceHash: 'a123456789abcdef', evidence: { source: 'fixture' }, draftPayload: { guidance: '核对版本',
+      triggers: [{ kind: 'command', value: 'example build' }] } }, { dataDir });
+  const args = { proposalId: item.id, targetKind: 'memory_private' };
+  assert.equal((await bridge.dispatchRpc('evolution.previewReminders', args)).available, false);
+  mkdirSync(join(dataDir, 'db'), { recursive: true });
+  const db = new DatabaseSync(getSearchFtsDbPath({ dataDir }));
+  try {
+    initSearchFtsSchema(db, { ftsAvailable: false });
+    const insert = db.prepare('INSERT INTO search_docs(source,conversation_id,turn_index,ts,workspace_hash,role,cmd_or_err,indexed_ms) VALUES(?,?,?,?,?,?,?,1)');
+    for (let i = 0; i < 7; i++) insert.run(i === 3 ? 'claude' : 'antigravity', i === 1 ? 'one' : 'two', i,
+      Date.now() - (i === 4 ? 8 * 86400000 : 10), i === 5 ? 'other' : 'a123456789abcdef',
+      i === 6 ? 'error' : 'command', i === 2 ? 'other' : 'example build private-argument');
+  } finally { db.close(); }
+  const result = await bridge.dispatchRpc('evolution.previewReminders', args);
+  assert.equal(result.sampled, 3);
+  assert.deepEqual(result.counts, [{ hits: 2, sessions: 2 }]);
+  assert.doesNotMatch(JSON.stringify(result), /private-argument/);
+  const methods = new Set(['panel.getState', 'evolution.listInbox', 'evolution.getSummary', 'evolution.previewReminders']);
+  const { panel, shadowRoot: sr } = await mountPanelInMockSandbox({
+    initialSettings, callHostImpl: async (method, params) =>
+      methods.has(method) ? bridge.dispatchRpc(method, structuredClone(params || {})) : {}
+  });
+  t.after(() => panel.unmount());
+  panel.selectTab('evolution');
+  const card = () => sr.querySelector('[data-proposal-id="' + item.id + '"]');
+  await waitFor(card);
+  card().querySelector('[data-evo-action="approve_private"]').click();
+  const dialog = sr.getElementById('evo-choice-dialog');
+  await waitFor(() => dialog.open);
+  assert.match(dialog.textContent, /匹配 2 次，涉及 2 个会话/);
+  sr.getElementById('evo-choice-cancel').click();
+  assert.equal(listInboxProposals({ dataDir })[0].status, 'pending');
+});
 
 test('审批与撤销后同步可校准项，旧表单和延迟保存不覆盖新设置', async t => {
   const { createCdpBridge } = await import('../src/sidecar/cdp-bridge.mjs');

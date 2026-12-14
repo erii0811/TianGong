@@ -22,6 +22,7 @@ import {
 } from './evolution-contract.mjs';
 import {
   applyMemoryPatchInTx,
+  reminderPatchIssue,
   createInboxProposal,
   deleteMemoryRowInTx,
   findMemoryUniqueKeyOwnerInTx,
@@ -664,6 +665,7 @@ export function saveMemory(input = {}, ctx = {}) {
       }, { dataDir: ctx.dataDir, now: nowMs });
       if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
       if (proposal.rejected) {
+        if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '同名待审提案的内容不同，请先核对原提案。');
         return fail(proposal.reason === 'inbox_full' ? 'INBOX_FULL' : 'PROPOSAL_REJECTED',
           proposal.reason === 'inbox_full' ? '演进收件箱已满，请先在面板处理待审提案' : `提案被拒：${proposal.reason || ''}`);
       }
@@ -859,6 +861,7 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
       (sharedVersion ? ':' + sharedVersion : '')
   }, { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
   if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '已有不同的待审修订，请先核对原提案。');
   if (proposal.rejected) return fail('INBOX_FULL', '演进收件箱已满，请先在面板处理待审提案');
   return {
     ok: true,
@@ -1192,6 +1195,8 @@ export function updateMemory(input = {}, ctx = {}) {
     const checked = validateMemoryPatch(input, { currentType: mem.memoryType, currentTitle: mem.title, currentBody: mem.guidance });
     if (!checked.ok) return checked;
     const { patch, reason } = checked.value;
+    const issue = reminderPatchIssue(mem, patch);
+    if (issue) return fail(issue.code, issue.message);
     if (mem.scope !== 'project_private') {
       return proposeMemoryChange(mem, { action: 'update', patch, reason }, ctx);
     }

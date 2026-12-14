@@ -39,6 +39,7 @@ import {
   parseWorkspaceUri
 } from './insights-contract.mjs';
 import { redactIndexSecrets } from './privacy-redact.mjs';
+import { matchCommandPattern } from './memory-delivery-format.mjs';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
 
 export const SEARCH_FTS_SCHEMA_VERSION = 1;
@@ -323,6 +324,42 @@ function openWritableSearchDbWithRecovery(dbPath, { ftsAvailable, nowMs }) {
     rebuiltFromCorruption = true;
     db = openWritableSearchDbInternal(dbPath, { ftsAvailable });
     return { db, rebuiltFromCorruption };
+  }
+}
+
+/** 收件箱按需回放已脱敏的 AG 命令索引，只返回计数。查询和匹配均有上限，未完成不得当作零风险。 */
+export function replayCommandReminders(patterns, { dataDir, workspaceHash = '', now = Date.now() } = {}) {
+  let db;
+  const unavailable = { available: false };
+  try {
+    if (!patterns.length || patterns.length > 110 || patterns.some(p => typeof p !== 'string' || !p || p.length > 320)) return unavailable;
+    db = openReadOnlySearchDb(getSearchFtsDbPath({ dataDir }));
+    if (!db) return unavailable;
+    db.exec('PRAGMA busy_timeout=50');
+    const rows = db.prepare(`SELECT conversation_id,cmd_or_err FROM search_docs
+      WHERE source='antigravity' AND role='command' AND ts BETWEEN ? AND ?
+      ${workspaceHash ? 'AND workspace_hash=?' : ''} ORDER BY ts DESC LIMIT 10001`);
+    const sessions = new Set();
+    const counts = patterns.map(() => ({ hits: 0, sessions: new Set() }));
+    const deadline = performance.now() + 150;
+    let sampled = 0, partial = false;
+    for (const row of rows.iterate(now - 7 * 86400000, now, ...(workspaceHash ? [workspaceHash] : []))) {
+      if (sampled >= 10000 || performance.now() >= deadline) { partial = true; break; }
+      sampled++;
+      sessions.add(row.conversation_id);
+      patterns.forEach((pattern, i) => {
+        if (matchCommandPattern(pattern, row.cmd_or_err)) {
+          counts[i].hits++;
+          counts[i].sessions.add(row.conversation_id);
+        }
+      });
+    }
+    return { available: true, partial, sampled, sessions: sessions.size,
+      counts: counts.map(item => ({ hits: item.hits, sessions: item.sessions.size })) };
+  } catch {
+    return unavailable;
+  } finally {
+    db?.close();
   }
 }
 

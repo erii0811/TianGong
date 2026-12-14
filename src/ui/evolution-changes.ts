@@ -46,7 +46,29 @@ interface Patch {
   history?: Array<{ ts: number; status: string; reason: string; immediate: number }>;
 }
 
+interface ReminderPreview {
+  patterns: string[];
+  available: boolean;
+  partial?: boolean;
+  global?: boolean;
+  sampled?: number;
+  sessions?: number;
+  counts?: { hits: number; sessions: number }[];
+}
+
+export function reminderLines(result: ReminderPreview) {
+  const summary = result.available
+    ? `近 7 天${result.global ? '所有项目' : '本项目'}的 AG 命令索引抽样，共 ${result.sampled} 条，${result.sessions} 个会话。${result.partial ? '仅完成部分回放。' : ''}`
+    : '未取得适用的历史索引，无法估计命中范围。';
+  return [summary, '索引含批量工具，脱敏或截断可能漏计。匹配次数不等于拦截次数。首次命中可能暂停执行，请检查是否会误拦。',
+    ...result.patterns.map((pattern, i) => {
+      const stat = result.counts?.[i];
+      return stat ? `${pattern} · 匹配 ${stat.hits} 次，涉及 ${stat.sessions} 个会话` : pattern;
+    })];
+}
+
 interface TierPreview {
+  reminderPreview?: ReminderPreview;
   memoryId: number;
   title: string;
   guidance: string;
@@ -114,6 +136,7 @@ function tierLines(p: TierPreview, workspace: string) {
     lines.push(`原守卫 · ${guardSummary({ mode: p.previousMode, patterns: p.previousPatterns })}`);
     lines.push(p.guard ? '批准后替换原守卫并重置已有的命令排除记录。' : '批准后停止该守卫的命令拦截。');
   }
+  if (p.reminderPreview) lines.push(...reminderLines(p.reminderPreview));
   if (p.toTier === 'T3') {
     if (!p.guard || !p.calibration?.total || p.calibration[p.guard.mode] !== true) {
       throw new Error('守卫未通过本版回放，警告误拦率须 ≤ 1%，严格模式须零误拦。');

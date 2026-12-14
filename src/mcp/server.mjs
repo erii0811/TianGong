@@ -430,7 +430,7 @@ export function formatMemorySearchResult(res, query) {
 }
 
 function registerMemoryTools(server, dataDir) {
-  const triggerSchema = z.object({
+  const triggerSchema = z.strictObject({
     errorCategories: z.array(z.string()).optional(),
     commands: z.array(z.string()).optional(),
     paths: z.array(z.string()).optional(),
@@ -566,6 +566,11 @@ class TianGongMcpServer extends McpServer {
   }
 
   createToolError(message) {
+    // Zod 默认会在未知字段错误中列出原始键名。不要把用户输入拼进提示。
+    if (/Invalid arguments for tool memory_(?:save|update)\b/i.test(message) &&
+        /unrecognized_keys|unrecognized key/i.test(message)) {
+      return super.createToolError('提醒条件含未知字段。triggers 支持 errorCategories、commands、paths、keywords、behaviors。');
+    }
     return super.createToolError(redactCredentialText(message));
   }
 }

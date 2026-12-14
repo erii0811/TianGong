@@ -16,7 +16,7 @@ import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, markRevisionRolledBackInTx, openEvolutionDb,
   readMemoryIndex, readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
 } from './evolution-store.mjs';
-import { hostAllows } from './memory-delivery-format.mjs';
+import { hostAllows, isBroadCommandPattern } from './memory-delivery-format.mjs';
 import { findCredentials, redactCredentialText } from './privacy-redact.mjs';
 import { isInsideMemoryDir, readMemoryFile } from './memory-files.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -179,16 +179,21 @@ function inspect(db, proposalId) {
     return failed('ineligible', '仅在用、适用于本宿主且无冲突的经验可以设为命令守卫');
   }
   const current = readGuard(db, m.id);
+  const commands = toTier === 'T2' ? m.triggers.filter(t => t.kind === 'command').map(t => t.value) : [];
+  if (commands.some(isBroadCommandPattern)) {
+    return failed('ineligible', '原命令提醒过宽，请先收窄条件再启用情境提醒');
+  }
   const calibration = guard && proposalCalibration(db, m, guard.patterns);
   if (guard && !calibration?.[guard.mode]) return overLimit();
   const approvalHash = sha([proposalId, checked.value, m.id, m.createdMs, m.tier, m.scope, m.workspaceHash,
-    m.title, m.body, m.memoryType, m.howToApply, m.hosts, m.contentHash, m.health, current, calibration]);
+    m.title, m.body, m.memoryType, m.howToApply, m.hosts, m.contentHash, m.health, current, calibration, commands]);
   return {
     ok: true, memory: m, draft: checked.value, proof,
     preview: {
       ok: true, proposalId, approvalHash, memoryId: m.id, fromTier: m.tier, toTier,
       title: redactCredentialText(m.title), reason: checked.value.reason,
       scope: m.scope, workspaceHash: m.workspaceHash, guidance: redactCredentialText(m.body),
+      ...(commands.length ? { commandReminders: commands } : {}),
       ...(guard ? { guard, calibration } : {}),
       ...(current ? { previousMode: current.mode, previousPatterns: current.patterns } : {})
     }

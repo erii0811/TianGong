@@ -8,6 +8,9 @@
  */
 export const EVOLUTION_SCHEMA_VERSION = 1;
 
+export const NEW_TRIGGER_GUIDE = '新建或拆分的 triggers 仅在有明确条件时填写，例如 [{"kind":"keyword","value":"关键词"}]。' +
+  '支持 keyword、command、path、error_category、behavior。命令必须限定具体参数，不用程序名加通配符。禁止提交指纹、证据和内部编号。';
+
 /** 专用工作区协议和导入失败提示共用，不拼接模型提交的字段值。 */
 export const REVIEW_TRIGGER_GUIDE = '只改正文、标题、原因或适用条件时省略 patch.triggers 和 triggerKinds。' +
   '确需修改触发器时，只用数组，例如 [{"kind":"keyword","value":"关键词"}]。' +

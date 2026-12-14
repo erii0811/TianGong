@@ -11,7 +11,7 @@ import {
   createInboxProposal, decideInboxProposal, getProjectMemoryById, insertFrictionSignals,
   consumeMemoryFeedbackSignals, listInboxProposals, listMemoryRevisions, openEvolutionDb, readMemoryIndex
 } from '../src/core/evolution-store.mjs';
-import { saveMemory, applyMemoryPatch, applyMemoryForget, rollbackMemoryRevision } from '../src/core/memory-service.mjs';
+import { saveMemory, updateMemory, applyMemoryPatch, applyMemoryForget, rollbackMemoryRevision } from '../src/core/memory-service.mjs';
 import { hasGuardPermit } from '../src/core/command-guard-permit.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
@@ -46,6 +46,24 @@ function fixture(t) {
   const entry = () => readMemoryIndex(hash, opts).entries.find(m => m.id === memoryId);
   return { opts, form, rpc, get, entry, memoryId, ws, hash, draft, propose, preview, decide };
 }
+
+test('旧宽命令不得经补关键词或手动调档重新启用，收窄后可正常提醒', async t => {
+  const { memoryId, opts, get, propose, preview, entry } = fixture(t);
+  const original = { triggers: [{ kind: 'command', value: 'rg *' }] };
+  assert.ok(applyMemoryPatch(memoryId, { ...original, tier: 'T1' }, { actor: 'panel' }, opts).ok);
+  const attempt = triggers => updateMemory({ id: memoryId, reason: '修订条件', triggers }, opts);
+  assert.match(attempt({ keywords: ['演示'] }).message, /过宽/);
+  assert.equal(get().tier, 'T1');
+  assert.ok(applyMemoryPatch(memoryId, { tier: 'T0' }, { actor: 'panel' }, opts).ok);
+  const id = await propose({ memoryId, fromTier: 'T0', toTier: 'T2', reason: '恢复提醒' });
+  await assert.rejects(() => preview(id), /过宽/);
+  assert.equal(get().tier, 'T0');
+  assert.ok(attempt({ commands: ['rg --files'] }).ok);
+  const result = await preview(id);
+  assert.deepEqual(result.reminderPreview.patterns, ['rg --files']);
+  assert.equal(result.reminderPreview.available, false);
+  assert.equal(entry(), undefined);
+});
 
 test('面板提交的不同守卫不能被相同档位的标题吞掉', async t => {
   const { draft, propose, preview } = fixture(t);

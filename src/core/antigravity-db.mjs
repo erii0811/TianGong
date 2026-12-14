@@ -1618,6 +1618,7 @@ export function getConversationHierarchy(
       cols.has('killed') ? 'killed' : '0 AS killed',
       cols.has('status') ? 'status' : "'' AS status",
       cols.has('source') ? 'source' : "'' AS source",
+      cols.has('project_id') ? 'project_id' : "'' AS project_id",
       hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
       hasLastModified ? 'last_modified_time' : "'' AS last_modified_time",
       cols.has('raw_summary') ? 'raw_summary' : 'NULL AS raw_summary',
@@ -1869,6 +1870,7 @@ export function getConversationHierarchy(
       self: {
         conversationId,
         agentName: selfAgentName,
+        projectId: String(selfRow?.project_id || ''),
         parentConversationId: immediateParentId,
         forkParentConversationId: selfForkParentId,
         isForked: selfIsForked,
