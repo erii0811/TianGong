@@ -1,6 +1,6 @@
 /**
- * 天工 DSH Client 入口（M1 记忆管理 + M2 用量洞察与上下文槽位）
- * - 注册双语字典、Theme Token 样式、侧栏/行尾角标/主面板/详情页/右侧上下文页签/对话轮次条与完整设置页。
+ * 天工 DSH Client 入口（M1 记忆管理 + M2 用量洞察 + M3 会话检索与会话内记忆 + M4 开发服务管理）
+ * - 注册双语字典、Theme Token 样式、侧栏/行尾角标/主面板（4 页签）/详情页/右侧上下文页签/对话轮次条/输入框记忆速览/会话侧栏记忆段与完整设置页。
  * - 通过 React.useSyncExternalStore 订阅 `locale/change` 实现切换语言即时重渲染。
  */
 
@@ -13,6 +13,7 @@ import {
   PLUGIN_VERSION,
   RPC_CHANNELS,
   SLOTS,
+  UPSTREAM_MODULES_COUNT,
 } from '../shared/constants.mjs';
 import { callTiangongRpc } from '../rpc/carrier.mjs';
 import { createTranslator, registerTiangongLocale } from './i18n.js';
@@ -20,6 +21,8 @@ import { installTiangongStyles } from './styles.js';
 import { installTiangongPluginPage, TiangongSidebarIcon } from './slots/PluginPage.js';
 import { MemoryTab } from './panels/MemoryTab.js';
 import { UsageTab } from './panels/UsageTab.js';
+import { SearchTab } from './panels/SearchTab.js';
+import { DevServersTab } from './panels/DevServersTab.js';
 import { SettingsSection, createSettingsController } from './panels/SettingsSection.js';
 import {
   createMemoryStatsController,
@@ -28,6 +31,8 @@ import {
 } from './slots/SidebarTrailing.js';
 import { installRightContextTabSlot } from './slots/RightContextTab.js';
 import { installTurnTailBarSlot } from './slots/TurnTailBar.js';
+import { installComposerMemorySlot } from './slots/ComposerMemoryButton.js';
+import { installSessionMemorySectionSlot } from './slots/SessionMemorySection.js';
 
 const h = React.createElement;
 
@@ -43,6 +48,8 @@ const DSH_HOST_SERVICE_KEYS = Object.freeze([
   'storageDomain',
   'sessions',
   'agents',
+  'sessionQuery',
+  'deepseekAccount',
 ]);
 
 function getService(ctx, key) {
@@ -332,7 +339,7 @@ function ProbeStatusCard({ connection, probeController, t }) {
   const data = probeState.data;
   const services = summarizeServices(data?.dshServices);
   const nodeVersion = data?.nodeVersion ? `v${String(data.nodeVersion).replace(/^v/, '')}` : '—';
-  const upstreamCount = Number.isFinite(data?.upstreamModulesCount) ? data.upstreamModulesCount : 13;
+  const upstreamCount = Number.isFinite(data?.upstreamModulesCount) ? data.upstreamModulesCount : UPSTREAM_MODULES_COUNT;
 
   return h(
     'section',
@@ -567,6 +574,8 @@ function TiangongMainView({
   const tabs = [
     { id: 'usage', label: t('tabs.usage') },
     { id: 'memory', label: t('tabs.memory') },
+    { id: 'search', label: t('tabs.search') },
+    { id: 'devServers', label: t('tabs.devServers') },
   ];
 
   const handleMemoriesMutated = () => {
@@ -632,13 +641,24 @@ function TiangongMainView({
           onTodaySync: (todayData) => todayUsageController?.syncToday?.(todayData),
           onOpenSession,
         })
-      : h(MemoryTab, {
-          connection,
-          t,
-          settings: settingsState?.data,
-          onMemoriesMutated: handleMemoriesMutated,
-          onStatsLoaded: (stats) => memoryStatsController?.syncStats?.(stats),
-        }),
+      : activeTab === 'memory'
+        ? h(MemoryTab, {
+            connection,
+            t,
+            settings: settingsState?.data,
+            onMemoriesMutated: handleMemoriesMutated,
+            onStatsLoaded: (stats) => memoryStatsController?.syncStats?.(stats),
+          })
+        : activeTab === 'search'
+          ? h(SearchTab, {
+              connection,
+              onOpenSession,
+              t,
+            })
+          : h(DevServersTab, {
+              connection,
+              t,
+            }),
     h(ProbeStatusCard, { connection, probeController, t }),
   );
 }
@@ -890,6 +910,22 @@ export function apply(ctx) {
       disposers.push(
         installTurnTailBarSlot(ctx, {
           settingsController,
+          t,
+          localeStore,
+        }),
+      );
+
+      disposers.push(
+        installComposerMemorySlot(ctx, {
+          connection,
+          t,
+          localeStore,
+        }),
+      );
+
+      disposers.push(
+        installSessionMemorySectionSlot(ctx, {
+          connection,
           t,
           localeStore,
         }),

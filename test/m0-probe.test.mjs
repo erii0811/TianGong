@@ -31,10 +31,11 @@ const REPO_ROOT = resolve(__dirname, '..');
 const UPSTREAM_DIR = resolve(REPO_ROOT, 'src', 'upstream');
 
 const EXPECTED_UPSTREAM_EXPORTS = {
-  'atomic-fs.mjs': ['atomicWriteFileSync', 'withFileLockSync', 'readFileSyncWithRetry', 'appendFileSyncWithRetry'],
+  'atomic-fs.mjs': ['atomicWriteFileSync', 'withFileLockSync', 'acquireFileLockSync', 'readFileSyncWithRetry', 'appendFileSyncWithRetry'],
   'checked-json.mjs': ['checkJsonSource', 'parseLosslessJson', 'requireCredentialFree', 'parseCheckedJson'],
   'error-fingerprint.mjs': ['extractErrorFocusText', 'normalizeErrorText', 'computeErrorFingerprint', 'classifyErrorCategory'],
   'evolution-contract.mjs': ['compareMemoryDeliveryPriority', 'computeMemoryReviewDueMs'],
+  'managed-temp.mjs': ['sameTempObject', 'sameTempFile', 'tempOwner', 'withProbeDirectory'],
   'memory-delivery-format.mjs': ['estimateInjectionTokens', 'renderSessionStartIndex', 'selectSubSessionEntries', 'renderSubSessionIndex', 'renderReminderBlock'],
   'memory-file-guard.mjs': ['listMemoryFileIssues', 'clearMemoryFileIssue', 'backupMemoryEdit', 'noteMemoryFileIssue', 'requireVerifiedBackup'],
   'memory-files.mjs': ['serializeMemoryFile', 'parseMemoryFile', 'writeMemoryFile', 'readMemoryFile', 'renderMemoryIndex'],
@@ -153,13 +154,13 @@ function createMockHostContext({ withEffect = true, services = {} } = {}) {
 }
 
 describe('M0 Upstream Modules', () => {
-  it('all 13 src/upstream/*.mjs modules dynamically import and expose expected functions', async () => {
+  it('all 14 src/upstream/*.mjs modules dynamically import and expose expected functions', async () => {
     const actualFiles = readdirSync(UPSTREAM_DIR)
       .filter((entry) => entry.endsWith('.mjs'))
       .sort();
     const expectedFiles = Object.keys(EXPECTED_UPSTREAM_EXPORTS).sort();
 
-    assert.equal(actualFiles.length, 13);
+    assert.equal(actualFiles.length, 14);
     assert.deepEqual(actualFiles, expectedFiles);
 
     const imported = {};
@@ -490,7 +491,7 @@ describe('M0 Probe RPC', () => {
     assert.equal(res.value.pluginId, PLUGIN_ID);
     assert.equal(res.value.nodeVersion, process.versions.node);
     assert.equal(res.value.upstreamModulesCount, UPSTREAM_MODULES_COUNT);
-    assert.equal(res.value.upstreamModulesCount, 13);
+    assert.equal(res.value.upstreamModulesCount, 14);
     assert.equal(res.value.ready, true);
     assert.ok(Number.isFinite(Date.parse(res.value.timestamp)));
 
@@ -504,6 +505,8 @@ describe('M0 Probe RPC', () => {
       storageDomain: true,
       sessions: true,
       agents: false,
+      sessionQuery: false,
+      deepseekAccount: false,
     });
   });
 
@@ -525,6 +528,8 @@ describe('M0 Probe RPC', () => {
       storageDomain: false,
       sessions: true,
       agents: false,
+      sessionQuery: false,
+      deepseekAccount: false,
     });
   });
 
@@ -666,7 +671,7 @@ describe('M0 Host Plugin Entry', () => {
 
   it('importing scripts/sync-upstream.mjs does not trigger sync side effects', () => {
     assert.equal(Array.isArray(UPSTREAM_WHITELIST), true);
-    assert.equal(UPSTREAM_WHITELIST.length, 13);
+    assert.equal(UPSTREAM_WHITELIST.length, 14);
   });
 
   it('supports fallback synchronous cleanup when ctx.effect is absent and custom internals injection', async () => {

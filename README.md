@@ -1,21 +1,50 @@
 # 天工 DSH（`@erii0811/tiangong-dsh`）
 
-面向 **DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`)** 原生重写的天工插件包，提供双根目录 Markdown 记忆管理、按需上下文召回与单会话/跨会话用量洞察能力。
+面向 **DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`)** 原生重写的天工插件包，提供双根目录 Markdown 记忆管理与按需召回、单会话/跨会话用量洞察与全文检索、账号余额与一次性预算提醒、事中安全围栏与非阻断命令纠偏，以及写隔离的工作区开发服务器管理能力。
 
+- **当前版本**：`0.2.0-alpha.0`
 - **许可证**：`GPL-3.0-only`（完整文本见 [LICENSE](LICENSE)）
-- **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），仅复用其与宿主无关的 13 个核心模块源码（见 [docs/REUSE.md](docs/REUSE.md)）。
+- **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），已同步至上游 **`v0.28.0`**（`upstream/main@9444d2f`），仅零修改复用其与宿主无关的 **14 个**核心模块源码（新增 `managed-temp.mjs`，见 [docs/REUSE.md](docs/REUSE.md)）。
 
 ## 里程碑与当前状态
 
-当前版本为 `0.1.0-alpha.0`（**M0 底座阶段**）：
+当前版本为 `0.2.0-alpha.0`（**M0–M4 全部核心能力已落地**）：
 
 | 阶段 | 状态 | 内容摘要 |
 | --- | --- | --- |
-| **M0** | 进行中 | 纯净 DSH Bundle 结构、13 个上游白名单模块零修改复用、Loopback 安全 RPC 载体（`/api/tiangong-dsh/probe`）、Host/Client 最小探针与构建校验管线 |
-| **M1** | 计划中 | 双根目录 Markdown 记忆（`<workspace>/.tiangong-dsh/memory` & `~/.dsh/tiangong/memory`）、5 个 `memory_*` 工具、首轮 `systemPrompt.section` 冻结索引、报错/路径/关键词触发提醒、可选只读挂载 `~/.tiangong/memory`、记忆管理界面 |
-| **M2** | 计划中 | 复用 DSH 原生 `tokenUsage` / `contextPressure` / `contextBreakdown` / `sessionStats` 与自定义 `tiangongUsage` 投影，交付主面板「用量洞察」（`1d/7d/30d`、SVG 热力图、模型分布、跨会话排行）、右侧「上下文」页签与对话轮次条 |
+| **M0** | 已落地 | 纯净 DSH Bundle 结构、14 个上游白名单模块零修改复用、Loopback 安全 RPC 载体（`/api/tiangong-dsh/probe`）、Host/Client 探针与构建校验管线 |
+| **M1** | 已落地 | 双根目录 Markdown 记忆（`<workspace>/.tiangong-dsh/memory` & `~/.dsh/tiangong/memory`）、5 个 `memory_*` 工具、首轮 `systemPrompt.section` 冻结索引、报错/路径/关键词触发提醒、可选只读挂载 `~/.tiangong/memory` 与「记忆管理」页签 |
+| **M2** | 已落地 | 复用 DSH 原生 `tokenUsage` / `contextPressure` / `contextBreakdown` / `sessionStats` 与自建 `tiangongUsage` 增量投影，交付主面板「用量洞察」（`1d/7d/30d/all`、90 天 SVG 热力图、模型分布、跨会话排行、可选本地价格表估算）、右侧「上下文」页签与对话轮次行内用量条 |
+| **M2.5** | 已落地 | 对齐上游 v0.27–v0.28 语义：首轮 `taskText` 相关度排序（单会话冻结防破 KV Cache）、冷索引约定查找边界提示、按记忆版本去重与同轮 `memory_get` 全文抑重、只读路径过滤、Bidi 隐蔽字符切点凭据脱敏、O(N) 放行标记解析及非阻断命令语法与重复失败纠偏 |
+| **M3** | 已落地 | P3 事中安全围栏与 `git commit` 审查门禁（`tools/pre-execute` 返回 `ask`，支持 `#allow-danger`/`#skip-review` 单轮放行）、接入 `sessionQuery` 的「会话检索」页签、接入 `deepseekAccount` 的「账户余额与预算」卡与一次性低余额提醒、输入框右侧记忆速览浮层及会话内记忆分栏 |
+| **M4** | 已落地 | P4 开发服务器管理：5 个 `dev_server_*` 工具、`/api/tiangong-dsh/dev-servers` Loopback RPC、进程树生命周期管理、脱敏环形日志缓冲、Loopback 就绪探针、只读项目脚本探测、主面板第 4 页签「开发服务」，以及仅写 `.tiangong-dsh/launch.json` 的严格写入隔离 |
 
-> **明确边界**：本仓库**不移植** Antigravity 专属能力（配额守卫、3P 模型池、多账号隔离、CDP/Sidecar、Swarm 编排/接力、Google Flow 生图等），也不向 `~/.tiangong` 写入任何数据。
+## 核心功能概览
+
+### 1. 主面板 4 页签与原生界面槽位
+- **主面板 4 页签**（左侧栏「天工」入口，`main` 槽位 `tiangong`）：
+  1. **用量洞察**：顶部集成「账户余额与预算」卡（接入 `deepseekAccount`，60 秒缓存，余额不可知绝不按 0 计或阻断对话），支持 `1d / 7d / 30d / all` 跨会话汇总、90 天活动热力图、按模型分布筛选与会话排行跳转。
+  2. **记忆管理**：项目级与全局级 Markdown 记忆的检索、筛选、新建、编辑、置顶、启用/停用与行内二次确认删除；可选只读挂载 `~/.tiangong/memory`。
+  3. **会话检索**：基于 DSH 原生 `sessionQuery` 对历史与活跃会话执行全文检索与不透明游标翻页，支持展开详情与一键打开会话。
+  4. **开发服务**：管理当前工作区开发服务（启停、查看/刷新行内脱敏日志、新增/编辑、非只读条目行内二次确认删除）并展示只读自动探测候选（一键采纳写入 `.tiangong-dsh/launch.json`）。
+- **会话内记忆交互与上下文洞察槽位**：
+  - `conversation.input.right`：输入框右侧「记忆」速览按钮与非阻塞浮层（Esc/外部点击关闭、焦点归还）。
+  - `conversation.session.panel.section`：单会话面板「天工记忆」分栏（支持快速筛选与展开正文/触发器）。
+  - `sidebar.right.pane.tab`：单会话右侧「上下文」实时占用、构成条、缓存命中与估算成本页签。
+  - `conversation.chat.turnTail`：每轮回复末尾展示 Token、缓存命中、耗时与可选估算成本微条。
+  - `sidebar.panellist.trailing` / `plugins.detail.actions` / `settings.section`：侧栏行尾静默角标、插件详情页快捷打开按钮与完整配置页（含记忆、界面角标、事中安全围栏开关、余额低水位阈值与可编辑模型价格表）。
+
+### 2. P3 事中安全围栏与命令纠偏
+- **安全围栏（`tools/pre-execute`）**：严格遵守 `cancel / deny > ask > allow` 单调收紧合并原则，默认拦截 4 类高危操作（递归强删、明文读取凭据/私钥、破坏性 SQL、危险 Git 历史改写）与 `git commit` 提交前审查并返回 `ask`；仅真实用户正文中的 `#allow-danger` / `#skip-review`（剥离围栏代码块、行内代码、引用行与引号短语）可单轮放行。
+- **非阻断命令纠偏（`tools/post-execute`）**：遇到已校准的引号/heredoc 等语法错误或连续两次同类诊断失败（`option` / `package` / `path`）时，追加脱敏建议消息，绝不拦截命令。
+
+### 3. P4 开发服务器与严格写隔离边界
+- **只读继承、隔离写入**：
+  - 开发服务器配置写入（新增、编辑、采纳、删除）**仅允许**写入 `<workspace>/.tiangong-dsh/launch.json`，**只读继承** `<workspace>/.tiangong/launch.json`（只读来源条目显式标记继承徽章、隐藏删除按钮，编辑保存时覆写到 `.tiangong-dsh/launch.json`，绝不改动 `.tiangong/` 原文件）。
+  - 外部记忆源 `~/.tiangong/memory` 即使开启挂载也仅限**只读**浏览与检索，**绝不**向 `~/.tiangong` 或 `<workspace>/.tiangong/` 写入、修改或删除任何文件。
+- **安全与零残留**：配置与日志全量经过 `src/upstream/privacy-redact.mjs`（含 Bidi 隐蔽字符切点感知）检测拒止与脱敏；临时 `env` 仅在进程内存传递、绝不落盘；`readyUrl` 就绪探针仅限 loopback 地址；卸载或禁用插件时清理全部由天工启动的子进程树、路由、工具与状态缓存。
+
+> **明确边界**：本仓库**不移植** Antigravity 专属能力（配额守卫、3P 模型池、多账号隔离、CDP/Sidecar、Swarm 编排/接力、Google Flow 生图等），也不向 `~/.tiangong` 或 `<workspace>/.tiangong/` 写入任何数据。
 
 ## 目录结构
 
@@ -26,11 +55,13 @@
 ├── icon.svg                  # 插件图标（基于 assets/logo.svg 延伸设计）
 ├── locale/
 │   ├── zh-CN.json            # 简体中文词典（与 en-US 键集合严格对齐）
-│   └── en-US.json            # 英文词典
+│   ├── en-US.json            # 英文词典
+│   ├── zh.json               # DSH 插件市场中文元信息
+│   └── en.json               # DSH 插件市场英文元信息
 ├── docs/
 │   ├── DETAIL.md             # DSH 插件详情页中英说明
 │   ├── preview.svg           # 适配浅/深色模式的预览矢量图
-│   ├── REUSE.md              # 13 个上游白名单模块 SHA-256 复用登记表
+│   ├── REUSE.md              # 14 个上游白名单模块 SHA-256 复用登记表
 │   ├── PLAN-dsh.md           # 原生重写整体架构与阶段规划
 │   └── p0-findings.md        # DSH 0.3.0-rc.1 实时契约验证结论
 ├── scripts/
@@ -38,12 +69,17 @@
 │   ├── verify-package.mjs    # 包清单、必需文件、Client 外壳、安全边界与字典对齐校验
 │   └── sync-upstream.mjs     # 上游白名单模块同步与 SHA-256 校验（--check）
 ├── src/
-│   ├── upstream/             # 13 个零修改上游核心模块（GPL-3.0-only）
+│   ├── upstream/             # 14 个零修改上游核心模块（v0.28.0 @ 9444d2f，GPL-3.0-only）
 │   └── dsh/
 │       ├── shared/           # Host/Client 共享常量与轻量 Schema 工具
-│       ├── rpc/              # Loopback 安全 RPC 载体与各通道处理器
+│       ├── config/           # storageDomain 配置与元数据持久化仓库（含原子 JSON 回退）
+│       ├── memory/           # 双根 Markdown 记忆、5 工具、首轮冻结索引与情境提醒
+│       ├── usage/            # tiangongUsage 投影、增量聚合、价格估算、sessionQuery 检索与余额提醒
+│       ├── guards/           # 会话输入追踪、放行标记解析、命令纠偏与 P3 安全围栏
+│       ├── dev-servers/      # P4 开发服务器配置隔离、项目探测、端口探针、脱敏日志与进程树监督
+│       ├── rpc/              # Loopback 安全 RPC 载体与 5 通道处理器（probe/memory/settings/usage/dev-servers）
 │       ├── host/             # DSH Host Cordis 插件入口
-│       └── client/           # DSH Client 入口、i18n、样式（--dsw-alias-*）与槽位组件
+│       └── client/           # DSH Client 入口、i18n、样式（--dsw-alias-*）与面板/槽位组件
 └── test/                     # Node 内置 node:test 自动化测试
 ```
 
@@ -61,7 +97,7 @@ npm run build
 # 3. 运行自动化单测
 npm test
 
-# 4. 校验 src/upstream/ 与 docs/REUSE.md SHA-256 一致性
+# 4. 校验 src/upstream/（14 模块）与 docs/REUSE.md SHA-256 一致性
 npm run verify:upstream
 
 # 5. 校验包结构、Client 加载器外壳、无 innerHTML/明文凭据与多语言字典对齐
@@ -79,7 +115,7 @@ npm run check
 dsh plugin --profile tiangong-dev add .
 ```
 
-启动隔离 `dsh web` 后，可在左侧栏「天工」图标进入主面板查看 M0 Host 探针连通性与脱敏自检结果。
+启动隔离 `dsh web` 后，可在左侧栏「天工」图标进入主面板查看用量洞察（含余额卡）、记忆管理、会话检索、开发服务及 Host 探针自检状态。
 
 ## 版权与致谢
 

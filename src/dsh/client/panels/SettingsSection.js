@@ -81,6 +81,8 @@ const DSH_HOST_SERVICE_KEYS = Object.freeze([
   'storageDomain',
   'sessions',
   'agents',
+  'sessionQuery',
+  'deepseekAccount',
 ]);
 
 function buildDefaultSettings() {
@@ -104,6 +106,12 @@ function buildDefaultSettings() {
       costEnabled: false,
       currency: 'CNY',
       priceTable: JSON.parse(JSON.stringify(DEFAULT_PRICE_TABLE)),
+      balanceAlertThreshold: 0,
+    },
+    guards: {
+      commandRetryEnabled: true,
+      dangerousCommandEnabled: true,
+      commitReviewEnabled: true,
     },
   };
 }
@@ -170,11 +178,22 @@ function mergeWithDefaults(raw) {
   const mem = raw.memory && typeof raw.memory === 'object' ? raw.memory : {};
   const ui = raw.ui && typeof raw.ui === 'object' ? raw.ui : {};
   const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage : {};
+  const guards = raw.guards && typeof raw.guards === 'object' ? raw.guards : {};
 
   const maxTokens = Number(mem.maxIndexTokens);
   const clampedTokens = Number.isFinite(maxTokens)
     ? Math.min(MEMORY_LIMITS.maxMaxIndexTokens, Math.max(MEMORY_LIMITS.minMaxIndexTokens, Math.trunc(maxTokens)))
     : defaults.memory.maxIndexTokens;
+
+  const rawThreshold = usage.balanceAlertThreshold;
+  const invalidThreshold = typeof rawThreshold === 'boolean'
+    || rawThreshold === null
+    || rawThreshold === undefined
+    || (typeof rawThreshold === 'string' && rawThreshold.trim() === '');
+  const parsedThreshold = invalidThreshold ? Number.NaN : Number(rawThreshold);
+  const balanceAlertThreshold = Number.isFinite(parsedThreshold) && parsedThreshold >= 0 && parsedThreshold <= 1e7
+    ? parsedThreshold
+    : defaults.usage.balanceAlertThreshold;
 
   return {
     memory: {
@@ -205,6 +224,18 @@ function mergeWithDefaults(raw) {
       priceTable: usage.priceTable && typeof usage.priceTable === 'object'
         ? usage.priceTable
         : defaults.usage.priceTable,
+      balanceAlertThreshold,
+    },
+    guards: {
+      commandRetryEnabled: typeof guards.commandRetryEnabled === 'boolean'
+        ? guards.commandRetryEnabled
+        : defaults.guards.commandRetryEnabled,
+      dangerousCommandEnabled: typeof guards.dangerousCommandEnabled === 'boolean'
+        ? guards.dangerousCommandEnabled
+        : defaults.guards.dangerousCommandEnabled,
+      commitReviewEnabled: typeof guards.commitReviewEnabled === 'boolean'
+        ? guards.commitReviewEnabled
+        : defaults.guards.commitReviewEnabled,
     },
   };
 }
@@ -213,7 +244,7 @@ function extractSettingsPayload(value) {
   if (value && typeof value === 'object') {
     const rawSettings = value.settings && typeof value.settings === 'object'
       ? value.settings
-      : (value.memory || value.ui || value.usage ? value : null);
+      : (value.memory || value.ui || value.usage || value.guards ? value : null);
     const legacyStatus = value.legacyStatus
       ?? value.legacySource
       ?? value.legacy
@@ -563,6 +594,10 @@ export function SettingsSection({
   const [tokenError, setTokenError] = React.useState('');
   const [pathDraft, setPathDraft] = React.useState(String(settings.memory.legacyTiangongPath || ''));
   const [currencyDraft, setCurrencyDraft] = React.useState(String(settings.usage?.currency || 'CNY'));
+  const [thresholdDraft, setThresholdDraft] = React.useState(
+    String(settings.usage?.balanceAlertThreshold ?? 0),
+  );
+  const [thresholdError, setThresholdError] = React.useState(false);
   const [priceRowsDraft, setPriceRowsDraft] = React.useState(() => priceTableToRows(settings.usage?.priceTable));
   const [newModelDraft, setNewModelDraft] = React.useState(createEmptyNewModelDraft);
   const [priceError, setPriceError] = React.useState('');
@@ -600,6 +635,11 @@ export function SettingsSection({
     setCurrencyDraft(String(settings.usage?.currency || 'CNY'));
     setPriceError('');
   }, [settings.usage?.currency]);
+
+  React.useEffect(() => {
+    setThresholdDraft(String(settings.usage?.balanceAlertThreshold ?? 0));
+    setThresholdError(false);
+  }, [settings.usage?.balanceAlertThreshold]);
 
   React.useEffect(() => {
     setPriceRowsDraft(priceTableToRows(settings.usage?.priceTable));
@@ -641,9 +681,11 @@ export function SettingsSection({
     setTokenDraft(String(nextSettings.memory?.maxIndexTokens ?? MEMORY_LIMITS.defaultMaxIndexTokens));
     setPathDraft(String(nextSettings.memory?.legacyTiangongPath || ''));
     setCurrencyDraft(String(nextSettings.usage?.currency || 'CNY'));
+    setThresholdDraft(String(nextSettings.usage?.balanceAlertThreshold ?? 0));
     setPriceRowsDraft(priceTableToRows(nextSettings.usage?.priceTable));
     setNewModelDraft(createEmptyNewModelDraft());
     setTokenError('');
+    setThresholdError(false);
     setPriceError('');
   };
 
@@ -691,6 +733,20 @@ export function SettingsSection({
     const updated = await applyPatch({ memory: { legacyTiangongPath: cleaned } });
     if (mountedRef.current && updated) {
       setPathDraft(String(updated.memory?.legacyTiangongPath || ''));
+    }
+  };
+
+  const handleApplyThreshold = async () => {
+    const trimmed = thresholdDraft.trim();
+    const parsed = trimmed ? Number(trimmed) : Number.NaN;
+    if (!trimmed || !Number.isFinite(parsed) || parsed < 0 || parsed > 1e7) {
+      setThresholdError(true);
+      return;
+    }
+    setThresholdError(false);
+    const updated = await applyPatch({ usage: { balanceAlertThreshold: parsed } });
+    if (mountedRef.current && updated) {
+      setThresholdDraft(String(updated.usage?.balanceAlertThreshold ?? parsed));
     }
   };
 
@@ -1386,6 +1442,119 @@ export function SettingsSection({
         h(
           'div',
           { className: 'tg-dsh-cardHeading' },
+          h('h3', { className: 'tg-dsh-cardTitle' }, t('settings.guards.title')),
+          h('p', { className: 'tg-dsh-cardSubtitle' }, t('settings.guards.subtitle')),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-cardActions' },
+          h(
+            'div',
+            {
+              className: 'tg-dsh-saveFeedback',
+              'data-tone': saveFeedbackTone,
+              role: 'status',
+              'aria-live': 'polite',
+            },
+            settingsState.saveStatus === 'saving'
+              ? h('span', { className: 'tg-dsh-spinner', 'aria-hidden': true })
+              : null,
+            h('span', null, saveFeedbackText),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'tg-dsh-settingList' },
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.guards.commandRetry')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.guards.commandRetryHint')),
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            renderToggleSwitch({
+              label: t('settings.guards.commandRetry'),
+              checked: settings.guards?.commandRetryEnabled !== false,
+              disabled: isSaving,
+              onLabel: t('settings.toggleOn'),
+              offLabel: t('settings.toggleOff'),
+              onToggle: () => {
+                void applyPatch({
+                  guards: { commandRetryEnabled: !(settings.guards?.commandRetryEnabled !== false) },
+                });
+              },
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.guards.dangerousCommand')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.guards.dangerousCommandHint')),
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            renderToggleSwitch({
+              label: t('settings.guards.dangerousCommand'),
+              checked: settings.guards?.dangerousCommandEnabled !== false,
+              disabled: isSaving,
+              onLabel: t('settings.toggleOn'),
+              offLabel: t('settings.toggleOff'),
+              onToggle: () => {
+                void applyPatch({
+                  guards: { dangerousCommandEnabled: !(settings.guards?.dangerousCommandEnabled !== false) },
+                });
+              },
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('span', { className: 'tg-dsh-settingLabel' }, t('settings.guards.commitReview')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.guards.commitReviewHint')),
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            renderToggleSwitch({
+              label: t('settings.guards.commitReview'),
+              checked: settings.guards?.commitReviewEnabled !== false,
+              disabled: isSaving,
+              onLabel: t('settings.toggleOn'),
+              offLabel: t('settings.toggleOff'),
+              onToggle: () => {
+                void applyPatch({
+                  guards: { commitReviewEnabled: !(settings.guards?.commitReviewEnabled !== false) },
+                });
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'tg-dsh-card' },
+      h(
+        'div',
+        { className: 'tg-dsh-cardHeader' },
+        h(
+          'div',
+          { className: 'tg-dsh-cardHeading' },
           h('h3', { className: 'tg-dsh-cardTitle' }, t('settings.usageHeading')),
           h('p', { className: 'tg-dsh-cardSubtitle' }, t('settings.usageSubtitle')),
         ),
@@ -1456,6 +1625,58 @@ export function SettingsSection({
                 void applyPatch({ usage: { costEnabled: !settings.usage?.costEnabled } });
               },
             }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'tg-dsh-settingItem' },
+          h(
+            'div',
+            { className: 'tg-dsh-settingInfo' },
+            h('label', {
+              className: 'tg-dsh-settingLabel',
+              htmlFor: 'tg-dsh-usage-balance-threshold',
+            }, t('settings.usage.balanceThresholdLabel')),
+            h('p', { className: 'tg-dsh-settingDesc' }, t('settings.usage.balanceThresholdHint')),
+            thresholdError
+              ? h(
+                  'span',
+                  { className: 'tg-dsh-pingResult', 'data-tone': 'error', role: 'alert' },
+                  t('settings.usage.balanceThresholdHint'),
+                )
+              : null,
+          ),
+          h(
+            'div',
+            { className: 'tg-dsh-settingControl' },
+            h('input', {
+              id: 'tg-dsh-usage-balance-threshold',
+              type: 'number',
+              className: 'tg-dsh-input tg-dsh-numberInput tg-dsh-tabular',
+              min: 0,
+              max: 10000000,
+              step: 'any',
+              value: thresholdDraft,
+              onChange: (event) => {
+                setThresholdDraft(event.target.value);
+                if (thresholdError) setThresholdError(false);
+              },
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' && !isSaving) {
+                  void handleApplyThreshold();
+                }
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'tg-dsh-button',
+                disabled: isSaving,
+                onClick: () => { void handleApplyThreshold(); },
+              },
+              t('settings.apply'),
+            ),
           ),
         ),
         h(

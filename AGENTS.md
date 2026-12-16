@@ -12,7 +12,7 @@
 
 ## 2. 目录边界与上游白名单纪律
 
-- **`src/upstream/`（严禁手工修改）**：从上游 `jlxzl/TianGong` 原样同步的 13 个零第三方依赖模块，受 `docs/REUSE.md` SHA-256 账本约束。任何行为适配必须在 `src/dsh/` 外包实现。需要核验或同步上游时运行：
+- **`src/upstream/`（严禁手工修改）**：从上游 `jlxzl/TianGong` 原样同步的 14 个零第三方依赖模块，受 `docs/REUSE.md` SHA-256 账本约束。任何行为适配必须在 `src/dsh/` 外包实现。需要核验或同步上游时运行：
   - `npm run verify:upstream`
   - `npm run sync:upstream`
 - **`src/dsh/`**：DSH 原生实现目录（`shared/`、`rpc/`、`host/`、`client/`）。

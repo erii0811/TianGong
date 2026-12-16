@@ -46,6 +46,12 @@ function buildDefaultSettings() {
       costEnabled: false,
       currency: 'CNY',
       priceTable: JSON.parse(JSON.stringify(DEFAULT_PRICE_TABLE)),
+      balanceAlertThreshold: 0,
+    },
+    guards: {
+      commandRetryEnabled: true,
+      dangerousCommandEnabled: true,
+      commitReviewEnabled: true,
     },
   };
 }

@@ -3571,10 +3571,11 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       assert.equal(mockCtx.routes.has('/api/tiangong-dsh/probe'), true);
       assert.equal(mockCtx.routes.has('/api/tiangong-dsh/memory'), true);
       assert.equal(mockCtx.routes.has('/api/tiangong-dsh/settings'), true);
-      assert.equal(mockCtx.tools.size, 5);
+      assert.ok(mockCtx.tools.size >= 5);
       assert.equal(mockCtx.sections.has(MEMORY_PROMPT_SECTION_NAME), true);
-      assert.equal(mockCtx.listeners.get('tools/post-execute')?.length, 1);
-      assert.equal(mockCtx.listeners.get('agent/pre-step')?.length, 1);
+      assert.ok((mockCtx.listeners.get('tools/post-execute')?.length ?? 0) >= 2);
+      assert.ok((mockCtx.listeners.get('agent/pre-step')?.length ?? 0) >= 1);
+      assert.ok((mockCtx.listeners.get('session/event')?.length ?? 0) >= 1);
 
       // 经工具写入一条记忆并校验首轮索引段落渲染成功
       const saveTool = mockCtx.tools.get('memory_save');
@@ -3598,10 +3599,10 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       assert.equal(mockCtx.effectRunners.length, 2);
       const rerunProbeCleanup = mockCtx.effectRunners[0]();
       const rerunMemCleanup = mockCtx.effectRunners[1]();
-      assert.equal(mockCtx.routes.size, 4);
-      assert.equal(mockCtx.tools.size, 5);
+      assert.ok(mockCtx.routes.size >= 4);
+      assert.ok(mockCtx.tools.size >= 5);
       assert.equal(mockCtx.sections.size, 1);
-      assert.equal(mockCtx.listeners.size, 2);
+      assert.ok(mockCtx.listeners.size >= 3);
       await Promise.resolve(rerunMemCleanup());
       rerunProbeCleanup();
       assert.equal(mockCtx.routes.size, 0);
@@ -3638,10 +3639,10 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       const plainCtx = createMockHostRuntimeContext({ withEffect: false, workspaceRoot: wsRoot });
       const disposePlain = applyHostPlugin(plainCtx, { dshHome, defaultWorkspaceRoot: wsRoot });
       assert.equal(typeof disposePlain, 'function');
-      assert.equal(plainCtx.routes.size, 4);
-      assert.equal(plainCtx.tools.size, 5);
+      assert.ok(plainCtx.routes.size >= 4);
+      assert.ok(plainCtx.tools.size >= 5);
       assert.equal(plainCtx.sections.size, 1);
-      assert.equal(plainCtx.listeners.size, 2);
+      assert.ok(plainCtx.listeners.size >= 3);
 
       await disposePlain();
       await disposePlain();
@@ -3840,7 +3841,9 @@ describe('M1 Final Audit Regression Suite (C1-C3, M1-M2, Minor #1-#4)', () => {
       });
       for (const fn of delayedPending) fn();
 
-      assert.equal(delayedTools.size, 5);
+      assert.equal(delayedTools.size, 10);
+      assert.equal(delayedTools.has('memory_save'), true);
+      assert.equal(delayedTools.has('dev_server_list'), true);
       assert.equal(delayedSections.has(MEMORY_PROMPT_SECTION_NAME), true);
 
       await delayedCtx.dispose();

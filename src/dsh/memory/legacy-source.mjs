@@ -206,10 +206,10 @@ function scanLegacyDir(dirPath, realMemRoot, { source, scope }) {
     const fallbackUpdatedMs = Math.trunc(st.mtimeMs || fallbackCreatedMs);
     const createdMs = resolveTimestampMs(parsed.created, fallbackCreatedMs);
     const updatedMs = resolveTimestampMs(parsed.updated, fallbackUpdatedMs);
-    const rawTitle = stripControlAndBidi(parsed.title || '').trim();
-    const fallbackTitle = stripControlAndBidi(basename(name, extname(name))).trim() || 'Untitled';
+    const rawTitle = redactTextForOutput(parsed.title || '').trim();
+    const fallbackTitle = redactTextForOutput(basename(name, extname(name))).trim() || 'Untitled';
     const memoryType = MEMORY_TYPES.includes(parsed.memoryType) ? parsed.memoryType : 'lesson';
-    const origin = redactTextForOutput(stripControlAndBidi(parsed.source || 'tiangong-legacy').trim() || 'tiangong-legacy');
+    const origin = redactTextForOutput(parsed.source || 'tiangong-legacy').trim() || 'tiangong-legacy';
 
     out.push(redactMemoryRecord({
       key: `${source}:${name}`,
@@ -219,10 +219,10 @@ function scanLegacyDir(dirPath, realMemRoot, { source, scope }) {
       readOnly: true,
       memoryType,
       title: rawTitle || fallbackTitle,
-      description: stripControlAndBidi(parsed.description || '').trim(),
-      body: stripControlAndBidi(parsed.body || '').trim(),
-      why: stripControlAndBidi(parsed.why || '').trim(),
-      howToApply: stripControlAndBidi(parsed.howToApply || '').trim(),
+      description: redactTextForOutput(parsed.description || '').trim(),
+      body: redactTextForOutput(parsed.body || '').trim(),
+      why: redactTextForOutput(parsed.why || '').trim(),
+      howToApply: redactTextForOutput(parsed.howToApply || '').trim(),
       fileName: name,
       filePath,
       contentHash: parsed.contentHash || hashMemoryFileBytes(filePath),

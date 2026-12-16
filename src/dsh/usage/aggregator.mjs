@@ -1515,8 +1515,8 @@ export function createUsageAggregator({
       ...buildEmptyOverviewResponse({
         range: q.range,
         sortBy: q.sortBy,
-        query: q.query,
-        model: q.model,
+        query: redactTextForOutput(q.query),
+        model: redactTextForOutput(q.model),
         costEnabled: usageSettings.costEnabled,
         currency: usageSettings.currency,
         nowMs: now,

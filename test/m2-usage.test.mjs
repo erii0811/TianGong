@@ -2816,11 +2816,12 @@ describe('Suite 6: Host Total Integration & Zero-Residue Disposal', () => {
       const ret = applyHostPlugin(ctx, { dshHome, memoryOnly: true });
       assert.equal(ret, undefined);
       assert.equal(ctx.effectRunners.length, 2);
-      assert.equal(ctx.routes.size, 4);
+      assert.equal(ctx.routes.size, 5);
       assert.ok(ctx.routes.has('/api/tiangong-dsh/probe'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/memory'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/settings'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/usage'));
+      assert.ok(ctx.routes.has('/api/tiangong-dsh/dev-servers'));
       assert.equal(registeredProjections.length, 0);
 
       // 延迟注入 sessionProjections
@@ -2902,7 +2903,7 @@ describe('Suite 6: Host Total Integration & Zero-Residue Disposal', () => {
       });
       const stopAllHost = applyHostPlugin(syncHostCtx, { dshHome, memoryOnly: true });
       assert.equal(typeof stopAllHost, 'function');
-      assert.equal(syncHostCtx.routes.size, 4);
+      assert.equal(syncHostCtx.routes.size, 5);
       await stopAllHost();
       assert.equal(syncHostCtx.routes.size, 0);
       assert.equal(syncProjDisposed, true);

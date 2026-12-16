@@ -6,6 +6,7 @@
  */
 
 import { RPC_PREFIX } from '../shared/constants.mjs';
+import { redactTextForOutput } from '../memory/types.mjs';
 
 const VALID_CHANNEL_RE = /^\/[A-Za-z0-9._~-]+$/;
 const INVALID_AUTHORITY_RE = /[\u0000-\u0020\u007f/@?#\\]/;
@@ -147,12 +148,14 @@ export function registerTiangongRpc(ctx, channel, handler, options = {}) {
         const result = await handler(call.method, call.payload, request.signal);
         return makeRpcResponse(rpcId, result);
       } catch (err) {
-        logger?.warn?.(`[tiangong-rpc] ${endpoint}.${call.method} failed: ${err?.message ?? err}`);
+        const safeMethod = redactTextForOutput(String(call.method));
+        const safeMessage = redactTextForOutput(err instanceof Error ? err.message : String(err));
+        logger?.warn?.(`[tiangong-rpc] ${endpoint}.${safeMethod} failed: ${safeMessage}`);
         return makeRpcResponse(rpcId, {
           ok: false,
           error: {
             code: typeof err?.code === 'string' ? err.code : 'tiangong/internal',
-            message: err instanceof Error ? err.message : String(err),
+            message: safeMessage,
             details: {},
           },
         });

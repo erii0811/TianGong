@@ -18,7 +18,14 @@ export const USAGE_RPC_METHODS = Object.freeze({
   today: 'usage.today',
   sessionDetail: 'usage.sessionDetail',
   refresh: 'usage.refresh',
+  search: 'usage.search',
+  balance: 'usage.balance',
 });
+
+export const DEFAULT_SESSION_SEARCH_LIMIT = 20;
+export const MAX_SESSION_SEARCH_LIMIT = 50;
+export const MAX_SESSION_SEARCH_QUERY_CHARS = 300;
+export const MAX_SESSION_SEARCH_CURSOR_CHARS = 1024;
 
 /** 支持的时间窗口与排行排序口径 */
 export const USAGE_RANGES = Object.freeze(['1d', '7d', '30d', 'all']);
@@ -536,6 +543,22 @@ export function normalizeSessionDetailQuery(payload) {
     throw err;
   }
   return { sessionId };
+}
+
+/**
+ * 归一化 `usage.search` RPC 请求入参（游标保持不透明字符串原样透传）。
+ */
+export function normalizeSessionSearchQuery(payload) {
+  const p = isPlainRecord(payload) ? payload : {};
+  const query = typeof p.query === 'string' ? p.query.trim().slice(0, MAX_SESSION_SEARCH_QUERY_CHARS) : '';
+  const rawLimit = Number(p.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(MAX_SESSION_SEARCH_LIMIT, Math.max(1, Math.trunc(rawLimit)))
+    : DEFAULT_SESSION_SEARCH_LIMIT;
+  const cursor = typeof p.cursor === 'string' && p.cursor.length > 0 && p.cursor.length <= MAX_SESSION_SEARCH_CURSOR_CHARS
+    ? p.cursor
+    : null;
+  return { query, limit, cursor };
 }
 
 /**

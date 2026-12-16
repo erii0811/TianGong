@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "TianGong",
-    "description": "Native DeepSeek Harness plugin for dual-root Markdown memory recall, single-session context breakdown, and cross-session usage insights.",
+    "description": "Native DeepSeek Harness plugin for dual-root Markdown memory recall, usage & balance insights, cross-session search, runtime safety guards, and local dev server management.",
     "detail": "docs/DETAIL.md"
   }
 }

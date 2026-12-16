@@ -1,8 +1,8 @@
 /**
  * 天工 DSH（@erii0811/tiangong-dsh）上游白名单同步与校验脚本
  * - GPL-3.0-only：所有上游白名单模块原样存放在 src/upstream/，不修改内容
- * - 默认模式：从指定 git ref（默认 upstream/main）按白名单拉取 13 个文件并刷新 docs/REUSE.md
- * - --check 模式：校验 src/upstream/ 下 13 个文件是否存在、与 docs/REUSE.md 记录的 SHA-256 一致且无越界相对导入
+ * - 默认模式：从指定 git ref（默认 upstream/main）按白名单拉取 14 个文件并刷新 docs/REUSE.md
+ * - --check 模式：校验 src/upstream/ 下 14 个文件是否存在、与 docs/REUSE.md 记录的 SHA-256 一致且无越界相对导入
  */
 
 import { createHash } from 'node:crypto';
@@ -22,7 +22,8 @@ export const UPSTREAM_WHITELIST = Object.freeze([
   { name: 'checked-json.mjs', reason: '重复键检测与严格 JSON 解析（tiangong-home 传递依赖）' },
   { name: 'error-fingerprint.mjs', reason: '报错归一化、噪声剥离与错误信号识别（M1 报错类触发提醒）' },
   { name: 'evolution-contract.mjs', reason: '记忆类型、送达优先级常量与配额契约（memory-delivery-format 传递依赖）' },
-  { name: 'memory-delivery-format.mjs', reason: '首轮记忆索引优先级排序、token 估算、截断与脱敏格式化' },
+  { name: 'managed-temp.mjs', reason: '受管临时文件与目录所有权校验辅助（atomic-fs v0.28.0 传递依赖）' },
+  { name: 'memory-delivery-format.mjs', reason: '首轮记忆索引优先级排序、任务相关度加权、token 估算、截断与脱敏格式化' },
   { name: 'memory-file-guard.mjs', reason: '人工编辑记忆文件安全守卫与脱敏备份辅助' },
   { name: 'memory-files.mjs', reason: 'Markdown YAML Frontmatter 编解码、内容哈希与 MEMORY.md 索引维护' },
   { name: 'path-glob.mjs', reason: '零依赖路径 glob 匹配引擎（M1 路径类触发提醒）' },

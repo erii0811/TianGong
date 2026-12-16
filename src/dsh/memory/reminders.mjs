@@ -5,13 +5,15 @@
  * - 命中后异步 Fail-Open 调用 memoryService.recordHits（绝不写 ~/.tiangong）
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   MEMORY_LIMITS,
   REMINDER_MESSAGE_SOURCE_KIND,
   createDefaultSettings,
 } from '../shared/constants.mjs';
+import { isReadOnlyQuestionPrompt } from '../guards/escape-hatch.mjs';
+import { isWriteToolName } from '../guards/session-input.mjs';
 import {
   ERROR_SIGNAL_RE,
   classifyErrorCategory,
@@ -26,6 +28,7 @@ import { matchGlob, normalizeSlashes } from '../../upstream/path-glob.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { normalizeWorkspaceRoot } from '../../upstream/workspace-key.mjs';
 import {
+  parsePositiveInt,
   redactMemoryRecord,
   redactTextForOutput,
   redactTriggerValueListInContext,
@@ -42,6 +45,11 @@ const PATH_ARG_FIELDS = Object.freeze([
   'files',
   'paths',
 ]);
+
+const WRITE_HOW_TO_APPLY_RE = /(?:更新|改造|编辑|修改|重构|编写)/;
+const READ_HOW_TO_APPLY_RE = /(?:阅读|查阅|分析|检查|查看|只读)/;
+const MEMORY_GET_TOOL_RE = /(?:^|[_:/.-])memory_get(?:$|[_:/.-])/i;
+const MAX_READ_BODIES_PER_TURN = 50;
 
 function isPlainRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -366,10 +374,232 @@ function lruSet(map, key, val, maxEntries) {
   map.set(key, val);
 }
 
+function oneLineText(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function isTruncatedText(text) {
+  const trimmed = String(text ?? '').trimEnd();
+  if (!trimmed) return false;
+  if (trimmed.endsWith('…')) return true;
+  if (/(?:\[truncated\]|\.\.\.\s*\(?truncated\)?|（已截断）)$/i.test(trimmed)) return true;
+  return false;
+}
+
+function parseDetailLines(detail) {
+  const lines = String(detail ?? '').split('\n');
+  let howToApply = '';
+  let why = '';
+  if (lines.length > 0 && lines[lines.length - 1].startsWith('适用条件：')) {
+    howToApply = oneLineText(lines.pop().slice('适用条件：'.length));
+  }
+  if (lines.length > 0 && lines[lines.length - 1].startsWith('为什么：')) {
+    why = oneLineText(lines.pop().slice('为什么：'.length));
+  }
+  return {
+    body: lines.join('\n').trim(),
+    why,
+    howToApply,
+  };
+}
+
+function parseFullMemorySection(section) {
+  const firstLine = section.split('\n', 1)[0] || '';
+  const idMatch = /^#([1-9]\d*)\b/.exec(firstLine);
+  const keyMatch = /\bkey=([^\s,)]+)/.exec(firstLine);
+  const bodyMatch = /(?:^|\n)Body:\n([\s\S]*?)(?=\n(?:Why|How to apply|Triggers): |\s*$)/.exec(section);
+  const whyMatch = /(?:^|\n)Why: ([\s\S]*?)(?=\n(?:How to apply|Triggers): |\s*$)/.exec(section);
+  const howMatch = /(?:^|\n)How to apply: ([\s\S]*?)(?=\nTriggers: |\s*$)/.exec(section);
+  return {
+    id: idMatch ? parsePositiveInt(idMatch[1]) : null,
+    key: keyMatch ? keyMatch[1].trim() : '',
+    hasFullBlockLabels: Boolean(bodyMatch || whyMatch || howMatch),
+    body: bodyMatch ? bodyMatch[1].trim() : '',
+    why: whyMatch ? oneLineText(whyMatch[1]) : '',
+    howToApply: howMatch ? oneLineText(howMatch[1]) : '',
+  };
+}
+
+function matchesDetailInPlainText(readStr, detail) {
+  let idx = readStr.indexOf(detail);
+  while (idx >= 0) {
+    const atLineStart = idx === 0 || readStr[idx - 1] === '\n';
+    const afterIdx = idx + detail.length;
+    const lineEnd = readStr.indexOf('\n', afterIdx);
+    const tailOnLine = (lineEnd >= 0 ? readStr.slice(afterIdx, lineEnd) : readStr.slice(afterIdx)).trim();
+    if (atLineStart && tailOnLine === '') {
+      return true;
+    }
+    idx = readStr.indexOf(detail, afterIdx);
+  }
+  return false;
+}
+
+function sanitizeMatchedItem(entry, trigger) {
+  const safeEntry = redactMemoryRecord(entry);
+  const safeTrigger = trigger && typeof trigger === 'object'
+    ? {
+        ...trigger,
+        value: trigger.value !== undefined
+          ? redactTriggerValueListInContext([String(trigger.value)], {
+              title: safeEntry.title,
+              body: safeEntry.body,
+              rawTitle: String(entry?.title ?? ''),
+              rawBody: String(entry?.body ?? ''),
+            })[0]
+          : trigger.value,
+      }
+    : trigger;
+  return { entry: safeEntry, trigger: safeTrigger };
+}
+
+function renderMatchedReminderBlock(safeEntry, safeTrigger, maxCharsPerBlock) {
+  const adaptedEntry = {
+    ...safeEntry,
+    scope: safeEntry.scope === 'project' ? 'project_private' : safeEntry.scope,
+  };
+  return renderReminderBlock(
+    adaptedEntry,
+    {
+      body: safeEntry.body,
+      why: safeEntry.why,
+      howToApply: safeEntry.howToApply,
+    },
+    {
+      trigger: safeTrigger,
+      maxChars: maxCharsPerBlock,
+    },
+  );
+}
+
+function normalizeTriggerSignaturePart(triggers) {
+  if (!triggers || typeof triggers !== 'object') return '';
+  const norm = (arr, lower = false) => [...new Set(
+    (Array.isArray(arr) ? arr : [])
+      .map((v) => stripControlAndBidi(String(v ?? '')).replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .map((v) => (lower ? v.toLowerCase() : v)),
+  )].sort();
+  const errorCategories = norm(triggers.errorCategories ?? triggers.error_categories, true);
+  const paths = norm(triggers.paths, false);
+  const keywords = norm(triggers.keywords, false);
+  if (errorCategories.length === 0 && paths.length === 0 && keywords.length === 0) return '';
+  return createHash('sha256')
+    .update(JSON.stringify([errorCategories, paths, keywords]))
+    .digest('hex')
+    .slice(0, 12);
+}
+
+/**
+ * 计算单条记忆的内容版本指纹（updatedMs + contentHash + 规范化触发器摘要；均缺失时退化为 `'static'`）。
+ */
+export function memoryRevisionToken(entry) {
+  if (!entry || typeof entry !== 'object') return 'static';
+  const rawUpdated = Number(entry.updatedMs);
+  const updatedPart = Number.isFinite(rawUpdated) && rawUpdated > 0 ? String(Math.trunc(rawUpdated)) : '';
+  const hashPart = typeof entry.contentHash === 'string' && entry.contentHash.trim()
+    ? entry.contentHash.trim()
+    : '';
+  const trigPart = normalizeTriggerSignaturePart(entry.triggers);
+  if (!updatedPart && !hashPart && !trigPart) return 'static';
+  const base = updatedPart || hashPart ? `${updatedPart}:${hashPart}` : 'static';
+  return trigPart ? `${base}:t=${trigPart}` : base;
+}
+
+/**
+ * 统一判断一条记忆是否已在本会话提醒过：兼容旧版 Set<key> 与新版 Map<key, versionString>。
+ */
+export function isEntryAlreadyReminded(entry, excluded) {
+  if (!entry?.key || !excluded) return false;
+  if (typeof excluded.get === 'function' && typeof excluded.has === 'function') {
+    if (!excluded.has(entry.key)) return false;
+    return excluded.get(entry.key) === memoryRevisionToken(entry);
+  }
+  if (typeof excluded.has === 'function') {
+    return excluded.has(entry.key);
+  }
+  return false;
+}
+
+function isExcludedEntry(entry, excludedKeys, remindedVersions) {
+  if (isEntryAlreadyReminded(entry, excludedKeys)) return true;
+  if (remindedVersions && remindedVersions !== excludedKeys && isEntryAlreadyReminded(entry, remindedVersions)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 判断该条记忆渲染出的详情正文（去掉首行标题后）是否已完整包含在本轮 `memory_get` 成功返回的正文中（且不含截断省略号 `…`）。
+ */
+export function isReminderFullTextSeenInTurn(readTexts, entry, block) {
+  const texts = typeof readTexts === 'string'
+    ? [readTexts]
+    : (readTexts && typeof readTexts[Symbol.iterator] === 'function'
+      ? [...readTexts].filter((t) => typeof t === 'string' && t.trim())
+      : []);
+  if (texts.length === 0) return false;
+
+  let resolvedBlock = typeof block === 'string' ? block : '';
+  if (!resolvedBlock.trim() && entry && typeof entry === 'object') {
+    const safe = redactMemoryRecord(entry);
+    resolvedBlock = renderMatchedReminderBlock(safe, null);
+  }
+  if (!resolvedBlock.trim()) return false;
+
+  const normBlock = resolvedBlock.replace(/\r\n?/g, '\n').trim();
+  const nlIdx = normBlock.indexOf('\n');
+  const detail = nlIdx >= 0 ? normBlock.slice(nlIdx + 1).trim() : '';
+  if (!detail || detail.includes('…')) return false;
+
+  const detailParts = parseDetailLines(detail);
+  const entryKey = typeof entry?.key === 'string' ? entry.key.trim() : '';
+  const entryId = parsePositiveInt(entry?.id);
+
+  for (const rawRead of texts) {
+    const readStr = String(rawRead).replace(/\r\n?/g, '\n');
+    if (isTruncatedText(readStr)) continue;
+
+    const sections = readStr.split(/\n{1,2}---\n{1,2}(?=#)/);
+    let handledAsFullBlock = false;
+    let hasMemoryHeaderMismatch = false;
+    for (const rawSection of sections) {
+      const section = rawSection.trim();
+      if (!section || isTruncatedText(section)) continue;
+      const parsed = parseFullMemorySection(section);
+      const firstLine = section.split('\n', 1)[0] || '';
+      const looksLikeMemoryHeader = /^#([1-9]\d*)(?:\s+\[|.*\bkey=[^\s,)]+)/.test(firstLine)
+        || /\bkey=[^\s,)]+/.test(firstLine);
+      const idMismatch = parsed.id !== null && entryId !== null && parsed.id !== entryId;
+      const keyMismatch = Boolean(parsed.key && entryKey && parsed.key !== entryKey);
+      if (!parsed.hasFullBlockLabels) {
+        if (looksLikeMemoryHeader && (idMismatch || keyMismatch)) {
+          hasMemoryHeaderMismatch = true;
+        }
+        continue;
+      }
+      handledAsFullBlock = true;
+      if (keyMismatch || idMismatch) continue;
+      const bodyOk = detailParts.body ? parsed.body === detailParts.body : !parsed.body;
+      const whyOk = !detailParts.why || parsed.why === detailParts.why;
+      const howOk = !detailParts.howToApply || parsed.howToApply === detailParts.howToApply;
+      if (bodyOk && whyOk && howOk && (detailParts.body || detailParts.why || detailParts.howToApply)) {
+        return true;
+      }
+    }
+
+    if (!handledAsFullBlock && !hasMemoryHeaderMismatch && matchesDetailInPlainText(readStr, detail)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * 评估工具执行结果是否命中活跃记忆的 `errorCategories` 触发器。
  */
-export function evaluateErrorCategoryTrigger(entries, { result, resultText, excludedKeys } = {}) {
+export function evaluateErrorCategoryTrigger(entries, { result, resultText, excludedKeys, remindedVersions } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
   const text = typeof resultText === 'string' ? resultText : extractToolResultText(result);
   const hasErrorSignal = Boolean(result?.isError) || (text ? ERROR_SIGNAL_RE.test(text) : false);
@@ -386,7 +616,7 @@ export function evaluateErrorCategoryTrigger(entries, { result, resultText, excl
 
   for (const entry of ordered) {
     if (!entry || entry.disabled || !entry.key) continue;
-    if (excludedKeys?.has(entry.key)) continue;
+    if (isExcludedEntry(entry, excludedKeys, remindedVersions)) continue;
     const cats = Array.isArray(entry.triggers?.errorCategories) ? entry.triggers.errorCategories : [];
     const hit = cats.some((cat) => String(cat || '').trim().toLowerCase() === lowerCategory);
     if (hit) {
@@ -401,23 +631,61 @@ export function evaluateErrorCategoryTrigger(entries, { result, resultText, excl
 }
 
 /**
- * 评估工具路径参数是否命中活跃记忆的 `paths` Glob 触发器。
+ * 评估工具路径参数是否命中活跃记忆的 `paths` Glob 触发器（支持只读提问场景过滤仅写入改造类路径提醒）。
  */
 export function evaluatePathTriggers(
   entries,
-  { exec, arguments: directArgs, args, workspaceRoot = '', excludedKeys } = {},
+  {
+    exec,
+    arguments: directArgs,
+    args,
+    workspaceRoot = '',
+    excludedKeys,
+    remindedVersions,
+    latestUserInput,
+    userInput,
+    hasWriteToolInTurn,
+    sessionInputTracker,
+  } = {},
 ) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
   const rawArgs = exec?.arguments ?? exec?.args ?? directArgs ?? args;
   const relPaths = extractRelativePaths(rawArgs, workspaceRoot);
   if (relPaths.length === 0) return [];
 
+  let resolvedInput = '';
+  if (typeof latestUserInput === 'string' && latestUserInput.trim()) {
+    resolvedInput = latestUserInput;
+  } else if (typeof userInput === 'string' && userInput.trim()) {
+    resolvedInput = userInput;
+  } else if (typeof sessionInputTracker?.getLatestUserInput === 'function') {
+    try {
+      resolvedInput = sessionInputTracker.getLatestUserInput(exec) || '';
+    } catch {
+      resolvedInput = '';
+    }
+  }
+
+  const resolvedWriteInTurn = typeof hasWriteToolInTurn === 'boolean'
+    ? hasWriteToolInTurn
+    : (Boolean(sessionInputTracker?.hasWriteToolInTurn?.(exec))
+      || isWriteToolName(exec?.name ?? exec?.toolName ?? ''));
+  const filterWriteOnly = Boolean(
+    resolvedInput && isReadOnlyQuestionPrompt(resolvedInput) && !resolvedWriteInTurn,
+  );
+
   const ordered = entries.slice().sort(compareMemoryDeliveryPriority);
   const matched = [];
 
   for (const entry of ordered) {
     if (!entry || entry.disabled || !entry.key) continue;
-    if (excludedKeys?.has(entry.key)) continue;
+    if (isExcludedEntry(entry, excludedKeys, remindedVersions)) continue;
+    if (filterWriteOnly) {
+      const how = String(entry.howToApply || '');
+      if (WRITE_HOW_TO_APPLY_RE.test(how) && !READ_HOW_TO_APPLY_RE.test(how)) {
+        continue;
+      }
+    }
     const patterns = Array.isArray(entry.triggers?.paths) ? entry.triggers.paths : [];
     if (patterns.length === 0) continue;
 
@@ -447,7 +715,7 @@ export function evaluatePathTriggers(
 /**
  * 评估新用户消息是否命中活跃记忆的 `keywords` 触发器（大小写不敏感子串匹配）。
  */
-export function evaluateKeywordTriggers(entries, { messages, text, excludedKeys } = {}) {
+export function evaluateKeywordTriggers(entries, { messages, text, excludedKeys, remindedVersions } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
 
   const texts = [];
@@ -470,7 +738,7 @@ export function evaluateKeywordTriggers(entries, { messages, text, excludedKeys 
 
   for (const entry of ordered) {
     if (!entry || entry.disabled || !entry.key) continue;
-    if (excludedKeys?.has(entry.key)) continue;
+    if (isExcludedEntry(entry, excludedKeys, remindedVersions)) continue;
     const keywords = Array.isArray(entry.triggers?.keywords) ? entry.triggers.keywords : [];
     if (keywords.length === 0) continue;
 
@@ -505,45 +773,8 @@ export function buildReminderMessage(matchedItems, { maxCharsPerBlock } = {}) {
 
   if (list.length === 0) return null;
 
-  const safeList = list.map(({ entry, trigger }) => {
-    const safeEntry = redactMemoryRecord(entry);
-    const safeTrigger = trigger && typeof trigger === 'object'
-      ? {
-          ...trigger,
-          value: trigger.value !== undefined
-            ? redactTriggerValueListInContext([String(trigger.value)], {
-                title: safeEntry.title,
-                body: safeEntry.body,
-                rawTitle: String(entry?.title ?? ''),
-                rawBody: String(entry?.body ?? ''),
-              })[0]
-            : trigger.value,
-        }
-      : trigger;
-    return {
-      entry: safeEntry,
-      trigger: safeTrigger,
-    };
-  });
-
-  const blocks = safeList.map(({ entry, trigger }) => {
-    const adaptedEntry = {
-      ...entry,
-      scope: entry.scope === 'project' ? 'project_private' : entry.scope,
-    };
-    return renderReminderBlock(
-      adaptedEntry,
-      {
-        body: entry.body,
-        why: entry.why,
-        howToApply: entry.howToApply,
-      },
-      {
-        trigger,
-        maxChars: maxCharsPerBlock,
-      },
-    );
-  });
+  const safeList = list.map(({ entry, trigger }) => sanitizeMatchedItem(entry, trigger));
+  const blocks = safeList.map(({ entry, trigger }) => renderMatchedReminderBlock(entry, trigger, maxCharsPerBlock));
 
   const text = redactTextForOutput([REMINDER_HEADER, ...blocks].join('\n\n'));
   const titleSummary = safeList
@@ -585,52 +816,266 @@ function recordNativeHitsAsync(memoryService, matched, workspaceRoot, logger) {
   });
 }
 
+function extractToolName(exec) {
+  if (typeof exec?.name === 'string' && exec.name.trim()) return exec.name.trim();
+  if (typeof exec?.toolName === 'string' && exec.toolName.trim()) return exec.toolName.trim();
+  return '';
+}
+
+function isMemoryGetToolName(toolName) {
+  if (typeof toolName !== 'string' || !toolName.trim()) return false;
+  return MEMORY_GET_TOOL_RE.test(toolName.trim());
+}
+
+function extractMemoryGetItemsFromObject(obj) {
+  if (!obj || typeof obj !== 'object') return [];
+  const containers = [obj, obj.value, obj.result, obj.data];
+  const out = [];
+  for (const candidate of containers) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    if (Array.isArray(candidate.items)) {
+      for (const item of candidate.items) {
+        if (item && typeof item === 'object') out.push(item);
+      }
+    } else if (candidate.item && typeof candidate.item === 'object') {
+      out.push(candidate.item);
+    }
+  }
+  return out;
+}
+
+function isMemoryGetErrorResult(result) {
+  if (!result || typeof result !== 'object') return false;
+  return Boolean(result.isError || result.is_error || result.ok === false || result.error);
+}
+
+function formatMemoryGetItemDetail(rawItem) {
+  const safeItem = redactMemoryRecord(rawItem);
+  if (
+    rawItem?.truncated === true
+    || rawItem?.isTruncated === true
+    || safeItem?.truncated === true
+    || safeItem?.isTruncated === true
+  ) {
+    return { id: null, key: '', text: '' };
+  }
+  const safeBody = redactTextForOutput(String(safeItem.body ?? '')).trim();
+  const safeWhy = oneLineText(redactTextForOutput(String(safeItem.why ?? '')));
+  const safeHow = oneLineText(redactTextForOutput(String(safeItem.howToApply ?? '')));
+  if (isTruncatedText(safeBody) || isTruncatedText(safeWhy) || isTruncatedText(safeHow)) {
+    return { id: null, key: '', text: '' };
+  }
+  const id = parsePositiveInt(safeItem.id);
+  const key = typeof safeItem.key === 'string' ? safeItem.key.trim() : '';
+  const title = oneLineText(redactTextForOutput(String(safeItem.title ?? '')));
+  const memoryType = String(safeItem.memoryType || 'lesson');
+  const scope = safeItem.scope === 'global' ? 'global' : 'project';
+  const source = String(safeItem.source || scope);
+  const headerParts = [`${scope}/${source}`];
+  if (safeItem.readOnly) headerParts.push('read-only');
+  if (key) headerParts.push(`key=${key}`);
+  const lines = [`#${id ?? '?'} [${memoryType}] ${title} (${headerParts.join(', ')})`];
+  if (safeBody) lines.push(`Body:\n${safeBody}`);
+  if (safeWhy) lines.push(`Why: ${safeWhy}`);
+  if (safeHow) lines.push(`How to apply: ${safeHow}`);
+  if (lines.length === 1) {
+    return { id, key, text: '' };
+  }
+  return {
+    id,
+    key,
+    text: lines.join('\n'),
+  };
+}
+
+function extractMemoryGetObservation(result, resultText) {
+  if (!result || isMemoryGetErrorResult(result)) return [];
+  if (result.truncated === true || result.isTruncated === true) return [];
+
+  const rawText = typeof resultText === 'string' ? resultText : extractToolResultText(result);
+  if (rawText && isTruncatedText(rawText)) return [];
+
+  let items = extractMemoryGetItemsFromObject(result);
+  let parsedJsonFromText = false;
+  if (items.length === 0 && typeof rawText === 'string' && rawText.trimStart().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object') {
+        parsedJsonFromText = true;
+        if (isMemoryGetErrorResult(parsed) || parsed.truncated === true || parsed.isTruncated === true) {
+          return [];
+        }
+        items = extractMemoryGetItemsFromObject(parsed);
+      }
+    } catch {
+      // not JSON
+    }
+  }
+
+  const entries = [];
+
+  for (const item of items) {
+    const formatted = formatMemoryGetItemDetail(item);
+    if (formatted.text) {
+      entries.push(formatted);
+    }
+  }
+
+  const hasNonJsonText = typeof rawText === 'string'
+    && rawText.trim()
+    && !parsedJsonFromText
+    && items.length === 0;
+  if (hasNonJsonText) {
+    const safeText = redactTextForOutput(rawText).replace(/\r\n?/g, '\n');
+    if (safeText.trim() && !isTruncatedText(safeText)) {
+      const sections = safeText.split(/\n{1,2}---\n{1,2}(?=#)/);
+      for (const rawSection of sections) {
+        const section = rawSection.trim();
+        if (!section || isTruncatedText(section)) continue;
+        const firstLine = section.split('\n', 1)[0] || '';
+        const looksLikeMemoryHeader = /^#([1-9]\d*)(?:\s+\[|.*\bkey=[^\s,)]+)/.test(firstLine)
+          || /\bkey=[^\s,)]+/.test(firstLine);
+        const idMatch = looksLikeMemoryHeader ? /^#([1-9]\d*)\b/.exec(firstLine) : null;
+        const keyMatch = looksLikeMemoryHeader ? /\bkey=([^\s,)]+)/.exec(firstLine) : null;
+        entries.push({
+          id: idMatch ? parsePositiveInt(idMatch[1]) : null,
+          key: keyMatch ? keyMatch[1].trim() : '',
+          text: section,
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
 /**
  * 在 DSH Host 上挂载 3 类情境触发提醒（tools/post-execute 与 agent/pre-step）。
  * 返回幂等清理函数，卸载时自动移除监听并清空会话去重状态。
  */
 export function installMemoryReminders(
   ctx,
-  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, logger } = {},
+  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, sessionInputTracker, logger } = {},
 ) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-reminders') : ctx?.logger);
   let sessionObjMap = new WeakMap();
   const sessionIdMap = new Map();
   let disposed = false;
 
-  const getRemindedSet = (source) => {
+  const createFreshSessionState = () => ({
+    remindedVersions: new Map(),
+    readEntriesByTurn: [],
+    readTurn: -1,
+    lastTrackerInput: '',
+    lastUserMsgSig: '',
+    lastPreStepTrackerTurn: -1,
+    localTurn: 0,
+    localWriteTurn: -1,
+    latestUserInput: '',
+  });
+
+  const getSessionState = (source) => {
     const sessionObj = extractSessionObject(source);
     const sessionId = extractSessionId(source);
 
     if (sessionObj && sessionObjMap.has(sessionObj)) {
-      const set = sessionObjMap.get(sessionObj);
+      const state = sessionObjMap.get(sessionObj);
       if (sessionId && !sessionIdMap.has(sessionId)) {
         const sessionRef = typeof WeakRef === 'function' ? new WeakRef(sessionObj) : null;
-        lruSet(sessionIdMap, sessionId, { set, sessionRef }, MEMORY_LIMITS.maxSessionCacheEntries);
+        lruSet(sessionIdMap, sessionId, { state, sessionRef }, MEMORY_LIMITS.maxSessionCacheEntries);
       }
-      return set;
+      return state;
     }
 
     if (sessionId && sessionIdMap.has(sessionId)) {
       const entry = lruGet(sessionIdMap, sessionId);
-      if (entry?.set) {
+      if (entry?.state) {
         if (sessionObj) {
-          sessionObjMap.set(sessionObj, entry.set);
+          sessionObjMap.set(sessionObj, entry.state);
         }
-        return entry.set;
+        return entry.state;
       }
     }
 
-    const fresh = new Set();
+    const fresh = createFreshSessionState();
     if (sessionObj) {
       sessionObjMap.set(sessionObj, fresh);
     }
     if (sessionId) {
       const sessionRef = sessionObj && typeof WeakRef === 'function' ? new WeakRef(sessionObj) : null;
-      lruSet(sessionIdMap, sessionId, { set: fresh, sessionRef }, MEMORY_LIMITS.maxSessionCacheEntries);
+      lruSet(sessionIdMap, sessionId, { state: fresh, sessionRef }, MEMORY_LIMITS.maxSessionCacheEntries);
     }
     return fresh;
   };
+
+  const resetTurnReadState = (sessionState) => {
+    sessionState.readEntriesByTurn = [];
+  };
+
+  const syncTurnState = (sessionState, source, { latestUserMsgSig = '' } = {}) => {
+    if (typeof sessionInputTracker?.getCurrentTurn === 'function') {
+      const trackerTurn = sessionInputTracker.getCurrentTurn(source);
+      if (Number.isInteger(trackerTurn)) {
+        if (sessionState.readTurn === -1) {
+          sessionState.readTurn = trackerTurn;
+        } else if (trackerTurn !== sessionState.readTurn) {
+          sessionState.readTurn = trackerTurn;
+          resetTurnReadState(sessionState);
+        }
+      }
+    }
+
+    if (typeof sessionInputTracker?.getLatestUserInput === 'function') {
+      const trackerLatest = sessionInputTracker.getLatestUserInput(source);
+      if (trackerLatest) {
+        if (!sessionState.lastTrackerInput) {
+          sessionState.lastTrackerInput = trackerLatest;
+        } else if (trackerLatest !== sessionState.lastTrackerInput) {
+          sessionState.lastTrackerInput = trackerLatest;
+          resetTurnReadState(sessionState);
+        }
+      }
+    }
+
+    if (latestUserMsgSig) {
+      if (!sessionState.lastUserMsgSig) {
+        sessionState.lastUserMsgSig = latestUserMsgSig;
+      } else if (latestUserMsgSig !== sessionState.lastUserMsgSig) {
+        sessionState.lastUserMsgSig = latestUserMsgSig;
+        resetTurnReadState(sessionState);
+      }
+    }
+  };
+
+  const recordMemoryGetObservation = (sessionState, observations) => {
+    if (!Array.isArray(observations) || observations.length === 0) return;
+    for (const obs of observations) {
+      if (!obs?.text) continue;
+      const dup = sessionState.readEntriesByTurn.some(
+        (existing) => existing.id === obs.id && existing.key === obs.key && existing.text === obs.text,
+      );
+      if (dup) continue;
+      if (sessionState.readEntriesByTurn.length >= MAX_READ_BODIES_PER_TURN) {
+        sessionState.readEntriesByTurn.shift();
+      }
+      sessionState.readEntriesByTurn.push(obs);
+    }
+  };
+
+  const filterUnseenInTurn = (sessionState, items) => items.filter((item) => {
+    const safeItem = sanitizeMatchedItem(item.entry, item.trigger);
+    const block = renderMatchedReminderBlock(safeItem.entry, safeItem.trigger);
+    const entryKey = typeof item.entry?.key === 'string' ? item.entry.key.trim() : '';
+    const entryId = parsePositiveInt(item.entry?.id);
+    const eligibleTexts = sessionState.readEntriesByTurn
+      .filter((obs) => {
+        if (obs.key && entryKey && obs.key !== entryKey) return false;
+        if (obs.id !== null && entryId !== null && obs.id !== entryId) return false;
+        return true;
+      })
+      .map((obs) => obs.text);
+    return !isReminderFullTextSeenInTurn(eligibleTexts, item.entry, block);
+  });
 
   const clearSessionState = () => {
     sessionObjMap = new WeakMap();
@@ -652,83 +1097,127 @@ export function installMemoryReminders(
       return runNext();
     }
 
-    const settings = safeGetSettings(store);
-    if (settings?.memory?.enabled === false || settings?.memory?.remindersEnabled === false) {
-      return runNext();
-    }
+    let toolName = '';
+    let sessionState = null;
+    let matched = [];
+    let workspaceRoot = '';
+    let remindedVersions = null;
 
-    const resultText = extractToolResultText(result);
-    const hasErrorSignal = Boolean(result?.isError) || (resultText ? ERROR_SIGNAL_RE.test(resultText) : false);
-    const rawPathCandidates = extractRawPathsFromArgs(exec?.arguments ?? exec?.args);
-    if (!hasErrorSignal && rawPathCandidates.length === 0) {
-      return runNext();
-    }
-
-    const workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved);
-    let activeEntries = [];
     try {
-      activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+      toolName = extractToolName(exec);
+      sessionState = getSessionState(exec);
+      if (isWriteToolName(toolName)) {
+        sessionInputTracker?.recordWriteToolInTurn?.(exec, toolName);
+        sessionState.localWriteTurn = sessionState.localTurn;
+      }
+      syncTurnState(sessionState, exec);
+
+      const settings = safeGetSettings(store);
+      if (settings?.memory?.enabled !== false && settings?.memory?.remindersEnabled !== false) {
+        const resultText = extractToolResultText(result);
+        if (isMemoryGetToolName(toolName) && !isMemoryGetErrorResult(result)) {
+          const obs = extractMemoryGetObservation(result, resultText);
+          recordMemoryGetObservation(sessionState, obs);
+        }
+
+        const hasErrorSignal = Boolean(result?.isError) || (resultText ? ERROR_SIGNAL_RE.test(resultText) : false);
+        const rawPathCandidates = extractRawPathsFromArgs(exec?.arguments ?? exec?.args);
+        if (hasErrorSignal || rawPathCandidates.length > 0) {
+          workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved);
+          let activeEntries = [];
+          try {
+            activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+          } catch (err) {
+            activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on tools/post-execute: ${err?.message ?? err}`);
+            activeEntries = [];
+          }
+
+          const latestSettings = safeGetSettings(store);
+          if (
+            !disposed
+            && !exec?.signal?.aborted
+            && latestSettings?.memory?.enabled !== false
+            && latestSettings?.memory?.remindersEnabled !== false
+            && Array.isArray(activeEntries)
+            && activeEntries.length > 0
+          ) {
+            remindedVersions = sessionState.remindedVersions;
+            const errorMatches = hasErrorSignal
+              ? evaluateErrorCategoryTrigger(activeEntries, { result, resultText, remindedVersions })
+              : [];
+
+            const excludedForPath = new Map(remindedVersions);
+            for (const m of errorMatches) {
+              if (m.entry?.key) {
+                excludedForPath.set(m.entry.key, memoryRevisionToken(m.entry));
+              }
+            }
+
+            const latestUserInput = (typeof sessionInputTracker?.getLatestUserInput === 'function'
+              ? sessionInputTracker.getLatestUserInput(exec)
+              : '') || sessionState.latestUserInput || '';
+            const hasWriteToolInTurn = sessionInputTracker
+              ? Boolean(sessionInputTracker.hasWriteToolInTurn?.(exec))
+              : sessionState.localWriteTurn === sessionState.localTurn;
+
+            const pathMatches = rawPathCandidates.length > 0
+              ? evaluatePathTriggers(activeEntries, {
+                  exec,
+                  workspaceRoot,
+                  remindedVersions: excludedForPath,
+                  latestUserInput,
+                  hasWriteToolInTurn,
+                })
+              : [];
+
+            matched = [...errorMatches, ...pathMatches];
+          }
+        }
+      }
     } catch (err) {
-      activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on tools/post-execute: ${err?.message ?? err}`);
-      return runNext();
-    }
-
-    const latestSettings = safeGetSettings(store);
-    if (
-      disposed
-      || exec?.signal?.aborted
-      || latestSettings?.memory?.enabled === false
-      || latestSettings?.memory?.remindersEnabled === false
-      || !Array.isArray(activeEntries)
-      || activeEntries.length === 0
-    ) {
-      return runNext();
-    }
-
-    const remindedSet = getRemindedSet(exec);
-    const errorMatches = hasErrorSignal
-      ? evaluateErrorCategoryTrigger(activeEntries, { result, resultText, excludedKeys: remindedSet })
-      : [];
-
-    const excludedForPath = new Set(remindedSet);
-    for (const m of errorMatches) {
-      if (m.entry?.key) excludedForPath.add(m.entry.key);
-    }
-
-    const pathMatches = rawPathCandidates.length > 0
-      ? evaluatePathTriggers(activeEntries, { exec, workspaceRoot, excludedKeys: excludedForPath })
-      : [];
-
-    const matched = [...errorMatches, ...pathMatches];
-    if (matched.length === 0) {
-      return runNext();
+      activeLogger?.warn?.(`[tiangong-reminders] tools/post-execute pre-check failed (fail-open): ${err?.message ?? err}`);
+      matched = [];
     }
 
     const downstream = await runNext();
-    if (disposed) return downstream;
-
-    // 并发场景下再次复核去重，避免同会话并发工具调用重复提醒同一条记忆
-    const freshMatched = matched.filter((m) => m.entry?.key && !remindedSet.has(m.entry.key));
-    if (freshMatched.length === 0) {
+    if (disposed || matched.length === 0 || !sessionState || !remindedVersions) {
       return downstream;
     }
 
-    const reminderMsg = buildReminderMessage(freshMatched);
-    if (!reminderMsg) {
+    try {
+      // 并发场景下再次复核版本去重，避免同会话并发工具调用重复提醒同一版本记忆
+      const freshMatched = matched.filter(
+        (m) => m.entry?.key && !isEntryAlreadyReminded(m.entry, remindedVersions),
+      );
+      if (freshMatched.length === 0) {
+        return downstream;
+      }
+
+      const unseenMatched = filterUnseenInTurn(sessionState, freshMatched);
+      if (unseenMatched.length === 0) {
+        return downstream;
+      }
+
+      const reminderMsg = buildReminderMessage(unseenMatched);
+      if (!reminderMsg) {
+        return downstream;
+      }
+
+      for (const m of unseenMatched) {
+        remindedVersions.set(m.entry.key, memoryRevisionToken(m.entry));
+      }
+      recordNativeHitsAsync(memoryService, unseenMatched, workspaceRoot, activeLogger);
+
+      const base = downstream && typeof downstream === 'object' ? downstream : {};
+      const prevContexts = Array.isArray(base.additionalContexts) ? base.additionalContexts : [];
+      return {
+        ...base,
+        additionalContexts: [...prevContexts, reminderMsg],
+      };
+    } catch (err) {
+      activeLogger?.warn?.(`[tiangong-reminders] tools/post-execute merge failed (fail-open): ${err?.message ?? err}`);
       return downstream;
     }
-
-    for (const m of freshMatched) {
-      remindedSet.add(m.entry.key);
-    }
-    recordNativeHitsAsync(memoryService, freshMatched, workspaceRoot, activeLogger);
-
-    const base = downstream && typeof downstream === 'object' ? downstream : {};
-    const prevContexts = Array.isArray(base.additionalContexts) ? base.additionalContexts : [];
-    return {
-      ...base,
-      additionalContexts: [...prevContexts, reminderMsg],
-    };
   };
 
   const onPreStep = async (payload, next) => {
@@ -738,68 +1227,116 @@ export function installMemoryReminders(
       || payload?.signal?.aborted
       || !decision
       || decision.kind === 'reject'
+      || decision.kind === 'cancel'
       || !Array.isArray(decision.messages)
     ) {
       return decision;
     }
 
-    const settings = safeGetSettings(store);
-    if (settings?.memory?.enabled === false || settings?.memory?.remindersEnabled === false) {
-      return decision;
-    }
-
-    const candidateMessages = decision.messages.length > 0
-      ? decision.messages
-      : (Array.isArray(payload?.messages) ? payload.messages : []);
-    const userMessages = candidateMessages.filter((m) => m?.source?.kind === 'user');
-    if (userMessages.length === 0) {
-      return decision;
-    }
-
-    const workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, payload, defaultWorkspaceRoot, onWorkspaceResolved);
-    let activeEntries = [];
     try {
-      activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+      const candidateMessages = decision.messages.length > 0
+        ? decision.messages
+        : (Array.isArray(payload?.messages) ? payload.messages : []);
+      const userMessages = candidateMessages.filter((m) => m?.source?.kind === 'user');
+      if (userMessages.length === 0) {
+        return decision;
+      }
+
+      const sessionState = getSessionState(payload);
+      const latestUserMsg = userMessages[userMessages.length - 1];
+      const latestUserText = extractMessageText(latestUserMsg);
+      const latestUserMsgSig = `${userMessages.length}:${typeof latestUserMsg?.id === 'string' ? latestUserMsg.id : ''}:${latestUserText}`;
+
+      const trackerTurnBefore = typeof sessionInputTracker?.getCurrentTurn === 'function'
+        ? sessionInputTracker.getCurrentTurn(payload)
+        : undefined;
+      const isNewUserMsgInSession = Boolean(sessionState.lastUserMsgSig && latestUserMsgSig !== sessionState.lastUserMsgSig);
+      if (isNewUserMsgInSession) {
+        sessionState.localTurn += 1;
+      }
+      if (latestUserText) {
+        sessionState.latestUserInput = latestUserText;
+        if (typeof sessionInputTracker?.recordUserInput === 'function') {
+          let nextTurnOpt;
+          if (
+            isNewUserMsgInSession
+            && Number.isInteger(trackerTurnBefore)
+            && trackerTurnBefore === sessionState.lastPreStepTrackerTurn
+          ) {
+            nextTurnOpt = trackerTurnBefore + 1;
+          }
+          sessionInputTracker.recordUserInput(
+            payload,
+            latestUserText,
+            nextTurnOpt !== undefined ? { turn: nextTurnOpt } : undefined,
+          );
+        }
+      }
+      if (typeof sessionInputTracker?.getCurrentTurn === 'function') {
+        sessionState.lastPreStepTrackerTurn = sessionInputTracker.getCurrentTurn(payload);
+      }
+      syncTurnState(sessionState, payload, { latestUserMsgSig });
+
+      const settings = safeGetSettings(store);
+      if (settings?.memory?.enabled === false || settings?.memory?.remindersEnabled === false) {
+        return decision;
+      }
+
+      const workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, payload, defaultWorkspaceRoot, onWorkspaceResolved);
+      let activeEntries = [];
+      try {
+        activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+      } catch (err) {
+        activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on agent/pre-step: ${err?.message ?? err}`);
+        return decision;
+      }
+
+      const latestSettings = safeGetSettings(store);
+      if (
+        disposed
+        || payload?.signal?.aborted
+        || latestSettings?.memory?.enabled === false
+        || latestSettings?.memory?.remindersEnabled === false
+        || !Array.isArray(activeEntries)
+        || activeEntries.length === 0
+      ) {
+        return decision;
+      }
+
+      const remindedVersions = sessionState.remindedVersions;
+      const matched = evaluateKeywordTriggers(activeEntries, {
+        messages: userMessages,
+        remindedVersions,
+      });
+      if (matched.length === 0) {
+        return decision;
+      }
+
+      const unseenMatched = filterUnseenInTurn(sessionState, matched);
+      if (unseenMatched.length === 0) {
+        return decision;
+      }
+
+      const reminderMsg = buildReminderMessage(unseenMatched);
+      if (!reminderMsg) {
+        return decision;
+      }
+
+      for (const m of unseenMatched) {
+        if (m.entry?.key) {
+          remindedVersions.set(m.entry.key, memoryRevisionToken(m.entry));
+        }
+      }
+      recordNativeHitsAsync(memoryService, unseenMatched, workspaceRoot, activeLogger);
+
+      return {
+        ...decision,
+        messages: [...decision.messages, reminderMsg],
+      };
     } catch (err) {
-      activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on agent/pre-step: ${err?.message ?? err}`);
+      activeLogger?.warn?.(`[tiangong-reminders] agent/pre-step failed (fail-open): ${err?.message ?? err}`);
       return decision;
     }
-
-    const latestSettings = safeGetSettings(store);
-    if (
-      disposed
-      || payload?.signal?.aborted
-      || latestSettings?.memory?.enabled === false
-      || latestSettings?.memory?.remindersEnabled === false
-      || !Array.isArray(activeEntries)
-      || activeEntries.length === 0
-    ) {
-      return decision;
-    }
-
-    const remindedSet = getRemindedSet(payload);
-    const matched = evaluateKeywordTriggers(activeEntries, {
-      messages: userMessages,
-      excludedKeys: remindedSet,
-    });
-    if (matched.length === 0) {
-      return decision;
-    }
-
-    const reminderMsg = buildReminderMessage(matched);
-    if (!reminderMsg) {
-      return decision;
-    }
-
-    for (const m of matched) {
-      if (m.entry?.key) remindedSet.add(m.entry.key);
-    }
-    recordNativeHitsAsync(memoryService, matched, workspaceRoot, activeLogger);
-
-    return {
-      ...decision,
-      messages: [...decision.messages, reminderMsg],
-    };
   };
 
   const unsubscribers = [];

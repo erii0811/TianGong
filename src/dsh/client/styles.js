@@ -62,7 +62,15 @@ export const TIANGONG_STYLES_CSS = String.raw`
 .tg-dsh-turnTail,
 .tg-dsh-turnTail *,
 .tg-dsh-turnTail *::before,
-.tg-dsh-turnTail *::after {
+.tg-dsh-turnTail *::after,
+.tg-dsh-composerOverlay,
+.tg-dsh-composerOverlay *,
+.tg-dsh-composerOverlay *::before,
+.tg-dsh-composerOverlay *::after,
+.tg-dsh-sessionMemory,
+.tg-dsh-sessionMemory *,
+.tg-dsh-sessionMemory *::before,
+.tg-dsh-sessionMemory *::after {
   box-sizing: border-box;
 }
 
@@ -191,6 +199,7 @@ export const TIANGONG_STYLES_CSS = String.raw`
 
 .tg-dsh-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   width: fit-content;
@@ -2554,11 +2563,538 @@ export const TIANGONG_STYLES_CSS = String.raw`
   }
 }
 
+/* Wave 2 (M3): Balance Card, SearchTab, Composer Quick Memory Overlay & Session Memory Section */
+.tg-dsh-balanceCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+}
+
+.tg-dsh-balanceHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.tg-dsh-balanceWallets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.tg-dsh-balanceWallet {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+}
+
+.tg-dsh-balanceWallet[data-low="true"] {
+  border-color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, currentColor) 45%,
+    var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent))
+  );
+}
+
+.tg-dsh-balanceWalletHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-dsh-balanceCurrency {
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 650;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--dsw-alias-label-secondary, GrayText);
+}
+
+.tg-dsh-balanceTotalRow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-balanceTotal {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+
+.tg-dsh-balanceMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, GrayText);
+}
+
+.tg-dsh-balanceAlert {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--dsw-alias-state-warn-label, color-mix(in srgb, var(--dsw-alias-state-warn-primary, CanvasText) 62%, var(--dsw-alias-label-primary, CanvasText)));
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, currentColor) 14%,
+    var(--dsw-alias-bg-layer-1, Canvas)
+  );
+}
+
+.tg-dsh-balanceUnavailable {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, GrayText);
+}
+
+.tg-dsh-searchTab {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tg-dsh-searchForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-searchForm .tg-dsh-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.tg-dsh-searchResultsMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, GrayText);
+}
+
+.tg-dsh-searchList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tg-dsh-searchItem {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+}
+
+.tg-dsh-searchSnippet {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+
+.tg-dsh-searchFooter {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
+}
+
+.tg-dsh-composerWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tg-dsh-composerBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 18%, transparent));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.tg-dsh-composerBtn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2, Canvas));
+}
+
+.tg-dsh-composerOverlay {
+  position: fixed;
+  z-index: 1200;
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(380px, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 22%, transparent));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--dsw-alias-label-primary, CanvasText) 16%, transparent);
+  overflow: hidden;
+}
+
+.tg-dsh-composerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-composerSearchRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-dsh-composerSearchRow .tg-dsh-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tg-dsh-composerBody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tg-dsh-composerList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-dsh-composerItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+}
+
+.tg-dsh-sessionMemory {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tg-dsh-sessionMemoryToolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-dsh-sessionMemorySearchWrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tg-dsh-sessionMemorySearchWrap .tg-dsh-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.tg-dsh-sessionMemoryList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-sessionMemoryItem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+}
+
+.tg-dsh-sessionMemoryHead {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tg-dsh-sessionMemoryTitleBtn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.tg-dsh-sessionMemoryTitleBtn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, var(--dsw-alias-state-business-primary, Highlight));
+  outline-offset: 2px;
+}
+
+.tg-dsh-sessionMemoryBody {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary, GrayText);
+}
+
+/* --- M4 Dev Servers Tab --- */
+.tg-dsh-statusPill[data-tone="warn"] {
+  border-color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary, GrayText)) 38%,
+    var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent))
+  );
+  color: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary, GrayText)) 76%,
+    var(--dsw-alias-label-primary, CanvasText)
+  );
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary, GrayText)) 12%,
+    var(--dsw-alias-bg-layer-1, Canvas)
+  );
+}
+
+.tg-dsh-statusPill[data-tone="warn"] .tg-dsh-statusDot {
+  background: var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary, GrayText));
+}
+
+.tg-dsh-statusPill[data-tone="stopped"] {
+  border-color: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent));
+  color: var(--dsw-alias-label-secondary, GrayText);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+}
+
+.tg-dsh-devTab,
+.tg-dsh-devTab *,
+.tg-dsh-devTab *::before,
+.tg-dsh-devTab *::after {
+  box-sizing: border-box;
+}
+
+.tg-dsh-devTab {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tg-dsh-devList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tg-dsh-devItem {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+}
+
+.tg-dsh-devCommand {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tg-dsh-devMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  overflow-wrap: anywhere;
+}
+
+.tg-dsh-devDetectedCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas));
+}
+
+.tg-dsh-devDetectedList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-devDetectedItem {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+}
+
+.tg-dsh-devDetectedItem > .tg-dsh-memItemHead {
+  flex: 1 1 100%;
+  width: 100%;
+}
+
+.tg-dsh-devLogsDrawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 20%, transparent));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+}
+
+.tg-dsh-devLogsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-dsh-devLogsOutput {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-2, Canvas));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+
+.tg-dsh-devLogLine {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tg-dsh-spinner {
     animation: none;
   }
   .tg-dsh-button,
+  .tg-dsh-composerBtn,
   .tg-dsh-tab,
   .tg-dsh-pluginOpen,
   .tg-dsh-switchTrack,

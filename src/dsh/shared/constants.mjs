@@ -8,7 +8,8 @@ export const PLUGIN_ID = 'tiangong';
 export const HOST_PLUGIN_NAME = 'tiangong-dsh-host';
 export const CLIENT_PLUGIN_NAME = 'tiangong-dsh-client';
 export const LOCALE_NAMESPACE = 'tiangong';
-export const PLUGIN_VERSION = '0.1.0-alpha.0';
+export const PLUGIN_VERSION = '0.2.0-alpha.0';
+export const UPSTREAM_MODULES_COUNT = 14;
 
 /** Host <-> Client RPC 载体路由前缀（对应 /api/tiangong-dsh/<channel>） */
 export const RPC_PREFIX = 'tiangong-dsh';
@@ -17,6 +18,7 @@ export const RPC_CHANNELS = Object.freeze({
   memory: '/memory',
   settings: '/settings',
   usage: '/usage',
+  devServers: '/dev-servers',
 });
 
 /** M1 RPC 方法契约常量 */
@@ -38,6 +40,28 @@ export const SETTINGS_RPC_METHODS = Object.freeze({
   reset: 'settings.reset',
 });
 
+/** M4 开发服务器 RPC 方法契约常量 */
+export const DEV_SERVER_RPC_METHODS = Object.freeze({
+  list: 'devServers.list',
+  configure: 'devServers.configure',
+  start: 'devServers.start',
+  stop: 'devServers.stop',
+  logs: 'devServers.logs',
+});
+
+/** M4 开发服务器工具名称（注册至 DSH ctx.tools） */
+export const DEV_SERVER_TOOL_NAMES = Object.freeze([
+  'dev_server_list',
+  'dev_server_configure',
+  'dev_server_start',
+  'dev_server_stop',
+  'dev_server_logs',
+]);
+
+/** M4 开发服务器配置文件相对路径（仅写 DSH 隔离路径，只读继承 .tiangong/launch.json） */
+export const DEV_SERVER_CONFIG_REL_PATH = '.tiangong-dsh/launch.json';
+export const LEGACY_DEV_SERVER_CONFIG_REL_PATH = '.tiangong/launch.json';
+
 /** DSH Client 槽位与面板标识 */
 export const SLOTS = Object.freeze({
   sidebarPanelId: 'tiangong',
@@ -50,6 +74,9 @@ export const SLOTS = Object.freeze({
   rightTabId: '@erii0811/tiangong-dsh:context',
   rightTabKind: 'tiangong-context',
   turnTailId: 'tiangong-turn-tail',
+  composerMemoryId: 'tiangong-composer-memory',
+  sessionMemorySectionId: 'tiangong-session-memory',
+  sessionMemoryOrder: 120,
 });
 
 /** DSH Host 投影与存储域标识 */
@@ -146,6 +173,12 @@ export function createDefaultSettings() {
       costEnabled: false,
       currency: 'CNY',
       priceTable: structuredClone(DEFAULT_PRICE_TABLE),
+      balanceAlertThreshold: 0,
+    },
+    guards: {
+      commandRetryEnabled: true,
+      dangerousCommandEnabled: true,
+      commitReviewEnabled: true,
     },
   };
 }

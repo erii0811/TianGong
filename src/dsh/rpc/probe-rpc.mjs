@@ -9,8 +9,9 @@ import {
   PLUGIN_ID,
   PLUGIN_VERSION,
   RPC_CHANNELS,
+  UPSTREAM_MODULES_COUNT,
 } from '../shared/constants.mjs';
-import { BIDI_CONTROL_RE, redactCredentialText } from '../../upstream/privacy-redact.mjs';
+import { redactTextForOutput } from '../memory/types.mjs';
 import { registerTiangongRpc } from './carrier.mjs';
 
 const MAX_PROBE_ECHO_CHARS = 4096;
@@ -25,9 +26,11 @@ export const DSH_PROBE_SERVICES = Object.freeze([
   'storageDomain',
   'sessions',
   'agents',
+  'sessionQuery',
+  'deepseekAccount',
 ]);
 
-export const UPSTREAM_MODULES_COUNT = 13;
+export { UPSTREAM_MODULES_COUNT };
 
 function hasDshService(ctx, key) {
   try {
@@ -104,8 +107,9 @@ export function createProbeHandler(ctx, options = {}) {
 
     if (method === 'probe.ping') {
       const boundedEcho = extractEchoText(payload).slice(0, MAX_PROBE_ECHO_CHARS);
-      const sanitizedEcho = boundedEcho.replace(BIDI_CONTROL_RE, '').replace(CONTROL_CHARS_RE, '');
-      const cleanEcho = sanitizedEcho.trim().length > 0 ? redactCredentialText(sanitizedEcho) : 'pong';
+      const cutMarkedEcho = boundedEcho.replace(CONTROL_CHARS_RE, '\u200E');
+      const redactedEcho = redactTextForOutput(cutMarkedEcho).replace(CONTROL_CHARS_RE, '');
+      const cleanEcho = redactedEcho.trim().length > 0 ? redactedEcho : 'pong';
       return {
         ok: true,
         value: {
@@ -116,12 +120,13 @@ export function createProbeHandler(ctx, options = {}) {
       };
     }
 
+    const safeMethod = redactTextForOutput(String(method).replace(CONTROL_CHARS_RE, '\u200E')).replace(CONTROL_CHARS_RE, '');
     return {
       ok: false,
       error: {
         code: 'tiangong/unknown-method',
-        message: `Unknown probe RPC method: ${String(method)}`,
-        details: { method: typeof method === 'string' ? method : String(method) },
+        message: `Unknown probe RPC method: ${safeMethod}`,
+        details: { method: safeMethod },
       },
     };
   };

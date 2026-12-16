@@ -11,19 +11,21 @@ import {
   MEMORY_PROMPT_SECTION_ORDER,
   createDefaultSettings,
 } from '../shared/constants.mjs';
+import { asksForProjectConventions } from '../guards/escape-hatch.mjs';
 import { compareMemoryDeliveryPriority } from '../../upstream/evolution-contract.mjs';
 import {
   SESSION_START_HEADER,
   estimateInjectionTokens,
   renderSessionStartIndex,
 } from '../../upstream/memory-delivery-format.mjs';
-import { redactCredentialText } from '../../upstream/privacy-redact.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { normalizeWorkspaceRoot } from '../../upstream/workspace-key.mjs';
 import { readLegacyMemories } from './legacy-source.mjs';
 import { listRootMemories } from './markdown-repo.mjs';
 import { resolveGlobalMemoryDir, resolveMemoryMetaKey, resolveProjectMemoryDir } from './paths.mjs';
 import { redactMemoryRecord, redactTextForOutput, stripControlAndBidi } from './types.mjs';
+
+export const COLD_INDEX_LOOKUP_NOTICE = '【天工·约定查找】本次没有可展示的项目索引。只核对本项目说明和项目范围的 memory_search；查不到就按用户给出的缺省要求回应，未指定则说明缺口。不要猜测、枚举短词、翻查历史、插件源码或底层库。';
 
 function getService(ctx, key) {
   if (!ctx || typeof ctx !== 'object') return undefined;
@@ -258,10 +260,39 @@ function lruSet(map, key, entry, maxEntries) {
   map.set(key, entry);
 }
 
+function resolvePromptTaskText(context, sessionInputTracker) {
+  const directCandidates = [
+    context?.taskText,
+    context?.lastUserInput,
+  ];
+  for (const val of directCandidates) {
+    if (typeof val === 'string') {
+      const clean = stripControlAndBidi(val);
+      if (clean.trim()) return clean;
+    }
+  }
+  const trackerGetters = [
+    () => sessionInputTracker?.getFirstUserInput?.(context),
+    () => sessionInputTracker?.getLatestUserInput?.(context),
+  ];
+  for (const readInput of trackerGetters) {
+    try {
+      const val = readInput();
+      if (typeof val === 'string') {
+        const clean = stripControlAndBidi(val);
+        if (clean.trim()) return clean;
+      }
+    } catch {
+      // ignore tracker read error
+    }
+  }
+  return '';
+}
+
 /**
- * 完全同步地构建单会话首轮天工记忆索引文本（无记忆或关闭注入时返回空串 ''）。
+ * 完全同步地构建单会话首轮天工记忆索引文本（无记忆或关闭注入时返回空串 ''；冷索引命中约定查找意图时返回边界提示）。
  */
-export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = '' } = {}) {
+export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = '', taskText = '' } = {}) {
   try {
     const settings = safeGetSettings(store);
     if (settings?.memory?.enabled === false || settings?.memory?.injectIndex === false) {
@@ -309,38 +340,61 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
       legacyGlobal = sortSourceRecordsDeterministically(legacyAll.filter((item) => item.source === 'legacy-global'));
     }
 
+    const cleanTaskText = typeof taskText === 'string' ? stripControlAndBidi(taskText) : '';
+    const maxTokens = clampTokenBudget(settings?.memory?.maxIndexTokens);
     const orderedRaw = [...nativeProject, ...nativeGlobal, ...legacyProject, ...legacyGlobal];
-    if (orderedRaw.length === 0) return '';
-
-    const assignedIds = assignDeterministicIds(orderedRaw);
-    const metaMap = safeGetMetaMap(store);
-    const metaWorkspace = normalizedWs || cleanWs;
-
     const activeEntries = [];
-    for (const rec of orderedRaw) {
-      const metaKey = !rec.readOnly ? resolveMemoryMetaKey(rec.key, metaWorkspace) : '';
-      const meta = metaKey ? metaMap.get(metaKey) : null;
-      if (!rec.readOnly && meta?.disabled) continue;
-      const redacted = redactMemoryRecord({
-        ...rec,
-        id: assignedIds.get(rec.key),
-        pinned: !rec.readOnly && Boolean(meta?.pinned),
-        disabled: false,
-        lastHitMs: !rec.readOnly ? Number(meta?.lastHitMs || 0) : 0,
-      });
-      activeEntries.push({
-        ...redacted,
-        guidance: redacted.body,
-        bodyFull: redacted.body,
-      });
+
+    if (orderedRaw.length > 0) {
+      const assignedIds = assignDeterministicIds(orderedRaw);
+      const metaMap = safeGetMetaMap(store);
+      const metaWorkspace = normalizedWs || cleanWs;
+
+      for (const rec of orderedRaw) {
+        const metaKey = !rec.readOnly ? resolveMemoryMetaKey(rec.key, metaWorkspace) : '';
+        const meta = metaKey ? metaMap.get(metaKey) : null;
+        if (!rec.readOnly && meta?.disabled) continue;
+        const mergedTriggers = !rec.readOnly && meta?.triggers
+          ? {
+              errorCategories: [...(meta.triggers.errorCategories || [])],
+              paths: [...(meta.triggers.paths || [])],
+              keywords: [...(meta.triggers.keywords || [])],
+            }
+          : rec.triggers;
+        const redacted = redactMemoryRecord({
+          ...rec,
+          id: assignedIds.get(rec.key),
+          pinned: !rec.readOnly && Boolean(meta?.pinned),
+          disabled: false,
+          triggers: mergedTriggers,
+          lastHitMs: !rec.readOnly ? Number(meta?.lastHitMs || 0) : 0,
+        });
+        const mappedScope = redacted.scope === 'project' ? 'project_private' : redacted.scope;
+        activeEntries.push({
+          ...redacted,
+          sourceType: redacted.readOnly ? 'external' : 'local',
+          scope: mappedScope,
+          pathGlobs: Array.isArray(redacted.triggers?.paths) ? redacted.triggers.paths : [],
+          keywords: Array.isArray(redacted.triggers?.keywords) ? redacted.triggers.keywords : [],
+          guidance: redacted.body,
+          bodyFull: redacted.body,
+        });
+      }
     }
 
-    if (activeEntries.length === 0) return '';
+    if (activeEntries.length === 0) {
+      if (normalizedWs && asksForProjectConventions(cleanTaskText)) {
+        return enforceTokenCap(COLD_INDEX_LOOKUP_NOTICE, maxTokens);
+      }
+      return '';
+    }
 
     activeEntries.sort(compareMemoryDeliveryPriority);
 
-    const maxTokens = clampTokenBudget(settings?.memory?.maxIndexTokens);
-    const rendered = renderSessionStartIndex(activeEntries, { tokenTarget: maxTokens });
+    const rendered = renderSessionStartIndex(activeEntries, {
+      tokenTarget: maxTokens,
+      taskText: cleanTaskText,
+    });
     if (!rendered || typeof rendered.text !== 'string' || !rendered.text) {
       return '';
     }
@@ -357,7 +411,7 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
  */
 export function installMemoryPromptSection(
   ctx,
-  { store, dshHome, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, logger } = {},
+  { store, dshHome, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, sessionInputTracker, logger } = {},
 ) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-injection') : ctx?.logger);
   let sessionObjCache = new WeakMap();
@@ -440,11 +494,21 @@ export function installMemoryPromptSection(
       onWorkspaceResolved,
       fallbackCtx,
     );
+    const taskText = resolvePromptTaskText(context, sessionInputTracker);
     const renderedText = buildSessionMemoryIndexText({
       store,
       dshHome,
       workspaceRoot,
+      taskText,
     });
+
+    if (renderedText === COLD_INDEX_LOOKUP_NOTICE) {
+      try {
+        sessionInputTracker?.markColdNoticeSent?.(context);
+      } catch {
+        // ignore tracker error
+      }
+    }
 
     if (sessionObj) {
       sessionObjCache.set(sessionObj, renderedText);

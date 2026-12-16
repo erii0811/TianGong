@@ -59,10 +59,10 @@ function buildRecordFromParsed(parsed, st, { scope, fileName, filePath }) {
   const fallbackUpdatedMs = Math.trunc(st.mtimeMs || fallbackCreatedMs);
   const createdMs = resolveTimestampMs(parsed.created, fallbackCreatedMs);
   const updatedMs = resolveTimestampMs(parsed.updated, fallbackUpdatedMs);
-  const rawTitle = stripControlAndBidi(parsed.title || '').trim();
-  const fallbackTitle = stripControlAndBidi(basename(fileName, extname(fileName))).trim() || 'Untitled';
+  const rawTitle = redactTextForOutput(parsed.title || '').trim();
+  const fallbackTitle = redactTextForOutput(basename(fileName, extname(fileName))).trim() || 'Untitled';
   const memoryType = MEMORY_TYPES.includes(parsed.memoryType) ? parsed.memoryType : 'lesson';
-  const origin = redactTextForOutput(stripControlAndBidi(parsed.source || 'tiangong-dsh').trim() || 'tiangong-dsh');
+  const origin = redactTextForOutput(parsed.source || 'tiangong-dsh').trim() || 'tiangong-dsh';
 
   return redactMemoryRecord({
     key: `${scope}:${fileName}`,
@@ -72,10 +72,10 @@ function buildRecordFromParsed(parsed, st, { scope, fileName, filePath }) {
     readOnly: false,
     memoryType,
     title: rawTitle || fallbackTitle,
-    description: stripControlAndBidi(parsed.description || '').trim(),
-    body: stripControlAndBidi(parsed.body || '').trim(),
-    why: stripControlAndBidi(parsed.why || '').trim(),
-    howToApply: stripControlAndBidi(parsed.howToApply || '').trim(),
+    description: redactTextForOutput(parsed.description || '').trim(),
+    body: redactTextForOutput(parsed.body || '').trim(),
+    why: redactTextForOutput(parsed.why || '').trim(),
+    howToApply: redactTextForOutput(parsed.howToApply || '').trim(),
     fileName,
     filePath,
     contentHash: parsed.contentHash || hashMemoryFileBytes(filePath),

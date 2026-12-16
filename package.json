@@ -1,7 +1,7 @@
 {
   "name": "@erii0811/tiangong-dsh",
-  "version": "0.1.0-alpha.0",
-  "description": "天工（TianGong）DeepSeek Harness 原生增强插件：双根目录 Markdown 记忆与首轮/触发注入、单会话上下文构成与跨会话用量洞察。",
+  "version": "0.2.0-alpha.0",
+  "description": "天工（TianGong）DeepSeek Harness 原生增强插件：双根目录 Markdown 记忆与按需触发、单会话/跨会话用量洞察与检索、事中安全围栏及开发服务器管理。",
   "keywords": [
     "deepseek-harness",
     "dsh",

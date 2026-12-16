@@ -9,6 +9,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { PLUGIN_VERSION } from '../src/dsh/shared/constants.mjs';
 import { TIANGONG_STYLES_CSS } from '../src/dsh/client/styles.js';
 import { findCredentials, STRUCTURAL_CREDENTIAL_RULE_IDS } from '../src/upstream/privacy-redact.mjs';
@@ -161,8 +162,47 @@ async function verifyClientBundle(errors) {
   if (/\binnerHTML\b/u.test(code) || /\bdangerouslySetInnerHTML\b/u.test(code)) {
     errors.push('lib/client.js must not use innerHTML or dangerouslySetInnerHTML');
   }
-  if (/#[0-9a-f]{3,8}\b/i.test(TIANGONG_STYLES_CSS) || /\brgba?\s*\(/i.test(TIANGONG_STYLES_CSS)) {
-    errors.push('src/dsh/client/styles.js TIANGONG_STYLES_CSS must not hardcode hex or rgb/rgba colors');
+  if (/#[0-9a-f]{3,8}\b/i.test(TIANGONG_STYLES_CSS) || /\b(?:rgba?|hsla?)\s*\(/i.test(TIANGONG_STYLES_CSS)) {
+    errors.push('src/dsh/client/styles.js TIANGONG_STYLES_CSS must not hardcode hex, rgb/rgba, or hsl/hsla colors');
+  }
+
+  try {
+    const registered = [];
+    const requiredIds = new Set();
+    const stubReact = {
+      Fragment: Symbol.for('react.fragment'),
+      Component: class Component {},
+      createElement() { return null; },
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+      useRef: (v) => ({ current: v }),
+      useEffect() {},
+      useSyncExternalStore: (_s, g) => g(),
+    };
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(spec) { registered.push(spec); },
+        },
+      },
+      console,
+    };
+    sandbox.globalThis = sandbox;
+    new vm.Script(code, { filename: 'lib/client.js' }).runInContext(vm.createContext(sandbox));
+    if (registered.length !== 1 || typeof registered[0]?.factory !== 'function') {
+      errors.push('lib/client.js must register exactly one ModuleLoader entry with a factory function');
+    } else {
+      registered[0].factory((id) => {
+        requiredIds.add(id);
+        if (id === 'react') return stubReact;
+        throw new Error(`Unexpected top-level require: ${id}`);
+      });
+      const externals = [...requiredIds];
+      if (externals.length !== 1 || externals[0] !== 'react') {
+        errors.push(`lib/client.js top-level require must be strictly ["react"], got ${JSON.stringify(externals)}`);
+      }
+    }
+  } catch (err) {
+    errors.push(`lib/client.js ModuleLoader smoke check failed: ${err?.message ?? err}`);
   }
 
   const findings = findCredentials(code, { only: STRUCTURAL_CREDENTIAL_RULE_IDS });
@@ -172,6 +212,28 @@ async function verifyClientBundle(errors) {
       .map((item) => `${item.id}@${item.start}..${item.end}`)
       .join(', ');
     errors.push(`lib/client.js contains potential plaintext credential(s): ${summary}`);
+  }
+
+  return { bytes: Buffer.byteLength(code, 'utf8') };
+}
+
+async function verifyHostBundle(errors) {
+  const hostPath = resolve(REPO_ROOT, 'lib/index.js');
+  let code;
+  try {
+    code = await readFile(hostPath, 'utf8');
+  } catch (err) {
+    errors.push(`Failed to read lib/index.js: ${err?.message ?? err}`);
+    return null;
+  }
+
+  const findings = findCredentials(code, { only: STRUCTURAL_CREDENTIAL_RULE_IDS });
+  if (findings.length > 0) {
+    const summary = findings
+      .slice(0, 5)
+      .map((item) => `${item.id}@${item.start}..${item.end}`)
+      .join(', ');
+    errors.push(`lib/index.js contains potential plaintext credential(s): ${summary}`);
   }
 
   return { bytes: Buffer.byteLength(code, 'utf8') };
@@ -307,6 +369,10 @@ async function main() {
   if (filePresence.get('lib/client.js')) {
     clientStats = await verifyClientBundle(errors);
   }
+  let hostStats = null;
+  if (filePresence.get('lib/index.js')) {
+    hostStats = await verifyHostBundle(errors);
+  }
 
   if (filePresence.get('locale/en.json')) {
     await verifyMetaLocale('locale/en.json', errors);
@@ -333,7 +399,7 @@ async function main() {
     `[verify:package] OK: ${pkg.name}@${pkg.version} (${pkg.license}) — `
     + `${REQUIRED_FILES.length} required files verified, `
     + `${localeStats.keyCount} aligned locale keys, `
-    + `lib/client.js (${clientStats.bytes} bytes) clean.`
+    + `lib/index.js (${hostStats.bytes} bytes) & lib/client.js (${clientStats.bytes} bytes) clean.`
   );
 }
 

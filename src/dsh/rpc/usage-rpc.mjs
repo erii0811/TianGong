@@ -1,11 +1,13 @@
 /**
- * 天工 DSH 用量与上下文洞察 RPC 分发层（M2）
- * - 经 `registerTiangongRpc` 挂载 `/api/tiangong-dsh/usage`（4 个方法：overview / today / sessionDetail / refresh）
+ * 天工 DSH 用量与上下文洞察 RPC 分发层（M2 + W2 检索/余额扩展）
+ * - 经 `registerTiangongRpc` 挂载 `/api/tiangong-dsh/usage`（overview / today / sessionDetail / refresh / search / balance）
  * - 强制 loopback Host/Origin 守卫、信号取消检查、错误码保留与全量凭据脱敏
  */
 
 import { RPC_CHANNELS } from '../shared/constants.mjs';
 import { redactObjectForOutput, redactTextForOutput } from '../memory/types.mjs';
+import { createBalanceService } from '../usage/balance.mjs';
+import { searchSessions } from '../usage/search.mjs';
 import {
   USAGE_ERROR_CODES,
   USAGE_RPC_METHODS,
@@ -73,8 +75,34 @@ function resolveTimeOptions(payload) {
 /**
  * 创建 `/api/tiangong-dsh/usage` RPC 分发处理器。
  */
-export function createUsageRpcHandler({ usageAggregator, aggregator, logger: _logger } = {}) {
+export function createUsageRpcHandler({
+  ctx,
+  usageAggregator,
+  aggregator,
+  searchSessionsFn,
+  balanceService,
+  store,
+  logger,
+} = {}) {
   const service = usageAggregator ?? aggregator;
+  const searchFn = typeof searchSessionsFn === 'function' ? searchSessionsFn : searchSessions;
+  let activeBalanceService = balanceService && typeof balanceService.getBalance === 'function'
+    ? balanceService
+    : null;
+
+  const requireAggregator = () => {
+    if (!service || typeof service !== 'object') {
+      throw createUsageError(USAGE_ERROR_CODES.UNAVAILABLE, 'Usage aggregator service is unavailable.');
+    }
+    return service;
+  };
+
+  const getOrCreateBalanceService = () => {
+    if (!activeBalanceService) {
+      activeBalanceService = createBalanceService(ctx, { store, logger });
+    }
+    return activeBalanceService;
+  };
 
   return async function handleUsageRpc(method, payload, signal) {
     if (signal?.aborted) {
@@ -82,31 +110,47 @@ export function createUsageRpcHandler({ usageAggregator, aggregator, logger: _lo
     }
 
     try {
-      if (!service || typeof service !== 'object') {
-        throw createUsageError(USAGE_ERROR_CODES.UNAVAILABLE, 'Usage aggregator service is unavailable.');
-      }
-
       const p = normalizePayloadObject(payload);
       const timeOpts = resolveTimeOptions(p);
 
       let value;
       switch (method) {
         case USAGE_RPC_METHODS.overview: {
+          const agg = requireAggregator();
           const query = normalizeUsageOverviewQuery(p);
-          value = await service.getOverview(query, timeOpts);
+          value = await agg.getOverview(query, timeOpts);
           break;
         }
         case USAGE_RPC_METHODS.today: {
-          value = await service.getToday(timeOpts);
+          const agg = requireAggregator();
+          value = await agg.getToday(timeOpts);
           break;
         }
         case USAGE_RPC_METHODS.sessionDetail: {
+          const agg = requireAggregator();
           const query = normalizeSessionDetailQuery(p);
-          value = await service.getSessionDetail(query, timeOpts);
+          value = await agg.getSessionDetail(query, timeOpts);
           break;
         }
         case USAGE_RPC_METHODS.refresh: {
-          value = await service.refresh(p, timeOpts);
+          const agg = requireAggregator();
+          value = await agg.refresh(p, timeOpts);
+          break;
+        }
+        case USAGE_RPC_METHODS.search: {
+          value = await searchFn(ctx, p, { signal, logger });
+          break;
+        }
+        case USAGE_RPC_METHODS.balance: {
+          const balSvc = getOrCreateBalanceService();
+          const balOpts = {
+            forceRefresh: Boolean(p.forceRefresh),
+            signal,
+          };
+          if (typeof p.locale === 'string' && p.locale.trim()) {
+            balOpts.locale = p.locale.trim();
+          }
+          value = await balSvc.getBalance(balOpts);
           break;
         }
         default: {
@@ -135,9 +179,32 @@ export function createUsageRpcHandler({ usageAggregator, aggregator, logger: _lo
 /**
  * 在 DSH Host 上挂载 `/api/tiangong-dsh/usage` 路由，返回幂等清理函数。
  */
-export function installUsageRpc(ctx, { usageAggregator, aggregator, options = {}, logger } = {}) {
+export function installUsageRpc(
+  ctx,
+  {
+    usageAggregator,
+    aggregator,
+    searchSessionsFn,
+    balanceService,
+    store,
+    options = {},
+    logger,
+  } = {},
+) {
   const safeOptions = options && typeof options === 'object' ? options : {};
-  const handler = createUsageRpcHandler({ usageAggregator, aggregator, logger });
+  const hasExternalBalance = Boolean(balanceService && typeof balanceService.getBalance === 'function');
+  const activeBalanceService = hasExternalBalance
+    ? balanceService
+    : createBalanceService(ctx, { store, logger });
+  const handler = createUsageRpcHandler({
+    ctx,
+    usageAggregator,
+    aggregator,
+    searchSessionsFn,
+    balanceService: activeBalanceService,
+    store,
+    logger,
+  });
   const unregister = registerTiangongRpc(ctx, RPC_CHANNELS.usage, handler, safeOptions);
 
   let disposed = false;
@@ -150,6 +217,13 @@ export function installUsageRpc(ctx, { usageAggregator, aggregator, options = {}
       }
     } catch {
       // 卸载清理尽力而为
+    }
+    if (!hasExternalBalance) {
+      try {
+        activeBalanceService?.clearCache?.();
+      } catch {
+        // 清理缓存尽力而为
+      }
     }
   };
 }

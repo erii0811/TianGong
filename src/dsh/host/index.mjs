@@ -1,23 +1,31 @@
 /**
- * 天工 DSH Host 插件入口（M0 探针 + M1 记忆运行时 + M2 用量引擎）
+ * 天工 DSH Host 插件入口（M0 探针 + M1 记忆运行时 + M2 用量引擎 + M3 围栏与检索/余额 + M4 开发服务器）
  * - 遵循 DSH Cordis 标准插件契约：仅声明最小必需注入 ['connection']，其余可选服务按需 via ctx.get 读取。
  * - 第一个 ctx.effect 保留 M0 探针 RPC（tiangong-dsh: probe rpc），保证 M0 重跑隔离兼容；
- * - 第二个 ctx.effect 挂载 M1 记忆运行时与 M2 用量运行时（共享同一个 Store + MemoryService + UsageAggregator +
- *   /memory & /settings & /usage RPC + 5 工具 + systemPrompt.section + 3 类提醒 + tiangongUsage 投影）。
+ * - 第二个 ctx.effect 挂载 M1–M4 运行时（Store + MemoryService + UsageAggregator + BalanceService +
+ *   DevServerSupervisor + /memory & /settings & /usage & /dev-servers RPC + 10 工具 + systemPrompt.section +
+ *   提醒/纠偏/安全围栏 + tiangongUsage 投影）。
  */
 
 import { HOST_PLUGIN_NAME } from '../shared/constants.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { createTiangongStoreController, resolveDshHome } from '../config/store.mjs';
+import { createDevServerSupervisor } from '../dev-servers/supervisor.mjs';
+import { installDevServerTools } from '../dev-servers/tools.mjs';
+import { installCommandRetryHints } from '../guards/command-retry.mjs';
+import { installSafetyGuards } from '../guards/safety-guard.mjs';
+import { createSessionInputTracker } from '../guards/session-input.mjs';
 import { installMemoryPromptSection } from '../memory/injection.mjs';
 import { installMemoryReminders } from '../memory/reminders.mjs';
 import { createMemoryService } from '../memory/service.mjs';
 import { installMemoryTools } from '../memory/tools.mjs';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
+import { installDevServersRpc } from '../rpc/dev-servers-rpc.mjs';
 import { installMemoryAndSettingsRpc } from '../rpc/memory-rpc.mjs';
 import { installProbeRpc } from '../rpc/probe-rpc.mjs';
 import { installUsageRpc } from '../rpc/usage-rpc.mjs';
 import { createUsageAggregator } from '../usage/aggregator.mjs';
+import { createBalanceService, installBalanceBudgetReminder } from '../usage/balance.mjs';
 import { installTiangongUsageProjection } from '../usage/projection.mjs';
 
 export const name = HOST_PLUGIN_NAME;
@@ -236,10 +244,27 @@ export function installDefaultUsageRuntime(
       disposers.push(installTiangongUsageProjection(ctx, { logger: activeLogger }));
     }
 
+    const balanceService = createBalanceService(ctx, {
+      store,
+      logger: activeLogger,
+    });
+    disposers.push(() => balanceService.clearCache());
+
     disposers.push(
       installUsageRpc(ctx, {
+        ctx,
         usageAggregator,
+        balanceService,
+        store,
         options: safeConfig,
+        logger: activeLogger,
+      }),
+    );
+
+    disposers.push(
+      installBalanceBudgetReminder(ctx, {
+        store,
+        balanceService,
         logger: activeLogger,
       }),
     );
@@ -295,6 +320,8 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     logger,
   });
 
+  const devServerSupervisor = createDevServerSupervisor({ logger });
+
   const disposers = [];
   let disposed = false;
 
@@ -310,6 +337,9 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   };
 
   try {
+    const sessionInputTracker = createSessionInputTracker(ctx, { logger });
+    disposers.push(() => sessionInputTracker.dispose());
+
     disposers.push(
       installMemoryAndSettingsRpc(ctx, {
         store,
@@ -317,6 +347,15 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         dshHome,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
         options: safeConfig,
+      }),
+    );
+
+    disposers.push(
+      installDevServersRpc(ctx, {
+        supervisor: devServerSupervisor,
+        defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
+        options: safeConfig,
+        logger,
       }),
     );
 
@@ -339,6 +378,22 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         }),
       );
       disposers.push(
+        ctx.inject(['tools'], (tCtx) => {
+          if (disposed) return () => {};
+          const cleanup = installDevServerTools(tCtx, {
+            supervisor: devServerSupervisor,
+            defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
+            onWorkspaceResolved: rememberWorkspaceRoot,
+            fallbackCtx: ctx,
+            logger,
+          });
+          if (tCtx && tCtx !== ctx && typeof tCtx.effect === 'function') {
+            tCtx.effect(() => cleanup);
+          }
+          return cleanup;
+        }),
+      );
+      disposers.push(
         ctx.inject(['systemPrompt'], (spCtx) => {
           if (disposed) return () => {};
           const promptHandle = installMemoryPromptSection(spCtx, {
@@ -347,6 +402,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
             defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
             onWorkspaceResolved: rememberWorkspaceRoot,
             fallbackCtx: ctx,
+            sessionInputTracker,
             logger,
           });
           const cleanup = () => promptHandle?.dispose?.();
@@ -366,11 +422,20 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
           logger,
         }),
       );
+      disposers.push(
+        installDevServerTools(ctx, {
+          supervisor: devServerSupervisor,
+          defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
+          onWorkspaceResolved: rememberWorkspaceRoot,
+          logger,
+        }),
+      );
       const promptHandle = installMemoryPromptSection(ctx, {
         store,
         dshHome,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
         onWorkspaceResolved: rememberWorkspaceRoot,
+        sessionInputTracker,
         logger,
       });
       disposers.push(() => promptHandle?.dispose?.());
@@ -382,6 +447,23 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         memoryService,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
         onWorkspaceResolved: rememberWorkspaceRoot,
+        sessionInputTracker,
+        logger,
+      }),
+    );
+
+    disposers.push(
+      installCommandRetryHints(ctx, {
+        store,
+        sessionInputTracker,
+        logger,
+      }),
+    );
+
+    disposers.push(
+      installSafetyGuards(ctx, {
+        store,
+        sessionInputTracker,
         logger,
       }),
     );
@@ -396,8 +478,10 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       }),
     );
   } catch (err) {
+    disposed = true;
     rollbackSyncDisposers();
-    void Promise.resolve(store.dispose()).catch(() => {});
+    void Promise.resolve().then(() => devServerSupervisor.dispose()).catch(() => {});
+    void Promise.resolve().then(() => store.dispose()).catch(() => {});
     throw err;
   }
 
@@ -406,7 +490,10 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     if (disposed) return disposePromise;
     disposed = true;
     rollbackSyncDisposers();
-    disposePromise = Promise.resolve(store.dispose()).catch(() => {});
+    disposePromise = Promise.allSettled([
+      Promise.resolve().then(() => devServerSupervisor.dispose()),
+      Promise.resolve().then(() => store.dispose()),
+    ]).then(() => undefined);
     return disposePromise;
   };
 }

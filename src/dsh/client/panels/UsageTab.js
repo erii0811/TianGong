@@ -10,6 +10,7 @@ import { RPC_CHANNELS } from '../../shared/constants.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
 import {
   HEATMAP_DAYS,
+  USAGE_ERROR_CODES,
   USAGE_RANGES,
   USAGE_RPC_METHODS,
   USAGE_SORT_KEYS,
@@ -187,6 +188,60 @@ function clampHeatLevel(day, maxTokens) {
   return 4;
 }
 
+function formatThresholdNumber(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  return Number.isInteger(num)
+    ? num.toLocaleString('en-US')
+    : num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+function formatSignedBalance(amount, currency) {
+  const num = Number(amount);
+  if (!Number.isFinite(num)) return '—';
+  if (num < 0) {
+    return `-${formatCostDisplay(Math.abs(num), currency)}`;
+  }
+  return formatCostDisplay(num, currency);
+}
+
+function parseOptionalFiniteNumber(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function normalizeBalancePayload(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const available = obj.available === true;
+  const rawWallets = available && Array.isArray(obj.wallets) ? obj.wallets : [];
+  const wallets = [];
+  for (const w of rawWallets) {
+    if (!w || typeof w !== 'object') continue;
+    const currency = typeof w.currency === 'string' && w.currency.trim()
+      ? w.currency.trim().toUpperCase()
+      : 'CNY';
+    const totalBalance = parseOptionalFiniteNumber(w.totalBalance);
+    if (totalBalance === null) continue;
+    wallets.push({
+      currency,
+      totalBalance,
+      grantedBalance: parseOptionalFiniteNumber(w.grantedBalance),
+      toppedUpBalance: parseOptionalFiniteNumber(w.toppedUpBalance),
+    });
+  }
+  const thresholdNum = parseOptionalFiniteNumber(obj.threshold);
+  return {
+    available,
+    wallets,
+    threshold: thresholdNum !== null && thresholdNum >= 0 ? thresholdNum : null,
+    reason: typeof obj.reason === 'string' ? obj.reason.trim() : '',
+    fetchedAt: Number(obj.fetchedAt) || 0,
+  };
+}
+
 export function UsageTab({
   connection,
   settings,
@@ -212,6 +267,19 @@ export function UsageTab({
   const [showLoading, setShowLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState(null);
 
+  const [balanceState, setBalanceState] = React.useState({
+    available: false,
+    wallets: [],
+    threshold: null,
+    reason: '',
+    fetchedAt: 0,
+    hasLoaded: false,
+  });
+  const [balanceLoading, setBalanceLoading] = React.useState(false);
+  const [balanceShowLoading, setBalanceShowLoading] = React.useState(false);
+  const [balanceError, setBalanceError] = React.useState(null);
+  const [balanceReloadToken, setBalanceReloadToken] = React.useState(0);
+
   const mountedRef = React.useRef(true);
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef(null);
@@ -219,8 +287,20 @@ export function UsageTab({
   const searchTimerRef = React.useRef(null);
   const searchInputRef = React.useRef('');
   const nextForceRefreshRef = React.useRef(false);
+  const balanceSeqRef = React.useRef(0);
+  const balanceAbortRef = React.useRef(null);
+  const balanceLoadingTimerRef = React.useRef(null);
+  const balanceForceRefreshRef = React.useRef(false);
+  const prevSettingsThresholdRef = React.useRef(settings?.usage?.balanceAlertThreshold);
+  const settingsThresholdOverrideRef = React.useRef(false);
   const onTodaySyncRef = React.useRef(onTodaySync);
   onTodaySyncRef.current = onTodaySync;
+
+  const settingsThresholdProp = settings?.usage?.balanceAlertThreshold;
+  if (!Object.is(prevSettingsThresholdRef.current, settingsThresholdProp)) {
+    prevSettingsThresholdRef.current = settingsThresholdProp;
+    settingsThresholdOverrideRef.current = true;
+  }
 
   const usageSettingsKey = JSON.stringify(settings?.usage || null);
 
@@ -234,8 +314,99 @@ export function UsageTab({
       loadingTimerRef.current = null;
       safeClearTimeout(searchTimerRef.current);
       searchTimerRef.current = null;
+      balanceAbortRef.current?.abort();
+      balanceAbortRef.current = null;
+      safeClearTimeout(balanceLoadingTimerRef.current);
+      balanceLoadingTimerRef.current = null;
     };
   }, []);
+
+  React.useEffect(() => {
+    balanceSeqRef.current += 1;
+    const seq = balanceSeqRef.current;
+
+    balanceAbortRef.current?.abort();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    balanceAbortRef.current = controller;
+
+    safeClearTimeout(balanceLoadingTimerRef.current);
+    balanceLoadingTimerRef.current = null;
+
+    const forceRefresh = balanceForceRefreshRef.current;
+    balanceForceRefreshRef.current = false;
+
+    setBalanceLoading(true);
+    setBalanceError(null);
+    if (typeof globalThis.setTimeout === 'function') {
+      setBalanceShowLoading(false);
+      balanceLoadingTimerRef.current = safeSetTimeout(() => {
+        if (mountedRef.current && seq === balanceSeqRef.current) {
+          setBalanceShowLoading(true);
+        }
+      }, LOADING_DELAY_MS);
+    } else {
+      setBalanceShowLoading(true);
+    }
+
+    void (async () => {
+      try {
+        const raw = await callTiangongRpc(
+          connection,
+          RPC_CHANNELS.usage,
+          USAGE_RPC_METHODS.balance,
+          { forceRefresh },
+          controller?.signal,
+        );
+        if (!mountedRef.current || seq !== balanceSeqRef.current) return;
+        const data = unwrapRpcResult(raw, 'Failed to load balance');
+        const normalized = normalizeBalancePayload(data);
+        setBalanceState({
+          ...normalized,
+          hasLoaded: true,
+        });
+      } catch (err) {
+        if (
+          !mountedRef.current
+          || seq !== balanceSeqRef.current
+          || controller?.signal?.aborted
+          || err?.name === 'AbortError'
+          || err?.code === USAGE_ERROR_CODES.CANCELLED
+        ) {
+          return;
+        }
+        if (
+          err?.code === USAGE_ERROR_CODES.UNKNOWN_METHOD
+          || err?.code === 'tiangong/unknown-method'
+        ) {
+          setBalanceState({
+            available: false,
+            wallets: [],
+            threshold: null,
+            reason: 'unknown_method',
+            fetchedAt: Date.now(),
+            hasLoaded: true,
+          });
+          return;
+        }
+        setBalanceError({
+          code: typeof err?.code === 'string' ? err.code : 'tiangong/balance-load-failed',
+          message: formatUsageError(err, t),
+        });
+      } finally {
+        if (seq === balanceSeqRef.current) {
+          safeClearTimeout(balanceLoadingTimerRef.current);
+          balanceLoadingTimerRef.current = null;
+          if (mountedRef.current) {
+            setBalanceLoading(false);
+            setBalanceShowLoading(false);
+          }
+        }
+        if (balanceAbortRef.current === controller) {
+          balanceAbortRef.current = null;
+        }
+      }
+    })();
+  }, [connection, balanceReloadToken]);
 
   React.useEffect(() => {
     reqSeqRef.current += 1;
@@ -344,6 +515,11 @@ export function UsageTab({
     setReloadToken((n) => n + 1);
   };
 
+  const triggerBalanceRefresh = (force = true) => {
+    balanceForceRefreshRef.current = Boolean(force);
+    setBalanceReloadToken((n) => n + 1);
+  };
+
   const handleSearchChange = (value) => {
     searchInputRef.current = value;
     setSearchInput(value);
@@ -432,6 +608,178 @@ export function UsageTab({
     && totalTokens === 0
     && heatmapTotalTokens === 0
     && sessionItems.length === 0;
+
+  const settingsThresholdNum = parseOptionalFiniteNumber(settings?.usage?.balanceAlertThreshold);
+  const hasValidSettingsThreshold = settingsThresholdNum !== null && settingsThresholdNum >= 0;
+  let activeBalanceThreshold = 0;
+  if (settingsThresholdOverrideRef.current && hasValidSettingsThreshold) {
+    activeBalanceThreshold = settingsThresholdNum;
+  } else if (balanceState.hasLoaded && balanceState.threshold !== null && balanceState.threshold > 0) {
+    activeBalanceThreshold = balanceState.threshold;
+  } else if (hasValidSettingsThreshold && settingsThresholdNum > 0) {
+    activeBalanceThreshold = settingsThresholdNum;
+  } else if (balanceState.hasLoaded && balanceState.threshold !== null) {
+    activeBalanceThreshold = balanceState.threshold;
+  } else if (hasValidSettingsThreshold) {
+    activeBalanceThreshold = settingsThresholdNum;
+  }
+
+  const renderBalanceSection = () => {
+    const wallets = balanceState.wallets;
+    const showInitialBalLoading = balanceLoading && balanceShowLoading && !balanceState.hasLoaded;
+    const showRefreshingBal = balanceLoading && balanceShowLoading && balanceState.hasLoaded;
+
+    return h(
+      'div',
+      { className: 'tg-dsh-balanceCard', 'aria-label': t('balance.title') },
+      h(
+        'div',
+        { className: 'tg-dsh-balanceHeader' },
+        h(
+          'div',
+          { className: 'tg-dsh-cardTitleRow' },
+          h('h3', { className: 'tg-dsh-cardTitle' }, t('balance.title')),
+          showRefreshingBal
+            ? h(
+                'span',
+                { className: 'tg-dsh-statusPill', role: 'status' },
+                h('span', { className: 'tg-dsh-spinner', 'aria-hidden': true }),
+                t('balance.refreshing'),
+              )
+            : null,
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'tg-dsh-button',
+            disabled: balanceLoading,
+            'aria-busy': balanceLoading ? 'true' : undefined,
+            onClick: () => triggerBalanceRefresh(true),
+          },
+          balanceLoading ? t('balance.refreshing') : t('balance.refresh'),
+        ),
+      ),
+      showInitialBalLoading
+        ? h(
+            'div',
+            { className: 'tg-dsh-loadingBox', role: 'status' },
+            h('span', { className: 'tg-dsh-spinner', 'aria-hidden': true }),
+            h('span', null, t('balance.refreshing')),
+          )
+        : null,
+      !showInitialBalLoading && balanceError
+        ? h(
+            'div',
+            { className: 'tg-dsh-errorBox', role: 'alert' },
+            h(
+              'div',
+              { className: 'tg-dsh-errorCopy' },
+              h('strong', null, t('balance.errorTitle')),
+              h('span', null, balanceError.message),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'tg-dsh-button',
+                disabled: balanceLoading,
+                onClick: () => triggerBalanceRefresh(true),
+              },
+              t('balance.retry'),
+            ),
+          )
+        : null,
+      !showInitialBalLoading && balanceState.hasLoaded
+        ? (!balanceState.available
+            ? h(
+                'div',
+                { className: 'tg-dsh-balanceUnavailable' },
+                h('strong', { className: 'tg-dsh-settingLabel' }, t('balance.unavailable')),
+                h('span', { className: 'tg-dsh-fieldHint' }, t('balance.unavailableHint')),
+              )
+            : wallets.length === 0
+              ? h(
+                  'div',
+                  { className: 'tg-dsh-balanceUnavailable' },
+                  h('span', { className: 'tg-dsh-fieldHint' }, t('balance.empty')),
+                )
+              : h(
+                  'div',
+                  { className: 'tg-dsh-balanceWallets' },
+                  wallets.map((wallet, idx) => {
+                    const isLow = activeBalanceThreshold > 0 && wallet.totalBalance <= activeBalanceThreshold;
+                    return h(
+                      'div',
+                      {
+                        key: `${wallet.currency}-${idx}`,
+                        className: 'tg-dsh-balanceWallet',
+                        'data-low': isLow ? 'true' : 'false',
+                      },
+                      h(
+                        'div',
+                        { className: 'tg-dsh-balanceWalletHead' },
+                        h('span', { className: 'tg-dsh-balanceCurrency tg-dsh-mono' }, wallet.currency),
+                        h(
+                          'div',
+                          { className: 'tg-dsh-memBadges' },
+                          activeBalanceThreshold > 0
+                            ? h(
+                                'span',
+                                { className: 'tg-dsh-badge tg-dsh-tabular' },
+                                t('balance.thresholdTag', {
+                                  threshold: formatThresholdNumber(activeBalanceThreshold),
+                                  currency: wallet.currency,
+                                }),
+                              )
+                            : null,
+                          isLow
+                            ? h(
+                                'span',
+                                {
+                                  className: 'tg-dsh-badge tg-dsh-balanceAlert',
+                                  'data-level': 'warn',
+                                  role: 'status',
+                                },
+                                t('balance.lowAlert'),
+                              )
+                            : null,
+                        ),
+                      ),
+                      h(
+                        'div',
+                        { className: 'tg-dsh-balanceTotalRow' },
+                        h('span', { className: 'tg-dsh-usageKpiLabel' }, t('balance.total')),
+                        h(
+                          'strong',
+                          { className: 'tg-dsh-balanceTotal tg-dsh-mono tg-dsh-tabular' },
+                          formatSignedBalance(wallet.totalBalance, wallet.currency),
+                        ),
+                      ),
+                      h(
+                        'div',
+                        { className: 'tg-dsh-balanceMeta tg-dsh-tabular' },
+                        wallet.grantedBalance !== null
+                          ? h(
+                              'span',
+                              null,
+                              `${t('balance.granted')}: ${formatSignedBalance(wallet.grantedBalance, wallet.currency)}`,
+                            )
+                          : null,
+                        wallet.toppedUpBalance !== null
+                          ? h(
+                              'span',
+                              null,
+                              `${t('balance.toppedUp')}: ${formatSignedBalance(wallet.toppedUpBalance, wallet.currency)}`,
+                            )
+                          : null,
+                      ),
+                    );
+                  }),
+                ))
+        : null,
+    );
+  };
 
   const renderHeatmapSection = () => {
     const startDow = parseDayWeekday(heatmapDays[0]?.dayKey);
@@ -1020,6 +1368,7 @@ export function UsageTab({
             ),
           )
         : null,
+      renderBalanceSection(),
       !showInitialLoading && overviewState.hasLoaded
         ? (isCompletelyEmpty
             ? h(

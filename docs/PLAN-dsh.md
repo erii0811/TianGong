@@ -1,43 +1,45 @@
 # 天工（TianGong）→ DeepSeek Harness 原生重写计划
 
-- 计划版本：v0（2026-12-14）
-- 目标宿主：DeepSeek Harness `0.3.0-rc.1`，profile `desktop`
-- 参考实现：<https://github.com/jlxzl/TianGong> v0.25.3（Antigravity 2.0 插件，GPL-3.0）
+- 计划版本：v1（2026-12-16 同步实装状态）
+- 目标宿主：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`（实测 `0.3.0-rc.1`），profile `desktop` / `web`
+- 参考实现：<https://github.com/jlxzl/TianGong> `v0.28.0`（`upstream/main@9444d2f`，Antigravity 2.0 插件，GPL-3.0）
 - fork：`erii0811/TianGong`，分支 `dsh`（origin = fork，upstream = jlxzl/TianGong）
 - 许可证：GPL-3.0-only（继承上游，已确认接受）
-- 状态：**仓库已就位，P0 未开工**
+- 当前版本：`0.2.0-alpha.0`
+- 状态：**M0 / M1 / M2 / M2.5 / M3 / M4 已全部落地（全量核心能力与隔离保护完成）**
 
 ## 0. 前提与边界
 
 1. **是重写，不是移植。** 参考实现的代码与 Antigravity 宿主 API 深度绑定（`plugin.json` + `hooks.json` + Sidecar + CDP + `~/.gemini` 目录约定），在 DSH 里一行都跑不起来。本计划只借用它的产品设计意图，实现全部走 DSH 原生扩展点。
 2. **接受 GPL-3.0，复用白名单模块。** 已确认整个 bundle 按 GPL-3.0 开源，因此可以直接复用上游与宿主无关的模块（见 §2.1），不必重写脱敏与密钥扫描。分发时必须附完整源码并保留版权与许可声明。
-3. **不追求功能对等。** 天工有 30+ 能力模块，其中约一半是 Antigravity 宿主专属，搬不过来（见 §1）。v1 只做在 DSH 里有日常价值的两块。
-4. **一切以运行中的 DSH 为准。** 本计划引用的 Service / Slot / Tool 契约均来自 `cordis_inspect` 实时查询；DSH 升级后需按 `dsh-upgrade-plugin` 流程回归。
+3. **不追求功能对等。** 天工原有 30+ 能力模块，其中 Antigravity 专属能力（配额守卫、3P 模型池、多账号隔离、CDP/Sidecar、Flow 生图、Swarm 编排等）不移植；DSH 分支聚焦高日常价值能力：**双根记忆（M1）、用量洞察与全文检索（M2/M3）、事中安全围栏与命令纠偏（M2.5/M3）、开发服务器管理（M4）**。
+4. **一切以运行中的 DSH 为准。** 本计划引用的 Service / Slot / Tool 契约均来自 `cordis_inspect` 与 `docs/p0-findings.md` 实时验证；DSH 升级后需按 `dsh-upgrade-plugin` 流程回归。
 
 ## 1. 可移植性判定
 
-| 天工模块 | 判定 | DSH 落点 |
+| 天工模块 | 判定 | DSH 落点与状态 |
 |---|---|---|
-| 记忆 `memory_*` + 首轮注入 + 触发提醒 + 收件箱 | ✅ 可移植，价值最高 | `ctx.tools.register` + `ctx.systemPrompt.section()` + `agent.inject()` + 自建存储 |
-| 用量洞察（token / 成本 / 热力图 / 跨会话搜索） | ✅ 可移植，数据源换成 DSH 会话日志 | `sessionQuery` + `sessionProjections` + `tokenMeter` + 侧栏面板 |
-| 单会话上下文构成 / 上下文税体检 | ✅ 可移植 | `sessionProjections` + 右侧 pane tab / `conversation.chat.turnTail` |
-| 事中安全围栏（危险命令拦截） | ✅ 可移植 | `tools/pre-execute` 返回 `ask`（需要问用户，不能用同步 `guard`） |
-| `/review` 审查门禁 + 提交前拦截 | ⚠️ 可做，但要重写规则 | skill + `tools/pre-execute` 匹配 `git commit` + `turn/end` 兜底 |
-| 开发服务器管理（`launch.json` / 依赖编排 / 就绪探针 / 日志） | ⚠️ 可做但最重 | `subprocess` + 工具 + 面板；进程树管理是主要成本 |
-| 配额守卫 / 3P 池 / 冷启动熔断 / 账号隔离 | ❌ 不可移植 | 依赖 Antigravity LS 采样与模型池，DSH 无对应物；最多做「DSH 余额 + token 预算」轻量提醒 |
-| 会话三 Tab 胶囊、CDP 面板、Sidecar、Flow 生图、Swarm 蓝图 / relay / pause-resume | ❌ 不做 | 属于宿主 UI 改造或 Antigravity 专属编排，DSH 的对应能力（subagent / workflow / agentTeams）已是另一套形态 |
+| 记忆 `memory_*` + 首轮注入 + 触发提醒 + 会话内速览 | ✅ 已落地（M1 / M2.5 / M3） | `ctx.tools.register`（5 工具）+ `ctx.systemPrompt.section()` + `agent/pre-step` + `tools/post-execute` + 双根 Markdown + 会话内速览浮层/分栏 |
+| 用量洞察（token / 成本 / 热力图 / 跨会话检索 / 余额提醒） | ✅ 已落地（M2 / M3） | `sessionProjectionCache` + `tiangongUsage` 投影 + `sessionQuery` + `deepseekAccount` + 主面板/设置/角标 |
+| 单会话上下文构成 / 轮次用量为体 | ✅ 已落地（M2） | 原生 `tokenUsage`/`contextPressure`/`contextBreakdown`/`sessionStats` + `sidebar.right.pane.tab` / `conversation.chat.turnTail` |
+| 事中安全围栏（危险命令拦截）与命令纠偏 | ✅ 已落地（M2.5 / M3） | `tools/pre-execute` 返回 `ask`（`#allow-danger` 放行）+ `tools/post-execute` 非阻断纠偏 |
+| 提交前审查门禁 | ✅ 已落地（M3） | `tools/pre-execute` 识别真实 `git commit` 返回 `ask`（`#skip-review` 放行） |
+| 开发服务器管理（写隔离 `launch.json` / 依赖编排 / 就绪探针 / 脱敏日志） | ✅ 已落地（M4） | `src/dsh/dev-servers/*` + 5 个 `dev_server_*` 工具 + `/api/tiangong-dsh/dev-servers` + 主面板第 4 页签 `DevServersTab.js` |
+| 配额守卫 / 3P 池 / 冷启动熔断 / 账号隔离 | ❌ 明确不做 | 依赖 Antigravity LS 采样与模型池，DSH 仅提供「`deepseekAccount` 余额卡 + 低水位提醒」轻量能力 |
+| 会话三 Tab 胶囊、CDP 面板、Sidecar、Flow 生图、Swarm 蓝图 / relay / pause-resume | ❌ 明确不做 | 属于宿主 UI 改造或 Antigravity 专属编排 |
 
 ## 2. 总体架构
 
 一个 bundle，Host 半负责计算与持久化，Client 半只负责渲染。
 
-```
+```text
 tiangong-dsh/
-  package.json          # private, engines.dsh, dsh.client 段, ./client 导出
+  package.json          # private/engines.dsh/dsh.client/exports（. / ./client / ./locale/*.json）
   cordis.patch.yml      # 1 个 Host row + 1 个 Client row
-  index.js              # Host: apply() —— 工具 / prompt section / guard / storage
-  client.js             # Client: 槽位注册（面板、设置页、行内条）
-  locale/{zh-CN,en-US}.yml
+  src/upstream/         # 14 个零修改上游核心模块（v0.28.0 @ 9444d2f）
+  src/dsh/host/         # Host: 工具(10) / prompt section / guards / dev-servers / storage / RPC(5)
+  src/dsh/client/       # Client: 主面板 4 页签 + 右侧上下文 + 输入/会话记忆 + 轮次条 + 设置页
+  locale/               # zh-CN.json / en-US.json / zh.json / en.json
   docs/DETAIL.md        # 插件详情页
   docs/preview.svg
   icon.svg
@@ -45,133 +47,100 @@ tiangong-dsh/
 
 数据流（严格遵守 DSH 的「会话日志是唯一真相」原则）：
 
+```text
+session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view → Client slot 渲染
+                                                       ↘ session_projcache（冷启动不解压 .jsonl.zstd）
 ```
-session events → 自建 sessionProjections key（增量折叠）→ wire.view → Client slot 渲染
-                                                      ↘ 磁盘缓存（冷启动只回放尾巴）
-```
 
-- Client 不 fold 会话事件、不读 DOM、不 import 任何 DSH Client 包；样式只用 `--dsw-alias-*` token。
-- 记忆是派生缓存，不是第二真相源；注入内容必须能由记忆文件本身重建。
-- 不向 session 追加自定义 `type` 事件。
+- Client 不 fold 会话事件、不读 DOM、不 import 任何 DSH Client 包、仅用 React 7 原语与 `React.createElement`；样式 100% 绑定 `--dsw-alias-*` token。
+- 记忆独立存放在 `<workspace>/.tiangong-dsh/memory/` 与 `~/.dsh/tiangong/memory/`；开发服务器配置写入独立存放在 `<workspace>/.tiangong-dsh/launch.json`。
+- 不向 session 追加自定义 `type` 事件，不写入 `~/.tiangong` 或 `<workspace>/.tiangong/`。
 
-### 2.1 复用白名单（实测依赖闭包）
+### 2.1 复用白名单（同步至 `upstream/main@9444d2f` v0.28.0）
 
-上游 `src/core/` 不依赖任何第三方包（只用 `node:` 内置模块），但内部耦合很深。以下是算出来的传递闭包，决定「取哪一块」：
+上游核心模块零第三方依赖（仅用 `node:` 内置模块）。经 `scripts/sync-upstream.mjs` 实测依赖闭包并升级至上游 `v0.28.0`（commit `9444d2f6027adc501c60f37faa71268e2d85b97a`），最终固定为 **14 个零修改模块**（完整 SHA-256 账本见 [docs/REUSE.md](REUSE.md)，可通过 `npm run verify:upstream` 校验）：
 
-| 上游入口 | 闭包规模 | 用途 | 取用 |
+| 上游入口 / 传递依赖 | 数量 | 用途 | 状态 |
 |---|---|---|---|
-| `privacy-redact.mjs` | 1 文件 / 98 KB | 凭据识别与脱敏 | ✅ 全量复用 |
-| `secret-scan.mjs` | +8 文件 / 232 KB | 存量扫描、库文件检查 | ✅ 全量复用（P3 才用得上） |
-| `memory-files.mjs` + `memory-file-guard.mjs` | 7 文件 / 196 KB | Markdown 记忆的读写与路径守卫 | ✅ 全量复用 |
-| `workspace-key.mjs` + `repo-memory-key.mjs` + `error-fingerprint.mjs` + `memory-delivery-format.mjs` | 6 文件 / 187 KB | 工作区哈希、错误分类、记忆送达格式 | ✅ 全量复用 |
-| `memory-service.mjs` + `memory-intent.mjs` | **51 文件 / 1.37 MB** | — | ❌ 不取：会把 `antigravity-db`、`evolution-store`、`quota-store`、`protobuf` 拖进来，服务层自写 |
-| `reminder-engine.mjs` | 24 文件 / 704 KB | — | ⚠️ 只重写触发匹配逻辑，不取依赖 |
-| `antigravity-db` / `session-detail` / `context-ledger` / `quota-*` / `host-*` / `sidecar-*` / `evolution-*` | — | Antigravity 专属 | ❌ 分支内删除 |
-
-合计约 **16 个文件 / 约 700 KB**。这是 fork 的真正价值：脱敏正则族和密钥扫描是最费时、最容易漏的部分，直接拿上游的成熟实现。
+| `privacy-redact.mjs` | 1 | 凭据识别（`findCredentials`）与多级脱敏（含 Bidi 切点感知） | ✅ 已同步复用 |
+| `memory-files.mjs` + `memory-file-guard.mjs` + `text-file-encoding.mjs` | 3 | Markdown 记忆读写、人工编辑守卫与严格 UTF-8 解码 | ✅ 已同步复用 |
+| `atomic-fs.mjs` + `managed-temp.mjs`（v0.28.0 新增） | 2 | 原子写盘（`atomicWriteFileSync`）、文件锁与受管临时文件校验 | ✅ 已同步复用 |
+| `tiangong-home.mjs` + `checked-json.mjs` | 2 | `~/.tiangong` 只读路径安全判定与严格 JSON 解析 | ✅ 已同步复用 |
+| `workspace-key.mjs` + `repo-memory-key.mjs` + `error-fingerprint.mjs` + `path-glob.mjs` + `evolution-contract.mjs` + `memory-delivery-format.mjs` | 6 | 工作区归一化、错误指纹、glob 匹配、记忆优先级与任务相关度送达格式 | ✅ 已同步复用 |
 
 复用纪律：
-1. 每个取用文件头部保留 GPL-3.0 声明，`docs/REUSE.md` 记录「文件名 → 上游 commit → 取用原因」。
-2. 不修改上游文件内容；需要改行为时在外面包一层适配，方便日后 `git rebase upstream/main`。
-3. 目录区分：上游原样文件放 `src/upstream/`，我们自己的代码放 `src/dsh/`，一眼能看出边界。
+1. 每个取用文件头部保留 GPL-3.0 声明，`docs/REUSE.md` 维护精确 SHA-256 账本。
+2. 严禁手工修改 `src/upstream/` 文件；所有行为适配在 `src/dsh/` 外包实现。
 
-## 3. 阶段计划
+## 3. 阶段计划与实施状态
 
-工作量为人日粗估，单人，含自测。
+### P0 可行性钉死（M0 · ✅ 已落地）
 
-### P0 可行性钉死（0.5 人日）
+1. **侧栏入口是否开放**：✅ 已确认开放（`sidebar.panellist` + `main` open `keyDomain` + `plugins.detail.actions`），见 `docs/p0-findings.md` F1。
+2. **token / 成本数据源**：✅ 实证复用内置 `tokenUsage` / `contextPressure` / `contextBreakdown` / `sessionStats` 投影 + `tiangongUsage` 自定义投影与 `session_projcache`（F3）。
+3. **持久化形态**：✅ 确认 `storageDomain.open`（鸭子类型 schema）+ 双根目录 Markdown（F4）。
+4. **运行时兼容**：✅ 确认 DSH 自带 Node `24.22.3`，支持 `node:sqlite` 与 React 18/19 兼容渲染（F2）。
+5. **M0 底座产物**：Loopback 安全 RPC 载体（`src/dsh/rpc/carrier.mjs`）、`/probe` 通道、构建与包校验脚本均已就位。
 
-目的：把三个「可能不存在」的能力先验证掉，避免后两阶段建立在错误假设上。
+### P1 记忆（M1 + M2.5 · ✅ 已落地）
 
-1. **侧栏入口是否开放**：✅ 已确认开放（`keyDomain` 为 open、`sidebar.panellist` 合约明确、已有第三方插件先例），见 `docs/p0-findings.md` F1。
-2. **token / 成本数据源**：确认 `sessionProjections` 已有 key 里是否含 usage；没有则用 `tokenMeter.measure()` + 事件折叠自建投影。
-3. **持久化形态**：`storageDomain.open(spec)` 的最小可用写法（或 `storageJson`），确认跨会话、跨重启稳定。
-4. **运行时兼容**：✅ 已确认 DSH 自带 Node `24.22.3`，`node:sqlite` 直接可用（F2）。
+- **工具与存储**：5 个 `memory_*` 工具（`memory_save` / `memory_update` / `memory_forget` / `memory_get` / `memory_search`）；项目级 `<workspace>/.tiangong-dsh/memory/*.md` + 全局级 `~/.dsh/tiangong/memory/*.md`（含 `MEMORY.md`）；`~/.tiangong/memory` 仅可选只读挂载，绝不双写。
+- **注入与提醒**：首轮 `ctx.systemPrompt.section()`（`tiangong:memory-index`，≤ 2000 token）按 `taskText` 相关度与优先级排序并单会话冻结保护 KV Cache；无项目索引且询问项目约定时输出冷索引查找边界提示；3 类触发提醒（报错类别、路径 glob、关键词）支持版本指纹去重、同轮 `memory_get` 全文抑重与只读路径过滤；`command-retry.mjs` 在 `tools/post-execute` 提供非阻断语法与重复失败纠偏。
+- **管理界面**：主面板「记忆管理」页签（`MemoryTab.js`）、侧栏行尾角标（`SidebarTrailing.js`）与设置页（`SettingsSection.js`）。
 
-验收：`docs/p0-findings.md` 一页结论，四个问题各有选定方案与备选。
+### P2 用量与上下文洞察（M2 · ✅ 已落地）
 
-### P1 记忆（3–4 人日）
+- **单会话**：`sidebar.right.pane.tab`（「上下文」页签 `RightContextTab.js`）订阅原生投影与 `tiangongUsage` 展示占用条、分类构成、缓存命中与估算成本。
+- **跨会话**：主面板「用量洞察」页签（`UsageTab.js`）与增量聚合引擎（`aggregator.mjs`，不解压 `.jsonl.zstd`），支持 `1d / 7d / 30d / all`、90 天 SVG 热力图、模型分布与会话排行。
+- **行内**：`conversation.chat.turnTail`（`TurnTailBar.js`）展示每轮 Token、缓存与耗时。
 
-**1a 工具与存储（1.5d）**
-- 5 个工具：`memory_save` / `memory_update` / `memory_forget` / `memory_get` / `memory_search`（`ctx.tools.register`，工具名先查 `Tool.listTools` 防冲突）
-- 存储：项目级 `<workspace>/.tiangong-dsh/memory/*.md` + 全局级 `~/.dsh/tiangong/memory/*.md`，带 `MEMORY.md` 索引；一条记忆一个 Markdown 文件
-- 写入前查重、检测密钥即拒绝、输出前统一脱敏 —— 直接取用 `src/upstream/privacy-redact.mjs`，不自研正则族
+### P3 守护与 M3 会话增强（M3 · ✅ 已落地）
 
-**1b 注入（1d）**
-- 新会话首轮：`ctx.systemPrompt.section()` 注入索引（每行「编号｜类型｜标题｜适用条件」，≤ 2000 token，按 feedback → user → lesson → project → reference 排序）
-- 触发提醒（v1 只做三类）：报错类别、路径 glob、关键词；走 `agent.inject()`，同一会话同一条只提醒一次
+- **危险操作围栏与提交审查门禁**：`src/dsh/guards/safety-guard.mjs` 挂载 `tools/pre-execute`，严格单调合并（`cancel / deny > ask > allow`），拦截递归强删、明文读凭据、破坏性 SQL、危险 Git 改写及 `git commit` 审查并返回 `ask`；`src/dsh/guards/escape-hatch.mjs` O(N) 剥离代码块/行内代码/引用后校验 `#allow-danger` / `#skip-review`。
+- **跨会话全文检索**：`src/dsh/usage/search.mjs` 接入 `sessionQuery` 并扩展 `/api/tiangong-dsh/usage`（`usage.search`），主面板新增「会话检索」页签（`SearchTab.js`）。
+- **余额服务与预算提醒**：`src/dsh/usage/balance.mjs` 接入 `deepseekAccount`（60s TTL 缓存，不可知绝不按 0 计），在「用量洞察」顶部展示余额卡并在 `agent/pre-step` 按「每会话每币种 1 次」注入低余额提醒。
+- **会话内记忆交互**：`ComposerMemoryButton.js`（`conversation.input.right` 非阻塞速览浮层）与 `SessionMemorySection.js`（`conversation.session.panel.section`）。
 
-**1c 管理界面（1d）**
-- `settings.section` 加「天工记忆」：列表 / 搜索 / 编辑 / 删除 / 置顶
-- 可选：`sidebar.panellist.trailing` 显示记忆条数
+### P4 开发服务器（M4 · ✅ 已落地）
 
-验收：
-- 新会话第一轮请求里能看到记忆索引（日志可查）
-- `memory_save` 写入后，新会话 `memory_search` 能命中
-- 禁用插件后 prompt 无残留、无后台写入
-- 卸载后工作区与 `~/.dsh` 不留下未被清理的文件
-
-风险：注入体积挤占上下文（需硬上限 + 可关）；记忆文件与 Antigravity 侧 `~/.tiangong` 双写冲突（v1 不写它）。
-
-### P2 用量与上下文洞察（3–4 人日）
-
-**2a 单会话（1.5d）**：`sidebar.right.pane.tab` 一个「上下文」页签 —— 已用比例、分类构成条、可用空间、缓存命中（若可得）、预估成本。
-
-**2b 跨会话（1.5d）**：侧栏「天工」面板 —— 1d / 7d / 30d 的 token 与成本、会话排行、活动热力图（SVG）、按模型分布。
-
-**2c 行内（0.5d）**：`conversation.chat.turnTail` 显示本轮 token 与耗时。
-
-验收：
-- 数字与 DSH 自身会话统计抽样 3 个会话手工核对一致
-- 1000 会话规模下首屏 < 300ms（靠增量投影 + 磁盘缓存）
-- 面板在浅色/深色主题、中英文 locale 下都正常
-
-风险：历史会话多时聚合慢；成本口径需要价格表（见 D4）。
-
-### P3 守护（可选，2–3 人日）
-
-- 危险命令围栏：`tools/pre-execute` 命中危险模式时返回 `ask`（不用同步 `guard`，因为需要问用户）
-- 提交前审查门禁：`review` skill + `tools/pre-execute` 拦 `git commit` + `turn/end` 兜底
-
-验收：危险命令拦一次、放行码可放行一次；`git commit` 无缝审查放行需显式确认。
-
-### P4 开发服务器（可选，最大，4–6 人日）
-
-- 兼容读取/写入 `.tiangong/launch.json`
-- 工具：`dev_server_list` / `start` / `stop` / `logs`（`subprocess` 服务）
-- 面板：服务列表、启停、日志浮层
-- 主要成本：Windows 进程树清理、端口探测与占用诊断
+- **配置写隔离修订（关键决策）**：原早期草案曾考虑兼容写入 `.tiangong/launch.json`，现已修订并实施为**严格写隔离**：
+  - 写入操作（新增、编辑、采纳、删除）**仅写入** `<workspace>/.tiangong-dsh/launch.json`（`withFileLockSync` + `atomicWriteFileSync`）。
+  - 读取时只读合并 `<workspace>/.tiangong/launch.json`（只读继承，标明 `source: 'legacy-tiangong', readOnlySource: true`，拒绝直接删除 `.tiangong/launch.json`，编辑保存时覆写至 `.tiangong-dsh/launch.json`）。
+  - 绝不对 `<workspace>/.tiangong/` 或 `~/.tiangong` 执行任何写入、删除或建锁操作。
+- **核心引擎与工具**：`src/dsh/dev-servers/`（`config.mjs` / `detector.mjs` / `log-buffer.mjs` / `ports.mjs` / `supervisor.mjs`），注册 5 个工具：`dev_server_list`、`dev_server_configure`、`dev_server_start`、`dev_server_stop`、`dev_server_logs`。
+- **RPC 与界面**：`/api/tiangong-dsh/dev-servers` Loopback RPC 与主面板第 4 页签「开发服务」（`DevServersTab.js`），覆盖启停、行内脱敏日志抽屉、新增/编辑、只读来源徽章、行内二次确认删除与只读项目探测一键采纳；Windows `taskkill /T /F` 与 POSIX 进程组清理确保 `dispose()` 零残留。
 
 ## 4. 验证清单（每阶段通用）
 
-1. 先在 workspace 里写成 bundle，`plugin_manager` `install_bundle` 安装，读返回的 `application` / `warnings` 判断是否生效
-2. 新开一个会话验证工具、注入、面板
-3. `cordis_inspect` 复核工具注册与 Config，而不是只看 `list_plugins`
-4. 在 `http://127.0.0.1:9863` 页面确认渲染、主题、locale、图标与详情图
-5. 卸载/禁用后确认无残留注册、无后台任务
+1. 执行 `npm run check`（依次完成 `build`、`node --test`、`verify:upstream`、`verify:package`）。
+2. 在隔离 profile 下使用 `dsh plugin --profile tiangong-dev add .` 安装 bundle，读返回的 `application` / `warnings` 判断是否生效。
+3. 新开一个会话验证工具（`5 memory_*` + `5 dev_server_*`）、首轮注入、围栏 `ask` 门禁与全部 Client 槽位。
+4. 在隔离 `dsh web` 页面确认主面板 4 页签、主题（`--dsw-alias-*`）、中英文 locale、图标与详情图渲染。
+5. 卸载/禁用后确认无残留注册、无后台子进程或未清理定时任务，且 `~/.tiangong` 与 `<workspace>/.tiangong/` 零改动。
 
-## 5. 待拍板决策
+## 5. 架构决策记录
 
-| 编号 | 决策 | 选项 | 建议 |
+| 编号 | 决策 | 选项 | 结论 |
 |---|---|---|---|
-| D1 | 记忆数据放哪 | A 只放 DSH 自有目录 / B 只读导入 `~/.tiangong` / C 与 Antigravity 双写共享 | ✅ 已定 **A + 可选 B**，不做双写 |
-| D2 | 主面板落点 | A 侧栏独立面板 / B 设置页 / C 右侧 pane tab | ✅ 已定 **A**（F1 证实可行） |
-| D3 | v1 范围 | A 记忆 + 用量 / B 只记忆 / C 记忆 + 用量 + P3 | ✅ 已定 **A** |
-| D4 | 成本估算 | A 只展示 token / B token + 可配置价格表算成本 | ✅ 已定 **B**，价格表放 Config，默认关闭 |
-| D5 | 代码来源 | A 全自写 / B fork + 白名单复用 | ✅ 已定 **B**，接受 GPL-3.0 |
+| D1 | 记忆数据放哪 | A 只放 DSH 自有目录 / B 只读导入 `~/.tiangong` / C 与 Antigravity 双写共享 | ✅ 已定 **A + 可选 B**，绝不双写 |
+| D2 | 主面板落点 | A 侧栏独立面板 / B 设置页 / C 右侧 pane tab | ✅ 已定 **A**（4 页签：用量洞察 / 记忆管理 / 会话检索 / 开发服务） |
+| D3 | 版本范围 | A M1+M2 / B 仅记忆 / C 扩展至 P3 安全围栏 + P4 开发服务 | ✅ 已定 **C**（`0.2.0-alpha.0` M0–M4 全部落地） |
+| D4 | 成本估算 | A 只展示 token / B token + 可配置价格表算成本 | ✅ 已定 **B**，价格表放设置域，默认关闭 |
+| D5 | 代码来源 | A 全自写 / B fork + 白名单复用 | ✅ 已定 **B**（14 模块零修改，接受 GPL-3.0） |
+| D6 | P4 `launch.json` 读写边界 | A 直接读写 `.tiangong/launch.json` / B 仅写 `.tiangong-dsh/launch.json` 并只读继承 `.tiangong/launch.json` | ✅ 已定 **B**，严格隔离，绝不改动 `.tiangong/` |
 
 ## 6. 明确不做
 
 - 配额守卫、3P 池封锁、冷启动熔断、多账号隔离
 - 会话三 Tab 胶囊、CDP/Redux 面板、Sidecar、静默热更新
 - Google Flow 生图、Sculta 3D、Swarm 蓝图 / relay / handoff 编排
-- 任何形式的「在 DSH 里加载 Antigravity 插件」
+- 任何形式的「在 DSH 里加载 Antigravity 插件」或向 `~/.tiangong` / `.tiangong/` 写入数据
 
 ## 7. 依赖与版本
 
 - `engines.dsh`: `>=0.3.0-rc.1 <0.4.0`
-- 上游复用：见 §2.1；`docs/REUSE.md` 维护文件级来源
-- 运行时：Node 需支持 `node:sqlite`（否则 `secret-scan` 退化）
-- 依赖的 Host 服务：`tools`、`systemPrompt`、`sessionProjections`、`sessionQuery`、`tokenMeter`、`storageDomain`（可选 `goals`）
-- 依赖的 Client 槽位：`sidebar.panellist`、`main`、`sidebar.right.pane.tab`、`settings.section`、`conversation.chat.turnTail`
+- 上游复用：见 §2.1；`docs/REUSE.md` 维护 14 个模块的文件级来源与 SHA-256
+- 运行时：Node `>=22.19`（推荐 24.x，支持 `node:sqlite`）
+- 依赖的 Host 服务：`connection`、`tools`、`systemPrompt`、`sessionProjections`、`sessionProjectionCache`、`storageDomain`、`sessions`、`agents`、`sessionQuery`、`deepseekAccount`、`workingDirectory`
+- 依赖的 Client 槽位：`sidebar.panellist`、`sidebar.panellist.trailing`、`main`、`plugins.detail.actions`、`settings.section`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`、`conversation.chat.turnTail`、`conversation.input.right`、`conversation.session.panel.section`
 - DSH 升版后按 `dsh-upgrade-plugin` 回归；Slot 与 Service 契约以升级后 `cordis_inspect` 为准

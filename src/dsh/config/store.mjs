@@ -115,6 +115,7 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
   const baseMem = isPlainRecord(base?.memory) ? base.memory : defaults.memory;
   const baseUi = isPlainRecord(base?.ui) ? base.ui : defaults.ui;
   const baseUsage = isPlainRecord(base?.usage) ? base.usage : defaults.usage;
+  const baseGuards = isPlainRecord(base?.guards) ? base.guards : defaults.guards;
 
   if (input === null || !isPlainRecord(input)) {
     if (strict) {
@@ -128,6 +129,7 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
   const memIn = isPlainRecord(input.memory) ? input.memory : {};
   const uiIn = isPlainRecord(input.ui) ? input.ui : {};
   const usageIn = isPlainRecord(input.usage) ? input.usage : {};
+  const guardsIn = isPlainRecord(input.guards) ? input.guards : {};
 
   const rawLegacyPath = typeof memIn.legacyTiangongPath === 'string'
     ? memIn.legacyTiangongPath.trim()
@@ -186,6 +188,27 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
         MEMORY_LIMITS.maxMaxIndexTokens,
       );
 
+  let balanceAlertThreshold = Number(baseUsage.balanceAlertThreshold ?? defaults.usage.balanceAlertThreshold);
+  if (!Number.isFinite(balanceAlertThreshold) || balanceAlertThreshold < 0 || balanceAlertThreshold > 1e7) {
+    balanceAlertThreshold = 0;
+  }
+  if (usageIn.balanceAlertThreshold !== undefined) {
+    const rawThreshold = usageIn.balanceAlertThreshold;
+    const invalidRaw = typeof rawThreshold === 'boolean'
+      || rawThreshold === null
+      || (typeof rawThreshold === 'string' && rawThreshold.trim() === '');
+    const parsedThreshold = invalidRaw ? Number.NaN : Number(rawThreshold);
+    if (!Number.isFinite(parsedThreshold) || parsedThreshold < 0 || parsedThreshold > 1e7) {
+      if (strict) {
+        const err = new Error('usage.balanceAlertThreshold must be a finite number between 0 and 10000000.');
+        err.code = 'tiangong/invalid-argument';
+        throw err;
+      }
+    } else {
+      balanceAlertThreshold = parsedThreshold;
+    }
+  }
+
   return {
     memory: {
       enabled: typeof memIn.enabled === 'boolean' ? memIn.enabled : Boolean(baseMem.enabled ?? defaults.memory.enabled),
@@ -215,6 +238,18 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
       priceTable: usageIn.priceTable !== undefined
         ? sanitizePriceTable(usageIn.priceTable, baseUsage.priceTable, { strict })
         : sanitizePriceTable(baseUsage.priceTable, DEFAULT_PRICE_TABLE, { strict: false }),
+      balanceAlertThreshold,
+    },
+    guards: {
+      commandRetryEnabled: typeof guardsIn.commandRetryEnabled === 'boolean'
+        ? guardsIn.commandRetryEnabled
+        : Boolean(baseGuards.commandRetryEnabled ?? defaults.guards.commandRetryEnabled),
+      dangerousCommandEnabled: typeof guardsIn.dangerousCommandEnabled === 'boolean'
+        ? guardsIn.dangerousCommandEnabled
+        : Boolean(baseGuards.dangerousCommandEnabled ?? defaults.guards.dangerousCommandEnabled),
+      commitReviewEnabled: typeof guardsIn.commitReviewEnabled === 'boolean'
+        ? guardsIn.commitReviewEnabled
+        : Boolean(baseGuards.commitReviewEnabled ?? defaults.guards.commitReviewEnabled),
     },
   };
 }
