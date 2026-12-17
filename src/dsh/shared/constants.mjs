@@ -88,7 +88,7 @@ export const STORAGE_TABLES = Object.freeze({
 });
 
 export const USAGE_PROJECTION_KEY = 'tiangongUsage';
-export const USAGE_PROJECTION_VERSION = 1;
+export const USAGE_PROJECTION_VERSION = 2;
 export const MEMORY_PROMPT_SECTION_NAME = 'tiangong:memory-index';
 export const MEMORY_PROMPT_SECTION_ORDER = 1200;
 export const REMINDER_MESSAGE_SOURCE_KIND = 'plugin:tiangong-dsh';

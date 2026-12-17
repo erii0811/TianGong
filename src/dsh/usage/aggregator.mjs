@@ -9,13 +9,23 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { resolveDshHome } from '../config/store.mjs';
-import { redactObjectForOutput, redactTextForOutput, stripControlAndBidi } from '../memory/types.mjs';
+import {
+  REDACTED_MARK_PREFIX,
+  REDACTION_ERROR_TEXT,
+} from '../../upstream/privacy-redact.mjs';
+import {
+  findCredentialsWithBidiCuts,
+  redactObjectForOutput,
+  redactTextForOutput,
+  stripControlAndBidi,
+} from '../memory/types.mjs';
 import { estimateByModelCost } from './pricing.mjs';
 import {
   HEATMAP_DAYS,
   MAX_FIRST_PROMPT_CHARS,
   MAX_TITLE_CHARS,
   MAX_TURNS_TRACKED,
+  UNSPECIFIED_REASONING_EFFORT,
   USAGE_ERROR_CODES,
   USAGE_SUMMARY_SCHEMA_VERSION,
   addBuckets,
@@ -24,10 +34,15 @@ import {
   buildEmptyTodayResponse,
   buildRecentDayKeys,
   computeCacheHitRate,
+  computeReasoningShare,
   createZeroBuckets,
   formatLocalDayKey,
   isValidUsageSessionId,
   normalizeModelKey,
+  normalizeModelSelectionView,
+  normalizeReasoningEffort,
+  normalizeReasoningKey,
+  normalizeReasoningTokens,
   normalizeSessionDetailQuery,
   normalizeTokenBuckets,
   normalizeUsageOverviewQuery,
@@ -76,6 +91,48 @@ function safeModelKey(model, provider = '') {
   const safeProvider = typeof provider === 'string' ? stripControlAndBidi(redactTextForOutput(provider)) : '';
   const key = normalizeModelKey(safeModel, safeProvider);
   return FORBIDDEN_KEYS.has(key) ? 'unknown' : key;
+}
+
+function cleanReasoningEffort(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  if (
+    raw.includes(REDACTED_MARK_PREFIX)
+    || raw.includes(REDACTION_ERROR_TEXT)
+    || /\[REDACTED\b/i.test(raw)
+    || findCredentialsWithBidiCuts(raw).length > 0
+  ) {
+    return '';
+  }
+  const redacted = redactTextForOutput(raw);
+  if (
+    redacted.includes(REDACTED_MARK_PREFIX)
+    || redacted.includes(REDACTION_ERROR_TEXT)
+    || /\[REDACTED\b/i.test(redacted)
+  ) {
+    return '';
+  }
+  return normalizeReasoningEffort(stripControlAndBidi(redacted));
+}
+
+function sanitizeModelSelectionObj(raw) {
+  if (!isPlainRecord(raw)) return null;
+  const cleanRef = (ref) => {
+    if (!isPlainRecord(ref)) return null;
+    const rawModel = typeof ref.model === 'string'
+      ? stripControlAndBidi(redactTextForOutput(ref.model)).trim().slice(0, 120)
+      : '';
+    if (!rawModel || FORBIDDEN_KEYS.has(rawModel)) return null;
+    const effort = cleanReasoningEffort(ref.reasoningEffort);
+    return {
+      provider: cleanProvider(ref.provider),
+      model: rawModel,
+      ...(effort ? { reasoningEffort: effort } : {}),
+      ...(effort && ref.reasoningEffortDefaulted === true ? { reasoningEffortDefaulted: true } : {}),
+    };
+  };
+  const lastUsed = cleanRef(raw.lastUsed);
+  const next = cleanRef(raw.next ?? raw.pending) ?? lastUsed;
+  return lastUsed || next ? { lastUsed, next } : null;
 }
 
 function sanitizePreviewText(raw, maxChars) {
@@ -143,13 +200,79 @@ function sanitizeByDayMap(rawByDay) {
   if (!isPlainRecord(rawByDay)) return out;
   for (const [dayKey, entry] of Object.entries(rawByDay)) {
     if (FORBIDDEN_KEYS.has(dayKey) || !DAY_KEY_RE.test(dayKey) || !isPlainRecord(entry)) continue;
+    const buckets = normalizeTokenBuckets(entry);
     out[dayKey] = {
-      ...normalizeTokenBuckets(entry),
+      ...buckets,
+      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens),
       steps: toNonNegativeInt(entry.steps, 0),
       turns: toNonNegativeInt(entry.turns, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
       toolMs: toNonNegativeNumber(entry.toolMs, 0),
     };
+  }
+  return out;
+}
+
+function sanitizeByReasoningMap(rawByReasoning) {
+  const out = {};
+  if (!isPlainRecord(rawByReasoning)) return out;
+  for (const [rawKey, entry] of Object.entries(rawByReasoning)) {
+    if (FORBIDDEN_KEYS.has(rawKey) || !isPlainRecord(entry)) continue;
+    const effortKey = cleanReasoningEffort(rawKey) || UNSPECIFIED_REASONING_EFFORT;
+    const buckets = normalizeTokenBuckets(entry);
+    const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
+    const prev = Object.hasOwn(out, effortKey) ? out[effortKey] : undefined;
+    if (prev) {
+      const mergedBuckets = addBuckets(prev, buckets);
+      out[effortKey] = {
+        ...mergedBuckets,
+        reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, mergedBuckets.outputTokens),
+        steps: prev.steps + toNonNegativeInt(entry.steps, 0),
+        llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
+        toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
+      };
+    } else {
+      out[effortKey] = {
+        ...buckets,
+        reasoningTokens,
+        steps: toNonNegativeInt(entry.steps, 0),
+        llmMs: toNonNegativeNumber(entry.llmMs, 0),
+        toolMs: toNonNegativeNumber(entry.toolMs, 0),
+      };
+    }
+  }
+  return out;
+}
+
+function mergeReasoningSubMaps(leftMap, rightMap) {
+  const out = {};
+  for (const src of [leftMap, rightMap]) {
+    if (!isPlainRecord(src)) continue;
+    for (const [effortKey, entry] of Object.entries(src)) {
+      if (FORBIDDEN_KEYS.has(effortKey) || !isPlainRecord(entry)) continue;
+      const safeKey = cleanReasoningEffort(effortKey) || UNSPECIFIED_REASONING_EFFORT;
+      const buckets = normalizeTokenBuckets(entry);
+      const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
+      const prev = Object.hasOwn(out, safeKey) ? out[safeKey] : undefined;
+      if (prev) {
+        const merged = addBuckets(prev, buckets);
+        out[safeKey] = {
+          ...merged,
+          reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, merged.outputTokens),
+          steps: prev.steps + toNonNegativeInt(entry.steps, 0),
+          llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
+          toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
+        };
+      } else {
+        out[safeKey] = {
+          ...buckets,
+          reasoningTokens,
+          steps: toNonNegativeInt(entry.steps, 0),
+          llmMs: toNonNegativeNumber(entry.llmMs, 0),
+          toolMs: toNonNegativeNumber(entry.toolMs, 0),
+        };
+      }
+    }
   }
   return out;
 }
@@ -161,26 +284,52 @@ function sanitizeByModelMap(rawByModel) {
     if (FORBIDDEN_KEYS.has(rawKey) || !isPlainRecord(entry)) continue;
     const modelKey = safeModelKey(rawKey, entry.provider);
     const buckets = normalizeTokenBuckets(entry);
+    const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
+    const efforts = sanitizeByReasoningMap(entry.reasoningEfforts);
     const prev = Object.hasOwn(out, modelKey) ? out[modelKey] : undefined;
     if (prev) {
+      const mergedBuckets = addBuckets(prev, buckets);
       out[modelKey] = {
-        ...addBuckets(prev, buckets),
+        ...mergedBuckets,
+        reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, mergedBuckets.outputTokens),
         steps: prev.steps + toNonNegativeInt(entry.steps, 0),
         llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
         toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
         provider: prev.provider || cleanProvider(entry.provider),
+        reasoningEfforts: mergeReasoningSubMaps(prev.reasoningEfforts, efforts),
       };
     } else {
       out[modelKey] = {
         ...buckets,
+        reasoningTokens,
         steps: toNonNegativeInt(entry.steps, 0),
         llmMs: toNonNegativeNumber(entry.llmMs, 0),
         toolMs: toNonNegativeNumber(entry.toolMs, 0),
         provider: cleanProvider(entry.provider),
+        reasoningEfforts: efforts,
       };
     }
   }
   return out;
+}
+
+function sortEffortKeysByTokens(byReasoning) {
+  return Object.entries(byReasoning || {})
+    .sort((a, b) => {
+      const diff = sumTotalTokens(b[1]) - sumTotalTokens(a[1]);
+      if (diff !== 0) return diff;
+      if (a[0] === UNSPECIFIED_REASONING_EFFORT && b[0] !== UNSPECIFIED_REASONING_EFFORT) return 1;
+      if (b[0] === UNSPECIFIED_REASONING_EFFORT && a[0] !== UNSPECIFIED_REASONING_EFFORT) return -1;
+      return a[0].localeCompare(b[0]);
+    })
+    .map(([k]) => k);
+}
+
+function pickPrimaryReasoningEffort(effortKeys, fallbackEffort = '') {
+  for (const key of effortKeys || []) {
+    if (key && key !== UNSPECIFIED_REASONING_EFFORT) return key;
+  }
+  return cleanReasoningEffort(fallbackEffort);
 }
 
 function hasNonZeroBuiltinTokens(tokenUsageVal) {
@@ -210,13 +359,18 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
   const firstPrompt = sanitizePreviewText(extractFirstPromptText(rows), MAX_FIRST_PROMPT_CHARS);
 
   const statsVal = isPlainRecord(rows.sessionStats?.val) ? rows.sessionStats.val : {};
-  const modelSelVal = isPlainRecord(rows.modelSelection?.val) ? rows.modelSelection.val : {};
-  const fallbackModelRaw = modelSelVal.lastUsed?.model || modelSelVal.pending?.model || modelSelVal.next?.model || 'unknown';
-  const fallbackProviderRaw = modelSelVal.lastUsed?.provider || modelSelVal.pending?.provider || modelSelVal.next?.provider || '';
+  const tuRow = rows.tiangongUsage?.val;
+  const modelSelection = sanitizeModelSelectionObj(rows.modelSelection?.val)
+    ?? sanitizeModelSelectionObj(tuRow?.modelSelection);
+  const fallbackModelRaw = modelSelection?.lastUsed?.model || modelSelection?.next?.model || 'unknown';
+  const fallbackProviderRaw = modelSelection?.lastUsed?.provider || modelSelection?.next?.provider || '';
+  const fallbackEffort = cleanReasoningEffort(
+    modelSelection?.lastUsed?.reasoningEffort || modelSelection?.next?.reasoningEffort || '',
+  );
+  const fallbackEffortKey = fallbackEffort || UNSPECIFIED_REASONING_EFFORT;
   const fallbackModelKey = safeModelKey(fallbackModelRaw, fallbackProviderRaw);
   const fallbackProvider = cleanProvider(fallbackProviderRaw);
 
-  const tuRow = rows.tiangongUsage?.val;
   const hasUsableTiangongUsage = Boolean(
     isPlainRecord(tuRow)
     && (
@@ -227,8 +381,10 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
 
   let source;
   let totals;
+  let reasoningTokens;
   let byDay;
   let byModel;
+  let byReasoning;
   let turnCount;
   let stepCount;
   let llmMs;
@@ -240,6 +396,21 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     totals = normalizeTokenBuckets(tuRow.totals);
     byDay = sanitizeByDayMap(tuRow.byDay);
     byModel = sanitizeByModelMap(tuRow.byModel);
+    byReasoning = sanitizeByReasoningMap(tuRow.byReasoning);
+
+    let dayReasoning = 0;
+    for (const d of Object.values(byDay)) {
+      dayReasoning += toNonNegativeInt(d.reasoningTokens, 0);
+    }
+    let modelReasoning = 0;
+    for (const m of Object.values(byModel)) {
+      modelReasoning += toNonNegativeInt(m.reasoningTokens, 0);
+    }
+    const rawTotalReasoning = toNonNegativeInt(tuRow.reasoningTokens, 0);
+    reasoningTokens = normalizeReasoningTokens(
+      rawTotalReasoning > 0 ? rawTotalReasoning : Math.max(dayReasoning, modelReasoning),
+      totals.outputTokens,
+    );
 
     const tuLastActivity = toNonNegativeInt(tuRow.lastActivityAt, 0);
     lastActivityAt = Math.max(tuLastActivity, lastMessageTime, lastPromptAt, createdAt);
@@ -279,6 +450,7 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
       const fallbackDayKey = formatLocalDayKey(lastActivityAt || createdAt || mtimeMs);
       byDay[fallbackDayKey] = {
         ...totals,
+        reasoningTokens,
         steps: stepCount,
         turns: turnCount,
         llmMs,
@@ -288,16 +460,65 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     if (totalTok > 0 && Object.keys(byModel).length === 0) {
       byModel[fallbackModelKey] = {
         ...totals,
+        reasoningTokens,
         steps: stepCount,
         llmMs,
         toolMs,
         provider: fallbackProvider,
+        reasoningEfforts: {
+          [fallbackEffortKey]: {
+            ...totals,
+            reasoningTokens,
+            steps: stepCount,
+            llmMs,
+            toolMs,
+          },
+        },
       };
+    }
+    // 兼容旧版 v1 `tiangongUsage`（无 byReasoning / reasoningEfforts）与 DSH 原生 `modelSelection` 衔接
+    if ((totalTok > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0) && Object.keys(byReasoning).length === 0) {
+      byReasoning[fallbackEffortKey] = {
+        ...totals,
+        reasoningTokens,
+        steps: stepCount,
+        llmMs,
+        toolMs,
+      };
+    }
+    for (const [mKey, mEntry] of Object.entries(byModel)) {
+      if (
+        (!isPlainRecord(mEntry.reasoningEfforts) || Object.keys(mEntry.reasoningEfforts).length === 0)
+        && (sumTotalTokens(mEntry) > 0 || mEntry.steps > 0 || mEntry.llmMs > 0 || mEntry.toolMs > 0)
+      ) {
+        const effKey = (Object.keys(byModel).length === 1 || mKey === fallbackModelKey)
+          ? fallbackEffortKey
+          : UNSPECIFIED_REASONING_EFFORT;
+        byModel[mKey] = {
+          ...mEntry,
+          reasoningEfforts: {
+            [effKey]: {
+              uncachedInputTokens: mEntry.uncachedInputTokens,
+              outputTokens: mEntry.outputTokens,
+              cacheReadTokens: mEntry.cacheReadTokens,
+              cacheWriteTokens: mEntry.cacheWriteTokens,
+              reasoningTokens: mEntry.reasoningTokens,
+              steps: mEntry.steps,
+              llmMs: mEntry.llmMs,
+              toolMs: mEntry.toolMs,
+            },
+          },
+        };
+      }
     }
   } else {
     source = 'builtin-fallback';
     const rawTu = rows.tokenUsage?.val;
     totals = normalizeTokenBuckets(isPlainRecord(rawTu?.totals) ? rawTu.totals : rawTu);
+    reasoningTokens = normalizeReasoningTokens(
+      rawTu?.totals?.reasoningTokens ?? rawTu?.reasoningTokens,
+      totals.outputTokens,
+    );
     turnCount = toNonNegativeInt(statsVal.turns, 0);
     stepCount = toNonNegativeInt(statsVal.steps, 0);
     llmMs = toNonNegativeNumber(statsVal.llmMs, 0);
@@ -310,23 +531,45 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     const dayKey = formatLocalDayKey(tsForDay);
     byDay = {};
     byModel = {};
+    byReasoning = {};
     if (sumTotalTokens(totals) > 0 || turnCount > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0) {
       byDay[dayKey] = {
         ...totals,
+        reasoningTokens,
         steps: stepCount,
         turns: turnCount,
         llmMs,
         toolMs,
       };
+      byReasoning[fallbackEffortKey] = {
+        ...totals,
+        reasoningTokens,
+        steps: stepCount,
+        llmMs,
+        toolMs,
+      };
       byModel[fallbackModelKey] = {
         ...totals,
+        reasoningTokens,
         steps: stepCount,
         llmMs,
         toolMs,
         provider: fallbackProvider,
+        reasoningEfforts: {
+          [fallbackEffortKey]: {
+            ...totals,
+            reasoningTokens,
+            steps: stepCount,
+            llmMs,
+            toolMs,
+          },
+        },
       };
     }
   }
+
+  const reasoningEfforts = sortEffortKeysByTokens(byReasoning);
+  const primaryReasoningEffort = pickPrimaryReasoningEffort(reasoningEfforts, fallbackEffort);
 
   return {
     summary: {
@@ -341,8 +584,13 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
       firstPrompt,
       source,
       totals,
+      reasoningTokens,
       byDay,
       byModel,
+      byReasoning,
+      primaryReasoningEffort,
+      reasoningEfforts,
+      modelSelection,
       turnCount,
       stepCount,
       llmMs,
@@ -375,16 +623,41 @@ function sanitizePersistedSummary(expectedSid, rec) {
   ) {
     return null;
   }
+  if (rec.byReasoning !== undefined && !isPlainRecord(rec.byReasoning)) {
+    return null;
+  }
+  if (
+    isPlainRecord(rec.byReasoning)
+    && Object.entries(rec.byReasoning).some(
+      ([k, v]) => FORBIDDEN_KEYS.has(k) || FORBIDDEN_KEYS.has(k.trim()) || !k.trim() || !hasStrictBuckets(v),
+    )
+  ) {
+    return null;
+  }
+  const byReasoning = sanitizeByReasoningMap(rec.byReasoning);
+  const modelSelection = sanitizeModelSelectionObj(rec.modelSelection);
+  const fallbackEffort = cleanReasoningEffort(
+    rec.primaryReasoningEffort
+      || modelSelection?.lastUsed?.reasoningEffort
+      || modelSelection?.next?.reasoningEffort
+      || '',
+  );
+  const reasoningEfforts = sortEffortKeysByTokens(byReasoning);
   return {
     ...rec,
     createdAt: toNonNegativeInt(rec.createdAt, 0),
     lastActivityAt: toNonNegativeInt(rec.lastActivityAt, 0),
+    reasoningTokens: normalizeReasoningTokens(rec.reasoningTokens, rec.totals.outputTokens),
     turnCount: toNonNegativeInt(rec.turnCount, 0),
     stepCount: toNonNegativeInt(rec.stepCount, 0),
     llmMs: toNonNegativeNumber(rec.llmMs, 0),
     toolMs: toNonNegativeNumber(rec.toolMs, 0),
     byDay: sanitizeByDayMap(rec.byDay),
     byModel: sanitizeByModelMap(rec.byModel),
+    byReasoning,
+    primaryReasoningEffort: pickPrimaryReasoningEffort(reasoningEfforts, fallbackEffort),
+    reasoningEfforts,
+    modelSelection,
   };
 }
 
@@ -423,17 +696,88 @@ function allocateIntegerTotal(totalInt, weights) {
   return out;
 }
 
-function allocateByModelForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, rangeToolMs) {
+function allocateEffortSubMap(rawEfforts, targetBuckets, targetReasoning, targetSteps, targetLlmMs, targetToolMs) {
+  const entries = Object.entries(rawEfforts || {});
+  if (entries.length === 0) return {};
+  if (entries.length === 1) {
+    const [eKey] = entries[0];
+    return {
+      [eKey]: {
+        ...targetBuckets,
+        reasoningTokens: normalizeReasoningTokens(targetReasoning, targetBuckets.outputTokens),
+        steps: targetSteps,
+        llmMs: targetLlmMs,
+        toolMs: targetToolMs,
+      },
+    };
+  }
+  const totalWeights = entries.map(([, e]) => sumTotalTokens(e));
+  const pickWeights = (k) => {
+    const spec = entries.map(([, e]) => toNonNegativeInt(e[k], 0));
+    return spec.reduce((a, b) => a + b, 0) > 0 ? spec : totalWeights;
+  };
+  const uncachedAlloc = allocateIntegerTotal(targetBuckets.uncachedInputTokens, pickWeights('uncachedInputTokens'));
+  const outputAlloc = allocateIntegerTotal(targetBuckets.outputTokens, pickWeights('outputTokens'));
+  const cacheReadAlloc = allocateIntegerTotal(targetBuckets.cacheReadTokens, pickWeights('cacheReadTokens'));
+  const cacheWriteAlloc = allocateIntegerTotal(targetBuckets.cacheWriteTokens, pickWeights('cacheWriteTokens'));
+  const reasoningAlloc = allocateIntegerTotal(targetReasoning, pickWeights('reasoningTokens'));
+  const stepWeights = entries.map(([, e]) => toNonNegativeInt(e.steps, 0));
+  const stepsAlloc = allocateIntegerTotal(
+    targetSteps,
+    stepWeights.reduce((a, b) => a + b, 0) > 0 ? stepWeights : totalWeights,
+  );
+  const llmW = entries.map(([, e]) => toNonNegativeNumber(e.llmMs, 0));
+  const toolW = entries.map(([, e]) => toNonNegativeNumber(e.toolMs, 0));
+  const llmAlloc = allocateIntegerTotal(Math.round(targetLlmMs), llmW.reduce((a, b) => a + b, 0) > 0 ? llmW : totalWeights);
+  const toolAlloc = allocateIntegerTotal(Math.round(targetToolMs), toolW.reduce((a, b) => a + b, 0) > 0 ? toolW : totalWeights);
+
+  const out = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    const [eKey] = entries[i];
+    const buckets = {
+      uncachedInputTokens: uncachedAlloc[i],
+      outputTokens: outputAlloc[i],
+      cacheReadTokens: cacheReadAlloc[i],
+      cacheWriteTokens: cacheWriteAlloc[i],
+    };
+    const rTok = normalizeReasoningTokens(reasoningAlloc[i], buckets.outputTokens);
+    if (sumTotalTokens(buckets) === 0 && rTok === 0 && stepsAlloc[i] === 0 && llmAlloc[i] === 0 && toolAlloc[i] === 0) {
+      continue;
+    }
+    out[eKey] = {
+      ...buckets,
+      reasoningTokens: rTok,
+      steps: stepsAlloc[i],
+      llmMs: llmAlloc[i],
+      toolMs: toolAlloc[i],
+    };
+  }
+  return out;
+}
+
+function allocateByModelForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, rangeToolMs, rangeReasoningTokens = 0) {
   const entries = Object.entries(sess.byModel || {});
+  const safeRangeReasoning = normalizeReasoningTokens(rangeReasoningTokens, rangeBuckets.outputTokens);
   if (entries.length === 0) {
     if (sumTotalTokens(rangeBuckets) > 0 || rangeSteps > 0 || rangeLlmMs > 0 || rangeToolMs > 0) {
+      const effKey = normalizeReasoningKey(sess.primaryReasoningEffort);
       return {
         unknown: {
           ...rangeBuckets,
+          reasoningTokens: safeRangeReasoning,
           steps: rangeSteps,
           llmMs: rangeLlmMs,
           toolMs: rangeToolMs,
           provider: '',
+          reasoningEfforts: {
+            [effKey]: {
+              ...rangeBuckets,
+              reasoningTokens: safeRangeReasoning,
+              steps: rangeSteps,
+              llmMs: rangeLlmMs,
+              toolMs: rangeToolMs,
+            },
+          },
         },
       };
     }
@@ -442,19 +786,31 @@ function allocateByModelForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, ran
 
   if (entries.length === 1) {
     const [mKey, mVal] = entries[0];
+    const isFullSingle = (
+      bucketsEqual(rangeBuckets, sess.totals)
+      && safeRangeReasoning === toNonNegativeInt(sess.reasoningTokens, 0)
+      && rangeSteps === sess.stepCount
+      && Math.round(rangeLlmMs) === Math.round(sess.llmMs)
+      && Math.round(rangeToolMs) === Math.round(sess.toolMs)
+    );
     return {
       [mKey]: {
         ...rangeBuckets,
+        reasoningTokens: safeRangeReasoning,
         steps: rangeSteps,
         llmMs: rangeLlmMs,
         toolMs: rangeToolMs,
         provider: mVal.provider || '',
+        reasoningEfforts: isFullSingle
+          ? (mVal.reasoningEfforts || {})
+          : allocateEffortSubMap(mVal.reasoningEfforts, rangeBuckets, safeRangeReasoning, rangeSteps, rangeLlmMs, rangeToolMs),
       },
     };
   }
 
   if (
     bucketsEqual(rangeBuckets, sess.totals)
+    && safeRangeReasoning === toNonNegativeInt(sess.reasoningTokens, 0)
     && rangeSteps === sess.stepCount
     && Math.round(rangeLlmMs) === Math.round(sess.llmMs)
     && Math.round(rangeToolMs) === Math.round(sess.toolMs)
@@ -473,6 +829,7 @@ function allocateByModelForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, ran
   const outputAlloc = allocateIntegerTotal(rangeBuckets.outputTokens, pickWeights('outputTokens'));
   const cacheReadAlloc = allocateIntegerTotal(rangeBuckets.cacheReadTokens, pickWeights('cacheReadTokens'));
   const cacheWriteAlloc = allocateIntegerTotal(rangeBuckets.cacheWriteTokens, pickWeights('cacheWriteTokens'));
+  const reasoningAlloc = allocateIntegerTotal(safeRangeReasoning, pickWeights('reasoningTokens'));
   const stepWeights = entries.map(([, m]) => toNonNegativeInt(m.steps, 0));
   const stepsAlloc = allocateIntegerTotal(
     rangeSteps,
@@ -499,18 +856,73 @@ function allocateByModelForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, ran
       cacheReadTokens: cacheReadAlloc[i],
       cacheWriteTokens: cacheWriteAlloc[i],
     };
-    if (sumTotalTokens(buckets) === 0 && stepsAlloc[i] === 0 && llmAlloc[i] === 0 && toolAlloc[i] === 0) {
+    const rTok = normalizeReasoningTokens(reasoningAlloc[i], buckets.outputTokens);
+    if (sumTotalTokens(buckets) === 0 && rTok === 0 && stepsAlloc[i] === 0 && llmAlloc[i] === 0 && toolAlloc[i] === 0) {
       continue;
     }
     out[mKey] = {
       ...buckets,
+      reasoningTokens: rTok,
       steps: stepsAlloc[i],
       llmMs: llmAlloc[i],
       toolMs: toolAlloc[i],
       provider: mVal.provider || '',
+      reasoningEfforts: allocateEffortSubMap(
+        mVal.reasoningEfforts,
+        buckets,
+        rTok,
+        stepsAlloc[i],
+        llmAlloc[i],
+        toolAlloc[i],
+      ),
     };
   }
   return out;
+}
+
+function allocateByReasoningForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs, rangeToolMs, rangeReasoningTokens = 0) {
+  const entries = Object.entries(sess.byReasoning || {});
+  const safeRangeReasoning = normalizeReasoningTokens(rangeReasoningTokens, rangeBuckets.outputTokens);
+  if (entries.length === 0) {
+    if (sumTotalTokens(rangeBuckets) > 0 || rangeSteps > 0 || rangeLlmMs > 0 || rangeToolMs > 0) {
+      const effKey = normalizeReasoningKey(sess.primaryReasoningEffort);
+      return {
+        [effKey]: {
+          ...rangeBuckets,
+          reasoningTokens: safeRangeReasoning,
+          steps: rangeSteps,
+          llmMs: rangeLlmMs,
+          toolMs: rangeToolMs,
+        },
+      };
+    }
+    return {};
+  }
+
+  if (entries.length === 1) {
+    const [eKey] = entries[0];
+    return {
+      [eKey]: {
+        ...rangeBuckets,
+        reasoningTokens: safeRangeReasoning,
+        steps: rangeSteps,
+        llmMs: rangeLlmMs,
+        toolMs: rangeToolMs,
+      },
+    };
+  }
+
+  if (
+    bucketsEqual(rangeBuckets, sess.totals)
+    && safeRangeReasoning === toNonNegativeInt(sess.reasoningTokens, 0)
+    && rangeSteps === sess.stepCount
+    && Math.round(rangeLlmMs) === Math.round(sess.llmMs)
+    && Math.round(rangeToolMs) === Math.round(sess.toolMs)
+  ) {
+    return sess.byReasoning;
+  }
+
+  return allocateEffortSubMap(sess.byReasoning, rangeBuckets, safeRangeReasoning, rangeSteps, rangeLlmMs, rangeToolMs);
 }
 
 function computeHeatmapLevel(tokens, minTok, q1, q2, q3, maxTok) {
@@ -532,6 +944,7 @@ function summarizeHeatmap(summariesList, nowMs) {
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalTokens: 0,
       sessionCount: 0,
       level: 0,
@@ -547,6 +960,7 @@ function summarizeHeatmap(summariesList, nowMs) {
       target.outputTokens += toNonNegativeInt(dayEntry.outputTokens, 0);
       target.cacheReadTokens += toNonNegativeInt(dayEntry.cacheReadTokens, 0);
       target.cacheWriteTokens += toNonNegativeInt(dayEntry.cacheWriteTokens, 0);
+      target.reasoningTokens += normalizeReasoningTokens(dayEntry.reasoningTokens, dayEntry.outputTokens);
       target.totalTokens += dayTokens;
       if (dayTokens > 0 || dayEntry.turns > 0 || dayEntry.steps > 0) {
         target.sessionCount += 1;
@@ -619,6 +1033,7 @@ function summarizeDailySeries(summariesList, range, nowMs) {
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalTokens: 0,
       sessionCount: 0,
       turns: 0,
@@ -637,6 +1052,7 @@ function summarizeDailySeries(summariesList, range, nowMs) {
       target.outputTokens += toNonNegativeInt(d.outputTokens, 0);
       target.cacheReadTokens += toNonNegativeInt(d.cacheReadTokens, 0);
       target.cacheWriteTokens += toNonNegativeInt(d.cacheWriteTokens, 0);
+      target.reasoningTokens += normalizeReasoningTokens(d.reasoningTokens, d.outputTokens);
       target.totalTokens += tok;
       if (tok > 0 || d.turns > 0 || d.steps > 0) {
         target.sessionCount += 1;
@@ -695,6 +1111,8 @@ function mergeSummaryMetadata(live, base) {
     cwd: live.cwd || base.cwd || '',
     title: live.title || base.title || '',
     firstPrompt: live.firstPrompt || base.firstPrompt || '',
+    modelSelection: live.modelSelection ?? base.modelSelection ?? null,
+    primaryReasoningEffort: live.primaryReasoningEffort || base.primaryReasoningEffort || '',
   };
 }
 
@@ -1251,6 +1669,7 @@ export function createUsageAggregator({
     const usageSettings = getUsageSettings(store);
     const todayKey = formatLocalDayKey(nowMs);
     let totals = createZeroBuckets();
+    let reasoningTokens = 0;
     let sessionCount = 0;
     let turnCount = 0;
     let stepCount = 0;
@@ -1265,7 +1684,9 @@ export function createUsageAggregator({
       const dayTokens = sumTotalTokens(dayBuckets);
       if (dayTokens <= 0 && dayEntry.turns <= 0 && dayEntry.steps <= 0) continue;
 
+      const dayReasoning = normalizeReasoningTokens(dayEntry.reasoningTokens, dayBuckets.outputTokens);
       totals = addBuckets(totals, dayBuckets);
+      reasoningTokens += dayReasoning;
       sessionCount += 1;
       turnCount += toNonNegativeInt(dayEntry.turns, 0);
       stepCount += toNonNegativeInt(dayEntry.steps, 0);
@@ -1276,6 +1697,7 @@ export function createUsageAggregator({
         toNonNegativeInt(dayEntry.steps, 0),
         toNonNegativeNumber(dayEntry.llmMs, 0),
         toNonNegativeNumber(dayEntry.toolMs, 0),
+        dayReasoning,
       );
       for (const [mKey, mVal] of Object.entries(perModel)) {
         if (FORBIDDEN_KEYS.has(mKey)) continue;
@@ -1297,6 +1719,7 @@ export function createUsageAggregator({
       dayKey: todayKey,
       totals,
       totalTokens: sumTotalTokens(totals),
+      reasoningTokens: Math.min(reasoningTokens, totals.outputTokens),
       sessionCount,
       turnCount,
       stepCount,
@@ -1325,6 +1748,7 @@ export function createUsageAggregator({
     const windowDaySet = daysCount !== null ? new Set(buildRecentDayKeys(daysCount, now)) : null;
 
     let summaryTotals = createZeroBuckets();
+    let summaryReasoningTokens = 0;
     let summaryTurns = 0;
     let summarySteps = 0;
     let summaryLlmMs = 0;
@@ -1333,10 +1757,12 @@ export function createUsageAggregator({
     let fallbackSessions = 0;
 
     const aggregatedByModel = new Map();
+    const aggregatedByReasoning = new Map();
     const sessionsInRange = [];
 
     for (const sess of summaries) {
       let rangeBuckets;
+      let rangeReasoningTokens;
       let rangeSteps;
       let rangeLlmMs;
       let rangeToolMs;
@@ -1344,12 +1770,14 @@ export function createUsageAggregator({
 
       if (!windowDaySet) {
         rangeBuckets = sess.totals;
+        rangeReasoningTokens = normalizeReasoningTokens(sess.reasoningTokens, sess.totals.outputTokens);
         rangeSteps = sess.stepCount;
         rangeLlmMs = sess.llmMs;
         rangeToolMs = sess.toolMs;
         rangeTurns = sess.turnCount;
       } else {
         let accBuckets = createZeroBuckets();
+        let accReasoning = 0;
         let accSteps = 0;
         let accLlmMs = 0;
         let accToolMs = 0;
@@ -1361,6 +1789,7 @@ export function createUsageAggregator({
           if (!windowDaySet.has(dk)) continue;
           matchedDays += 1;
           accBuckets = addBuckets(accBuckets, d);
+          accReasoning += normalizeReasoningTokens(d.reasoningTokens, d.outputTokens);
           accSteps += toNonNegativeInt(d.steps, 0);
           accLlmMs += toNonNegativeNumber(d.llmMs, 0);
           accToolMs += toNonNegativeNumber(d.toolMs, 0);
@@ -1369,6 +1798,7 @@ export function createUsageAggregator({
 
         if (matchedDays === 0) continue;
         rangeBuckets = accBuckets;
+        rangeReasoningTokens = Math.min(accReasoning, accBuckets.outputTokens);
         rangeSteps = accSteps;
         rangeLlmMs = accLlmMs;
         rangeToolMs = accToolMs;
@@ -1386,6 +1816,7 @@ export function createUsageAggregator({
       if (sess.source === 'builtin-fallback') fallbackSessions += 1;
 
       summaryTotals = addBuckets(summaryTotals, rangeBuckets);
+      summaryReasoningTokens += rangeReasoningTokens;
       summaryTurns += rangeTurns;
       summarySteps += rangeSteps;
       summaryLlmMs += rangeLlmMs;
@@ -1397,24 +1828,38 @@ export function createUsageAggregator({
         rangeSteps,
         rangeLlmMs,
         rangeToolMs,
+        rangeReasoningTokens,
+      );
+      const rangeByReasoning = allocateByReasoningForRange(
+        sess,
+        rangeBuckets,
+        rangeSteps,
+        rangeLlmMs,
+        rangeToolMs,
+        rangeReasoningTokens,
       );
 
       for (const [mKey, mEntry] of Object.entries(rangeByModel)) {
+        const mReasoning = normalizeReasoningTokens(mEntry.reasoningTokens, mEntry.outputTokens);
         const prev = aggregatedByModel.get(mKey);
         if (prev) {
           prev.totals = addBuckets(prev.totals, mEntry);
+          prev.reasoningTokens = Math.min(prev.reasoningTokens + mReasoning, prev.totals.outputTokens);
           prev.steps += toNonNegativeInt(mEntry.steps, 0);
           prev.llmMs += toNonNegativeNumber(mEntry.llmMs, 0);
           prev.toolMs += toNonNegativeNumber(mEntry.toolMs, 0);
           if (!prev.provider && mEntry.provider) prev.provider = mEntry.provider;
+          prev.reasoningEfforts = mergeReasoningSubMaps(prev.reasoningEfforts, mEntry.reasoningEfforts);
         } else {
           aggregatedByModel.set(mKey, {
             model: mKey,
             provider: mEntry.provider || '',
             totals: normalizeTokenBuckets(mEntry),
+            reasoningTokens: mReasoning,
             steps: toNonNegativeInt(mEntry.steps, 0),
             llmMs: toNonNegativeNumber(mEntry.llmMs, 0),
             toolMs: toNonNegativeNumber(mEntry.toolMs, 0),
+            reasoningEfforts: sanitizeByReasoningMap(mEntry.reasoningEfforts),
           });
         }
       }
@@ -1422,6 +1867,32 @@ export function createUsageAggregator({
       const modelNames = Object.entries(rangeByModel)
         .sort((a, b) => (sumTotalTokens(b[1]) - sumTotalTokens(a[1])) || a[0].localeCompare(b[0]))
         .map(([k]) => k);
+
+      for (const [eKey, rEntry] of Object.entries(rangeByReasoning)) {
+        const rTok = normalizeReasoningTokens(rEntry.reasoningTokens, rEntry.outputTokens);
+        const prev = aggregatedByReasoning.get(eKey);
+        if (prev) {
+          prev.totals = addBuckets(prev.totals, rEntry);
+          prev.reasoningTokens = Math.min(prev.reasoningTokens + rTok, prev.totals.outputTokens);
+          prev.steps += toNonNegativeInt(rEntry.steps, 0);
+          prev.llmMs += toNonNegativeNumber(rEntry.llmMs, 0);
+          prev.toolMs += toNonNegativeNumber(rEntry.toolMs, 0);
+          for (const mName of modelNames) prev.models.add(mName);
+        } else {
+          aggregatedByReasoning.set(eKey, {
+            effort: eKey,
+            totals: normalizeTokenBuckets(rEntry),
+            reasoningTokens: rTok,
+            steps: toNonNegativeInt(rEntry.steps, 0),
+            llmMs: toNonNegativeNumber(rEntry.llmMs, 0),
+            toolMs: toNonNegativeNumber(rEntry.toolMs, 0),
+            models: new Set(modelNames),
+          });
+        }
+      }
+
+      const effortKeys = sortEffortKeysByTokens(rangeByReasoning);
+      const primaryEffort = pickPrimaryReasoningEffort(effortKeys, sess.primaryReasoningEffort);
       const sessCost = estimateByModelCost(rangeByModel, usageSettings);
 
       sessionsInRange.push({
@@ -1434,8 +1905,12 @@ export function createUsageAggregator({
         source: sess.source,
         primaryModel: modelNames[0] || 'unknown',
         models: modelNames,
+        primaryReasoningEffort: primaryEffort,
+        reasoningEfforts: effortKeys,
+        modelSelection: sess.modelSelection ?? null,
         totals: rangeBuckets,
         totalTokens: rangeTokens,
+        reasoningTokens: rangeReasoningTokens,
         cacheHitRate: computeCacheHitRate(rangeBuckets),
         turnCount: rangeTurns,
         stepCount: rangeSteps,
@@ -1448,6 +1923,7 @@ export function createUsageAggregator({
 
     const summaryTotalTokens = sumTotalTokens(summaryTotals);
     const summaryPromptTokens = sumPromptTokens(summaryTotals);
+    const clampedSummaryReasoning = Math.min(summaryReasoningTokens, summaryTotals.outputTokens);
     const summaryByModelBuckets = {};
     for (const [mKey, entry] of aggregatedByModel.entries()) {
       summaryByModelBuckets[mKey] = entry.totals;
@@ -1458,11 +1934,31 @@ export function createUsageAggregator({
       .map((entry) => {
         const totalTokens = sumTotalTokens(entry.totals);
         const costInfo = overallCost.byModelCost?.[entry.model];
+        const effortBreakdown = Object.entries(entry.reasoningEfforts || {})
+          .map(([effort, effData]) => {
+            const effTokens = sumTotalTokens(effData);
+            return {
+              effort,
+              totalTokens: effTokens,
+              reasoningTokens: normalizeReasoningTokens(effData.reasoningTokens, effData.outputTokens),
+              share: totalTokens > 0 ? effTokens / totalTokens : 0,
+              steps: toNonNegativeInt(effData.steps, 0),
+            };
+          })
+          .sort((a, b) => {
+            const diff = b.totalTokens - a.totalTokens;
+            if (diff !== 0) return diff;
+            if (a.effort === UNSPECIFIED_REASONING_EFFORT && b.effort !== UNSPECIFIED_REASONING_EFFORT) return 1;
+            if (b.effort === UNSPECIFIED_REASONING_EFFORT && a.effort !== UNSPECIFIED_REASONING_EFFORT) return -1;
+            return a.effort.localeCompare(b.effort);
+          });
         return {
           model: entry.model,
           provider: entry.provider,
           totals: entry.totals,
           totalTokens,
+          reasoningTokens: entry.reasoningTokens,
+          reasoningEfforts: effortBreakdown,
           share: summaryTotalTokens > 0 ? totalTokens / summaryTotalTokens : 0,
           cacheHitRate: computeCacheHitRate(entry.totals),
           steps: entry.steps,
@@ -1474,10 +1970,45 @@ export function createUsageAggregator({
       })
       .sort((a, b) => (b.totalTokens - a.totalTokens) || a.model.localeCompare(b.model));
 
+    const reasoningEfforts = [...aggregatedByReasoning.values()]
+      .map((entry) => {
+        const totalTokens = sumTotalTokens(entry.totals);
+        return {
+          effort: entry.effort,
+          totals: entry.totals,
+          totalTokens,
+          reasoningTokens: entry.reasoningTokens,
+          reasoningShare: computeReasoningShare(entry.reasoningTokens, entry.totals.outputTokens),
+          share: summaryTotalTokens > 0 ? totalTokens / summaryTotalTokens : 0,
+          cacheHitRate: computeCacheHitRate(entry.totals),
+          steps: entry.steps,
+          llmMs: entry.llmMs,
+          toolMs: entry.toolMs,
+          models: [...entry.models].sort(),
+        };
+      })
+      .sort((a, b) => {
+        const diff = b.totalTokens - a.totalTokens;
+        if (diff !== 0) return diff;
+        if (a.effort === UNSPECIFIED_REASONING_EFFORT && b.effort !== UNSPECIFIED_REASONING_EFFORT) return 1;
+        if (b.effort === UNSPECIFIED_REASONING_EFFORT && a.effort !== UNSPECIFIED_REASONING_EFFORT) return -1;
+        return a.effort.localeCompare(b.effort);
+      });
+
     const qLower = q.query.toLowerCase();
     const filteredSessions = sessionsInRange.filter((item) => {
       if (q.model && !item.models.includes(q.model)) {
         return false;
+      }
+      if (q.reasoningEffort) {
+        const efforts = Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts : [];
+        if (q.reasoningEffort === UNSPECIFIED_REASONING_EFFORT) {
+          if (efforts.length > 0 && !efforts.includes(UNSPECIFIED_REASONING_EFFORT)) {
+            return false;
+          }
+        } else if (!efforts.includes(q.reasoningEffort)) {
+          return false;
+        }
       }
       if (qLower) {
         const matched = (
@@ -1485,6 +2016,7 @@ export function createUsageAggregator({
           || item.firstPrompt.toLowerCase().includes(qLower)
           || item.sessionId.toLowerCase().includes(qLower)
           || item.models.some((m) => m.toLowerCase().includes(qLower))
+          || (item.reasoningEfforts || []).some((e) => e.toLowerCase().includes(qLower))
         );
         if (!matched) return false;
       }
@@ -1517,6 +2049,7 @@ export function createUsageAggregator({
         sortBy: q.sortBy,
         query: redactTextForOutput(q.query),
         model: redactTextForOutput(q.model),
+        reasoningEffort: cleanReasoningEffort(q.reasoningEffort),
         costEnabled: usageSettings.costEnabled,
         currency: usageSettings.currency,
         nowMs: now,
@@ -1525,6 +2058,8 @@ export function createUsageAggregator({
         totals: summaryTotals,
         totalTokens: summaryTotalTokens,
         promptTokens: summaryPromptTokens,
+        reasoningTokens: clampedSummaryReasoning,
+        reasoningShare: computeReasoningShare(clampedSummaryReasoning, summaryTotals.outputTokens),
         sessionCount: sessionsInRange.length,
         activeSessionCount,
         totalIndexedSessions: summaries.length,
@@ -1538,6 +2073,7 @@ export function createUsageAggregator({
       dailySeries,
       heatmap,
       models,
+      reasoningEfforts,
       sessions: {
         items: pagedItems,
         totalMatched: filteredSessions.length,
@@ -1708,9 +2244,10 @@ export function createUsageAggregator({
 
     const modelSelection = isPlainRecord(rows?.modelSelection?.val)
       ? redactObjectForOutput(rows.modelSelection.val)
-      : null;
+      : (s.modelSelection ?? null);
 
     const cost = estimateByModelCost(s.byModel, usageSettings);
+    const detailReasoningTokens = normalizeReasoningTokens(s.reasoningTokens, s.totals.outputTokens);
 
     return {
       sessionId: s.sessionId,
@@ -1723,6 +2260,8 @@ export function createUsageAggregator({
       totals: s.totals,
       totalTokens: sumTotalTokens(s.totals),
       promptTokens: sumPromptTokens(s.totals),
+      reasoningTokens: detailReasoningTokens,
+      reasoningShare: computeReasoningShare(detailReasoningTokens, s.totals.outputTokens),
       cacheHitRate: computeCacheHitRate(s.totals),
       turnCount: s.turnCount,
       stepCount: s.stepCount,
@@ -1730,6 +2269,9 @@ export function createUsageAggregator({
       toolMs: s.toolMs,
       byDay: s.byDay,
       byModel: s.byModel,
+      byReasoning: s.byReasoning || {},
+      primaryReasoningEffort: s.primaryReasoningEffort || '',
+      reasoningEfforts: Array.isArray(s.reasoningEfforts) ? s.reasoningEfforts : [],
       turns: sanitizedTurns,
       contextPressure,
       contextBreakdown,
@@ -1747,6 +2289,7 @@ export function createUsageAggregator({
       || 'sortBy' in arg1
       || 'query' in arg1
       || 'model' in arg1
+      || 'reasoningEffort' in arg1
       || 'limit' in arg1
       || 'offset' in arg1
     );

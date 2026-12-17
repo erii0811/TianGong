@@ -2,7 +2,7 @@
 
 - 上游仓库：<https://github.com/jlxzl/TianGong>
 - 上游基准 Ref：`upstream/main`
-- 上游基准 Commit：`9444d2f6027adc501c60f37faa71268e2d85b97a`
+- 上游基准 Commit：`a0df6c9e2f495963f27ad99bb4b8b9146ef930fb`
 - 许可证：`GPL-3.0-only`（完整继承上游版权与许可声明，随包分发源码）
 - 维护纪律：`src/upstream/` 内文件**严禁手工修改**；行为适配一律写在 `src/dsh/`。升级上游时运行 `npm run sync:upstream`，校验完整性运行 `npm run verify:upstream`。
 

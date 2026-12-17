@@ -1952,6 +1952,39 @@ export const TIANGONG_STYLES_CSS = String.raw`
   transition: width 150ms ease-out;
 }
 
+.tg-dsh-modelEffortRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.tg-dsh-effortChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 14%, transparent));
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-dsh-reasoningCard {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
 .tg-dsh-rankingCard {
   display: flex;
   flex-direction: column;
@@ -2255,6 +2288,15 @@ export const TIANGONG_STYLES_CSS = String.raw`
   overflow-wrap: anywhere;
 }
 
+.tg-dsh-ctxHeaderBadges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .tg-dsh-ctxModelBadge {
   display: inline-block;
   vertical-align: middle;
@@ -2270,6 +2312,54 @@ export const TIANGONG_STYLES_CSS = String.raw`
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tg-dsh-ctxEffortBadge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid color-mix(
+    in srgb,
+    var(--dsw-alias-brand-primary, var(--dsw-alias-state-business-primary, Highlight)) 24%,
+    var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 14%, transparent))
+  );
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: color-mix(
+    in srgb,
+    var(--dsw-alias-brand-primary, var(--dsw-alias-state-business-primary, Highlight)) 72%,
+    var(--dsw-alias-label-primary, CanvasText)
+  );
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-brand-primary, var(--dsw-alias-state-business-primary, Highlight)) 8%,
+    var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas))
+  );
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-dsh-ctxNextSwitch {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary, Highlight)) 30%,
+    var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 14%, transparent))
+  );
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary, Highlight)) 8%,
+    var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, Canvas))
+  );
+  overflow-wrap: anywhere;
 }
 
 .tg-dsh-ctxSection {

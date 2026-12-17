@@ -50,6 +50,48 @@ const WRITE_HOW_TO_APPLY_RE = /(?:更新|改造|编辑|修改|重构|编写)/;
 const READ_HOW_TO_APPLY_RE = /(?:阅读|查阅|分析|检查|查看|只读)/;
 const MEMORY_GET_TOOL_RE = /(?:^|[_:/.-])memory_get(?:$|[_:/.-])/i;
 const MAX_READ_BODIES_PER_TURN = 50;
+const CREATED_COMPLETED_HEADER_RE = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?/i;
+const TASK_COMPLETION_HEADER_RE =
+  /^Task id "[^"\r\n]+" finished with result:\r?\n(?:Duration:[^\r\n]*\r?\n)?/i;
+const STARTED_NOISE_RE =
+  /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task|(?:Command|Task) (?:has been )?started (?:in (?:the )?background|with (?:task )?id))\b/i;
+const CANCELLED_SIGNAL_RE =
+  /^(?:(?:tool (?:call|execution)|operation|command|task|request) (?:was )?cancel(?:l)?ed\b|cancel(?:l)?ed\b|已取消|用户取消)/i;
+const TIMER_WAKEUP_RE = /^(?:\[(?:monitor|timer|schedule|cron)\]|Timer\s+(?:fired|wakeup)\b)/i;
+
+function stripResultEnvelope(rawText) {
+  const trimmed = stripControlAndBidi(String(rawText ?? '')).trim();
+  if (!trimmed) return '';
+  const afterCreated = trimmed.replace(CREATED_COMPLETED_HEADER_RE, '').trimStart();
+  return afterCreated.replace(TASK_COMPLETION_HEADER_RE, '').trimStart();
+}
+
+function isNonTerminalNoiseResult(result, strippedText) {
+  if (result && typeof result === 'object') {
+    if (result.cancelled || result.canceled || result.aborted) return true;
+    const status = String(result.status || '').trim().toUpperCase();
+    if (/^(?:CANCELED|CANCELLED|ABORTED|PENDING|REQUESTED|QUEUED|RUNNING|STARTED|IN_PROGRESS|EXECUTING)$/.test(status)) {
+      return true;
+    }
+  }
+  if (!strippedText) return false;
+  if (STARTED_NOISE_RE.test(strippedText) || CANCELLED_SIGNAL_RE.test(strippedText)) {
+    return true;
+  }
+  const hasExplicitExitOrError = Boolean(
+    (result && typeof result === 'object' && (
+      result.isError === true
+      || result.is_error === true
+      || result.ok === false
+      || Number.isInteger(result.exitCode)
+      || Number.isInteger(result.exit_code)
+      || Number.isInteger(result.code)
+      || Number.isInteger(result.statusCode)
+    ))
+    || /^command exited with code \d+\b/i.test(strippedText),
+  );
+  return !hasExplicitExitOrError && TIMER_WAKEUP_RE.test(strippedText);
+}
 
 function isPlainRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -601,7 +643,9 @@ export function isReminderFullTextSeenInTurn(readTexts, entry, block) {
  */
 export function evaluateErrorCategoryTrigger(entries, { result, resultText, excludedKeys, remindedVersions } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
-  const text = typeof resultText === 'string' ? resultText : extractToolResultText(result);
+  const rawText = typeof resultText === 'string' ? resultText : extractToolResultText(result);
+  const text = stripResultEnvelope(rawText);
+  if (isNonTerminalNoiseResult(result, text)) return [];
   const hasErrorSignal = Boolean(result?.isError) || (text ? ERROR_SIGNAL_RE.test(text) : false);
   if (!hasErrorSignal) return [];
 
@@ -1120,7 +1164,9 @@ export function installMemoryReminders(
           recordMemoryGetObservation(sessionState, obs);
         }
 
-        const hasErrorSignal = Boolean(result?.isError) || (resultText ? ERROR_SIGNAL_RE.test(resultText) : false);
+        const strippedResultText = stripResultEnvelope(resultText);
+        const hasErrorSignal = !isNonTerminalNoiseResult(result, strippedResultText)
+          && (Boolean(result?.isError) || (strippedResultText ? ERROR_SIGNAL_RE.test(strippedResultText) : false));
         const rawPathCandidates = extractRawPathsFromArgs(exec?.arguments ?? exec?.args);
         if (hasErrorSignal || rawPathCandidates.length > 0) {
           workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved);

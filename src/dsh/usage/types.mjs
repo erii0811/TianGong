@@ -33,7 +33,7 @@ export const USAGE_SORT_KEYS = Object.freeze(['tokens', 'cost', 'recent', 'turns
 
 /** 跨会话聚合摘要与热力图固定参数 */
 export const HEATMAP_DAYS = 90;
-export const USAGE_SUMMARY_SCHEMA_VERSION = 1;
+export const USAGE_SUMMARY_SCHEMA_VERSION = 2;
 export const MAX_FIRST_PROMPT_CHARS = 240;
 export const MAX_TITLE_CHARS = 180;
 export const MAX_RANKING_LIMIT = 200;
@@ -41,6 +41,8 @@ export const DEFAULT_RANKING_LIMIT = 50;
 export const MAX_TURNS_TRACKED = 2000;
 export const MAX_BY_DAY_ENTRIES = 730;
 export const MAX_BY_MODEL_ENTRIES = 128;
+export const MAX_BY_REASONING_ENTRIES = 64;
+export const UNSPECIFIED_REASONING_EFFORT = 'unspecified';
 
 export const USAGE_ERROR_CODES = Object.freeze({
   VALIDATION: 'tiangong/usage-invalid-argument',
@@ -52,6 +54,7 @@ export const USAGE_ERROR_CODES = Object.freeze({
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const CONTROL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 const MAX_DAY_TS_MS = 253402300800000; // 9999-12-31T23:59:59Z 附近上界
 const INVALID_SESSION_ID_RE = /[\u0000-\u001f\u007f/\\:\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 
@@ -174,6 +177,79 @@ export function computeCacheHitRate(buckets) {
 }
 
 /**
+ * 计算推理 Token 在总输出 Token 中的占比（0..1，无推理样本或输出为 0 时返回 null）。
+ * 对齐 DSH `TokenUsage` 语义：`reasoningTokens` 为 `outputTokens` 的子集（0 <= reasoningTokens <= outputTokens）。
+ */
+export function computeReasoningShare(reasoningTokens, outputTokens) {
+  const out = toNonNegativeInt(outputTokens, 0);
+  const reasoning = toNonNegativeInt(reasoningTokens, 0);
+  if (out <= 0 || reasoning <= 0) return null;
+  return Math.min(1, Math.max(0, reasoning / out));
+}
+
+/**
+ * 归一化推理 Token 计数（严格限定在 `[0, outputTokens]` 范围内，不重复计入总 Token）。
+ */
+export function normalizeReasoningTokens(rawReasoning, outputTokens = null) {
+  const r = toNonNegativeInt(rawReasoning, 0);
+  if (outputTokens === null || outputTokens === undefined) return r;
+  const out = toNonNegativeInt(outputTokens, 0);
+  return Math.min(r, out);
+}
+
+/**
+ * 归一化 DSH 推理强度档位标识（`ReasoningEffortId`，如 `low` / `medium` / `high` / `xhigh` / `max` / `none`）。
+ * 缺失或非法返回空串 `''`。
+ */
+export function normalizeReasoningEffort(value) {
+  if (typeof value !== 'string') return '';
+  const cleaned = value.replace(CONTROL_BIDI_RE, '').trim().toLowerCase().slice(0, 64);
+  if (!cleaned || FORBIDDEN_KEYS.has(cleaned)) return '';
+  return cleaned;
+}
+
+/**
+ * 归一化推理分桶键（空缺时回落为 `UNSPECIFIED_REASONING_EFFORT`）。
+ */
+export function normalizeReasoningKey(value) {
+  const norm = normalizeReasoningEffort(value);
+  return norm || UNSPECIFIED_REASONING_EFFORT;
+}
+
+/**
+ * 归一化单个 DSH `ModelSelection` 对象（`{ provider, model, reasoningEffort?, reasoningEffortDefaulted? }`）。
+ */
+export function normalizeModelSelectionRef(raw) {
+  if (!isPlainRecord(raw)) return null;
+  const model = typeof raw.model === 'string'
+    ? raw.model.replace(CONTROL_BIDI_RE, '').trim().slice(0, 120)
+    : '';
+  if (!model || FORBIDDEN_KEYS.has(model)) return null;
+  const rawProvider = typeof raw.provider === 'string'
+    ? raw.provider.replace(CONTROL_BIDI_RE, '').trim().slice(0, 64)
+    : '';
+  const provider = rawProvider && !FORBIDDEN_KEYS.has(rawProvider) ? rawProvider : '';
+  const reasoningEffort = normalizeReasoningEffort(raw.reasoningEffort);
+  return {
+    provider,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(raw.reasoningEffortDefaulted === true ? { reasoningEffortDefaulted: true } : {}),
+  };
+}
+
+/**
+ * 归一化 DSH `modelSelection` 视图（兼容磁盘 `{ lastUsed, pending }` 与 Wire `{ lastUsed, next }`）。
+ */
+export function normalizeModelSelectionView(raw) {
+  if (!isPlainRecord(raw)) return null;
+  const lastUsed = normalizeModelSelectionRef(raw.lastUsed);
+  const next = normalizeModelSelectionRef(raw.next ?? raw.pending) ?? lastUsed;
+  if (!lastUsed && !next) return null;
+  return { lastUsed, next };
+}
+
+/**
  * 校验并返回有效毫秒时间戳（拒绝布尔值、null/undefined、空串及超过 9999 年的越界值），非法返回 `null`。
  */
 export function normalizeValidTimestampMs(value) {
@@ -270,6 +346,8 @@ function validateTurnRecord(raw) {
   const rawModel = typeof raw.model === 'string' ? raw.model.trim().slice(0, 120) : '';
   const model = rawModel && !FORBIDDEN_KEYS.has(rawModel) ? rawModel : 'unknown';
   const provider = typeof raw.provider === 'string' ? raw.provider.trim().slice(0, 64) : '';
+  const reasoningEffort = normalizeReasoningEffort(raw.reasoningEffort);
+  const reasoningTokens = normalizeReasoningTokens(raw.reasoningTokens, b.value.outputTokens);
   const dayKey = typeof raw.dayKey === 'string' && DAY_KEY_RE.test(raw.dayKey) ? raw.dayKey : '';
   const startedAt = toNonNegativeInt(raw.startedAt, 0);
   const endedAt = toNonNegativeInt(raw.endedAt, 0);
@@ -279,6 +357,7 @@ function validateTurnRecord(raw) {
     value: {
       turn: raw.turn,
       ...b.value,
+      reasoningTokens,
       steps,
       retries,
       llmMs,
@@ -289,6 +368,7 @@ function validateTurnRecord(raw) {
       decodeTokens,
       model,
       provider,
+      reasoningEffort,
       dayKey,
       startedAt,
       endedAt,
@@ -311,8 +391,35 @@ function validateDayMap(raw) {
     if (!b.ok) return b;
     out[dayKey] = {
       ...b.value,
+      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
       steps: toNonNegativeInt(entry.steps, 0),
       turns: toNonNegativeInt(entry.turns, 0),
+      llmMs: toNonNegativeNumber(entry.llmMs, 0),
+      toolMs: toNonNegativeNumber(entry.toolMs, 0),
+    };
+  }
+  return { ok: true, value: out };
+}
+
+function validateReasoningMap(raw, label = 'byReasoning') {
+  if (raw === undefined || raw === null) return { ok: true, value: {} };
+  if (!isPlainRecord(raw)) return { ok: false, error: `${label} must be an object` };
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_BY_REASONING_ENTRIES) {
+    return { ok: false, error: `${label} exceeds maximum of ${MAX_BY_REASONING_ENTRIES} entries` };
+  }
+  const out = {};
+  for (const [rawKey, entry] of entries) {
+    const cleanKey = normalizeReasoningEffort(rawKey);
+    if (!cleanKey || FORBIDDEN_KEYS.has(rawKey)) {
+      return { ok: false, error: `invalid reasoning effort key: ${rawKey}` };
+    }
+    const b = validateBuckets(entry);
+    if (!b.ok) return b;
+    out[cleanKey] = {
+      ...b.value,
+      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
+      steps: toNonNegativeInt(entry.steps, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
       toolMs: toNonNegativeNumber(entry.toolMs, 0),
     };
@@ -334,12 +441,16 @@ function validateModelMap(raw) {
     }
     const b = validateBuckets(entry);
     if (!b.ok) return b;
+    const efforts = validateReasoningMap(entry.reasoningEfforts, `byModel[${modelKey}].reasoningEfforts`);
+    if (!efforts.ok) return efforts;
     out[modelKey] = {
       ...b.value,
+      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
       steps: toNonNegativeInt(entry.steps, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
       toolMs: toNonNegativeNumber(entry.toolMs, 0),
       provider: typeof entry.provider === 'string' ? entry.provider.trim().slice(0, 64) : '',
+      reasoningEfforts: efforts.value,
     };
   }
   return { ok: true, value: out };
@@ -369,13 +480,16 @@ function validateModelRef(raw) {
     ? raw.model.trim().slice(0, 120)
     : '';
   if (!trimmedModel || FORBIDDEN_KEYS.has(trimmedModel)) {
-    return { ok: false, error: 'modelRef must be null or { provider, model }' };
+    return { ok: false, error: 'modelRef must be null or { provider, model, reasoningEffort? }' };
   }
+  const reasoningEffort = normalizeReasoningEffort(raw.reasoningEffort);
   return {
     ok: true,
     value: {
       provider: typeof raw.provider === 'string' ? raw.provider.trim().slice(0, 64) : '',
       model: trimmedModel,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(raw.reasoningEffortDefaulted === true ? { reasoningEffortDefaulted: true } : {}),
     },
   };
 }
@@ -394,6 +508,8 @@ export const TIANGONG_USAGE_VIEW_SCHEMA = createSchema((input) => {
   if (!byDay.ok) return byDay;
   const byModel = validateModelMap(input.byModel);
   if (!byModel.ok) return byModel;
+  const byReasoning = validateReasoningMap(input.byReasoning, 'byReasoning');
+  if (!byReasoning.ok) return byReasoning;
   const turns = validateTurnsMap(input.turns);
   if (!turns.ok) return turns;
 
@@ -401,9 +517,14 @@ export const TIANGONG_USAGE_VIEW_SCHEMA = createSchema((input) => {
     ok: true,
     value: {
       totals: totals.value,
+      reasoningTokens: normalizeReasoningTokens(input.reasoningTokens, totals.value.outputTokens),
       byDay: byDay.value,
       byModel: byModel.value,
+      byReasoning: byReasoning.value,
       turns: turns.value,
+      modelSelection: input.modelSelection === undefined || input.modelSelection === null
+        ? null
+        : normalizeModelSelectionView(input.modelSelection),
       lastTurn: input.lastTurn === null || input.lastTurn === undefined
         ? null
         : toNonNegativeInt(input.lastTurn, 0),
@@ -441,12 +562,15 @@ export const TIANGONG_USAGE_STATE_SCHEMA = createSchema((input) => {
     if (!lastModelKey || FORBIDDEN_KEYS.has(lastModelKey)) {
       return { ok: false, error: 'state.last.modelKey must be non-empty valid string' };
     }
+    const lastEffortKey = normalizeReasoningKey(input.last.effortKey);
     last = {
       turn: input.last.turn,
       step: input.last.step,
       buckets: b.value,
+      reasoningTokens: normalizeReasoningTokens(input.last.reasoningTokens, b.value.outputTokens),
       dayKey: input.last.dayKey,
       modelKey: lastModelKey,
+      effortKey: lastEffortKey,
     };
   }
 
@@ -513,6 +637,7 @@ export function normalizeUsageOverviewQuery(payload) {
   const sortBy = USAGE_SORT_KEYS.includes(p.sortBy) ? p.sortBy : 'tokens';
   const query = typeof p.query === 'string' ? p.query.trim().slice(0, 200) : '';
   const model = typeof p.model === 'string' ? p.model.trim().slice(0, 120) : '';
+  const reasoningEffort = normalizeReasoningEffort(p.reasoningEffort);
   const rawLimit = Number(p.limit);
   const limit = Number.isFinite(rawLimit) && rawLimit > 0
     ? Math.min(MAX_RANKING_LIMIT, Math.max(1, Math.trunc(rawLimit)))
@@ -525,6 +650,7 @@ export function normalizeUsageOverviewQuery(payload) {
     sortBy,
     query,
     model,
+    reasoningEffort,
     limit,
     offset,
     forceRefresh,
@@ -573,6 +699,7 @@ export function buildEmptyTodayResponse({
     dayKey,
     totals: createZeroBuckets(),
     totalTokens: 0,
+    reasoningTokens: 0,
     sessionCount: 0,
     turnCount: 0,
     stepCount: 0,
@@ -597,6 +724,7 @@ export function buildEmptyOverviewResponse({
   sortBy = 'tokens',
   query = '',
   model = '',
+  reasoningEffort = '',
   costEnabled = false,
   currency = 'CNY',
   nowMs = Date.now(),
@@ -609,6 +737,7 @@ export function buildEmptyOverviewResponse({
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     outputTokens: 0,
+    reasoningTokens: 0,
     sessionCount: 0,
     level: 0,
   }));
@@ -618,12 +747,15 @@ export function buildEmptyOverviewResponse({
     sortBy,
     query,
     model,
+    reasoningEffort: normalizeReasoningEffort(reasoningEffort),
     currency: String(currency || 'CNY'),
     costEnabled: Boolean(costEnabled),
     summary: {
       totals: createZeroBuckets(),
       totalTokens: 0,
       promptTokens: 0,
+      reasoningTokens: 0,
+      reasoningShare: null,
       sessionCount: 0,
       activeSessionCount: 0,
       totalIndexedSessions: 0,
@@ -651,6 +783,7 @@ export function buildEmptyOverviewResponse({
       activeDays: 0,
     },
     models: [],
+    reasoningEfforts: [],
     sessions: {
       items: [],
       totalMatched: 0,

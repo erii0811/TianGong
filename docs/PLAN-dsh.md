@@ -1,8 +1,8 @@
 # 天工（TianGong）→ DeepSeek Harness 原生重写计划
 
-- 计划版本：v1（2026-12-16 同步实装状态）
+- 计划版本：v1.1（2026-12-17 同步上游 v0.29.0 与推理/模型选择适配）
 - 目标宿主：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`（实测 `0.3.0-rc.1`），profile `desktop` / `web`
-- 参考实现：<https://github.com/jlxzl/TianGong> `v0.28.0`（`upstream/main@9444d2f`，Antigravity 2.0 插件，GPL-3.0）
+- 参考实现：<https://github.com/jlxzl/TianGong> `v0.29.0`（`upstream/main@a0df6c9`，Antigravity 2.0 插件，GPL-3.0）
 - fork：`erii0811/TianGong`，分支 `dsh`（origin = fork，upstream = jlxzl/TianGong）
 - 许可证：GPL-3.0-only（继承上游，已确认接受）
 - 当前版本：`0.2.0-alpha.0`
@@ -36,7 +36,7 @@
 tiangong-dsh/
   package.json          # private/engines.dsh/dsh.client/exports（. / ./client / ./locale/*.json）
   cordis.patch.yml      # 1 个 Host row + 1 个 Client row
-  src/upstream/         # 14 个零修改上游核心模块（v0.28.0 @ 9444d2f）
+  src/upstream/         # 14 个零修改上游核心模块（v0.29.0 @ a0df6c9）
   src/dsh/host/         # Host: 工具(10) / prompt section / guards / dev-servers / storage / RPC(5)
   src/dsh/client/       # Client: 主面板 4 页签 + 右侧上下文 + 输入/会话记忆 + 轮次条 + 设置页
   locale/               # zh-CN.json / en-US.json / zh.json / en.json
@@ -56,9 +56,9 @@ session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view �
 - 记忆独立存放在 `<workspace>/.tiangong-dsh/memory/` 与 `~/.dsh/tiangong/memory/`；开发服务器配置写入独立存放在 `<workspace>/.tiangong-dsh/launch.json`。
 - 不向 session 追加自定义 `type` 事件，不写入 `~/.tiangong` 或 `<workspace>/.tiangong/`。
 
-### 2.1 复用白名单（同步至 `upstream/main@9444d2f` v0.28.0）
+### 2.1 复用白名单（同步至 `upstream/main@a0df6c9` v0.29.0）
 
-上游核心模块零第三方依赖（仅用 `node:` 内置模块）。经 `scripts/sync-upstream.mjs` 实测依赖闭包并升级至上游 `v0.28.0`（commit `9444d2f6027adc501c60f37faa71268e2d85b97a`），最终固定为 **14 个零修改模块**（完整 SHA-256 账本见 [docs/REUSE.md](REUSE.md)，可通过 `npm run verify:upstream` 校验）：
+上游核心模块零第三方依赖（仅用 `node:` 内置模块）。经 `scripts/sync-upstream.mjs` 实测依赖闭包并同步至上游 `v0.29.0`（commit `a0df6c9e2f495963f27ad99bb4b8b9146ef930fb`），固定为 **14 个零修改模块**（完整 SHA-256 账本见 [docs/REUSE.md](REUSE.md)，可通过 `npm run verify:upstream` 校验）：
 
 | 上游入口 / 传递依赖 | 数量 | 用途 | 状态 |
 |---|---|---|---|
@@ -90,9 +90,9 @@ session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view �
 
 ### P2 用量与上下文洞察（M2 · ✅ 已落地）
 
-- **单会话**：`sidebar.right.pane.tab`（「上下文」页签 `RightContextTab.js`）订阅原生投影与 `tiangongUsage` 展示占用条、分类构成、缓存命中与估算成本。
-- **跨会话**：主面板「用量洞察」页签（`UsageTab.js`）与增量聚合引擎（`aggregator.mjs`，不解压 `.jsonl.zstd`），支持 `1d / 7d / 30d / all`、90 天 SVG 热力图、模型分布与会话排行。
-- **行内**：`conversation.chat.turnTail`（`TurnTailBar.js`）展示每轮 Token、缓存与耗时。
+- **单会话**：`sidebar.right.pane.tab`（「上下文」页签 `RightContextTab.js`）订阅原生投影（含 `modelSelection`）与 `tiangongUsage`（v2）展示占用条、分类构成、当前/待切换模型与推理档位（`reasoningEffort`）、推理 Token（`reasoningTokens`）、缓存命中与估算成本。
+- **跨会话**：主面板「用量洞察」页签（`UsageTab.js`）与增量聚合引擎（`aggregator.mjs`，不解压 `.jsonl.zstd`），支持 `1d / 7d / 30d / all`、90 天 SVG 热力图、按模型与推理档位分布联动筛选及会话排行。
+- **行内**：`conversation.chat.turnTail`（`TurnTailBar.js`）展示每轮 Token、推理档位/思考 Token、缓存与耗时。
 
 ### P3 守护与 M3 会话增强（M3 · ✅ 已落地）
 

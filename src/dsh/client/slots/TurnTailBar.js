@@ -13,9 +13,12 @@ import {
   createDefaultSettings,
 } from '../../shared/constants.mjs';
 import {
+  UNSPECIFIED_REASONING_EFFORT,
   USAGE_PROJECTION_KEY,
   computeCacheHitRate,
   normalizeModelKey,
+  normalizeReasoningEffort,
+  normalizeReasoningTokens,
   sumPromptTokens,
   sumTotalTokens,
 } from '../../usage/types.mjs';
@@ -31,6 +34,13 @@ import { createTranslator } from '../i18n.js';
 
 const h = React.createElement;
 const FORBIDDEN_MODEL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const KNOWN_EFFORT_KEYS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', UNSPECIFIED_REASONING_EFFORT]);
+
+function formatEffortLabel(effort, t) {
+  const norm = normalizeReasoningEffort(effort);
+  if (!norm) return '';
+  return KNOWN_EFFORT_KEYS.has(norm) ? t(`reasoning.effort.${norm}`) : norm;
+}
 
 function buildDefaultSettings() {
   if (typeof globalThis.structuredClone === 'function') {
@@ -168,6 +178,27 @@ export function TurnTailBar({
       key: 'tokens',
       text: t('turnTail.tokens', { total: formatCompactTokens(totalTokens) }),
       title: `${formatExactTokens(totalTokens)} tok · ${ioSplit}`,
+    });
+  }
+
+  const turnReasoningTokens = normalizeReasoningTokens(turnRecord.reasoningTokens, turnRecord.outputTokens);
+  if (turnReasoningTokens > 0) {
+    items.push({
+      kind: 'item',
+      key: 'reasoningTokens',
+      text: t('turnTail.reasoningTokens', { tokens: formatCompactTokens(turnReasoningTokens) }),
+      title: formatExactTokens(turnReasoningTokens),
+    });
+  }
+
+  const turnEffort = normalizeReasoningEffort(turnRecord.reasoningEffort);
+  if (turnEffort && turnEffort !== UNSPECIFIED_REASONING_EFFORT) {
+    const label = formatEffortLabel(turnEffort, t);
+    items.push({
+      kind: 'badge',
+      key: 'reasoningEffort',
+      text: t('turnTail.reasoningEffort', { effort: label }),
+      title: label,
     });
   }
 

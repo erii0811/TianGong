@@ -2078,7 +2078,7 @@ function buildDangerReason(hit) {
 }
 
 function buildCommitReviewReason(snippet) {
-  const parts = ['【天工提交前审查确认】检测到即将执行 git commit，请先核对 git diff、代码审查结论与相关测试结果后再确认提交。'];
+  const parts = ['【天工提交前审查确认】检测到即将执行 git commit，请先核对当前快照的 git diff、独立代码审查结论与最新测试结果（改过代码不自证放行）后再确认提交。'];
   if (snippet) parts.push(`命令片段：${snippet}`);
   parts.push('如本轮需跳过审查门禁，请在用户消息正文附上 #skip-review。');
   return redactTextForOutput(parts.join(' '));

@@ -38,8 +38,11 @@ const STARTED_NOISE_RE =
 const DENIED_NOISE_RE = /^(?:Tool call denied by pre-tool hook\b)/i;
 const CANCELLED_SIGNAL_RE =
   /^(?:(?:tool (?:call|execution)|operation|command|task|request) (?:was )?cancel(?:l)?ed\b|cancel(?:l)?ed\b|已取消|用户取消)/i;
+const TIMER_WAKEUP_RE = /^(?:\[(?:monitor|timer|schedule|cron)\]|Timer\s+(?:fired|wakeup)\b)/i;
 
 const CREATED_COMPLETED_HEADER_RE = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?/i;
+const TASK_COMPLETION_HEADER_RE =
+  /^Task id "[^"\r\n]+" finished with result:\r?\n(?:Duration:[^\r\n]*\r?\n)?/i;
 const EXIT_CODE_WRAPPER_RE = /^Command exited with code (-?\d+)\.?(?:\s*(?:Command output:\s*))?/i;
 const TRUNCATED_OUTPUT_PREAMBLE_RE =
   /^The tool's output was truncated due to being too long\. You can find the full output in a file at [^\r\n]+\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n(?:\r?\n)?/i;
@@ -123,15 +126,21 @@ function boundText(text, maxChars) {
   return `${text.slice(0, half)}\n${text.slice(text.length - half)}`;
 }
 
-function normalizeCommandOutput(rawOutput) {
-  const cleaned = stripAnsiAndBidi(rawOutput).trim();
+function stripToolOutputPreambles(rawText) {
+  const cleaned = stripAnsiAndBidi(rawText).trim();
   if (!cleaned) return '';
   const bounded = boundText(cleaned, MAX_OUTPUT_CHARS);
   const headerMatch = CREATED_COMPLETED_HEADER_RE.exec(bounded);
   let body = bounded.slice(headerMatch ? headerMatch[0].length : 0).trimStart();
+  body = body.replace(TASK_COMPLETION_HEADER_RE, '').trimStart();
   body = body.replace(TRUNCATED_OUTPUT_PREAMBLE_RE, '').trimStart();
-  body = body.replace(EXIT_CODE_WRAPPER_RE, '').trim();
   return body;
+}
+
+function normalizeCommandOutput(rawOutput) {
+  const body = stripToolOutputPreambles(rawOutput);
+  if (!body) return '';
+  return body.replace(EXIT_CODE_WRAPPER_RE, '').trim();
 }
 
 function parseRawToolArguments(rawArgs) {
@@ -279,8 +288,7 @@ function extractExitCode(result, rawResultText) {
       }
     }
   }
-  const cleaned = stripAnsiAndBidi(rawResultText).trim();
-  const afterHeader = cleaned.replace(CREATED_COMPLETED_HEADER_RE, '').trimStart();
+  const afterHeader = stripToolOutputPreambles(rawResultText);
   const match = EXIT_CODE_WRAPPER_RE.exec(afterHeader);
   if (match) {
     const parsed = Number(match[1]);
@@ -289,44 +297,63 @@ function extractExitCode(result, rawResultText) {
   return null;
 }
 
-function isCommandExecutionFailure(exec, result, rawResultText, normalizedOutput) {
-  if (exec?.signal?.aborted) return false;
+/**
+ * 区分命令终态与非终态（对齐上游 v0.29.0 `tool-result.mjs`）：
+ * - `'non_terminal'`：后台仅启动、定时唤醒通知、被前置钩子拒绝、取消/中断，既不误判失败也不误当成功清零重复计数；
+ * - `'failed'`：明确非零退出码、错误状态或错误诊断信号；
+ * - `'completed'`：明确终态成功。
+ */
+export function classifyCommandOutcome(exec, result, rawResultText, normalizedOutput) {
+  if (exec?.signal?.aborted) return 'non_terminal';
   if (result && typeof result === 'object') {
-    if (result.cancelled || result.canceled || result.aborted) return false;
+    if (result.cancelled || result.canceled || result.aborted) return 'non_terminal';
     const status = String(result.status || '').trim().toUpperCase();
     if (/^(?:CANCELED|CANCELLED|ABORTED|PENDING|REQUESTED|QUEUED|RUNNING|STARTED|IN_PROGRESS|EXECUTING)$/.test(status)) {
-      return false;
+      return 'non_terminal';
     }
   }
-  if (STARTED_NOISE_RE.test(normalizedOutput) || DENIED_NOISE_RE.test(normalizedOutput) || CANCELLED_SIGNAL_RE.test(normalizedOutput)) {
-    return false;
+  if (
+    STARTED_NOISE_RE.test(normalizedOutput)
+    || DENIED_NOISE_RE.test(normalizedOutput)
+    || CANCELLED_SIGNAL_RE.test(normalizedOutput)
+  ) {
+    return 'non_terminal';
   }
 
   const exitCode = extractExitCode(result, rawResultText);
   if (exitCode !== null) {
-    return exitCode !== 0;
+    return exitCode !== 0 ? 'failed' : 'completed';
   }
 
   if (result && typeof result === 'object') {
     if (result.isError === true || result.is_error === true || result.ok === false || result.error) {
-      return true;
+      return 'failed';
     }
     const status = String(result.status || '').trim().toUpperCase();
     if (/^(?:ERROR|FAILED|FAILURE|TIMEOUT|TIMED_OUT)$/.test(status)) {
-      return true;
-    }
-    if (result.isError === false || result.is_error === false || result.ok === true) {
-      return false;
+      return 'failed';
     }
   }
 
-  if (!normalizedOutput) return false;
-  return (
+  // 仅在无显式进程退出码与无显式错误标记时将定时唤醒文本归类为非终态（位于 isError:false 之前，防定时器回包误清 repeatTracker）
+  if (TIMER_WAKEUP_RE.test(normalizedOutput)) {
+    return 'non_terminal';
+  }
+
+  if (result && typeof result === 'object') {
+    if (result.isError === false || result.is_error === false || result.ok === true) {
+      return 'completed';
+    }
+  }
+
+  if (!normalizedOutput) return 'completed';
+  const hasError = (
     ERROR_SIGNAL_RE.test(normalizedOutput)
     || PWSH_PARSER_ERROR_RE.test(normalizedOutput)
     || /^rg:\s*regex parse error:/i.test(normalizedOutput)
     || (INLINE_SYNTAX_HEAD_RE.test(normalizedOutput) && INLINE_SYNTAX_ERROR_RE.test(normalizedOutput))
   );
+  return hasError ? 'failed' : 'completed';
 }
 
 /**
@@ -897,9 +924,13 @@ export function installCommandRetryHints(
 
       const rawResultText = extractCommandResultText(result);
       const normalizedOutput = normalizeCommandOutput(rawResultText);
-      const failed = isCommandExecutionFailure(exec, result, rawResultText, normalizedOutput);
+      const outcome = classifyCommandOutcome(exec, result, rawResultText, normalizedOutput);
 
-      if (!failed) {
+      if (outcome === 'non_terminal') {
+        return downstream;
+      }
+
+      if (outcome !== 'failed') {
         const existing = peekSessionState(exec);
         if (existing) {
           existing.lastRepeatedDetail = '';

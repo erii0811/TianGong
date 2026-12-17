@@ -2829,7 +2829,7 @@ describe('Suite 6: Host Total Integration & Zero-Residue Disposal', () => {
       await flushAsync(4);
       assert.equal(registeredProjections.length, 1);
       assert.equal(registeredProjections[0].key, 'tiangongUsage');
-      assert.equal(registeredProjections[0].stateVersion, 1);
+      assert.equal(registeredProjections[0].stateVersion, USAGE_PROJECTION_VERSION);
       assert.equal(registeredProjections[0].wire.summary, false);
 
       const callHostRoute = async (endpoint, method, payload) => {

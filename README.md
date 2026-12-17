@@ -4,7 +4,7 @@
 
 - **当前版本**：`0.2.0-alpha.0`
 - **许可证**：`GPL-3.0-only`（完整文本见 [LICENSE](LICENSE)）
-- **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），已同步至上游 **`v0.28.0`**（`upstream/main@9444d2f`），仅零修改复用其与宿主无关的 **14 个**核心模块源码（新增 `managed-temp.mjs`，见 [docs/REUSE.md](docs/REUSE.md)）。
+- **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），已同步至上游 **`v0.29.0`**（`upstream/main@a0df6c9`），仅零修改复用其与宿主无关的 **14 个**核心模块源码（见 [docs/REUSE.md](docs/REUSE.md)）。
 
 ## 里程碑与当前状态
 
@@ -15,7 +15,7 @@
 | **M0** | 已落地 | 纯净 DSH Bundle 结构、14 个上游白名单模块零修改复用、Loopback 安全 RPC 载体（`/api/tiangong-dsh/probe`）、Host/Client 探针与构建校验管线 |
 | **M1** | 已落地 | 双根目录 Markdown 记忆（`<workspace>/.tiangong-dsh/memory` & `~/.dsh/tiangong/memory`）、5 个 `memory_*` 工具、首轮 `systemPrompt.section` 冻结索引、报错/路径/关键词触发提醒、可选只读挂载 `~/.tiangong/memory` 与「记忆管理」页签 |
 | **M2** | 已落地 | 复用 DSH 原生 `tokenUsage` / `contextPressure` / `contextBreakdown` / `sessionStats` 与自建 `tiangongUsage` 增量投影，交付主面板「用量洞察」（`1d/7d/30d/all`、90 天 SVG 热力图、模型分布、跨会话排行、可选本地价格表估算）、右侧「上下文」页签与对话轮次行内用量条 |
-| **M2.5** | 已落地 | 对齐上游 v0.27–v0.28 语义：首轮 `taskText` 相关度排序（单会话冻结防破 KV Cache）、冷索引约定查找边界提示、按记忆版本去重与同轮 `memory_get` 全文抑重、只读路径过滤、Bidi 隐蔽字符切点凭据脱敏、O(N) 放行标记解析及非阻断命令语法与重复失败纠偏 |
+| **M2.5** | 已落地 | 对齐上游 v0.27–v0.29 语义：首轮 `taskText` 相关度排序（单会话冻结防破 KV Cache）、冷索引约定查找边界提示、按记忆版本去重与同轮 `memory_get` 全文抑重、只读路径过滤、Bidi 隐蔽字符切点凭据脱敏、O(N) 放行标记解析、非阻断命令语法与重复失败纠偏（含后台终态头剥离与定时唤醒非终态过滤），以及全链路 `modelSelection` / `reasoningEffort` / `reasoningTokens` 同步 |
 | **M3** | 已落地 | P3 事中安全围栏与 `git commit` 审查门禁（`tools/pre-execute` 返回 `ask`，支持 `#allow-danger`/`#skip-review` 单轮放行）、接入 `sessionQuery` 的「会话检索」页签、接入 `deepseekAccount` 的「账户余额与预算」卡与一次性低余额提醒、输入框右侧记忆速览浮层及会话内记忆分栏 |
 | **M4** | 已落地 | P4 开发服务器管理：5 个 `dev_server_*` 工具、`/api/tiangong-dsh/dev-servers` Loopback RPC、进程树生命周期管理、脱敏环形日志缓冲、Loopback 就绪探针、只读项目脚本探测、主面板第 4 页签「开发服务」，以及仅写 `.tiangong-dsh/launch.json` 的严格写入隔离 |
 
@@ -23,15 +23,15 @@
 
 ### 1. 主面板 4 页签与原生界面槽位
 - **主面板 4 页签**（左侧栏「天工」入口，`main` 槽位 `tiangong`）：
-  1. **用量洞察**：顶部集成「账户余额与预算」卡（接入 `deepseekAccount`，60 秒缓存，余额不可知绝不按 0 计或阻断对话），支持 `1d / 7d / 30d / all` 跨会话汇总、90 天活动热力图、按模型分布筛选与会话排行跳转。
+  1. **用量洞察**：顶部集成「账户余额与预算」卡（接入 `deepseekAccount`，60 秒缓存，余额不可知绝不按 0 计或阻断对话），支持 `1d / 7d / 30d / all` 跨会话汇总、90 天活动热力图、按模型与推理档位（`reasoningEffort` / `reasoningTokens`）分布筛选及会话排行跳转。
   2. **记忆管理**：项目级与全局级 Markdown 记忆的检索、筛选、新建、编辑、置顶、启用/停用与行内二次确认删除；可选只读挂载 `~/.tiangong/memory`。
   3. **会话检索**：基于 DSH 原生 `sessionQuery` 对历史与活跃会话执行全文检索与不透明游标翻页，支持展开详情与一键打开会话。
   4. **开发服务**：管理当前工作区开发服务（启停、查看/刷新行内脱敏日志、新增/编辑、非只读条目行内二次确认删除）并展示只读自动探测候选（一键采纳写入 `.tiangong-dsh/launch.json`）。
 - **会话内记忆交互与上下文洞察槽位**：
   - `conversation.input.right`：输入框右侧「记忆」速览按钮与非阻塞浮层（Esc/外部点击关闭、焦点归还）。
   - `conversation.session.panel.section`：单会话面板「天工记忆」分栏（支持快速筛选与展开正文/触发器）。
-  - `sidebar.right.pane.tab`：单会话右侧「上下文」实时占用、构成条、缓存命中与估算成本页签。
-  - `conversation.chat.turnTail`：每轮回复末尾展示 Token、缓存命中、耗时与可选估算成本微条。
+  - `sidebar.right.pane.tab`：单会话右侧「上下文」实时占用、构成条、模型与推理档位（含待切换提示与推理 Token）、缓存命中与估算成本页签。
+  - `conversation.chat.turnTail`：每轮回复末尾展示 Token、推理档位/思考 Token、缓存命中、耗时与可选估算成本微条。
   - `sidebar.panellist.trailing` / `plugins.detail.actions` / `settings.section`：侧栏行尾静默角标、插件详情页快捷打开按钮与完整配置页（含记忆、界面角标、事中安全围栏开关、余额低水位阈值与可编辑模型价格表）。
 
 ### 2. P3 事中安全围栏与命令纠偏
@@ -69,7 +69,7 @@
 │   ├── verify-package.mjs    # 包清单、必需文件、Client 外壳、安全边界与字典对齐校验
 │   └── sync-upstream.mjs     # 上游白名单模块同步与 SHA-256 校验（--check）
 ├── src/
-│   ├── upstream/             # 14 个零修改上游核心模块（v0.28.0 @ 9444d2f，GPL-3.0-only）
+│   ├── upstream/             # 14 个零修改上游核心模块（v0.29.0 @ a0df6c9，GPL-3.0-only）
 │   └── dsh/
 │       ├── shared/           # Host/Client 共享常量与轻量 Schema 工具
 │       ├── config/           # storageDomain 配置与元数据持久化仓库（含原子 JSON 回退）

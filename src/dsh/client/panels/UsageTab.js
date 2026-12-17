@@ -10,12 +10,16 @@ import { RPC_CHANNELS } from '../../shared/constants.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
 import {
   HEATMAP_DAYS,
+  UNSPECIFIED_REASONING_EFFORT,
   USAGE_ERROR_CODES,
   USAGE_RANGES,
   USAGE_RPC_METHODS,
   USAGE_SORT_KEYS,
   buildRecentDayKeys,
+  computeReasoningShare,
   formatLocalDayKey,
+  normalizeReasoningEffort,
+  normalizeReasoningTokens,
   sumPromptTokens,
   sumTotalTokens,
 } from '../../usage/types.mjs';
@@ -28,6 +32,15 @@ import {
 } from '../../usage/pricing.mjs';
 
 const h = React.createElement;
+const KNOWN_EFFORT_KEYS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', UNSPECIFIED_REASONING_EFFORT]);
+
+function formatEffortDisplay(effort, t) {
+  const norm = normalizeReasoningEffort(effort);
+  if (!norm || norm === UNSPECIFIED_REASONING_EFFORT) {
+    return t('reasoning.effort.unspecified');
+  }
+  return KNOWN_EFFORT_KEYS.has(norm) ? t(`reasoning.effort.${norm}`) : norm;
+}
 
 const LOADING_DELAY_MS = 180;
 const SEARCH_DEBOUNCE_MS = 250;
@@ -256,6 +269,7 @@ export function UsageTab({
   const [searchInput, setSearchInput] = React.useState('');
   const [appliedQuery, setAppliedQuery] = React.useState('');
   const [selectedModel, setSelectedModel] = React.useState('');
+  const [selectedReasoningEffort, setSelectedReasoningEffort] = React.useState('');
   const [selectedDayKey, setSelectedDayKey] = React.useState('');
   const [reloadToken, setReloadToken] = React.useState(0);
 
@@ -441,6 +455,7 @@ export function UsageTab({
       sortBy,
       query: cleanQuery,
       model: selectedModel,
+      reasoningEffort: selectedReasoningEffort,
       limit: DEFAULT_RANKING_LIMIT,
       forceRefresh,
     };
@@ -464,8 +479,8 @@ export function UsageTab({
         });
 
         if (typeof onTodaySyncRef.current === 'function') {
-          const isUnfiltered = !cleanQuery && !selectedModel
-            && !normalizedData.query && !normalizedData.model;
+          const isUnfiltered = !cleanQuery && !selectedModel && !selectedReasoningEffort
+            && !normalizedData.query && !normalizedData.model && !normalizedData.reasoningEffort;
           if (normalizedData.today || isUnfiltered) {
             const todayPayload = buildTodaySyncPayload(normalizedData, range, settings);
             if (todayPayload) {
@@ -506,6 +521,7 @@ export function UsageTab({
     sortBy,
     appliedQuery,
     selectedModel,
+    selectedReasoningEffort,
     reloadToken,
     usageSettingsKey,
   ]);
@@ -543,6 +559,7 @@ export function UsageTab({
     setSearchInput('');
     setAppliedQuery('');
     setSelectedModel('');
+    setSelectedReasoningEffort('');
   };
 
   const data = overviewState.data;
@@ -557,6 +574,10 @@ export function UsageTab({
       };
   const totalTokens = Number(summary.totalTokens ?? sumTotalTokens(totals));
   const promptTokens = Number(summary.promptTokens ?? sumPromptTokens(totals));
+  const summaryReasoningTokens = normalizeReasoningTokens(summary.reasoningTokens, totals.outputTokens);
+  const summaryReasoningShare = summary.reasoningShare !== undefined
+    ? summary.reasoningShare
+    : computeReasoningShare(summaryReasoningTokens, totals.outputTokens);
   const cacheHitRate = summary.cacheHitRate !== undefined ? summary.cacheHitRate : null;
 
   const costObj = summary.cost && typeof summary.cost === 'object' ? summary.cost : {};
@@ -588,12 +609,13 @@ export function UsageTab({
     : null;
 
   const models = Array.isArray(data?.models) ? data.models : [];
+  const reasoningEfforts = Array.isArray(data?.reasoningEfforts) ? data.reasoningEfforts : [];
   const sessionsObj = data?.sessions && typeof data.sessions === 'object' ? data.sessions : {};
   const sessionItems = Array.isArray(sessionsObj.items) ? sessionsObj.items : [];
   const totalMatched = Number(sessionsObj.totalMatched ?? sessionItems.length);
   const totalIndexedSessions = Number(summary.totalIndexedSessions ?? 0);
 
-  const hasAppliedFilters = Boolean(appliedQuery.trim() || selectedModel);
+  const hasAppliedFilters = Boolean(appliedQuery.trim() || selectedModel || selectedReasoningEffort);
   const hasActiveFilters = Boolean(searchInput.trim() || hasAppliedFilters);
   const showInitialLoading = loading && showLoading && !overviewState.hasLoaded;
   const showRefreshingPill = loading && showLoading && overviewState.hasLoaded;
@@ -964,6 +986,13 @@ export function UsageTab({
                   item?.cacheHitRate !== null && item?.cacheHitRate !== undefined
                     ? h('span', null, t('usage.models.cacheHit', { rate: formatPercent(item.cacheHitRate) }))
                     : null,
+                  item?.reasoningTokens > 0
+                    ? h(
+                        'span',
+                        { title: formatExactTokens(item.reasoningTokens) },
+                        t('usage.models.reasoningTokens', { tokens: formatCompactTokens(item.reasoningTokens) }),
+                      )
+                    : null,
                   costEnabled
                     ? h(
                         'span',
@@ -975,6 +1004,26 @@ export function UsageTab({
                     : null,
                 ),
               ),
+              Array.isArray(item?.reasoningEfforts)
+              && item.reasoningEfforts.some((eff) => eff?.effort && eff.effort !== UNSPECIFIED_REASONING_EFFORT)
+                ? h(
+                    'div',
+                    { className: 'tg-dsh-modelEffortRow' },
+                    item.reasoningEfforts.slice(0, 4).map((eff) => {
+                      const effKey = String(eff?.effort || UNSPECIFIED_REASONING_EFFORT);
+                      const effLabel = formatEffortDisplay(effKey, t);
+                      return h(
+                        'span',
+                        {
+                          key: `${modelId}-${effKey}`,
+                          className: 'tg-dsh-effortChip',
+                          title: `${effLabel} · ${formatExactTokens(eff?.totalTokens || 0)}`,
+                        },
+                        `${effLabel} · ${formatPercent(eff?.share ?? 0)}`,
+                      );
+                    }),
+                  )
+                : null,
               h(
                 'div',
                 { className: 'tg-dsh-modelBarTrack', 'aria-hidden': true },
@@ -987,6 +1036,103 @@ export function UsageTab({
           }),
         ),
   );
+
+  const renderReasoningSection = () => {
+    if (reasoningEfforts.length === 0) return null;
+    return h(
+      'section',
+      { className: 'tg-dsh-card tg-dsh-reasoningCard', 'aria-label': t('usage.reasoning.title') },
+      h(
+        'div',
+        { className: 'tg-dsh-cardHeader' },
+        h(
+          'div',
+          { className: 'tg-dsh-cardHeading' },
+          h('h3', { className: 'tg-dsh-cardTitle' }, t('usage.reasoning.title')),
+          h('p', { className: 'tg-dsh-cardSubtitle' }, t('usage.reasoning.subtitle')),
+        ),
+        selectedReasoningEffort
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'tg-dsh-button',
+                onClick: () => setSelectedReasoningEffort(''),
+              },
+              t('usage.actions.clearReasoningFilter', {
+                effort: formatEffortDisplay(selectedReasoningEffort, t),
+              }),
+            )
+          : null,
+      ),
+      h(
+        'div',
+        { className: 'tg-dsh-modelList' },
+        reasoningEfforts.map((item) => {
+          const effortKey = normalizeReasoningEffort(item?.effort) || UNSPECIFIED_REASONING_EFFORT;
+          const displayEffort = formatEffortDisplay(effortKey, t);
+          const isSelected = selectedReasoningEffort === effortKey;
+          const sharePct = Math.min(100, Math.max(0, Number(item?.share || 0) * 100));
+          const modelsCount = Array.isArray(item?.models) ? item.models.length : 0;
+
+          return h(
+            'button',
+            {
+              key: effortKey,
+              type: 'button',
+              className: 'tg-dsh-modelRow',
+              'data-selected': isSelected ? 'true' : 'false',
+              'aria-pressed': isSelected ? 'true' : 'false',
+              onClick: () => setSelectedReasoningEffort((prev) => (prev === effortKey ? '' : effortKey)),
+            },
+            h(
+              'div',
+              { className: 'tg-dsh-modelRowHead' },
+              h(
+                'div',
+                { className: 'tg-dsh-modelNameWrap' },
+                h('span', { className: 'tg-dsh-modelName', title: displayEffort }, displayEffort),
+                isSelected
+                  ? h('span', { className: 'tg-dsh-badge', 'data-tone': 'pinned' }, t('usage.models.selectedBadge'))
+                  : null,
+              ),
+              h(
+                'div',
+                { className: 'tg-dsh-modelMeta' },
+                h(
+                  'strong',
+                  { className: 'tg-dsh-tabular', title: formatExactTokens(item?.totalTokens || 0) },
+                  formatCompactTokens(item?.totalTokens || 0),
+                ),
+                h('span', null, formatPercent(item?.share ?? 0)),
+                item?.reasoningTokens > 0
+                  ? h(
+                      'span',
+                      { title: formatExactTokens(item.reasoningTokens) },
+                      t('usage.reasoning.tokens', { tokens: formatCompactTokens(item.reasoningTokens) }),
+                    )
+                  : null,
+                item?.cacheHitRate !== null && item?.cacheHitRate !== undefined
+                  ? h('span', null, t('usage.models.cacheHit', { rate: formatPercent(item.cacheHitRate) }))
+                  : null,
+                modelsCount > 0
+                  ? h('span', null, t('usage.reasoning.modelsCount', { count: formatExactTokens(modelsCount) }))
+                  : null,
+              ),
+            ),
+            h(
+              'div',
+              { className: 'tg-dsh-modelBarTrack', 'aria-hidden': true },
+              h('div', {
+                className: 'tg-dsh-modelBarFill',
+                style: { width: `${sharePct.toFixed(1)}%` },
+              }),
+            ),
+          );
+        }),
+      ),
+    );
+  };
 
   const renderRankingSection = () => h(
     'section',
@@ -1055,6 +1201,19 @@ export function UsageTab({
             t('usage.actions.clearModelFilter', { model: selectedModel }),
           )
         : null,
+      selectedReasoningEffort
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'tg-dsh-button',
+              onClick: () => setSelectedReasoningEffort(''),
+            },
+            t('usage.actions.clearReasoningFilter', {
+              effort: formatEffortDisplay(selectedReasoningEffort, t),
+            }),
+          )
+        : null,
       hasActiveFilters
         ? h(
             'button',
@@ -1070,7 +1229,9 @@ export function UsageTab({
     sessionItems.length === 0
       ? (() => {
           const dataHasFilter = Boolean(
-            String(data?.query || '').trim() || String(data?.model || '').trim(),
+            String(data?.query || '').trim()
+            || String(data?.model || '').trim()
+            || String(data?.reasoningEffort || '').trim(),
           );
           if (
             loading
@@ -1157,6 +1318,18 @@ export function UsageTab({
                     extraModelsCount > 0
                       ? h('span', { className: 'tg-dsh-badge tg-dsh-tabular' }, `+${extraModelsCount}`)
                       : null,
+                    item?.primaryReasoningEffort && item.primaryReasoningEffort !== UNSPECIFIED_REASONING_EFFORT
+                      ? h(
+                          'span',
+                          {
+                            className: 'tg-dsh-badge',
+                            title: formatEffortDisplay(item.primaryReasoningEffort, t),
+                          },
+                          t('reasoning.badgePrefix', {
+                            effort: formatEffortDisplay(item.primaryReasoningEffort, t),
+                          }),
+                        )
+                      : null,
                     item?.source === 'builtin-fallback'
                       ? h(
                           'span',
@@ -1177,6 +1350,15 @@ export function UsageTab({
                     { title: formatExactTokens(item?.totalTokens || 0) },
                     `${formatCompactTokens(item?.totalTokens || 0)} tok`,
                   ),
+                  item?.reasoningTokens > 0
+                    ? h(
+                        'span',
+                        { title: formatExactTokens(item.reasoningTokens) },
+                        t('usage.ranking.reasoningTokens', {
+                          tokens: formatCompactTokens(item.reasoningTokens),
+                        }),
+                      )
+                    : null,
                   item?.cacheHitRate !== null && item?.cacheHitRate !== undefined
                     ? h('span', null, t('usage.ranking.cacheHitLabel', { rate: formatPercent(item.cacheHitRate) }))
                     : null,
@@ -1407,6 +1589,23 @@ export function UsageTab({
                         output: formatCompactTokens(totals.outputTokens || 0),
                       }),
                     ),
+                    summaryReasoningTokens > 0
+                      ? h(
+                          'p',
+                          {
+                            className: 'tg-dsh-usageKpiSub',
+                            title: formatExactTokens(summaryReasoningTokens),
+                          },
+                          summaryReasoningShare !== null
+                            ? t('usage.kpi.reasoningSub', {
+                                tokens: formatCompactTokens(summaryReasoningTokens),
+                                share: formatPercent(summaryReasoningShare),
+                              })
+                            : t('usage.kpi.reasoningOnlySub', {
+                                tokens: formatCompactTokens(summaryReasoningTokens),
+                              }),
+                        )
+                      : null,
                   ),
                   h(
                     'div',
@@ -1508,6 +1707,7 @@ export function UsageTab({
           null,
           !isFilterOnlyEmpty ? renderHeatmapSection() : null,
           !isFilterOnlyEmpty ? renderModelsSection() : null,
+          !isFilterOnlyEmpty ? renderReasoningSection() : null,
           renderRankingSection(),
         )
       : null,

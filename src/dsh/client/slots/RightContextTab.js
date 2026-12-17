@@ -16,9 +16,14 @@ import {
   createDefaultSettings,
 } from '../../shared/constants.mjs';
 import {
+  UNSPECIFIED_REASONING_EFFORT,
   USAGE_PROJECTION_KEY,
   computeCacheHitRate,
+  computeReasoningShare,
   createZeroBuckets,
+  normalizeModelSelectionView,
+  normalizeReasoningEffort,
+  normalizeReasoningTokens,
   normalizeTokenBuckets,
   sumTotalTokens,
 } from '../../usage/types.mjs';
@@ -35,6 +40,16 @@ import { TiangongSidebarIcon } from './PluginPage.js';
 
 const h = React.createElement;
 const FORBIDDEN_MODEL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const KNOWN_EFFORT_KEYS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', UNSPECIFIED_REASONING_EFFORT]);
+
+function formatReasoningEffortLabel(effort, t) {
+  const norm = normalizeReasoningEffort(effort);
+  if (!norm) return t('contextTab.metricReasoningUnspecified');
+  if (KNOWN_EFFORT_KEYS.has(norm)) {
+    return t(`reasoning.effort.${norm}`);
+  }
+  return norm;
+}
 
 function buildDefaultSettings() {
   if (typeof globalThis.structuredClone === 'function') {
@@ -168,7 +183,9 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
       stepCount: 0,
       llmMs: 0,
       toolMs: 0,
+      reasoningTokens: 0,
       primaryModel: '',
+      primaryReasoningEffort: '',
       recentTurns: [],
     };
   }
@@ -178,6 +195,7 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
   let stepCountFromTurns = 0;
   let llmMsFromTurns = 0;
   let toolMsFromTurns = 0;
+  let reasoningTokensFromTurns = 0;
 
   for (const [key, rec] of Object.entries(turnsMap)) {
     if (!isPlainRecord(rec)) continue;
@@ -188,6 +206,7 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
     stepCountFromTurns += toNonNegativeInt(rec.steps, 0);
     llmMsFromTurns += toNonNegativeNumber(rec.llmMs, 0);
     toolMsFromTurns += toNonNegativeNumber(rec.toolMs, 0);
+    reasoningTokensFromTurns += normalizeReasoningTokens(rec.reasoningTokens, rec.outputTokens);
     turnEntries.push({ turnNo, rec });
   }
   turnEntries.sort((a, b) => b.turnNo - a.turnNo);
@@ -211,12 +230,33 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
     }
   }
 
+  const byReasoningMap = isPlainRecord(tiangongUsage.byReasoning) ? tiangongUsage.byReasoning : {};
+  let primaryReasoningEffort = '';
+  let primaryReasoningTokens = -1;
+  for (const [effortKey, entry] of Object.entries(byReasoningMap)) {
+    if (!isPlainRecord(entry)) continue;
+    const cleanEffort = normalizeReasoningEffort(effortKey);
+    if (!cleanEffort || cleanEffort === UNSPECIFIED_REASONING_EFFORT) continue;
+    const tokens = sumTotalTokens(entry);
+    if (tokens > primaryReasoningTokens) {
+      primaryReasoningTokens = tokens;
+      primaryReasoningEffort = cleanEffort;
+    }
+  }
+  if (!primaryReasoningEffort && turnEntries.length > 0) {
+    primaryReasoningEffort = normalizeReasoningEffort(turnEntries[0].rec?.reasoningEffort);
+  }
+
+  const topReasoningTokens = toNonNegativeInt(tiangongUsage.reasoningTokens, 0);
+
   return {
     turnCount: turnEntries.length,
     stepCount: Math.max(stepCountFromModels, stepCountFromTurns),
     llmMs: Math.max(llmMsFromModels, llmMsFromTurns),
     toolMs: Math.max(toolMsFromModels, toolMsFromTurns),
+    reasoningTokens: Math.max(topReasoningTokens, reasoningTokensFromTurns),
     primaryModel,
+    primaryReasoningEffort,
     recentTurns: turnEntries.slice(0, 5),
   };
 }
@@ -304,10 +344,79 @@ export function RightContextTab({
   const llmMs = toNonNegativeNumber(sessionStats?.llmMs, tgMetrics.llmMs);
   const toolMs = toNonNegativeNumber(sessionStats?.toolMs, tgMetrics.toolMs);
 
-  const activeModel = (typeof modelSelection?.lastUsed?.model === 'string' && modelSelection.lastUsed.model.trim())
-    || (typeof modelSelection?.next?.model === 'string' && modelSelection.next.model.trim())
-    || (typeof modelSelection?.pending?.model === 'string' && modelSelection.pending.model.trim())
+  const dshSelection = normalizeModelSelectionView(modelSelection);
+  const tgSelection = normalizeModelSelectionView(tiangongUsage?.modelSelection);
+  const lastUsedSel = dshSelection?.lastUsed ?? tgSelection?.lastUsed ?? null;
+  const nextSel = dshSelection?.next ?? tgSelection?.next ?? lastUsedSel;
+  const activeSel = lastUsedSel ?? nextSel;
+
+  const activeModel = (activeSel?.model && !FORBIDDEN_MODEL_KEYS.has(activeSel.model) ? activeSel.model : '')
     || (tgMetrics.primaryModel && tgMetrics.primaryModel !== 'unknown' ? tgMetrics.primaryModel : '');
+
+  const tgMatchesLastUsedModel = Boolean(
+    lastUsedSel
+    && tgSelection?.lastUsed?.model
+    && tgSelection.lastUsed.model === lastUsedSel.model
+    && (!lastUsedSel.provider || !tgSelection.lastUsed.provider || tgSelection.lastUsed.provider === lastUsedSel.provider),
+  );
+  const lastUsedEffort = normalizeReasoningEffort(lastUsedSel?.reasoningEffort || '');
+  const effectiveLastUsedEffort = normalizeReasoningEffort(
+    lastUsedEffort
+      || (tgMatchesLastUsedModel ? tgSelection?.lastUsed?.reasoningEffort : '')
+      || '',
+  );
+  const tgMatchesActiveModel = Boolean(
+    tgSelection?.lastUsed?.model && activeModel && tgSelection.lastUsed.model === activeModel,
+  );
+  const activeReasoningEffort = normalizeReasoningEffort(
+    activeSel?.reasoningEffort
+      || (tgMatchesActiveModel ? tgSelection?.lastUsed?.reasoningEffort : '')
+      || tgMetrics.primaryReasoningEffort
+      || '',
+  );
+  const activeEffortDefaulted = Boolean(
+    activeSel?.reasoningEffortDefaulted
+      || (!activeSel?.reasoningEffort && tgMatchesActiveModel && tgSelection?.lastUsed?.reasoningEffortDefaulted),
+  );
+  const activeEffortDisplay = activeReasoningEffort
+    ? (activeEffortDefaulted
+      ? `${formatReasoningEffortLabel(activeReasoningEffort, t)} (${t('reasoning.defaultSuffix')})`
+      : formatReasoningEffortLabel(activeReasoningEffort, t))
+    : t('contextTab.metricReasoningUnspecified');
+
+  const nextEffort = normalizeReasoningEffort(nextSel?.reasoningEffort || '');
+  const sameModelAndProvider = Boolean(
+    lastUsedSel
+    && nextSel
+    && nextSel.model === lastUsedSel.model
+    && (nextSel.provider || '') === (lastUsedSel.provider || ''),
+  );
+  const effortChanged = Boolean(
+    lastUsedSel
+    && nextSel
+    && (
+      lastUsedEffort
+        ? nextEffort !== lastUsedEffort
+        : Boolean(nextEffort && (!sameModelAndProvider || nextEffort !== effectiveLastUsedEffort))
+    ),
+  );
+  const hasPendingSwitch = Boolean(
+    lastUsedSel
+    && nextSel
+    && (!sameModelAndProvider || effortChanged),
+  );
+  const nextEffortLabel = nextEffort
+    ? formatReasoningEffortLabel(nextEffort, t)
+    : (effortChanged ? t('contextTab.metricReasoningUnspecified') : '');
+  const nextSwitchTarget = hasPendingSwitch
+    ? [nextSel.model, nextEffortLabel].filter(Boolean).join(' · ')
+    : '';
+
+  const reasoningTokens = normalizeReasoningTokens(
+    tgMetrics.reasoningTokens,
+    usageBuckets.outputTokens,
+  );
+  const reasoningShare = computeReasoningShare(reasoningTokens, usageBuckets.outputTokens);
 
   const hasAnyData = used > 0
     || breakdownTotal > 0
@@ -327,12 +436,26 @@ export function RightContextTab({
         { className: 'tg-dsh-ctxHeader' },
         h('h3', { className: 'tg-dsh-ctxTitle' }, t('contextTab.heading')),
         h(
-          'span',
-          {
-            className: 'tg-dsh-ctxModelBadge',
-            title: activeModel || t('contextTab.metricModelUnknown'),
-          },
-          activeModel || t('contextTab.metricModelUnknown'),
+          'div',
+          { className: 'tg-dsh-ctxHeaderBadges' },
+          h(
+            'span',
+            {
+              className: 'tg-dsh-ctxModelBadge',
+              title: activeModel || t('contextTab.metricModelUnknown'),
+            },
+            activeModel || t('contextTab.metricModelUnknown'),
+          ),
+          activeReasoningEffort
+            ? h(
+                'span',
+                {
+                  className: 'tg-dsh-ctxEffortBadge',
+                  title: activeEffortDisplay,
+                },
+                t('reasoning.badgePrefix', { effort: activeEffortDisplay }),
+              )
+            : null,
         ),
       ),
       h(
@@ -409,6 +532,22 @@ export function RightContextTab({
       value: activeModel || t('contextTab.metricModelUnknown'),
       title: activeModel || t('contextTab.metricModelUnknown'),
     },
+    {
+      key: 'reasoningEffort',
+      label: t('contextTab.metricReasoningEffort'),
+      value: activeEffortDisplay,
+      title: activeEffortDisplay,
+    },
+    ...(reasoningTokens > 0
+      ? [{
+          key: 'reasoningTokens',
+          label: t('contextTab.metricReasoningTokens'),
+          value: reasoningShare !== null
+            ? `${formatCompactTokens(reasoningTokens)} (${formatPercent(reasoningShare)})`
+            : formatCompactTokens(reasoningTokens),
+          title: formatExactTokens(reasoningTokens),
+        }]
+      : []),
   ];
 
   return h(
@@ -419,14 +558,35 @@ export function RightContextTab({
       { className: 'tg-dsh-ctxHeader' },
       h('h3', { className: 'tg-dsh-ctxTitle' }, t('contextTab.heading')),
       h(
-        'span',
-        {
-          className: 'tg-dsh-ctxModelBadge',
-          title: activeModel || t('contextTab.metricModelUnknown'),
-        },
-        activeModel || t('contextTab.metricModelUnknown'),
+        'div',
+        { className: 'tg-dsh-ctxHeaderBadges' },
+        h(
+          'span',
+          {
+            className: 'tg-dsh-ctxModelBadge',
+            title: activeModel || t('contextTab.metricModelUnknown'),
+          },
+          activeModel || t('contextTab.metricModelUnknown'),
+        ),
+        activeReasoningEffort
+          ? h(
+              'span',
+              {
+                className: 'tg-dsh-ctxEffortBadge',
+                title: activeEffortDisplay,
+              },
+              t('reasoning.badgePrefix', { effort: activeEffortDisplay }),
+            )
+          : null,
       ),
     ),
+    hasPendingSwitch
+      ? h(
+          'p',
+          { className: 'tg-dsh-ctxNextSwitch', role: 'status' },
+          t('contextTab.nextSwitchBanner', { target: nextSwitchTarget }),
+        )
+      : null,
     h(
       'section',
       { className: 'tg-dsh-ctxSection' },
@@ -642,11 +802,19 @@ export function RightContextTab({
             { className: 'tg-dsh-ctxTurnsList' },
             tgMetrics.recentTurns.map(({ turnNo, rec }) => {
               const turnTokens = sumTotalTokens(rec);
+              const turnReasoningTokens = normalizeReasoningTokens(rec.reasoningTokens, rec.outputTokens);
+              const turnEffort = normalizeReasoningEffort(rec.reasoningEffort);
               const turnCacheHit = computeCacheHitRate(rec);
               const turnDurationMs = toNonNegativeNumber(rec.llmMs, 0) + toNonNegativeNumber(rec.toolMs, 0);
               const summaryParts = [
                 t('turnTail.tokens', { total: formatCompactTokens(turnTokens) }),
               ];
+              if (turnEffort) {
+                summaryParts.push(t('turnTail.reasoningEffort', { effort: formatReasoningEffortLabel(turnEffort, t) }));
+              }
+              if (turnReasoningTokens > 0) {
+                summaryParts.push(t('turnTail.reasoningTokens', { tokens: formatCompactTokens(turnReasoningTokens) }));
+              }
               if (turnCacheHit !== null) {
                 summaryParts.push(t('turnTail.cacheHit', { rate: formatPercent(turnCacheHit) }));
               }
