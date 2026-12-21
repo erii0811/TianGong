@@ -333,6 +333,10 @@ const POLICY_KEY_LABELS = Object.freeze({
   'catRideDragon.proxyMode': 'Codex 子进程代理环境模式',
   'catRideDragon.defaultSandbox': '默认 Codex 沙箱模式',
   'catRideDragon.defaultWorkspaceMode': '默认工作区隔离模式',
+  'catRideDragon.roleSwitchEnabled': '允许指定分工与轮次交接',
+  'catRideDragon.externalReviewEnabled': '允许采信龙娘独立复核',
+  'catRideDragon.defaultExecutor': '默认攻坚方',
+  'catRideDragon.defaultReviewer': '默认复核方',
   'catRideDragon.disableCodexMcp': '隔离屏蔽 Codex 外部 MCP 与用户配置',
   'catRideDragon.autoDeleteThreadOnClose': '结案后自动清理 Codex 线程记录',
   'catRideDragon.extraDenyReadGlobs': '额外禁止读入上下文路径规则',
@@ -1217,6 +1221,7 @@ export function createCdpBridge(options = {}) {
     dataDir,
     pluginRoot,
     getSettings: () => loadSettings({ dataDir }),
+    collectKnownWorkspaces,
     runDoctorAsync: options.runCatRideDragonDoctorAsync,
     createInvalidParamsError,
     createCodedError
@@ -3640,7 +3645,8 @@ export function createCdpBridge(options = {}) {
           // Guard targets include run IDs, workspace labels and commands. Do
           // not let the audit log reintroduce fields omitted by the aggregate.
           if (/dragon/i.test(evt.rule) || /catdragon|猫猫骑龙/i.test(evt.target + ' ' + evt.reason) ||
-              evt.runId || evt.threadId) {
+              [evt, evt.extra].some(item => item?.runId || item?.threadId || item?.reviewRef ||
+                item?.reviewerRef || item?.grantDigest || item?.candidateDigest)) {
             return {
               ts: Number.isFinite(evt.ts) ? evt.ts : null,
               rule: ['dragon_coordinator_lock', 'dragon_pending_guard'].includes(evt.rule) ? evt.rule : 'redacted',

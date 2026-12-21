@@ -2,9 +2,53 @@
 import { createHash } from 'node:crypto';
 import { collectBlueprintGraph, evaluateCondition } from './blueprint-graph.mjs';
 import { detectCredentialLabel } from './privacy-redact.mjs';
+import { requiredReviewers } from '../../packages/cat-ride-dragon/src/roles.mjs';
+import { evaluateIndependentReviews } from '../../packages/cat-ride-dragon/src/review.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const hash = /^[a-f0-9]{64}$/;
+
+// A phase can contain unrelated authors. Require each provider to cover the
+// whole affected slice, never the union of two partial reports or a reused
+// incremental review. Existing per-phase quorum and final audit still apply.
+export function verifyDragonReviewCoverage({ external, native, dragonReviews, checkpoint, excludedIds, members }) {
+  const requiredSlices = [...external.values()].filter(a => a.rounds);
+  if (!requiredSlices.length) return { ok: true, reports: [] };
+  const { at, digest: candidateDigest } = checkpoint;
+  const round = (checkpoint.repairs || 0) + 1;
+  const reports = native.filter(r => !r.final && r.gemini).map(r => ({
+    id: r.id, provider: 'gemini', files: r.paths, candidateDigest, round,
+    fresh: r.first >= at && !r.exposed, readOnly: true, decision: 'approve'
+  }));
+  const matched = new Map();
+  const reviewByProvider = {};
+  const hostIds = new Set(members.map(m => m.id));
+  const key = path => process.platform === 'win32' ? path.toLowerCase() : path;
+  for (const author of requiredSlices) {
+    const files = author.files.map(key);
+    const required = requiredReviewers(author);
+    const externalReports = dragonReviews.filter(r => r.provider === 'gpt' && r.first >= at && r.at >= r.first &&
+      !hostIds.has(r.id) && !excludedIds.has(r.id) && r.round === round && r.candidateDigest === candidateDigest &&
+      r.fresh && r.readOnly && r.files.some(file => files.includes(key(file))))
+      .map(r => ({ ...r, files: r.files.map(key) }));
+    const result = evaluateIndependentReviews({
+      files, candidateDigest, round, required, excludedIds: [...excludedIds],
+      reports: [...reports, ...externalReports]
+    });
+    if (!result.ok || externalReports.some(r => r.decision !== 'approve')) {
+      return { ok: false, message: result.blocked.length || externalReports.some(r => r.decision !== 'approve')
+        ? '独立复核发现问题，请返修后在新版本重新复核'
+        : '待独立复核，须新建只读会话完整覆盖当前切片。缺少' +
+          result.missing.map(provider => provider === 'gemini' ? '猫猫' : '龙娘').join('、') };
+    }
+    for (const r of [...reports, ...externalReports]) {
+      if (!r.fresh || !r.id || excludedIds.has(r.id) || !files.every(file => r.files.includes(file))) continue;
+      if (required.includes(r.provider)) reviewByProvider[r.provider] ??= r.id;
+      if (r.provider === 'gpt') matched.set(r.id, { id: r.id, first: r.first, at: r.at, paths: r.files, final: false });
+    }
+  }
+  return { ok: true, reports: [...matched.values()], reviewByProvider };
+}
 
 export function sliceNeedsFinal(phase, snapshot, checkpoint) {
   const files = snapshot.scopedFiles || [];
@@ -20,6 +64,7 @@ function requirements(phase, slice) {
 // 仅允许从完整验收过的首轮向下一候选复用，不串接多轮部分证明。持久化只留摘要和宿主身份散列。
 export function reviewCandidate(bp, phase, slice, snapshot, checkpoint) {
   const detail = snapshot.review;
+  if (bp.runtime?.attempts?.some(a => a.sliceId === slice.id && a.roundGrants?.length)) return null;
   if (bp.version !== 3 || !bp.orchestration || !detail?.complete || snapshot.isFullFallback ||
       !snapshot.scopedFiles.length || sliceNeedsFinal(phase, snapshot, checkpoint) ||
       checkpoint.digest !== snapshot.scopedDigest || !bp.approvalHash) return null;
@@ -90,6 +135,7 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan) {
     })];
   const item = {
     phaseId: displayName(phase.id), sliceId: displayName(slice.id), mode: plan ? 'incremental' : 'full',
+    ...(!stale ? { candidateDigest: checkpoint.digest, round: (checkpoint.repairs || 0) + 1 } : {}),
     required: (plan?.required || snapshot.scopedFiles || []).map(displayName), dependencies,
     reusable: (plan?.reusable || []).map(displayName),
     ...(plan ? { evidence: plan.previous.receiptRef } : {})

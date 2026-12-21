@@ -7,14 +7,14 @@ import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   computeBlueprintHash, findBlueprintSlice, getBlueprintBinding, getBlueprintSchedule,
-  matchPathToScopes, normalizeScopePath, readBlueprint, syncExecutionBoardFile, updateBlueprint, validateBlueprint,
+  matchPathToScopes, readBlueprint, syncExecutionBoardFile, updateBlueprint, validateBlueprint,
 } from '../../core/blueprint.mjs';
-import { checkSliceDelivery, verifyStoredDelivery } from '../../core/blueprint-evidence.mjs';
+import { checkBlueprintDelivery, checkSliceDelivery, verifiedDragonAuthors, verifyStoredDelivery } from '../../core/blueprint-evidence.mjs';
 import { applyDownstreamInvalidation, collectBlueprintGraph } from '../../core/blueprint-graph.mjs';
 import { dispatchInputs, capacityError } from '../../core/engineering-runtime.mjs';
 import {
-  approvedPlan, boundRun, buildDragonProof, checkReservation, dragonInvocation,
-  hasBinding, insist, issueRecord, reservation,
+  approvedPlan, blueprintReviewPrompt, boundRun, buildDragonProof, checkDragonContract, checkDragonRound, checkReservation, dragonInvocation,
+  hasBinding, insist, issueRecord, proofKey, reopenDragonRound, reservation, updateDragonRound,
 } from '../../core/dragon-proof.mjs';
 import { readConversationFamilySummaries } from '../../core/antigravity-db.mjs';
 import { getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
@@ -27,7 +27,6 @@ import { digest } from '../../../packages/cat-ride-dragon/src/worktree.mjs';
 
 const live = a => ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status);
 const same = (a, b) => a && b && !relative(realpathSync(a), realpathSync(b));
-const scopes = list => [...new Set(list.map(normalizeScopePath))].sort();
 const denied = error => ({ ok: false, code: /^DRAGON_[A-Z_]+$/.test(error?.message)
   ? error.message : 'DRAGON_AUTHORIZATION_UNAVAILABLE', message: '请核对当前工程根、审批、切片授权与外部运行记录。' });
 
@@ -203,28 +202,37 @@ export function abortDragonReservation(opts) {
   } catch (error) { return denied(error); }
 }
 
-function verifyContract(ctx, att, slice, opts) {
+function verifyContract(ctx, att, slice, opts, roundAction = false) {
   const { contract, model, state } = opts;
   const { policy } = ctx;
-  insist(contract.conversationId === ctx.conversationId && contract.sliceId === slice.id
-    && contract.workspaceMode === 'worktree' && contract.sandbox === 'workspace-write'
-    && digest(scopes(contract.writeScopes)) === digest(scopes(slice.writeScopes))
-    && contract.verifyCommands.includes(slice.verifyCmd)
-    && slice.inputs.every(input => [...contract.contextFiles, ...contract.readOnlyScopes].includes(input)),
-  'DRAGON_CONTRACT_MISMATCH');
+  const active = state?.blueprint && boundRun(ctx.dataDir, att);
+  checkDragonContract(slice, contract, ctx.projectGoal, active && !active.roleVersion && !active.strictScope);
+  insist(contract.conversationId === ctx.conversationId, 'DRAGON_CONTRACT_MISMATCH');
   insist(!att.undoPending || opts.rollback, 'DRAGON_UNDO_PENDING');
   if (opts.changes) for (const file of opts.changes) {
     insist(matchPathToScopes(file.path, slice.writeScopes), 'DRAGON_PATH_DENIED');
   }
-  const identity = model || boundRun(ctx.dataDir, att);
-  const effort = identity.reasoningEffort ?? identity.effort;
-  insist(identity.model && (policy.defaultModel || '') === att.model && (!att.model || att.model === identity.model)
-    && (!policy.defaultModel || policy.defaultModel === identity.model)
-    && (!policy.defaultReasoningEffort || policy.defaultReasoningEffort === effort), 'DRAGON_MODEL_MISMATCH');
-  if (state?.blueprint) {
-    const active = boundRun(ctx.dataDir, att);
+  const gemini = contract.roleVersion === 1 && (state?.executor ?? contract.executor) === 'gemini';
+  if (gemini && roundAction) {
+    const roles = ctx.settings.modules.quotaGuard.modelRouting.roles;
+    insist(roles.l1Core && model.model === roles.l1Core && /^gemini-/i.test(model.model), 'DRAGON_MODEL_MISMATCH');
+  }
+  // The host resolves the active Gemini model independently. An unconfigured
+  // future GPT executor is checked only if that executor is actually selected.
+  if (!gemini) {
+    const deferred = active && contract.executor === 'gemini' && !active.model && !att.model;
+    const pinned = deferred ? (state.pendingGrant?.executor === 'gpt' ? state.pendingGrant.model :
+      state.rounds.findLast(r => r.executor === 'gpt')?.model) : active;
+    const identity = model || pinned || {};
+    const effort = identity.reasoningEffort ?? identity.effort;
+    insist(identity.model && (deferred || (policy.defaultModel || '') === att.model)
+      && (!policy.defaultModel || policy.defaultModel === identity.model)
+      && (!policy.defaultReasoningEffort || policy.defaultReasoningEffort === effort)
+      && (!pinned || pinned.model === identity.model && (pinned.effort ?? pinned.reasoningEffort) === effort), 'DRAGON_MODEL_MISMATCH');
+  }
+  if (active) {
     insist(state.runId === att.runId && contract.runId === att.runId && active.contractDigest === digest(contract)
-      && active.model === identity.model && active.effort === effort
+      && active.roleVersion === state.roleVersion && active.roleVersion === contract.roleVersion
       && digest(state.blueprint) === digest(contract.blueprint), 'DRAGON_RUN_MISMATCH');
   }
 }
@@ -236,7 +244,7 @@ function handBack(bp, att, phase, slice, ctx) {
     insist(att.deliveryRef === deliveryRef);
     return { ok: true, deliveryRef, unchanged: true };
   }
-  issueRecord(ctx.dataDir, 'proof', att.attemptId, proof);
+  issueRecord(ctx.dataDir, 'proof', proofKey(att, proof), proof);
   const cp = checkSliceDelivery(bp, phase, slice, 'checkpoint', ctx);
   insist(cp.ok && digest([...cp.scopedFiles].sort()) === digest(proof.changes.map(c => c.path).sort()), 'DRAGON_SNAPSHOT_MISMATCH');
   bp.runtime.sliceEvidence[slice.id] = { outputDigest: cp.scopedDigest, verifyCmd: slice.verifyCmd,
@@ -251,6 +259,7 @@ function handBack(bp, att, phase, slice, ctx) {
 function action(bp, ctx, op, opts) {
   const release = op === 'abort';
   currentPlan(bp, ctx, release);
+  ctx.projectGoal = bp.goal;
   const att = bp.runtime.attempts.find(a => a.attemptId === opts.attemptId);
   insist(att && att.approvalHash === bp.approvalHash, 'DRAGON_STALE_ATTEMPT');
   const { slice, phase } = inspect(bp, att, ctx, release);
@@ -269,34 +278,60 @@ function action(bp, ctx, op, opts) {
     verifyContract(ctx, att, slice, opts);
     const blueprint = { attemptId: att.attemptId, approvalHash: bp.approvalHash, generation: att.generation,
       id: bp.id, sliceId: slice.id };
-    const binding = { attemptId: att.attemptId, runId: contract.runId, model: opts.model.model,
-      effort: opts.model.reasoningEffort, contractDigest: digest({ ...contract, blueprint }) };
+    const binding = { attemptId: att.attemptId, runId: contract.runId, model: opts.model?.model || '', strictScope: true,
+      ...(contract.roleVersion === 1 ? { roleVersion: 1 } : {}),
+      effort: opts.model?.reasoningEffort, contractDigest: digest({ ...contract, blueprint }) };
     issueRecord(ctx.dataDir, 'binding', att.attemptId, binding);
     Object.assign(att, { status: 'confirmed', confirmedAt: ctx.now, runId: contract.runId });
     return { ok: true, blueprint };
   }
   insist(att.status === 'confirmed' || (att.status === 'handed_back' &&
-    (opts.rollback || op === 'deliver' || op === 'replay' || op === 'check' && state.applied)), 'DRAGON_STALE_ATTEMPT');
-  verifyContract(ctx, att, slice, opts);
+    (opts.rollback || op === 'deliver' || op === 'replay' || op === 'prepareReopen' ||
+      op === 'check' && state.applied)), 'DRAGON_STALE_ATTEMPT');
+  if (op === 'preflightRound') {
+    insist(att.status === 'confirmed' && state?.roleVersion === 1 && state.state === 'IN_REVIEW' &&
+      !state.pendingGrant && !state.applied && !state.reopeningRound &&
+      ['gemini', 'gpt'].includes(opts.model?.executor) && ctx.policy.roleSwitchEnabled, 'DRAGON_STALE_ROUND');
+    verifyContract(ctx, att, slice, { ...opts, state: { ...state, executor: opts.model.executor } }, true);
+    checkDragonRound(bp, slice, att, opts);
+    return { ok: true, unchanged: true };
+  }
+  const roundAction = op === 'grantRound' || op === 'returnRound';
+  verifyContract(ctx, att, slice, opts, roundAction);
+  if (roundAction) {
+    insist(att.status === 'confirmed' && opts.model?.model && ctx.policy.roleSwitchEnabled, 'DRAGON_DISABLED');
+    return updateDragonRound(bp, slice, att, opts, op === 'returnRound');
+  }
+  if (op === 'check' && state.roleVersion === 1 && !opts.rollback) checkDragonRound(bp, slice, att, opts);
   if (op === 'deliver') return handBack(bp, att, phase, slice, ctx);
   if (op === 'replay') {
     insist(att.status === 'handed_back' && att.deliveryRef === state.blueprintDelivery
       && digest(buildDragonProof(bp, slice, att, ctx, true)) === att.deliveryRef);
     return { ok: true, deliveryRef: att.deliveryRef };
   }
-  if (op === 'prepareUndo') {
+  if (op === 'reopened') return reopenDragonRound(bp, slice, att, ctx, opts, true);
+  if (op === 'prepareUndo' || op === 'prepareReopen') {
     if (att.status === 'handed_back') {
       insist(slice.status === 'in_review' || slice.status === 'accepted');
       ready(bp, slice, ctx, att);
+      if (op === 'prepareReopen') verifiedDragonAuthors(bp, phase, [slice], ctx);
       resources(bp, slice, att);
+      const resume = op === 'prepareReopen' && reopenDragonRound(bp, slice, att, ctx, opts, false);
       applyDownstreamInvalidation(bp, { changedSliceId: slice.id, now: ctx.now });
       bp.runtime.sliceEvidence[slice.id] = { invalidated: true, reviewStatus: 'revoked', verifyPassed: false };
+      if (bp.runtime.phaseEvidence[phase.id]) bp.runtime.phaseEvidence[phase.id].invalidated = true;
       phase.stages.build.status = slice.status = 'in_progress';
       phase.stages.review.status = phase.stages.verify.status = 'pending';
       phase.stages.review.cleanZero = false;
+      phase.stages.verify.evidence = '';
       delete phase.checkpoint;
       att.status = 'confirmed';
+      if (resume) {
+        Object.assign(att, { deliveryRef: '', snapshotAfter: '', endedAt: 0, reopenedRound: state.currentRound });
+        return resume;
+      }
     }
+    if (op === 'prepareReopen') return reopenDragonRound(bp, slice, att, ctx, opts, false);
     issueRecord(ctx.dataDir, 'revoked', att.attemptId, { runId: att.runId });
     att.undoPending = true;
   }
@@ -307,9 +342,43 @@ export function dragonAction(op, opts) {
   try {
     const ctx = hostContext({ ...opts, workspaceRoot: opts.contract.workspace }, op === 'abort');
     const execute = bp => action(bp, ctx, op, opts);
-    return ['bind','deliver','abort','prepareUndo'].includes(op)
+    return ['bind','deliver','abort','prepareUndo','prepareReopen','reopened','grantRound','returnRound'].includes(op)
       ? transact(ctx, execute) : execute(readBlueprint(ctx.path));
   } catch (error) { return denied(error); }
+}
+
+// Even for a phase checkpoint, review only a complete handed-back slice.
+// Sharing a phase never authorizes sending an unrelated slice or its inputs.
+export function readDragonReviewTarget({ dataDir, appDataDir, conversationId, hostConversationId, workspace, files, goal, inputs = [], candidateDigest, round }) {
+  try {
+    const ctx = hostContext({ dataDir, appDataDir, conversationId, hostConversationId, workspaceRoot: workspace }, true);
+    if (!ctx.settings.enabled || !ctx.policy.enabled || !ctx.policy.syncBlueprint || !ctx.policy.externalReviewEnabled ||
+        !isTrustedEntry(ctx.dataDir, workspaceHash(workspace))) return null;
+    const bp = readBlueprint(ctx.path);
+    currentPlan(bp, ctx);
+    for (const phase of bp.phases) {
+      for (const slice of phase.stages.build.waves.flatMap(w => w.slices)) {
+        if (slice.executor !== 'catdragon' || !inputs.every(file => slice.inputs.includes(file))) continue;
+        const ev = bp.runtime.sliceEvidence[slice.id];
+        if (!ev || ev.invalidated) continue;
+        const local = slice.status === 'in_review' && ev.outputDigest === candidateDigest;
+        if (!local && !(slice.status === 'accepted' && phase.checkpoint?.digest === candidateDigest &&
+            phase.stages.review.status === 'in_progress')) continue;
+        const author = verifiedDragonAuthors(bp, phase, [slice], ctx).get(slice.id);
+        if (!author?.rounds || author.files.length !== files.length || !author.files.every(file => files.includes(file))) continue;
+        const target = local ? checkSliceDelivery(bp, phase, slice, 'review-target', ctx)
+          : checkBlueprintDelivery(bp, phase, 'review-target', ctx);
+        if (!target.ok || target.checkpoint.digest !== candidateDigest ||
+            round !== target.checkpoint.repairs + 1 || !files.every(file => target.files.includes(file))) return null;
+        // Only approved requirements may enter a fresh review. In particular
+        // the caller's free-form goal cannot forward another reviewer's notes.
+        if (goal !== undefined && goal !== (slice.goalVersion === 1 ? slice.title : bp.goal) && goal !== author.goal) return null;
+        return { ok: true, goal: author.goal, baseCommit: author.baseCommit,
+          geminiPrompt: blueprintReviewPrompt(author, candidateDigest) };
+      }
+    }
+  } catch { /* 未核实的工程上下文不授予发送权限 */ }
+  return null;
 }
 
 // A positive hook preflight merely lets the CLI perform its own full checks.
@@ -321,7 +390,8 @@ export function dragonHookAllowed(bp, command, ctx) {
     if (flags['--conversation-id'] && flags['--conversation-id'] !== ctx.conversationId) return false;
     const att = bp.runtime.attempts.find(a => a.executor === 'catdragon' && (operation === 'dispatch'
       ? a.attemptId === flags['--attempt'] && a.status === 'reserved' && flags['--conversation-id'] === ctx.conversationId
-      : a.runId && a.runId === flags['--run'] && a.status === 'confirmed'));
+      : a.runId && a.runId === flags['--run'] && (a.status === 'confirmed' ||
+        operation === 'reopen' && a.status === 'handed_back' && a.roundGrants?.length)));
     if (!att || bp.paused || bp.version !== 3 || bp.approvalHash !== computeBlueprintHash(bp)
       || bp.activeConversationId !== ctx.conversationId || att.generation !== bp.runtime.generation
       || att.rootConversationId !== ctx.conversationId || att.needsReconciliation) return false;

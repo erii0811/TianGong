@@ -752,6 +752,12 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
         textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待复核 ${schedule.inReview.length}（${schedule.inReview.map((s) => s.id).join('、') || '-'}）`);
       }
+      for (const att of bp.runtime?.attempts || []) {
+        if (!att.roundGrants?.length || att.status === 'aborted') continue;
+        const rounds = att.roundGrants.map(r =>
+          `第${r.round}轮${r.executor === 'gemini' ? '猫猫' : '龙娘'}${r.returnDigest ? '已交回' : '待交回'}`);
+        textLines.push(`${att.sliceId} 历轮授权 ${rounds.join('、')}`);
+      }
       if (schedule.blocked.length > 0) {
         const topBlocked = schedule.blocked.slice(0, 4).map((b) => `${b.id}(${(b.blockedBy || []).map((x) => x.reason).slice(0, 1).join('')})`).join('；');
         textLines.push(`阻塞（${schedule.blocked.length}）：${topBlocked}`);

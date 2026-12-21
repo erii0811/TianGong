@@ -8,13 +8,36 @@ import { DatabaseSync } from 'node:sqlite';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { advanceBlueprintStage, grantSliceRepair, initBlueprint, matchPathToScopes, readBlueprint } from '../src/core/blueprint.mjs';
 import { checkSliceDelivery, evaluateSliceEvidence, readIncrementalReview, sliceEvidenceKey } from '../src/core/blueprint-evidence.mjs';
-import { describeReview, reviewCandidate, sliceNeedsFinal } from '../src/core/engineering-review.mjs';
+import { describeReview, reviewCandidate, sliceNeedsFinal, verifyDragonReviewCoverage } from '../src/core/engineering-review.mjs';
 import { getStateKey, getStatePath } from '../src/core/state.mjs';
 import { DEFAULT_SETTINGS } from '../src/core/settings.mjs';
 
 const roles = DEFAULT_SETTINGS.modules.quotaGuard.modelRouting.roles;
 const a = 'src/a.js', b = 'src/b.js';
 const secret = 'sk-proj-' + 'a'.repeat(64);
+
+test('M3 每方都要在同一冻结版本独立读完全部文件，只获修复权不增加作者人数', () => {
+  const digest = 'a'.repeat(64);
+  const author = { reviewer: 'auto', files: [a,b], rounds: [
+    { memberId: 'writer', executor: 'gpt', wrote: true },
+    { memberId: 'fixer', executor: 'gemini', wrote: true }
+  ] };
+  const native = [{ id: 'cat', first: 11, paths: [a], gemini: true }];
+  const dragonReviews = [{ id: 'dragon', provider: 'gpt', first: 11, at: 14, round: 1, files: [b],
+    candidateDigest: digest, fresh: true, readOnly: true, decision: 'approve' }];
+  const evaluate = () => verifyDragonReviewCoverage({ external: new Map([['S', author]]), members: [],
+    native, dragonReviews, checkpoint: { digest, at: 10, repairs: 0 }, excludedIds: new Set(['writer','fixer']) });
+  assert.equal(evaluate().ok, false);
+  native[0].paths.push(b);
+  assert.match(evaluate().message, /龙娘/);
+  dragonReviews[0].files.push(a);
+  assert.equal(evaluate().ok, true);
+  dragonReviews.length = 0;
+  author.rounds[1].wrote = false;
+  assert.equal(evaluate().ok, true);
+  native[0].id = 'fixer';
+  assert.equal(evaluate().ok, false);
+});
 
 // 复用真实仓库、宿主库和生产状态机；仅在隔离宿主中补入多文件、分段读回和返修回执。
 function fixture(t, { strategy = 'single' } = {}) {

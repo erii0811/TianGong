@@ -342,6 +342,7 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
     owner,
     ...(Object.hasOwn(raw, 'executor') ? { executor: raw.executor === 'catdragon'
       && (raw.kind === undefined || raw.kind === 'implementation') ? 'catdragon' : 'invalid' } : {}),
+    ...(raw.executor === 'catdragon' && raw.goalVersion === 1 ? { goalVersion: 1 } : {}),
     ...(raw.transfer && /^[a-f0-9]{64}$/.test(raw.transfer.retired) && /^[a-f0-9]{64}$/.test(raw.transfer.before) ? {
       transfer: { from: requirePlanTarget(String(raw.transfer.from)), retired: raw.transfer.retired,
         before: raw.transfer.before, reason: String(raw.transfer.reason || '').slice(0, 160) }
@@ -527,6 +528,12 @@ function sanitizeRuntime(raw) {
         attemptId,
         ...(att.executor === 'catdragon' ? { executor: 'catdragon',
           approvalHash: String(att.approvalHash || ''), runId: String(att.runId || ''),
+          ...(Number.isInteger(att.reopenedRound) && att.reopenedRound > 0 ? { reopenedRound: att.reopenedRound } : {}),
+          ...(Array.isArray(att.roundGrants) ? { roundGrants: att.roundGrants.map(r => ({
+            round: r?.round, executor: r?.executor === 'gemini' ? 'gemini' : r?.executor === 'gpt' ? 'gpt' : '',
+            grantDigest: String(r?.grantDigest || ''), returnDigest: String(r?.returnDigest || ''),
+            ...(typeof r?.wrote === 'boolean' ? { wrote: r.wrote } : {})
+          })) } : {}),
           deliveryRef: String(att.deliveryRef || ''), undoPending: att.undoPending === true } : {}),
         sliceId: String(att.sliceId || '').trim(),
         phaseId: String(att.phaseId || '').trim(),
@@ -585,6 +592,8 @@ function sanitizeRuntime(raw) {
         repairers: dedupeStrings(ev.repairers),
         repairAuthorized: dedupeStrings(ev.repairAuthorized),
         reviewers: dedupeStrings(ev.reviewers),
+        ...(ev.reviewByProvider ? { reviewByProvider: Object.fromEntries(['gemini','gpt']
+          .filter(k => /^[a-f0-9]{64}$/.test(ev.reviewByProvider[k])).map(k => [k, ev.reviewByProvider[k]])) } : {}),
         boardHistoryRead: Boolean(ev.boardHistoryRead),
         independenceLevel: String(ev.independenceLevel || '').trim(),
         receiptRef: String(ev.receiptRef || '').trim(),
@@ -733,7 +742,7 @@ export function computeBlueprintHash(bp) {
           id: s.id,
           ...(v2 && s.kind && s.kind !== 'implementation' ? { kind: s.kind } : {}),
           owner: s.owner,
-          ...(s.executor ? { executor: s.executor } : {}),
+          ...(s.executor ? { executor: s.executor, ...(s.goalVersion === 1 ? { title: s.title } : {}) } : {}),
           ...(s.transfer ? { transfer: s.transfer } : {}),
           tier: s.tier,
           ...(s.autoTier ? { autoTier: true, tierReason: s.tierReason } : {}),
@@ -1917,19 +1926,33 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
     const before = bp.approvalHash;
     const changes = [], touched = new Set();
     for (const change of revision.changes) {
-      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split', 'executor']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
+      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split', 'executor', 'title', 'inputs', 'verifyCmd']) ||
+          touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
       const found = findBlueprintSlice(bp, change.sliceId);
       if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
-          bp.runtime.attempts.some(a => a.sliceId === change.sliceId) || bp.runtime.sliceEvidence[change.sliceId] ||
+          bp.runtime.attempts.some(a => a.sliceId === change.sliceId &&
+            !(a.executor === 'catdragon' && a.status === 'aborted' && !a.runId)) || bp.runtime.sliceEvidence[change.sliceId] ||
           bp.runtime.phaseEvidence[found.phase.id]) return fail('只能调整尚未开工且没有委托或证据的切片');
       const { phase, slice } = found;
       touched.add(slice.id);
       const original = structuredClone(slice);
       if (Object.hasOwn(change, 'executor')) {
-        if (change.executor === null) delete slice.executor;
+        if (change.executor === null) { delete slice.executor; delete slice.goalVersion; }
         else if (change.executor === 'catdragon') slice.executor = change.executor;
         else return fail('外部执行者仅支持 catdragon，撤销请填 null');
       }
+      if (['title','inputs','verifyCmd'].some(key => Object.hasOwn(change, key))) {
+        if (slice.executor !== 'catdragon' || change.split) return fail('目标、输入和验证命令只可单独修订未开工的外部切片');
+        for (const key of ['title','verifyCmd']) if (Object.hasOwn(change, key)) {
+          if (!strings([change[key]]) || /[\u0000-\u001F]/.test(change[key])) return fail('目标和命令须为非空单行文本');
+          slice[key] = change[key];
+        }
+        if (Object.hasOwn(change, 'inputs')) {
+          if (!strings(change.inputs) || change.inputs.some(p => normalizeScopePath(p) !== p)) return fail('输入须为规范相对路径');
+          slice.inputs = dedupeStrings(change.inputs);
+        }
+      }
+      if (slice.executor === 'catdragon') slice.goalVersion = 1;
       const split = change.split;
       for (const key of ['requires', 'dependsOn']) if (Object.hasOwn(change, key)) {
         if (!strings(change[key])) return fail('依赖必须为字符串数组');
@@ -2097,7 +2120,8 @@ export function grantSliceRepair({
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `未找到切片 "${safeSignalIdentifier(sliceId)}"` } };
     }
     const { phase, slice } = found;
-    if (slice.executor) return { meta: { ok: false, code: 'DRAGON_PROOF_REQUIRED', message: '请先核对外部交回，再整单撤销并重新预留。' } };
+    if (slice.executor) return { meta: { ok: false, code: 'DRAGON_PROOF_REQUIRED',
+      message: '请核对外部交回。支持轮次授权的任务用 catdragon reopen 恢复原成果后再续修，旧任务可整单撤销并重新预留。' } };
     if (!['in_review', 'accepted', 'completed'].includes(slice.status)) {
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_HANDED_BACK', message: `切片 ${slice.id} 当前状态为 ${slice.status}，须先交回写权后才可授予修复权。` } };
     }
@@ -2524,6 +2548,11 @@ export function approveBlueprint({
     if (cur.orchestration && validation.needsConfirmation) {
       return { blueprint: null, meta: { ok: false, code: 'NEEDS_CONFIRMATION', validation } };
     }
+    // M2 omitted slice titles from the approval fingerprint. Keep its existing
+    // signatures replayable and seal every newly approved external goal.
+    for (const phase of cur.phases) for (const wave of phase.stages.build.waves) {
+      for (const slice of wave.slices) if (slice.executor === 'catdragon') slice.goalVersion = 1;
+    }
     cur.status = 'ready';
     cur.approvalHash = computeBlueprintHash(cur);
     if (cur.migratedFromVersion) {
@@ -2843,6 +2872,7 @@ export function advanceBlueprintStage({
             authors: proof.authors,
             repairers: proof.repairers,
             reviewers: proof.reviewers,
+            ...(proof.reviewByProvider ? { reviewByProvider: proof.reviewByProvider } : {}),
             boardHistoryRead: Boolean(proof?.boardHistoryRead),
             independenceLevel: proof.independenceLevel, receiptRef: proof.receiptRef,
             generation: cur.runtime.generation || 1,

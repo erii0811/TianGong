@@ -19,6 +19,7 @@ import {
   POLICY_HARD_DENIED_PREFIXES,
   PROJECT_PROFILES,
   REPO_POLICY_ALLOWED_KEYS,
+  REPO_POLICY_BOOL_FALSE_ONLY_KEYS,
   REPO_POLICY_BOOL_TRUE_ONLY_KEYS,
   REPO_POLICY_ENUM_ORDER_MAP,
   REPO_POLICY_TIGHTEN_MAX_BOUNDS,
@@ -70,18 +71,22 @@ const REPO_ALLOWED_KEY_SET = new Set(REPO_POLICY_ALLOWED_KEYS);
 const REPO_TIGHTEN_MIN_SET = new Set(REPO_POLICY_TIGHTEN_MIN_KEYS);
 const REPO_TIGHTEN_MAX_SET = new Set(REPO_POLICY_TIGHTEN_MAX_KEYS);
 const REPO_BOOL_TRUE_ONLY_SET = new Set(REPO_POLICY_BOOL_TRUE_ONLY_KEYS);
+const REPO_BOOL_FALSE_ONLY_SET = new Set(REPO_POLICY_BOOL_FALSE_ONLY_KEYS);
 const REPO_ENUM_ORDER_KEYS = Object.keys(REPO_POLICY_ENUM_ORDER_MAP);
 const REPO_ENUM_ORDER_SET = new Set(REPO_ENUM_ORDER_KEYS);
 const REPO_UNION_ARRAY_SET = new Set(REPO_POLICY_UNION_ARRAY_KEYS);
 const CAT_DRAGON_REPO_ALLOWED_KEYS = Object.freeze([
   ...REPO_POLICY_TIGHTEN_MAX_KEYS,
   ...REPO_POLICY_BOOL_TRUE_ONLY_KEYS,
+  ...REPO_POLICY_BOOL_FALSE_ONLY_KEYS,
   ...REPO_ENUM_ORDER_KEYS,
   ...REPO_POLICY_UNION_ARRAY_KEYS
 ]);
 const CAT_DRAGON_REPO_ALLOWED_KEY_SET = new Set(CAT_DRAGON_REPO_ALLOWED_KEYS);
 const CAT_DRAGON_HARD_DENIED_KEY_SET = new Set(CAT_DRAGON_HARD_DENIED_KEYS);
-const PRIVATE_CAT_DRAGON_HARD_DENIED_KEY_SET = new Set(['catRideDragon.schemaVersion']);
+const PRIVATE_CAT_DRAGON_HARD_DENIED_KEY_SET = new Set([
+  'catRideDragon.schemaVersion', 'catRideDragon.defaultExecutor', 'catRideDragon.defaultReviewer'
+]);
 const REPO_HARD_DENIED_KEY_SET = new Set(POLICY_HARD_DENIED_KEYS);
 const REPO_HARD_DENIED_PREFIX_LIST = [...POLICY_HARD_DENIED_PREFIXES];
 // 本机私有 overlay 允许调节 evolution.* 运行期开关，仍硬拒绝安全围栏、防切 3P、缓存保护、卫生硬伤、主总开关与自动更新
@@ -604,7 +609,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
                 emitEvents
               });
             }
-          } else if (REPO_BOOL_TRUE_ONLY_SET.has(canonKey)) {
+          } else if (REPO_BOOL_TRUE_ONLY_SET.has(canonKey) || REPO_BOOL_FALSE_ONLY_SET.has(canonKey)) {
             if (typeof rawVal === 'boolean') {
               overrides[canonKey] = rawVal;
             } else {
@@ -874,19 +879,20 @@ function applyRepoTightenMax(effective, key, repoVal, baseVal, curVal, sources, 
   }
 }
 
-function applyRepoBoolTrueOnly(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts) {
-  if (repoVal === true) {
-    setSettingByKey(effective, key, true);
+function applyRepoBoolLimit(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts) {
+  const strict = REPO_BOOL_TRUE_ONLY_SET.has(key);
+  if (repoVal === strict) {
+    setSettingByKey(effective, key, strict);
     sources[key] = 'repo';
-  } else if (baseVal === true || curVal === true) {
-    setSettingByKey(effective, key, true);
+  } else if (baseVal === strict || curVal === strict) {
+    setSettingByKey(effective, key, strict);
     sources[key] = 'global';
     relaxedKeys.push(key);
     emitPolicyEvent('policy_relax_denied', {
       ...eventOpts,
       action: 'deny',
       target: key,
-      reason: `仓库配置尝试关闭布尔约束 ${key}，已保留严格值 true`
+      reason: `仓库配置尝试放宽布尔约束 ${key}，已保留严格值 ${strict}`
     });
   } else {
     sources[key] = 'global';
@@ -932,7 +938,7 @@ function applyRepoUnionArray(effective, key, repoVal, baseVal, curVal, sources) 
 // The private overlay runs last. Compare against the already tightened value,
 // so a rejected preference also keeps its original policy source.
 function relaxesDragonPolicy(key, value, current) {
-  if (key === 'catRideDragon.enabled' || key === 'catRideDragon.syncBlueprint') {
+  if (key === 'catRideDragon.enabled' || key === 'catRideDragon.syncBlueprint' || REPO_BOOL_FALSE_ONLY_SET.has(key)) {
     return value === true && current !== true;
   }
   if (REPO_TIGHTEN_MAX_SET.has(key)) return value > current;
@@ -1059,8 +1065,8 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
 
       if (REPO_TIGHTEN_MAX_SET.has(key)) {
         applyRepoTightenMax(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
-      } else if (REPO_BOOL_TRUE_ONLY_SET.has(key)) {
-        applyRepoBoolTrueOnly(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
+      } else if (REPO_BOOL_TRUE_ONLY_SET.has(key) || REPO_BOOL_FALSE_ONLY_SET.has(key)) {
+        applyRepoBoolLimit(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
       } else if (REPO_ENUM_ORDER_SET.has(key)) {
         applyRepoEnumOrder(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
       } else if (REPO_UNION_ARRAY_SET.has(key)) {

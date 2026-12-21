@@ -3,7 +3,7 @@
 import { lstat, open, opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PENDING_GATE_STATES, RUN_STATES, SUPPORTED_WORKSPACE_MODES } from '../../packages/cat-ride-dragon/src/constants.mjs';
-import { isExpiredPending, MAX_INDEX_ENTRIES } from '../../packages/cat-ride-dragon/src/store.mjs';
+import { isExpiredPending, MAX_INDEX_ENTRIES, runRoleSummary } from '../../packages/cat-ride-dragon/src/store.mjs';
 import { isSafeRunId } from '../../packages/cat-ride-dragon/src/path-utils.mjs';
 
 const INDEX_BYTES = 4 * 1024 * 1024;
@@ -57,6 +57,7 @@ function put(records, entry, workspace, directory) {
     // Retain no raw state, conversation, thread, prompt or blueprint binding.
     records.set(key, {
       wsHash, runId, state, time,
+      ...runRoleSummary(entry),
       workspaceName: entry.workspaceName, workspaceMode: entry.workspaceMode,
       currentRound: entry.currentRound ?? entry.round, maxRounds: entry.maxRounds,
       changedFileCount: entry.changedFileCount ?? entry.changedFilesCount, durationMs: entry.durationMs,
@@ -175,6 +176,9 @@ export function createDragonRunReader(root, { maxRuns = 4096, timeoutMs = 3500 }
 }
 
 const ERROR_CODES = new Set([
+  'handoff_unverified', 'independent_review_blocked', 'role_switch_disabled', 'external_review_disabled',
+  'codex_unavailable', 'review_cli_unavailable', 'gemini_model_unavailable', 'role_model_changed', 'handoff_patch_conflict',
+  'handoff_verification_interrupted', 'role_history_mismatch', 'role_owner_mismatch',
   'timeout', 'cancelled', 'process_failed', 'turn_failed', 'reported_failed', 'snapshot_failed',
   'scope_violation', 'config_error', 'command_receipt_discrepancy', 'verification_missing',
   'verification_failed', 'invalid_patch_output', 'invalid_patch_path', 'apply_scope_violation',
@@ -189,15 +193,26 @@ const ERROR_CODES = new Set([
 ]);
 
 export function countsForRuns({ entries, complete }, now = Date.now()) {
-  let running = 0, pending = 0, cleanupPending = 0;
+  let running = 0, pending = 0, cleanupPending = 0, openIssues = 0;
   const byMode = {}, byState = {}, errors = {};
+  const byExecutor = {}, pendingReviews = {};
   const count = (map, key) => { map[key] = (map[key] || 0) + 1; };
   for (const row of entries) {
     const { state, archived, reason, workspaceMode = 'in-place' } = row;
     count(byState, state);
     count(byMode, SUPPORTED_WORKSPACE_MODES.includes(workspaceMode) ? workspaceMode : 'other');
+    if (row.executor === 'gemini' || row.executor === 'gpt') count(byExecutor, row.executor);
     if (!archived && state === RUN_STATES.RUNNING) running++;
-    if (!archived && PENDING_GATE_STATES.includes(state) && !isExpiredPending(row, now)) pending++;
+    const awaiting = !archived && PENDING_GATE_STATES.includes(state) && !isExpiredPending(row, now);
+    if (awaiting || (!archived && [RUN_STATES.RUNNING, RUN_STATES.REVISION_REQUESTED].includes(state))) {
+      openIssues += row.openIssueCount || 0;
+    }
+    if (awaiting) {
+      pending++;
+      for (const party of ['gemini', 'gpt']) {
+        if (row.reviewStatus?.[party] === 'pending') count(pendingReviews, party);
+      }
+    }
     const cleanup = row.cleanupStatus === 'pending' ||
       (row.cleanupStatus === 'retained' && state === RUN_STATES.ESCALATED);
     if (cleanup) cleanupPending++;
@@ -210,5 +225,8 @@ export function countsForRuns({ entries, complete }, now = Date.now()) {
   // Zero cannot be inferred from an incomplete scan.
   const known = n => complete || n > 0 ? n : null;
   return { complete, total: known(entries.length), running: known(running), pending: known(pending),
-    cleanupPending: known(cleanupPending), byMode, byState, errors };
+    cleanupPending: known(cleanupPending), byMode, byState, errors,
+    ...(openIssues ? { openIssues } : {}),
+    ...(Object.keys(byExecutor).length ? { byExecutor } : {}),
+    ...(Object.keys(pendingReviews).length ? { pendingReviews } : {}) };
 }

@@ -6584,8 +6584,31 @@ dialog::backdrop {
   min-inline-size: 0;
 }
 
+#crd-doctor-target[hidden],
 .crd-section[hidden] {
   display: none;
+}
+
+#crd-doctor-target {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+}
+
+.crd-role-line {
+  margin-block-start: 0.2rem;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.crd-role-warning:empty {
+  display: none;
+}
+
+.crd-role-warning {
+  color: var(--warning, var(--text-primary));
+  line-height: 1.5;
 }
 
 .crd-doctor-panel {

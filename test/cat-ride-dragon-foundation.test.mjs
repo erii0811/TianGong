@@ -44,6 +44,7 @@ import {
 import {
   CAT_DRAGON_HARD_DENIED_KEYS,
   REPO_POLICY_ALLOWED_KEYS,
+  REPO_POLICY_BOOL_FALSE_ONLY_KEYS,
   REPO_POLICY_BOOL_TRUE_ONLY_KEYS,
   REPO_POLICY_ENUM_ORDER_MAP,
   REPO_POLICY_TIGHTEN_MAX_BOUNDS,
@@ -150,7 +151,7 @@ test('settings: 老配置迁移、saveSettings 透传 forkOrigin、importSetting
     assert.equal(DEFAULT_SETTINGS.autoUpdate.repository, FORK_REPOSITORY);
 
     const crdDefaults = DEFAULT_SETTINGS.modules.catRideDragon;
-    assert.equal(Object.keys(crdDefaults).length, 20);
+    assert.equal(Object.keys(crdDefaults).length, 24);
     assert.deepEqual(crdDefaults, {
       schemaVersion: 1,
       enabled: false,
@@ -163,6 +164,10 @@ test('settings: 老配置迁移、saveSettings 透传 forkOrigin、importSetting
       proxyMode: 'inherit_system',
       defaultSandbox: 'workspace-write',
       defaultWorkspaceMode: 'in-place',
+      roleSwitchEnabled: false,
+      externalReviewEnabled: false,
+      defaultExecutor: 'gpt',
+      defaultReviewer: 'auto',
       disableCodexMcp: true,
       autoDeleteThreadOnClose: false,
       extraDenyReadGlobs: [],
@@ -481,7 +486,7 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
   assert.deepEqual(REPO_POLICY_ENUM_ORDER_MAP['catRideDragon.defaultSandbox'], ['workspace-write', 'read-only']);
   assert.deepEqual(REPO_POLICY_ENUM_ORDER_MAP['catRideDragon.defaultWorkspaceMode'], ['in-place', 'worktree', 'patch-only']);
   assert.deepEqual(REPO_POLICY_UNION_ARRAY_KEYS, ['catRideDragon.extraDenyReadGlobs']);
-  assert.equal(CAT_DRAGON_HARD_DENIED_KEYS.length, 10);
+  assert.equal(CAT_DRAGON_HARD_DENIED_KEYS.length, 12);
 
   const root = mkdtempSync(join(tmpdir(), 'tg-crd-policy-'));
   const wsRoot = join(root, 'workspace');
@@ -562,6 +567,8 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
         'catRideDragon.defaultReasoningEffort': 'low',
         'catRideDragon.proxyMode': 'none',
         'catRideDragon.autoDeleteThreadOnClose': true,
+        'catRideDragon.defaultExecutor': 'gemini',
+        'catRideDragon.defaultReviewer': 'gpt',
         'modules.catRideDragon.syncBlueprint': true
       }
     }), 'utf8');
@@ -589,6 +596,8 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
     assert.equal(bCrd.proxyMode, 'inherit_system');
     assert.equal(bCrd.autoDeleteThreadOnClose, false);
     assert.equal(bCrd.syncBlueprint, false);
+    assert.equal(bCrd.defaultExecutor, 'gpt');
+    assert.equal(bCrd.defaultReviewer, 'auto');
 
     for (const relaxedKey of [
       'catRideDragon.timeoutSec',
@@ -719,5 +728,43 @@ test('M2-C worktree policy only tightens mode without granting sandbox or module
     assert.equal(policy.defaultWorkspaceMode, initial === 'in-place' ? 'worktree' : 'patch-only');
     assert.equal(policy.defaultSandbox, 'read-only');
     assert.equal(policy.enabled, false);
+  }
+});
+
+test('M3 role preferences preserve old defaults and cannot grant project permissions', t => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-roles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ws = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
+  const old = { enabled: true, defaultSandbox: 'read-only' };
+  const invalid = { ...old, roleSwitchEnabled: 1, externalReviewEnabled: 'true',
+    defaultExecutor: 'dual', defaultReviewer: 'other' };
+  const expected = { ...DEFAULT_SETTINGS.modules.catRideDragon, ...old };
+  for (const catRideDragon of [old, invalid]) {
+    assert.deepEqual(sanitizeSettings({ modules: { catRideDragon } }, { dataDir }).modules.catRideDragon, expected);
+  }
+  const choices = { defaultExecutor: 'gemini', defaultReviewer: 'dual' };
+  const switches = { roleSwitchEnabled: true, externalReviewEnabled: true };
+  const base = saveSettings({ modules: { catRideDragon: { ...old, ...choices } } }, { dataDir });
+  const keys = Object.keys(switches).map(k => 'catRideDragon.' + k);
+  assert.deepEqual(REPO_POLICY_BOOL_FALSE_ONLY_KEYS, keys);
+  const policy = v => writeFileSync(getRepoPolicyPath(ws), JSON.stringify({ version: 1,
+    overrides: { modules: { catRideDragon: { roleSwitchEnabled: v, externalReviewEnabled: v } } } }));
+  savePrivatePolicyOverlay(ws, { overrides: {
+    'modules.catRideDragon.defaultExecutor': 'gpt',
+    'catRideDragon.defaultReviewer': 'auto',
+    'catRideDragon.roleSwitchEnabled': true,
+    'modules.catRideDragon.externalReviewEnabled': true
+  } }, { dataDir });
+  for (const enable of [false, true]) {
+    Object.assign(base.modules.catRideDragon, { roleSwitchEnabled: enable, externalReviewEnabled: enable });
+    policy(!enable);
+    const result = resolveEffectivePolicy(base, ws, { dataDir });
+    assert.deepEqual(result.settings.modules.catRideDragon, { ...expected, ...choices });
+    for (const key of keys) {
+      assert.ok(result.relaxedKeys.includes(key));
+      assert.equal(result.sources[key], enable ? 'repo' : 'global');
+    }
   }
 });

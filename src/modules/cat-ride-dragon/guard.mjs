@@ -36,7 +36,7 @@ import { extractWrappedShellInnerCommand } from '../quota-guard/repo-hygiene-gua
 import { findDragonWriteLock, redactDragonText } from './bridge.mjs';
 import { dragonHookAllowed } from './blueprint.mjs';
 
-const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume', 'apply']);
+const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume', 'handoff', 'roles', 'reopen', 'apply']);
 const NODE_BINARIES = new Set(['node', 'node.exe', 'bun', 'deno', 'tsx']);
 const NODE_VALUE_FLAGS = new Set([
   '-r', '--require', '--import', '--loader', '--experimental-loader',

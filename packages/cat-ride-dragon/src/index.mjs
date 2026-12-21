@@ -8,6 +8,10 @@ export {
   isWorkspaceTrusted,
   dispatchRun,
   resumeRun,
+  handoffRun,
+  reopenRun,
+  setRunRoles,
+  readReviewCandidate,
   applyPatchRun,
   getRunStatus,
   listRecentRuns,
@@ -53,6 +57,7 @@ export {
   getContractReceiptSchema,
 } from './contract.mjs';
 
+export { evaluateIndependentReviews, validateReviewContract, runReadOnlyReview } from './review.mjs';
 export { DragonAdapter } from './adapters/base.mjs';
 export {
   CodexExecAdapter,

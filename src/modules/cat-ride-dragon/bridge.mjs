@@ -19,6 +19,9 @@ import { DEFAULT_SETTINGS, getPluginDataDir, loadSettings } from '../../core/set
 import { wrapUntrustedContent } from '../../core/untrusted-fence.mjs';
 import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { isConversationInWindDown } from '../quota-guard/helpers.mjs';
+import { readMemberProposal } from '../../../packages/cat-ride-dragon/src/handoff.mjs';
+import { readDragonMember } from '../../core/blueprint-evidence.mjs';
+import { collectRunReviews } from '../../core/dragon-review.mjs';
 import { dragonAction } from './blueprint.mjs';
 
 /**
@@ -227,6 +230,22 @@ export function createDragonBridgeDeps(opts = {}) {
         };
       }
       return resolved;
+    },
+
+    hostConversationId,
+    resolveGeminiModel: ({ workspace, dataDir: dir }) => resolveDragonEffectivePolicy({
+      workspace, dataDir: dir || dataDir,
+    }).settings.modules.quotaGuard.modelRouting.roles.l1Core,
+    readGeminiProposal: request => {
+      if (!hostConversationId || hostConversationId !== request.conversationId || request.dataDir !== dataDir
+        || conversationId && conversationId !== hostConversationId) return null;
+      const member = readDragonMember({ ...request, appDataDir });
+      return readMemberProposal(member, request);
+    },
+    collectRunReviews: request => {
+      if (!hostConversationId || hostConversationId !== request.conversationId || request.dataDir !== dataDir
+        || conversationId && conversationId !== hostConversationId) return [];
+      return collectRunReviews({ ...request, appDataDir });
     },
 
     workspaceKey: (workspace) => workspaceHash(workspace, { requireExists: false }),

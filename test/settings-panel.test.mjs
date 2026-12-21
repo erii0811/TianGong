@@ -758,6 +758,27 @@ test('G4 card: mounted panel reads isolated Sidecar, keeps disabled history, sup
       assert.match(byId('crd-status-notice').textContent, /仍有未审结/);
       assert.deepEqual(body.children[0].children.map(c => c.textContent), ['示例0', '执行中', '2/4', '3', '1.3s']);
       assert.doesNotMatch(card.textContent, /fixture-run|rollback|[A-Z]:\\/);
+      f.index([
+        f.row(1, { state: 'RUNNING', executor: 'gemini', nextExecutor: 'gpt' }),
+        f.row(2, { state: 'RUNNING', executor: 'gpt', failureStreak: 1,
+          handoffRule: { from: 'gpt', to: 'gemini', after: 2, sameIssue: false } }),
+        f.row(3, { executor: 'gemini', reviewer: 'dual', reviewStatus: { gemini: 'passed', gpt: 'pending' },
+          lastHandoff: { from: 'gpt', to: 'gemini', round: 1, automatic: true },
+          openIssueCount: 1, reason: 'independent_review_blocked' }),
+        f.row(4, { executor: 'gpt', reviewer: 'dual', reviewStatus: { gemini: 'pending', gpt: 'pending' },
+          reason: 'blueprint_repair_required' }),
+      ]);
+      byId('btn-crd-status-refresh').click();
+      await waitFor(() => body.children.length === 4);
+      assert.match(body.children[0].textContent, /本轮猫猫 · 下一轮龙娘/);
+      assert.match(body.children[1].textContent, /龙娘返修中/);
+      assert.match(body.children[1].textContent, /连续 2 轮未解决时转交猫猫/);
+      assert.match(body.children[2].textContent, /猫猫已复核 · 龙娘待复核/);
+      assert.match(body.children[2].textContent, /第 1 轮交回后，龙娘自动转交猫猫/);
+      assert.match(body.children[2].textContent, /1 项意见待处理.*复核未通过/);
+      assert.match(byId('crd-status-notice').textContent, /1 项意见待处理/);
+      assert.match(body.children[3].textContent, /蓝图已重开，需先返修再复核/);
+      assert.doesNotMatch(body.children[3].textContent, /待复核/);
       const region = byId('crd-status-region');
       assert.equal(region.getAttribute('tabindex'), '0');
       region.scrollTop = 90;
@@ -818,7 +839,12 @@ test('G4 lifecycle: delayed loading, incomplete counts, retry, refresh races, ta
   const caps = byId('subtab-guard-capabilities');
   const timers = [];
   const later = dom.windowObj.setTimeout;
-  dom.windowObj.setTimeout = (fn, ms) => { timers.push(ms); return later(fn, ms); };
+  let poll;
+  dom.windowObj.setTimeout = (fn, ms) => {
+    timers.push(ms);
+    if (ms === 5000) { poll = fn; return -1; }
+    return later(fn, ms);
+  };
   const settle = () => new Promise(resolve => setTimeout(resolve, 10));
   let unmounted = false;
   try {
@@ -844,6 +870,12 @@ test('G4 lifecycle: delayed loading, incomplete counts, retry, refresh races, ta
     assert.equal(byId('crd-status-running').textContent, '未知');
     assert.equal(byId('crd-status-pending').textContent, '至少 2 条');
     assert.match(notice.textContent, /数据不完整/);
+    poll();
+    assert.equal(pending.length, 1);
+    assert.match(notice.textContent, /数据不完整/);
+    pending.shift().resolve(response('当前进度'));
+    await waitFor(() => body.textContent.includes('当前进度'));
+    assert.equal(sr.activeElement, refresh);
     refresh.click();
     byId('subtab-guard-audit').click();
     pending.shift().resolve(response('失效子视图'));

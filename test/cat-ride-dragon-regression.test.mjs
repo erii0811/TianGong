@@ -1,7 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,23 @@ import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
 import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
 import { verifyMcpServer, verifyChild } from './helpers/m2-regression.mjs';
 import { git, sha256 } from './helpers/m2-replay.mjs';
+
+test('M3 常驻协议进入规则预算，技能正文更新不改变索引或 MCP 配置', () => {
+  const rules = readFileSync('rules/AGENTS.md');
+  assert.ok(rules.length <= 12000);
+  assert.equal(sha256(rules), '237afa57aa0fd5e00f0008e9a772298ef8d7c9dec78aeecf30512a22c29a51de');
+  assert.match(rules.toString(), /下一轮返修.*不得自签.*各新建只读会话独立全审同版.*改后重审/);
+  const paths = readdirSync('skills').map(name => 'skills/' + name + '/SKILL.md').filter(existsSync).sort();
+  const headers = paths.map(path => {
+    const body = readFileSync(path, 'utf8');
+    const header = body.match(/^---\n[\s\S]*?\n---\n/)?.[0];
+    assert.ok(header);
+    if (/^skills\/(ride-dragon|review|swarm-playbook)\//.test(path)) assert.match(body.slice(header.length), /## M3 /);
+    return path + '\n' + header;
+  });
+  assert.equal(sha256(headers.join('\n')), 'a43be44594aa1ca4b572bc5feffd851cb894da6b66334de0561fbdb1b76a6929');
+  assert.equal(sha256(readFileSync('mcp_config.json')), 'c7951bd0a7ceb948ed835e9eac9077600fb9620433352414238556c4172e176b');
+});
 
 test('G6 isolation: Git, Node and fixture children receive the same physical temporary root', () => {
   const canonical = realpathSync.native(tmpdir());

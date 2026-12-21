@@ -204,6 +204,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
       proxyMode: 'inherit_system',
       defaultSandbox: 'workspace-write',
       defaultWorkspaceMode: 'in-place',
+      roleSwitchEnabled: false,
+      externalReviewEnabled: false,
+      defaultExecutor: 'gpt',
+      defaultReviewer: 'auto',
       disableCodexMcp: true,
       autoDeleteThreadOnClose: false,
       extraDenyReadGlobs: [],
@@ -239,6 +243,8 @@ const VALID_DRAGON_REASONING_EFFORTS = new Set(['', 'low', 'medium', 'high', 'xh
 const VALID_DRAGON_PROXY_MODES = new Set(['inherit_system', 'none']);
 const VALID_DRAGON_SANDBOXES = new Set(['workspace-write', 'read-only']);
 const VALID_DRAGON_WORKSPACE_MODES = new Set(['in-place', 'worktree', 'patch-only']);
+const VALID_DRAGON_EXECUTORS = new Set(['gpt', 'gemini']);
+const VALID_DRAGON_REVIEWERS = new Set(['auto', 'dual', ...VALID_DRAGON_EXECUTORS]);
 const MAX_DRAGON_DENY_GLOBS = 64;
 const MAX_DRAGON_DENY_GLOB_LEN = 256;
 const DRAGON_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -691,6 +697,10 @@ export function sanitizeSettings(raw, opts = {}) {
         defaultWorkspaceMode: VALID_DRAGON_WORKSPACE_MODES.has(crd.defaultWorkspaceMode)
           ? crd.defaultWorkspaceMode
           : dcrd.defaultWorkspaceMode,
+        roleSwitchEnabled: toBool(crd.roleSwitchEnabled, dcrd.roleSwitchEnabled),
+        externalReviewEnabled: toBool(crd.externalReviewEnabled, dcrd.externalReviewEnabled),
+        defaultExecutor: VALID_DRAGON_EXECUTORS.has(crd.defaultExecutor) ? crd.defaultExecutor : dcrd.defaultExecutor,
+        defaultReviewer: VALID_DRAGON_REVIEWERS.has(crd.defaultReviewer) ? crd.defaultReviewer : dcrd.defaultReviewer,
         disableCodexMcp: toBool(crd.disableCodexMcp, dcrd.disableCodexMcp),
         autoDeleteThreadOnClose: toBool(crd.autoDeleteThreadOnClose, dcrd.autoDeleteThreadOnClose),
         extraDenyReadGlobs: sanitizeDragonDenyGlobs(crd.extraDenyReadGlobs),

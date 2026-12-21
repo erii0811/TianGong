@@ -353,7 +353,7 @@ test('天工演进本轮导出与 evidence 先脱敏再截断：evidence.json、
   // 经命令输出交给提炼会话的 evidence
   const outputs = [];
   for (const key of Object.keys(JSON.parse(evidenceText).clusters)) {
-    const code = await runEvolutionCli(['evidence', '--workspace', ws, '--cluster', key, '--app-data-dir', appDataDir, '--json'], { dataDir, stdout: (t) => outputs.push(t) });
+    const code = await runEvolutionCli(['evidence', '--workspace', ws, '--cluster', key, '--app-data-dir', appDataDir, '--json'], { dataDir, now, stdout: (t) => outputs.push(t) });
     assert.equal(code, 0);
   }
   assert.ok(outputs.join('\n').includes('sqlcmd'));

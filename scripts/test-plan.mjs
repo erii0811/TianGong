@@ -67,6 +67,10 @@ async function importers(root, files) {
 
 // 产物、浏览器脚本和静态资源主要经子进程、文件读取或内联加载，需要额外映射。
 const indirect = [
+  [/^(?:rules\/AGENTS\.md|skills\/(?:ride-dragon|review|swarm-playbook)\/SKILL\.md)$/, /^(cat-ride-dragon-regression|policy-drift|encoding-guard)\./],
+  [/^packages\/cat-ride-dragon\/src\/(?:instruction|reopen|handoff|roles|runner|contract|worktree|lock|store|candidate|writeback)\.mjs$/, /^cat-ride-dragon-(m3|guards|integration|worktree|blueprint|core)\./],
+  [/^(?:packages\/cat-ride-dragon\/src\/review(?:-transport)?|src\/(?:cli\/dragon-review-cli|core\/dragon-review)|test\/helpers\/dragon-review-fixture)\.mjs$/, /^(daily-review-guard|daily-review-reconciliation|blueprint-evidence|engineering-review|cat-ride-dragon-(m3|blueprint))\./],
+  [/^packages\/cat-ride-dragon\/src\/doctor\.mjs$/, /^cat-ride-dragon-panel\./],
   [/^(?:scripts\/(?:ci-audit|lib\/verification)\.mjs|test\/helpers\/(?:m2-(?:regression|acceptance-runner|local-gates|replay)|p2-acceptance-runner)\.mjs)$/, /^cat-ride-dragon-regression\./],
   [/^(?:\.github\/workflows\/|scripts\/(?:ci-|verify-|build-release|lib\/verification)|test\/helpers\/(?:m2-distribution|m2-acceptance|m2-local-gates|p2-acceptance)|(?:README(?:\.en)?|NOTICE-FORK|CONTRIBUTING|SECURITY|CHANGELOG)\.md|docs\/(?:upstream-map|codex-cli-compat)\.md|skills\/ride-dragon\/SKILL\.md)/, /^cat-ride-dragon-distribution\./],
   [/^src\/ui\/(?:app\.ts|cat-ride-dragon-.*\.ts|index\.html|styles\.css)$/, /^cat-ride-dragon-ui\./],
@@ -75,6 +79,8 @@ const indirect = [
   [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|fresh-env-e2e)\./],
   [/^src\/mcp\//, /^mcp-and-bundle\./],
   [/^src\/sidecar\/.*\.mjs$/, /^(sidecar-bridge|w3a-build-sidecar)\./],
+  [/^src\/cli\/blueprint-cli\.mjs$/, /^(blueprint|cat-ride-dragon-blueprint|swarm-package)\./],
+  [/^src\/cli\/catdragon-cli\.mjs$/, /^(cat-ride-dragon-(?:m3|guards|integration|blueprint|panel|distribution|regression)|daily-review-guard|daily-review-reconciliation)\./],
   [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|relay|fresh-env-e2e)\./],
   [/^scripts\/replay-memory-evolution\.mjs$/, /^w2b-replay\./],
   [/^scripts\/replay-evolution-labels\.mjs$/, /^w2a-rules-replay\./],

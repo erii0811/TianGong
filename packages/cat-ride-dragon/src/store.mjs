@@ -151,6 +151,44 @@ export function writeRunIndex(dataDir, indexObj) {
   atomicWriteJsonSync(getIndexFilePath(dataDir), normalized);
 }
 
+// Apply the same projection to new index entries and to untrusted index or
+// state files read by the panel. Never forward member IDs or raw reports.
+export function runRoleSummary(state) {
+  const result = {};
+  const parties = ['gemini', 'gpt'];
+  for (const field of ['executor', 'nextExecutor']) {
+    if (parties.includes(state[field])) result[field] = state[field];
+  }
+  if ([...parties, 'auto', 'dual'].includes(state.reviewer)) result.reviewer = state.reviewer;
+  if (['external_review_disabled', 'review_cli_unavailable'].includes(state.reviewWarning)) {
+    result.reviewWarning = state.reviewWarning;
+  }
+  if (Number.isSafeInteger(state.openIssueCount) && state.openIssueCount >= 0) result.openIssueCount = state.openIssueCount;
+  const rounds = state.maxRounds ?? 3;
+  const validRound = n => Number.isInteger(n) && Number.isInteger(rounds) && n > 0 && n < rounds && n <= 4;
+  if (state.failureStreak === 0 || validRound(state.failureStreak)) result.failureStreak = state.failureStreak;
+  const rule = state.handoffRule;
+  if (rule && parties.includes(rule.from) && parties.includes(rule.to) && rule.from !== rule.to &&
+      validRound(rule.after) && typeof rule.sameIssue === 'boolean') {
+    const { from, to, after, sameIssue } = rule;
+    result.handoffRule = { from, to, after, sameIssue };
+  }
+  const handoff = state.lastHandoff;
+  if (handoff && parties.includes(handoff.from) && handoff.to === result.executor && handoff.from !== handoff.to &&
+      typeof handoff.automatic === 'boolean' && validRound(handoff.round)) {
+    const { from, to, round, automatic } = handoff;
+    result.lastHandoff = { from, to, round, automatic };
+  }
+  for (const party of parties) {
+    const verdict = state.reviewStatus?.[party];
+    if (['pending', 'passed', 'failed'].includes(verdict)) {
+      result.reviewStatus ??= {};
+      result.reviewStatus[party] = verdict;
+    }
+  }
+  return result;
+}
+
 export function buildIndexEntry(state, summaryText = '') {
   return {
     runId: state.runId,
@@ -162,6 +200,7 @@ export function buildIndexEntry(state, summaryText = '') {
     workspaceMode: state.workspaceMode || 'in-place',
     sandbox: state.sandbox || 'workspace-write',
     currentRound: state.currentRound || 1,
+    ...runRoleSummary(state),
     maxRounds: state.maxRounds || 3,
     changedFileCount: state.changedFileCount || 0,
     durationMs: state.durationMs || 0,
@@ -189,7 +228,7 @@ export function upsertRunIndex(dataDir, entry) {
  * Checks whether a pending entry has exceeded the 7-day archive TTL.
  */
 export function isExpiredPending(entry, nowMs) {
-  if (!entry || entry.archived) return false;
+  if (!entry || entry.archived || entry.executor === 'gpt' || entry.executor === 'gemini') return false;
   if (!PENDING_GATE_STATES.includes(entry.state)) return false;
   const ts = Date.parse(entry.updatedAt || entry.createdAt || '');
   if (!Number.isFinite(ts)) return false;

@@ -21,14 +21,16 @@ import {
   toolCallKey
 } from './tool-result.mjs';
 import { acceptanceReceiptFields, evaluateAcceptanceRequirements } from './blueprint-acceptance.mjs';
-import { dragonAuthors, dragonCommandReceipt } from './dragon-proof.mjs';
+import { blueprintReviewPrompt, dragonAuthors, dragonCommandReceipt } from './dragon-proof.mjs';
+import { matchesReviewRead, verifiedDragonReviews } from './dragon-review.mjs';
+import { readRegular } from '../../packages/cat-ride-dragon/src/candidate.mjs';
 import { hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
 import { unwrapJsonString } from './insights-contract.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
-import { compareReview, describeReview, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
+import { compareReview, describeReview, reviewCandidate, sliceNeedsFinal, verifyDragonReviewCoverage } from './engineering-review.mjs';
 import { REPO_PROCESS_FILE_REL_PATHS } from './repo-tiangong.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -106,8 +108,21 @@ function creationReceipt(body, args) {
   } catch { return null; }
 }
 
+function delegationBody(args) {
+  const fields = ['Prompt', 'prompt', 'Task', 'task', 'Message', 'message', 'Instructions', 'instructions'];
+  const present = fields.filter(k => Object.hasOwn(args, k));
+  if (String(unwrapJsonString(args.Role ?? args.role)).trim() === 'M3 Review') {
+    // Do not ignore a second free-form channel that could include another
+    // reviewer's opinion alongside an otherwise valid frozen prompt.
+    if (present.length !== 1 || ['Role','TypeName','Model'].some(k => k in args && k[0].toLowerCase() + k.slice(1) in args)
+      || Object.keys(args).some(k => ![...fields, 'TypeName', 'typeName', 'Role', 'role',
+      'Model', 'model'].includes(k)) || ['Model','model'].some(k => k in args && !/^[\w.-]+$/.test(args[k]))) return '';
+  }
+  return String(args[present[0]] || '');
+}
+
 // 多工具无编号时只接受宿主的连续、有序、等长批次。缺项不把下一轮成功借给上一轮。
-export function collectBlueprintReceipts(entries, root) {
+export function collectBlueprintReceipts(entries, root, { delegation = false, patchReads = false } = {}) {
   const out = [];
   let batch, pending = [], requests = [];
   const bgCommandsByTaskId = new Map(); // taskId -> { command, cwd, model, at }
@@ -134,7 +149,7 @@ export function collectBlueprintReceipts(entries, root) {
     if (entry.type === 'PLANNER_RESPONSE') {
       incomplete();
       pending = [];
-      requests = (entry.tool_calls || []).map(call => ({ ...call, model: entry.model,
+      requests = (entry.tool_calls || []).map(call => ({ ...call, model: entry.model, truncated: Boolean(entry.truncated_fields?.length),
         at: Date.parse(entry.created_at), callKey: toolCallKey(call.id ?? call.tool_call_id) }));
       batch = pendingToolBatch(requests);
       continue;
@@ -163,6 +178,9 @@ export function collectBlueprintReceipts(entries, root) {
           patches: [],
           path: '',
           ...(!isTruncated ? acceptanceReceiptFields(header.body) : {}),
+          ...(entry.type === 'TASK_COMPLETION' && !tracked.ambiguous && (passed || explicitCode === 3) && !isTruncated &&
+            /catdragon/i.test(tracked.command) && extractBackgroundTaskId(rawBody) === taskId
+            ? dragonCommandReceipt(tracked.command, header.body, explicitCode) : {}),
           command: tracked.command,
           cwd: tracked.cwd,
           report: ''
@@ -193,8 +211,11 @@ export function collectBlueprintReceipts(entries, root) {
     const command = lowerName === 'run_command';
     const cls = classifyToolResult(entry, { command });
     const range = lowerName === 'read_file' && /^Showing lines (\d+)-(\d+) of (\d+)\b/.exec(header.body);
+    const fullRead = (delegation || patchReads) && range &&
+      header.body + entry.content.slice(entry.content.trimEnd().length);
     const explicitExit = entry.exit_code ?? entry.exitCode ?? (command ? commandExitCode(header.body) : null);
-    const contentTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
+    const contentTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || '')
+      || ((delegation || patchReads) && (call.truncated || call.truncated_fields?.length)));
     const passed = entry.status === 'DONE' && cls === 'completed' &&
       (!command || (explicitExit === 0 && !contentTruncated)) &&
       (lowerName !== 'read_file' || Boolean(range && !contentTruncated));
@@ -204,7 +225,7 @@ export function collectBlueprintReceipts(entries, root) {
     if (command && cls === 'started') {
       const taskId = String(entry.task_id ?? entry.taskId ?? extractBackgroundTaskId(header.body)).trim();
       if (taskId) {
-        bgCommandsByTaskId.set(taskId, { command: cmd, cwd, model, at });
+        bgCommandsByTaskId.set(taskId, { command: cmd, cwd, model, at, ambiguous: bgCommandsByTaskId.has(taskId) });
         batch.remaining.delete(call);
       }
     }
@@ -243,20 +264,27 @@ export function collectBlueprintReceipts(entries, root) {
         name: lowerName === 'call_mcp_tool' && writePaths.length === 1 ? 'fast_apply_edits' : name,
         model, at, passed, patches,
         ...(name === 'invoke_subagent' && passed ? { created: creationReceipt(header.body, args) } : {}),
-        ...(name === 'send_message' && passed && typeof args.Message === 'string' && args.Message.trim()
+        ...(name === 'send_message' && passed && args.Recipient
           ? { recipient: digest(String(unwrapJsonString(args.Recipient || ''))) } : {}),
         ...(Number.isFinite(readBoardSince) ? { readBoardSince } : {}),
         ...(readBoardChannel ? { readBoardChannel } : {}),
         completedAt,
         ...(range ? { range: range.slice(1).map(Number) } : {}),
+        // Ephemeral only. The line range does not prove which version was read.
+        ...(fullRead && passed && fullRead.includes('\n') ? { readBody: fullRead.slice(fullRead.indexOf('\n') + 1) } : {}),
+        ...((delegation || patchReads) && range && typeof args.Path === 'string' && args.Path
+          ? { fileDigest: digest(resolve(root, args.Path.startsWith('file:') ? fileURLToPath(args.Path) : args.Path)) } : {}),
         path: writePaths[0] ?? local(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
         command: cmd,
         ...(command && cls === 'started' ? { started: true } : {}),
         ...(command && !contentTruncated ? acceptanceReceiptFields(header.body) : {}),
-        ...(command && passed && !contentTruncated && /catdragon/i.test(cmd) ? dragonCommandReceipt(cmd, header.body) : {}),
+        ...(command && (passed || (entry.status === 'DONE' && explicitExit === 3)) && !contentTruncated &&
+          /catdragon/i.test(cmd) ? dragonCommandReceipt(cmd, header.body, explicitExit) : {}),
         cwd,
         skipped: command && /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(entry.content),
-        report: name === 'post_message' ? String(args.text || '').trim() : ''
+        report: contentTruncated ? '' : name === 'post_message' ? String(args.text || '').trim()
+          : (delegation || patchReads) && name === 'send_message' ? String(args.Message || '')
+          : (delegation || patchReads) && name === 'invoke_subagent' ? delegationBody(args) : ''
       });
     }
 
@@ -303,14 +331,14 @@ function readDescriptor(row, dir) {
   return descriptor.subagentDescriptor;
 }
 
-function readMember(row, dir, root) {
+function readMember(row, dir, root, opts) {
   if (!/^[\w-]+$/.test(row.conversationId)) throw Error();
   const file = join(dir, 'brain', row.conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
   requirePlainPath(file);
   if (statSync(file).size > 32 * 1024 * 1024) throw Error();
   const entries = readFileSync(file, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const replies = entries.filter(e => e.type === 'PLANNER_RESPONSE');
-  const receipts = collectBlueprintReceipts(entries, root);
+  const receipts = collectBlueprintReceipts(entries, root, opts);
   // 只有根会话的完整、单独用户输入可以签认；引文、工具输出、子成员消息与重复转述均不算。
   const signoffs = [], authorizations = [], revisions = [];
   if (!row.parentConversationId) for (const e of entries) {
@@ -333,6 +361,30 @@ function readMember(row, dir, root) {
 
 const readOnly = new Set(['read_file', 'list_dir', 'grep_search', 'find_by_name', 'read_board', 'post_message', 'swarm_wait', 'view_file', 'search_files', 'update_focus']);
 const writes = ALL_WRITE_TOOLS;
+
+// 仅在核验指定成员时读取委托正文。正文和工作区外的文件名均不写进蓝图、面板或审计。
+export function readDragonMember({ conversationId, memberId, workspaceRoot, appDataDir, replay = false }) {
+  try {
+    if (!conversationId || !memberId || !workspaceRoot || memberId === conversationId) return null;
+    const rows = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 2 });
+    const root = rows.find(row => row.conversationId === conversationId);
+    const child = rows.find(row => row.conversationId === memberId);
+    if (!root?.projectId || root.parentConversationId || (!replay && root.killed) || root.isForked ||
+        child?.parentConversationId !== conversationId || child.projectId !== root.projectId || child.isForked ||
+        child.isRunning || child.notFullyIdle || child.status !== 'CASCADE_RUN_STATUS_IDLE' ||
+        rows.some(r => r.parentConversationId === memberId) ||
+        [root, child].some(row => row.workspaceUris.length !== 1 ||
+          relative(resolve(workspaceRoot), fileURLToPath(row.workspaceUris[0])))) return null;
+    const read = row => readMember(row, getAntigravityRoot(appDataDir), workspaceRoot, { delegation: true });
+    const member = read(child);
+    const delegations = read(root).receipts.filter(r => r.passed &&
+      (r.created?.id === member.id || r.recipient === member.id));
+    const created = delegations.filter(r => r.created);
+    if (created.length !== 1 || !member.descriptor || created[0].created.role !== member.descriptor.role ||
+        created[0].created.typeName !== member.descriptor.typeName || member.first < created[0].at) return null;
+    return { ...member, delegations };
+  } catch { return null; }
+}
 
 function isWriteToolName(name) {
   return writes.has(String(name || '').trim().toLowerCase());
@@ -502,29 +554,69 @@ function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   return { coordinator, allCoordinators, allowedRoots, allowedRootHashes, created, owns };
 }
 
-function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles }) {
+// The host's line count alone cannot identify a candidate. Re-read only the
+// authorized material and compare each actual response before counting it.
+function frozenNativePaths({ member, members, review, authors, checkpoint, changedSet }) {
+  const root = members.find(m => m.id === digest(member.parent));
+  const assigned = root?.receipts.filter(r => r.created?.id === member.id || r.recipient === member.id) || [];
+  const [creation] = assigned;
+  const validPrompts = new Set([checkpoint.digest, ...authors.map(a => blueprintReviewPrompt(a, checkpoint.digest))]);
+  if (assigned.length !== 1 || !creation?.passed || !validPrompts.has(creation.report) ||
+      creation.created?.role !== 'M3 Review' || creation.created.typeName !== 'research' ||
+      member.descriptor?.role !== 'M3 Review' || member.descriptor.typeName !== 'research' ||
+      !(creation.at >= checkpoint.at && member.first >= creation.at) ||
+      member.tools.length !== member.receipts.length || member.receipts.at(-1) !== review ||
+      (review.name === 'send_message' && review.recipient !== root.id)) return null;
+  const reads = [];
+  const covered = new Map();
+  const workspace = authors[0].workspace;
+  for (const r of member.receipts.slice(0, -1)) {
+    if (r.name !== 'read_file' || !(r.at >= member.first && r.completedAt <= review.at)) return null;
+    const patch = authors.find(a => a.patch.fileDigest === r.fileDigest);
+    if (!patch && !changedSet.has(r.path) && !authors.some(a => a.inputs.includes(r.path))) return null;
+    const path = patch ? patch.patchPath : resolve(workspace, r.path);
+    if (digest(path) !== r.fileDigest) return null;
+    const file = readRegular(path);
+    const expected = patch ? patch.patch.fingerprint : authors.find(a => a.expected.has(r.path))?.expected.get(r.path);
+    if (expected !== undefined && expected !== file.fingerprint || !matchesReviewRead(r, file.bytes)) return null;
+    reads.push({ ...r, path: r.fileDigest });
+    // Optional approved context never substitutes for the files being reviewed.
+    if (patch) covered.set(r.fileDigest, patch.files);
+    else if (changedSet.has(r.path)) covered.set(r.fileDigest, [r.path]);
+  }
+  return reviewedFiles(reads, review.at).flatMap(id => covered.get(id) || []).map(normPathKey);
+}
+
+function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, external }) {
   const rootSet = allowedRoots || new Set([root]);
   const rootHashSet = allowedRootHashes || new Set([digest(root)]);
   const changedKeySet = new Set([...changedSet].map(normPathKey));
+  const authors = [...external?.values() || []].filter(a => a.rounds);
   const reports = [];
   for (const m of members) {
     if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
     if (disallowedIds.has(m.id) || disallowedNames.has(String(m.name || '').toLowerCase())) continue;
     const current = (m.receipts || []).filter(r => r.at >= checkpoint.at && r.passed);
-    const verdicts = current.filter(r => r.name === 'post_message' && typeof r.report === 'string' && r.report.startsWith('TG-REVIEW ' + digestId + ' '));
+    const verdicts = current.filter(r => r.name === 'post_message' && r.report?.startsWith('TG-REVIEW ' + digestId + ' ')
+      || authors.length && r.name === 'send_message' && r.report?.startsWith('M3 ' + digestId + ' '));
     // 仅对当前快照（digestId）实际发表过审查结论的成员执行只读与模型核验，避免跨切片受控转修过的旧 reviewer-N 污染无关切片
     if (!verdicts.length) continue;
     if (m.models.length !== 1 || m.models[0] !== roles.codeReviewer) continue;
-    if ((m.tools || []).some(t => isWriteToolName(t) || !readOnly.has(t))) {
+    if ((m.tools || []).some(t => isWriteToolName(t) || !readOnly.has(t) && !(authors.length && t === 'send_message'))) {
       return { error: '审查成员使用了可写或未核实能力，不能自行放行' };
     }
-    if (verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
+    if (verdicts.some(r => !r.report.replaceAll('\r\n','\n').startsWith(r.name === 'send_message'
+      ? 'M3 ' + digestId + ' approve\n' : 'TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
         r.report.split('\n').slice(1).join('').trim().length < 10)) {
       return { error: '独立审查尚未清零，请修复缺陷并在新快照由全新独立成员复核' };
     }
     const report = verdicts.at(-1);
     if (!report) continue;
-    const paths = reviewedFiles(current, report.at);
+    const controlled = authors.length && (report.name === 'send_message' || current.some(r => r.name === 'read_file'
+      && authors.some(a => a.files.some(p => normPathKey(p) === normPathKey(r.path)) || a.patch.fileDigest === r.fileDigest)));
+    const paths = controlled ? frozenNativePaths({ member: m, members, review: report, authors, checkpoint, changedSet })
+      : reviewedFiles(current, report.at);
+    if (!paths) continue;
     for (const r of current) {
       if (r.patches?.length && (r.completedAt ?? r.at) <= report.at) paths.push(...r.patches.map(normPathKey));
     }
@@ -541,6 +633,9 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       first: m.first,
       at: report.at,
       paths: [...new Set(paths)],
+      gemini: /^gemini-/i.test(m.models[0]),
+      exposed: m.tools?.includes('read_board') || current.some(r => r.name === 'post_message' &&
+        r.report?.startsWith('TG-REVIEW ') && !verdicts.includes(r)),
       boardHistoryRead,
       independenceLevel: 'new_member_independent_review'
     });
@@ -585,6 +680,7 @@ export function evaluateSliceEvidence({
   workspaceRoot,
   requireFinal = false,
   external = new Map(),
+  dragonReviews = [],
   reviewPlan = null
 }) {
   const targetFiles = Array.isArray(snapshot?.scopedFiles) ? snapshot.scopedFiles : (snapshot?.files || []);
@@ -602,9 +698,14 @@ export function evaluateSliceEvidence({
         !author.files.every(path => targetFiles.includes(path) && match(path, slice.writeScopes))) {
       return missing('外部实施凭据缺失或与当前切片不一致');
     }
-    authors.add(author.id);
+    if (author.rounds) {
+      for (const row of author.rounds) if (row.wrote) authors.add(row.memberId);
+    } else authors.add(author.id);
   }
   const repairers = new Set();
+  for (const row of author?.rounds || []) {
+    if (row.round > 1 || !row.wrote) repairers.add(row.memberId);
+  }
   const disallowedNames = new Set();
   for (const item of (Array.isArray(repairAuthorized) ? repairAuthorized : [])) {
     if (typeof item === 'string' && item.trim()) {
@@ -683,8 +784,16 @@ export function evaluateSliceEvidence({
 
   const disallowedIds = new Set([...authors, ...repairers, ...allowedRootHashes]);
   const context = { members, root, allowedRoots, allowedRootHashes, disallowedIds, disallowedNames, roles };
-  const { reports, error } = collectVerifiedReviewReports({ ...context, checkpoint, digestId, changedSet: new Set(targetFiles) });
+  const { reports, error } = collectVerifiedReviewReports({ ...context, external, checkpoint, digestId, changedSet: new Set(targetFiles) });
   if (error) return missing(error);
+  let reviewByProvider;
+  if (author?.rounds) {
+    const coverage = verifyDragonReviewCoverage({ external: new Map([[slice.id, author]]), native: reports, dragonReviews,
+      checkpoint, excludedIds: disallowedIds, members });
+    if (!coverage.ok) return missing(coverage.message);
+    reviewByProvider = coverage.reviewByProvider;
+    reports.push(...coverage.reports);
+  }
 
   const initial = reports.filter(r => !r.final);
   const count = phase?.stages?.review?.strategy === 'dual' ? 2 : 1;
@@ -723,6 +832,7 @@ export function evaluateSliceEvidence({
       return [m.id, !model || l1 === l2 ? null : l1 ? 'L1' : 'L2'];
     })),
     repairers: [...repairers],
+    ...(reviewByProvider ? { reviewByProvider } : {}),
     reviewers: reports.map(r => r.id),
     boardHistoryRead: reports.some(r => r.boardHistoryRead),
     independenceLevel: 'new_member_independent_review'
@@ -743,6 +853,7 @@ export function evaluateBlueprintEvidence({
   repairAuthorized = [],
   attempts = [],
   external = new Map(),
+  dragonReviews = [],
   otherPhaseMemberNames = null,
   phaseScopes = null
 }) {
@@ -784,7 +895,9 @@ export function evaluateBlueprintEvidence({
           !author.files.every(path => snapshot.files.includes(path) && match(path, slice.writeScopes))) {
         return missing('外部实施凭据缺失或与当前阶段不一致');
       }
-      authors.add(author.id);
+      if (author.rounds) {
+        for (const row of author.rounds) authors.add(row.memberId);
+      } else authors.add(author.id);
       for (const path of author.files) externalFiles.add(normPathKey(path));
       continue;
     }
@@ -850,12 +963,18 @@ export function evaluateBlueprintEvidence({
     allowedRootHashes,
     checkpoint,
     digestId: id,
+    external,
     changedSet: changed,
     disallowedIds: new Set([...authors, ...allowedRootHashes]),
     disallowedNames,
     roles
   });
   if (error) return missing(error);
+
+  const coverage = verifyDragonReviewCoverage({ external, native: reports, dragonReviews, checkpoint,
+    excludedIds: new Set([...authors, ...allowedRootHashes]), members });
+  if (!coverage.ok) return missing(coverage.message);
+  reports.push(...coverage.reports);
 
   const initial = reports.filter(r => !r.final);
   const covers = list => snapshot.files.every(path => list.some(r => r.paths.includes(normPathKey(path))));
@@ -1068,6 +1187,12 @@ export function recoverMigratedSlice(before, bp, phase, slice, options) {
   return migration;
 }
 
+function sliceReceipt(bp, slice, outputDigest, { authors, reviewers, reviewByProvider }) {
+  const fields = [bp.id, slice.id, outputDigest, authors, reviewers, slice.verifyCmd];
+  if (reviewByProvider) fields.push([reviewByProvider.gemini || '', reviewByProvider.gpt || '']);
+  return digest(fields);
+}
+
 export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceIds } = {}) {
   if (bp.version !== 3) return missing('旧工程须先安全迁移');
   const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
@@ -1087,7 +1212,7 @@ export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceId
       const record = getStateKey(sliceEvidenceKey(bp, slice), {dataDir,now});
       const ev = bp.runtime.sliceEvidence[slice.id];
       if (!hasAcceptedSlice(bp,slice) || !record?.receiptRef || record.receiptRef !== ev.receiptRef || record.checkpoint?.digest !== ev.outputDigest ||
-          record.receiptRef !== digest([bp.id, slice.id, ev.outputDigest, ev.authors, ev.reviewers, slice.verifyCmd])) return missing('切片缺少当前批准版本的验收凭据：' + slice.id);
+          record.receiptRef !== sliceReceipt(bp, slice, ev.outputDigest, ev)) return missing('切片缺少当前批准版本的验收凭据：' + slice.id);
       const snapshot = sliceSnapshot(bp,phase,slice,phaseStored,roles,match);
       if (!snapshot.ok || snapshot.scopedDigest !== ev.outputDigest) return missing('切片证据过期，重新交回并复核：' + slice.id);
     }
@@ -1155,6 +1280,35 @@ export function readIncrementalReview(bp, { dataDir, now = Date.now(), match } =
   return { lines, items };
 }
 
+// Rebuild the external proof first. Never let a caller supply its own scope,
+// authors, role choice, review count or reviewer identities from blueprint JSON.
+export function verifiedDragonAuthors(bp, phase, slices, { dataDir, appDataDir, match }, members) {
+  if (!members) {
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) throw Error('DRAGON_HOST_MISMATCH');
+    members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot));
+  }
+  return dragonAuthors(bp, phase, slices, { dataDir, match,
+    readMember: (conversationId, memberId) => readDragonMember({ conversationId, memberId,
+      workspaceRoot: bp.workspaceRoot, appDataDir, replay: true })
+  }, members);
+}
+
+function engineeringReviewInputs(bp, phase, slices, members, checkpoint, { dataDir, appDataDir, match }) {
+  const external = verifiedDragonAuthors(bp, phase, slices, { dataDir, appDataDir, match }, members);
+  const byId = new Map();
+  const conversationId = bp.activeConversationId;
+  const root = members.find(m => m.id === digest(conversationId));
+  for (const author of external.values()) {
+    if (!author.rounds) continue;
+    const reports = verifiedDragonReviews({ dataDir, workspace: bp.workspaceRoot, conversationId,
+      receipts: root?.receipts || [], files: author.files, inputs: author.inputs, candidateDigest: checkpoint.digest,
+      after: checkpoint.at, round: (checkpoint.repairs || 0) + 1 });
+    for (const report of reports) byId.set(report.id, report);
+  }
+  return { external, dragonReviews: [...byId.values()] };
+}
+
 export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now }) {
   try {
     const root = bp.activeConversationId;
@@ -1193,15 +1347,18 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     if (!checkpoint || checkpoint.digest !== snapshot.scopedDigest) {
       return missing(`切片 ${slice.id} 局部变更已变化，请重新生成切片快照并复核`);
     }
+    if (stage === 'review-target') {
+      return { ok: true, checkpoint, files: snapshot.scopedFiles };
+    }
 
     const family = collectBlueprintFamilyRows(bp, { appDataDir });
     if (!family) return missing('宿主会话、项目或工作区不一致');
-    const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot));
+    const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot, { patchReads: Boolean(slice.executor) }));
     const sliceEv = bp.runtime?.sliceEvidence?.[slice.id];
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
       ? incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored.previousReview, { dataDir, now, match }) : null;
     const proof = evaluateSliceEvidence({
-      external: dragonAuthors(bp, phase, [slice], { dataDir, match }, members),
+      ...engineeringReviewInputs(bp, phase, [slice], members, checkpoint, { dataDir, appDataDir, match }),
       slice,
       phase,
       members,
@@ -1218,7 +1375,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint)
     });
     if (!proof.ok) return proof;
-    proof.receiptRef = digest([bp.id, slice.id, proof.scopedDigest, proof.authors, proof.reviewers, slice.verifyCmd]);
+    proof.receiptRef = sliceReceipt(bp, slice, proof.scopedDigest, proof);
     if (stage === 'accept' && bp.version === 3) {
       const candidate = checkpoint.repairs === 0 && reviewCandidate(bp, phase, slice, snapshot, checkpoint);
       const acceptedReview = candidate ? {
@@ -1316,7 +1473,11 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       return { ok: true };
     }
     if (!checkpoint || checkpoint.digest !== phase.checkpoint?.digest || checkpoint.at !== phase.checkpoint.at) return missing('执行板与本机验收快照不一致');
-    const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot));
+    if (stage === 'review-target') {
+      return { ok: snapshot.digest === checkpoint.digest, checkpoint, files: snapshot.files };
+    }
+    const patchReads = phaseSlices.some(s => s.executor);
+    const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot, { patchReads }));
     const phaseSliceIds = new Set(phaseSlices.map(s => s.id));
     const repairAuthorized = [];
     for (const sid of phaseSliceIds) {
@@ -1342,7 +1503,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       }
     }
     const proof = evaluateBlueprintEvidence({
-      external: dragonAuthors(bp, phase, phaseSlices, { dataDir, match }, members),
+      ...engineeringReviewInputs(bp, phase, phaseSlices, members, checkpoint, { dataDir, appDataDir, match }),
       phase, members, root: family.root, previousRoots: family.previousRoots, roles, snapshot, checkpoint, stage: stage === 'production' ? 'verify' : stage, match, workspaceRoot: bp.workspaceRoot,
       repairAuthorized, attempts: phaseAttempts, otherPhaseMemberNames, phaseScopes
     });

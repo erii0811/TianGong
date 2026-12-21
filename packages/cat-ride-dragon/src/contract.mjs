@@ -4,6 +4,7 @@
  * Zero external dependencies (Node.js built-ins only).
  */
 
+import { validHandoffRule } from './instruction.mjs';
 import { statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import {
@@ -294,6 +295,22 @@ export function validateTaskContract(raw, opts = {}) {
   const verifyCommands = validateStringArray(raw.verifyCommands, 'verifyCommands', errors);
 
   const workspaceMode = raw.workspaceMode ?? DEFAULT_SETTINGS.defaultWorkspaceMode;
+  const roles = {};
+  if (raw.handoffRule !== undefined || raw.executor !== undefined || raw.reviewer !== undefined || raw.roleVersion !== undefined) {
+    if (raw.roleVersion !== undefined && raw.roleVersion !== 1) {
+      errors.push({ field: 'roleVersion', message: 'Unsupported role contract.' });
+    }
+    if (raw.executor !== undefined && !['gpt', 'gemini'].includes(raw.executor)) {
+      errors.push({ field: 'executor', message: 'Expected gpt or gemini.' });
+    }
+    if (raw.reviewer !== undefined && !['auto', 'gemini', 'gpt', 'dual'].includes(raw.reviewer)) {
+      errors.push({ field: 'reviewer', message: 'Expected auto, gemini, gpt or dual.' });
+    }
+    if (workspaceMode !== 'worktree' || !conversationId || !verifyCommands.length) {
+      errors.push({ field: 'roles', message: 'Role assignments require worktree, conversationId and verification.' });
+    }
+    Object.assign(roles, { roleVersion: 1, executor: raw.executor ?? 'gpt', reviewer: raw.reviewer ?? 'auto' });
+  }
   if (Object.hasOwn(raw, 'executionRoot')) {
     errors.push({ field: 'executionRoot', message: 'Only the runner may select an execution directory.' });
   }
@@ -324,6 +341,11 @@ export function validateTaskContract(raw, opts = {}) {
   }
 
   const maxRounds = raw.maxRounds ?? DEFAULT_SETTINGS.maxRounds;
+  if (raw.handoffRule !== undefined) {
+    if (!validHandoffRule(raw.handoffRule, roles.executor, maxRounds)) {
+      errors.push({ field: 'handoffRule', message: 'Expected an opposite executor and room for at least one repair after the threshold.' });
+    } else roles.handoffRule = { ...raw.handoffRule };
+  }
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 5) {
     errors.push({ field: 'maxRounds', message: 'maxRounds must be an integer between 1 and 5.' });
   }
@@ -373,6 +395,7 @@ export function validateTaskContract(raw, opts = {}) {
 
   const contract = {
     contractVersion: 1,
+    ...roles,
     runId: raw.runId,
     conversationId,
     ...(sliceId ? { sliceId } : {}),

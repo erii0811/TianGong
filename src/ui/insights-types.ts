@@ -1239,6 +1239,8 @@ export type CatRideDragonProxyMode = 'inherit_system' | 'none';
 export type CatRideDragonSandbox = 'workspace-write' | 'read-only';
 export type CatRideDragonWorkspaceMode = 'in-place' | 'worktree' | 'patch-only';
 export type CatRideDragonLoginStatus = 'logged_in' | 'not_logged_in' | 'unknown';
+export type CatRideDragonParty = 'gemini' | 'gpt';
+export type CatRideDragonReviewer = CatRideDragonParty | 'auto' | 'dual';
 
 export interface CatRideDragonSettings {
   schemaVersion: number;
@@ -1252,6 +1254,10 @@ export interface CatRideDragonSettings {
   proxyMode: CatRideDragonProxyMode;
   defaultSandbox: CatRideDragonSandbox;
   defaultWorkspaceMode: CatRideDragonWorkspaceMode;
+  roleSwitchEnabled: boolean;
+  externalReviewEnabled: boolean;
+  defaultExecutor: CatRideDragonParty;
+  defaultReviewer: CatRideDragonReviewer;
   disableCodexMcp: boolean;
   autoDeleteThreadOnClose: boolean;
   extraDenyReadGlobs: string[];
@@ -1266,6 +1272,13 @@ export interface CatRideDragonSettings {
 export interface CatRideDragonDoctorResponse {
   ok: boolean;
   busy?: boolean;
+  workspaces?: { key: string; name: string }[];
+  workspaceKey?: string;
+  dispatchReady?: boolean | null;
+  dispatchReason?: string;
+  reviewWarning?: 'external_review_disabled' | 'review_cli_unavailable';
+  pendingReviews?: Partial<Record<CatRideDragonParty, number>>;
+  openIssues?: number;
   checkedAt: string;
   nodeVersion: string;
   gitVersion: string;
@@ -1279,7 +1292,20 @@ export interface CatRideDragonDoctorResponse {
   error?: string;
 }
 
-export interface CatRideDragonRunItem {
+export interface CatRideDragonRunRoles {
+  executor?: CatRideDragonParty;
+  nextExecutor?: CatRideDragonParty;
+  reviewer?: CatRideDragonReviewer;
+  reviewStatus?: Partial<Record<CatRideDragonParty, 'pending' | 'passed' | 'failed'>>;
+  reviewWarning?: CatRideDragonDoctorResponse['reviewWarning'];
+  openIssueCount?: number;
+  failureStreak?: number;
+  handoffRule?: { after: number; from: CatRideDragonParty; to: CatRideDragonParty; sameIssue: boolean };
+  lastHandoff?: { round: number; from: CatRideDragonParty; to: CatRideDragonParty; automatic: boolean };
+  waitReason?: string;
+}
+
+export interface CatRideDragonRunItem extends CatRideDragonRunRoles {
   runId: string;
   wsHash: string;
   workspaceName: string;
@@ -1318,8 +1344,9 @@ export interface CatRideDragonStatusResponse {
     total: number | null;
     pending: number | null;
     running: number | null;
+    openIssues?: number;
   };
-  runs: Pick<CatRideDragonRunItem, 'workspaceName' | 'status' | 'round' | 'maxRounds' |
+  runs: Pick<CatRideDragonRunItem, keyof CatRideDragonRunRoles | 'workspaceName' | 'status' | 'round' | 'maxRounds' |
     'changedFilesCount' | 'durationMs' | 'archived'>[];
 }
 

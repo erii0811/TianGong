@@ -52,11 +52,11 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     return id;
   }
   member();
-  function receipt(id, name, args, content, actualModel = model) {
+  function receipt(id, name, args, content, actualModel = model, startedAt) {
     const dir = join(appDataDir, 'brain', id, '.system_generated', 'logs');
     mkdirSync(dir, { recursive: true });
     const entries = [
-      { type: 'PLANNER_RESPONSE', model: actualModel, created_at: new Date(++now).toISOString(), tool_calls: [{ name, args }] },
+      { type: 'PLANNER_RESPONSE', model: actualModel, created_at: new Date(startedAt ?? ++now).toISOString(), tool_calls: [{ name, args }] },
       { type: 'GENERIC', status: 'DONE', created_at: new Date(++now).toISOString(), content }
     ];
     const body = entries.map(e => JSON.stringify(e)).join('\n') + '\n';

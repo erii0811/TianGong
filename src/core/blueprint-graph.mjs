@@ -25,6 +25,18 @@ export function hasAcceptedSlice(bp, slice) {
   const ev = bp.runtime?.sliceEvidence?.[slice.id];
   if (slice.status !== 'accepted' || ev?.invalidated) return false;
   if (bp.kind !== 'engineering') return true;
+  if (slice.executor === 'catdragon') {
+    const grants = bp.runtime.attempts?.find(a => a.sliceId === slice.id && a.status === 'handed_back')?.roundGrants;
+    if (grants || ev?.reviewByProvider) {
+      const sides = Object.values(ev?.reviewByProvider || {});
+      if (!grants?.length || !sides.length || new Set(sides).size !== sides.length ||
+          !sides.every(id => ev.reviewers?.includes(id)) ||
+          grants.some((g, i) => g.round !== i + 1 || !digestPattern.test(g.grantDigest) ||
+            !digestPattern.test(g.returnDigest) || typeof g.wrote !== 'boolean')) return false;
+      const writers = new Set(grants.filter(g => g.wrote).map(g => g.executor));
+      if (writers.size > 1 && (!ev.reviewByProvider.gemini || !ev.reviewByProvider.gpt)) return false;
+    }
+  }
   return !requiresMigration(bp) && ev?.reviewStatus === 'passed' && ev.verifyPassed === true && ev.verifyCmd === slice.verifyCmd &&
     ev.independenceLevel === 'new_member_independent_review' && digestPattern.test(ev.outputDigest) && digestPattern.test(ev.receiptRef) &&
     ev.authors?.length > 0 && ev.reviewers?.length > 0 && ev.reviewers.every(id => digestPattern.test(id) &&

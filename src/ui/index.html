@@ -1291,10 +1291,10 @@
 
                       <!-- 猫猫骑龙（Codex CLI 外部攻坚） -->
                       <fieldset class="card card-wide" id="fs-cat-ride-dragon">
-                        <legend>猫猫骑龙（Codex CLI 外部攻坚）</legend>
+                        <legend>猫猫骑龙（Gemini 与 Codex 协作）</legend>
 
                         <div class="crd-card-head">
-                          <p class="card-desc">由当前 Gemini 会话担任主控骑手冻结契约并独立审查，调度本机官方 Codex CLI 在隔离沙箱内实现代码与验证。</p>
+                          <p class="card-desc">指定猫猫（Gemini）或龙娘（GPT）攻坚，单独选择复核方。主规划负责调度与验收，作者和获准返修的成员须回避独立复核。</p>
                           <button type="button" id="btn-crd-reset" class="btn btn-sm btn-ghost">恢复本区默认</button>
                         </div>
 
@@ -1308,6 +1308,41 @@
                           </div>
 
                           <div id="cat-ride-dragon-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-role-switch">允许指定分工与轮次交接</label>
+                                <span id="crd-role-switch-hint" class="hint">选择 worktree 模式后，可在单个任务中指定「猫猫攻坚，龙娘复核」。本轮交回后，如需返修才换人。</span>
+                              </div>
+                              <input id="crd-role-switch" name="catRideDragon.roleSwitchEnabled" type="checkbox" switch aria-describedby="crd-role-switch-hint">
+                            </div>
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-external-review">允许采信龙娘独立复核</label>
+                                <span id="crd-external-review-hint" class="hint">仅限已信任的工作区。缺少独立会话、实际模型或完整覆盖证据时，报告仅供参考。关闭后保留已要求的复核。</span>
+                              </div>
+                              <input id="crd-external-review" name="catRideDragon.externalReviewEnabled" type="checkbox" switch aria-describedby="crd-external-review-hint">
+                            </div>
+                            <div class="numeric-grid insights-options-grid">
+                              <div class="field-col">
+                                <label for="crd-default-executor">默认攻坚方</label>
+                                <select id="crd-default-executor" name="catRideDragon.defaultExecutor" aria-describedby="crd-default-executor-hint">
+                                  <option value="gpt">龙娘（GPT）</option>
+                                  <option value="gemini">猫猫（Gemini）</option>
+                                </select>
+                                <span id="crd-default-executor-hint" class="hint">只影响新任务。变更分工不会扩大写入或外发范围。</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-default-reviewer">默认复核方</label>
+                                <select id="crd-default-reviewer" name="catRideDragon.defaultReviewer" aria-describedby="crd-default-reviewer-hint">
+                                  <option value="auto">按任务要求</option>
+                                  <option value="gemini">猫猫（Gemini）</option>
+                                  <option value="gpt">龙娘（GPT）</option>
+                                  <option value="dual">双方独立复核</option>
+                                </select>
+                                <span id="crd-default-reviewer-hint" class="hint">双方都写过同一任务或切片时，猫猫和龙娘须各自完整复核最新版。</span>
+                              </div>
+                            </div>
+                            <div class="hint crd-role-warning" id="crd-default-warning" role="status"></div>
                             <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="crd-auto-inject">启用按需路由提示注入（<code>PreInvocation</code>）</label>
@@ -1442,12 +1477,42 @@
                           <div class="card-head-bar">
                             <div class="card-head-title">
                               <span class="about-row-label">环境自检（Doctor）</span>
-                              <span class="hint">异步检测本机 Node、Git、Codex CLI 与登录态（绝不读取或展示 Token / 邮箱）</span>
+                              <span class="hint">分开检查本机 CLI 和工作区派工条件。多个工作区时请在首次自检后选定目标再检查。</span>
                             </div>
                             <button type="button" id="btn-crd-doctor" class="btn btn-sm btn-accent">一键环境自检（Doctor）</button>
                           </div>
+                          <div id="crd-doctor-target" hidden>
+                            <label for="crd-doctor-workspace">自检工作区</label>
+                            <select id="crd-doctor-workspace"></select>
+                          </div>
+                          <div class="numeric-grid insights-options-grid">
+                            <div class="field-col">
+                              <label for="crd-doctor-executor">单任务攻坚方</label>
+                              <select id="crd-doctor-executor" aria-describedby="crd-doctor-roles-hint">
+                                <option value="">沿用默认</option>
+                                <option value="gemini">猫猫（Gemini）</option>
+                                <option value="gpt">龙娘（GPT）</option>
+                              </select>
+                            </div>
+                            <div class="field-col">
+                              <label for="crd-doctor-reviewer">单任务复核方</label>
+                              <select id="crd-doctor-reviewer" aria-describedby="crd-doctor-roles-hint">
+                                <option value="">沿用默认</option>
+                                <option value="auto">按任务要求</option>
+                                <option value="gemini">猫猫（Gemini）</option>
+                                <option value="gpt">龙娘（GPT）</option>
+                                <option value="dual">双方独立复核</option>
+                              </select>
+                            </div>
+                          </div>
+                          <span class="hint" id="crd-doctor-roles-hint">指定任一方后，按受管工作树检查该任务。自检不会派工或修改默认分工。</span>
+                          <div class="hint crd-role-warning" id="crd-doctor-warning" role="status"></div>
                           <div id="crd-doctor-panel" class="crd-doctor-panel" aria-live="polite" data-state="empty">
                             <p class="hint crd-state-text">点击「一键环境自检（Doctor）」检查本机 Node、Git、Codex CLI 与登录状态。</p>
+                          </div>
+                          <div class="crd-guidance-row">
+                            <span class="crd-guidance-code hint" id="crd-handoff-example">猫猫修复筛选功能，龙娘审核。连续两轮没解决同一问题，再换龙娘攻坚。</span>
+                            <button type="button" id="btn-crd-copy-handoff" class="btn btn-sm btn-ghost">复制交接示例</button>
                           </div>
                         </div>
 
@@ -1463,6 +1528,8 @@
                               <label class="visually-hidden" for="crd-runs-status-filter">按运行状态筛选</label>
                               <select id="crd-runs-status-filter" class="crd-runs-filter-select">
                                 <option value="">全部状态</option>
+                                <option value="RUNNING">执行中 (RUNNING)</option>
+                                <option value="SNAPSHOTTED">已快照 (SNAPSHOTTED)</option>
                                 <option value="IN_REVIEW">待审查 (IN_REVIEW)</option>
                                 <option value="APPROVED">已批准 (APPROVED)</option>
                                 <option value="PATCH_READY">补丁待应用 (PATCH_READY)</option>

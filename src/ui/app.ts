@@ -3662,7 +3662,7 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   formEl.addEventListener('change', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
-    if (target.id === 'crd-runs-status-filter') return;
+    if (target.id === 'crd-runs-status-filter' || target.id.startsWith('crd-doctor-')) return;
     if (target.id === 'evo-auto-enabled') {
       saveAutoEvolve(target as HTMLInputElement);
       return;

@@ -1,5 +1,6 @@
 import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -7,6 +8,11 @@ import { panelFixture, withPanelSidecar } from './helpers/m2-panel.mjs';
 import { createCatRideDragonRpc } from '../src/sidecar/cat-ride-dragon-rpc.mjs';
 import { countsForRuns, createDragonRunReader } from '../src/sidecar/cat-ride-dragon-runs.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
+import { workspaceHash } from '../src/core/workspace-key.mjs';
+import { checkDispatchReadiness } from '../packages/cat-ride-dragon/src/doctor.mjs';
+import { getLockPath } from '../packages/cat-ride-dragon/src/lock.mjs';
+import { buildIndexEntry, setTrustEntry } from '../packages/cat-ride-dragon/src/store.mjs';
+import { checkoutGitEnv } from '../packages/cat-ride-dragon/src/worktree.mjs';
 
 const method = 'panel.catRideDragonRuns';
 const summary = { summaryOnly: true };
@@ -235,4 +241,182 @@ test('G4 cache: concurrent readers share a scan, index replacement and state-onl
   f.state(f.row(0, { state: 'ROLLED_BACK' }));
   await new Promise(resolve => setTimeout(resolve, 1050));
   assert.equal((await read()).entries[0].state, 'ROLLED_BACK');
+});
+
+test('M3 panel projects role and review enums only, even for malicious or state-only records', async t => {
+  const f = panelFixture(t);
+  const marker = 'PRIVATE_ROLE_MARKER';
+  const rows = [
+    f.row(0, { state: 'RUNNING', executor: 'gemini', nextExecutor: 'gpt', reviewer: 'gpt',
+      handoffRule: { after: 2, from: 'gemini', to: 'gpt', sameIssue: true, detail: marker }, failureStreak: 2,
+      reviewWarning: 'external_review_disabled', openIssueCount: 2 }),
+    f.row(1, { executor: 'gpt', reviewer: 'dual', reviewStatus: { gemini: 'passed', gpt: 'pending' },
+      lastHandoff: { round: 1, from: 'gemini', to: 'gpt', automatic: true, revisionDigest: marker },
+      reason: 'independent_review_pending' }),
+    f.row(2, { state: 'SNAPSHOTTED', executor: 'gemini', reason: 'waiting_for_gemini' }),
+    f.row(3, { executor: marker, reviewer: marker, nextExecutor: marker, reason: marker, reviewWarning: marker,
+      handoffRule: { after: 4, from: 'gpt', to: 'gemini', sameIssue: true }, failureStreak: -1, openIssueCount: marker }),
+  ].map(row => ({ ...row, workspaceName: 'D:\\' + marker + '\\示例', prompt: marker, threadId: marker,
+    rounds: [{ memberId: marker, report: marker }], reviewStatus: { gpt: marker, payload: marker, ...row.reviewStatus } }));
+  const projected = rows.map(row => buildIndexEntry(row));
+  assert.deepEqual(projected[1].reviewStatus, { gemini: 'passed', gpt: 'pending' });
+  assert.equal(projected[3].executor, undefined);
+  f.index(projected);
+  const rpc = createCatRideDragonRpc(f);
+  const check = async () => {
+    const result = await rpc.dispatch(method, { ...summary, refresh: true });
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_ROLE_MARKER|threadId|memberId|payload|prompt|[A-Z]:\\/);
+    assert.deepEqual(result.runs.map(r => [r.executor, r.nextExecutor, r.reviewer]), [
+      ['gemini','gpt','gpt'], ['gpt',undefined,'dual'], ['gemini',undefined,undefined], [undefined,undefined,undefined],
+    ]);
+    assert.deepEqual(result.runs[0].handoffRule, { after: 2, from: 'gemini', to: 'gpt', sameIssue: true });
+    assert.equal(result.runs[0].failureStreak, 2);
+    assert.equal(result.runs[0].openIssueCount, 2);
+    assert.equal(result.runs[0].reviewWarning, 'external_review_disabled');
+    assert.equal(result.summary.openIssues, 2);
+    assert.deepEqual(result.runs[1].lastHandoff, { round: 1, from: 'gemini', to: 'gpt', automatic: true });
+    assert.deepEqual(result.runs[1].reviewStatus, { gemini: 'passed', gpt: 'pending' });
+    assert.equal(result.runs[1].waitReason, 'independent_review_pending');
+    assert.equal(result.runs[2].waitReason, 'waiting_for_gemini');
+    assert.deepEqual(Object.keys(result.runs[3]).sort(), cardFields);
+    assert.deepEqual((await rpc.diagnostics()).byExecutor, { gemini: 2, gpt: 1 });
+    assert.deepEqual((await rpc.diagnostics()).pendingReviews, { gpt: 1 });
+    assert.equal((await rpc.diagnostics()).openIssues, 2);
+  };
+  await check();
+  rmSync(f.indexFile);
+  const files = rows.map(f.state);
+  const original = snapshot(files);
+  await check();
+  assert.deepEqual(snapshot(files), original);
+});
+
+test('M3 Doctor leaves the writer and trust untouched and separates CLI availability from dispatch', async t => {
+  const f = panelFixture(t);
+  const workspace = join(f.root, 'repo');
+  mkdirSync(workspace);
+  const wsHash = workspaceHash(workspace);
+  const { dataDir } = f;
+  const policy = { ...f.settings.modules.catRideDragon };
+  const report = { ok: true, git: { ok: true }, windowsSandbox: 'elevated' };
+  let locked = false;
+  let currentModel = 'gemini-test';
+  const run = (roles = {}) => checkDispatchReadiness({ workspace, dataDir, policy, globalEnabled: true, report, ...roles }, {
+    platform: 'win32', gitBin: 'git', workspaceKey: workspaceHash, isCoordinatorWriteLocked: () => locked,
+    resolveGeminiModel: () => currentModel,
+    checkLowQuota: async () => ({ blocked: false })
+  });
+  assert.equal((await run()).dispatchReason, 'disabled');
+  policy.enabled = true;
+  assert.equal((await run()).dispatchReason, 'workspace_untrusted');
+  setTrustEntry(dataDir, { wsHash, trusted: true });
+  locked = true;
+  assert.equal((await run()).dispatchReason, 'coordinator_write_locked');
+  locked = false;
+  const lock = getLockPath(dataDir, wsHash);
+  mkdirSync(dirname(lock), { recursive: true });
+  writeFileSync(lock, 'corrupt');
+  assert.equal((await run()).dispatchReason, 'lock_conflict');
+  assert.equal(readFileSync(lock, 'utf8'), 'corrupt');
+  rmSync(lock);
+  assert.deepEqual(await run(), { dispatchReady: true, dispatchReason: 'ready' });
+  assert.equal((await run({ executor: 'gpt' })).dispatchReason, 'role_switch_disabled');
+  assert.equal((await run({ reviewer: '__proto__' })).dispatchReason, 'invalid_roles');
+  report.ok = false;
+  assert.equal((await run()).dispatchReason, 'cli_unavailable');
+  report.ok = true;
+  policy.defaultSandbox = 'read-only';
+  assert.equal((await run()).dispatchReason, 'read_only');
+  policy.defaultWorkspaceMode = 'patch-only';
+  assert.equal((await run()).dispatchReady, true);
+  policy.defaultExecutor = 'gemini';
+  assert.equal((await run()).dispatchReason, 'role_switch_disabled');
+  policy.roleSwitchEnabled = true;
+  assert.equal((await run()).dispatchReason, 'worktree_required');
+  assert.equal((await run({ reviewer: 'dual' })).dispatchReason, 'worktree_required');
+  policy.defaultWorkspaceMode = 'worktree';
+  policy.defaultSandbox = 'workspace-write';
+  const git = (...args) => execFileSync('git', args, { cwd: workspace, env: checkoutGitEnv(), windowsHide: true });
+  git('init', '-q');
+  assert.equal((await run()).dispatchReason, 'worktree_unavailable');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'base');
+  const indexLock = join(workspace, '.git', 'index.lock');
+  writeFileSync(indexLock, '');
+  assert.equal((await run()).dispatchReason, 'lock_conflict');
+  rmSync(indexLock);
+  assert.equal((await run()).reviewWarning, 'external_review_disabled');
+  const before = structuredClone(policy);
+  assert.equal((await run({ executor: 'gpt', reviewer: 'dual' })).reviewWarning, 'external_review_disabled');
+  assert.equal((await run({ executor: 'gpt' })).reviewWarning, undefined);
+  assert.deepEqual(policy, before);
+  policy.externalReviewEnabled = true;
+  assert.deepEqual(await run(), { dispatchReady: true, dispatchReason: 'ready' });
+  policy.defaultWorkspaceMode = 'in-place';
+  policy.defaultExecutor = 'gpt';
+  report.ok = false;
+  assert.equal((await run({ executor: 'gemini' })).reviewWarning, 'review_cli_unavailable');
+  currentModel = 'gemini-';
+  assert.equal((await run({ executor: 'gemini' })).dispatchReason, 'gemini_model_unavailable');
+  currentModel = 'gemini-test';
+  assert.deepEqual(await run({ executor: 'gemini', reviewer: 'gemini' }), { dispatchReady: true, dispatchReason: 'ready' });
+  assert.equal((await run()).dispatchReason, 'cli_unavailable');
+  writeFileSync(join(dirname(lock), 'worktree-owner.json'), '{}');
+  assert.equal((await run()).dispatchReason, 'worktree_pending');
+  setTrustEntry(dataDir, { wsHash, trusted: false });
+  assert.equal((await run()).dispatchReason, 'workspace_untrusted');
+});
+
+test('M3 Doctor never assumes the first workspace or publishes a stale selection', async t => {
+  const f = panelFixture(t);
+  let targets = ['one', 'two'].map(name => {
+    const workspaceRoot = join(f.root, name);
+    mkdirSync(workspaceRoot);
+    return { workspaceRoot, workspaceHash: workspaceHash(workspaceRoot) };
+  });
+  const first = targets[0];
+  const second = targets[1];
+  const selected = { workspaceKey: second.workspaceHash };
+  const calls = [];
+  let removeTarget = false;
+  let reason = 'ready';
+  f.index(targets.map((ws, i) => f.row(i, { wsHash: ws.workspaceHash, openIssueCount: i + 1, reviewStatus: {
+    [i ? 'gpt' : 'gemini']: 'pending'
+  } })));
+  const rpc = createCatRideDragonRpc({ ...f,
+    collectKnownWorkspaces: () => targets,
+    runDoctorAsync: async ({ workspaceRoot, executor, reviewer }) => {
+      calls.push(workspaceRoot);
+      if (removeTarget) targets = [first];
+      return { ok: true, enabled: true, trusted: true, dispatchReady: reason === 'ready', dispatchReason: reason,
+        reviewWarning: executor === 'gemini' && reviewer === 'dual' ? 'review_cli_unavailable' : 'PRIVATE_REASON' };
+    },
+  });
+  const probe = params => rpc.dispatch('panel.catRideDragonDoctor', params);
+  const unknown = await probe({});
+  assert.equal(unknown.ok, true);
+  assert.equal(unknown.dispatchReady, null);
+  assert.equal(unknown.dispatchReason, 'workspace_unknown');
+  assert.equal(unknown.openIssues, undefined);
+  assert.deepEqual(unknown.workspaces.map(w => w.name), ['one', 'two']);
+  assert.ok(!JSON.stringify(unknown).includes('tg-G4'));
+  assert.equal((await probe({ workspaceRoot: f.dataDir })).dispatchReady, null);
+  assert.deepEqual(calls, ['', '']);
+  const ready = await probe(selected);
+  assert.equal(ready.dispatchReady, true);
+  assert.equal(calls.at(-1), second.workspaceRoot);
+  assert.deepEqual(ready.pendingReviews, { gpt: 1 });
+  assert.equal(ready.openIssues, 2);
+  assert.equal(ready.reviewWarning, undefined);
+  assert.equal((await probe({ ...selected, executor: 'gemini', reviewer: 'dual' })).reviewWarning, 'review_cli_unavailable');
+  await assert.rejects(probe({ ...selected, executor: '--workspace' }), /攻坚方无效/);
+  await assert.rejects(probe({ ...selected, reviewer: ['dual'] }), /复核方无效/);
+  reason = 'PRIVATE_REASON';
+  assert.doesNotMatch(JSON.stringify(await probe(selected)), /PRIVATE_REASON/);
+  reason = 'lock_conflict';
+  assert.equal((await probe(selected)).dispatchReady, false);
+  reason = 'ready';
+  removeTarget = true;
+  assert.equal((await probe(selected)).dispatchReady, null);
+  assert.equal((await probe(selected)).workspaceKey, '');
+  assert.equal(calls.at(-1), '');
 });

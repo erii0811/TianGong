@@ -82,7 +82,7 @@ function layout(ctx) {
   return { source, root, parent, metadata: join(ctx.runDir, 'worktree.json') };
 }
 
-function identify(ctx, cwd) {
+export function identify(ctx, cwd) {
   const values = git(ctx, cwd, ['rev-parse', '--path-format=absolute', '--show-toplevel',
     '--absolute-git-dir', '--git-common-dir'], 'worktree_not_git').split(/\r?\n/);
   requireCheck(values.length === 3 && same(values[0], cwd), 'worktree_not_repository_root');

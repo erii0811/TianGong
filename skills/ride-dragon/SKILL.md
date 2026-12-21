@@ -107,7 +107,7 @@ description: >-
 ## 6. 交回工程蓝图
 
 1. 仅在已信任的 Git 工程中启用全局「联动工程蓝图」。v3 工程计划中须为实施切片明确指定 `"executor": "catdragon"`，保留计划负责人，声明输入、写范围、资源和验证命令，先走蓝图审批。冻结、复核、终审和签认继续由原角色承担。
-2. 当前根会话用 `node dist/blueprint-cli.mjs reserve-dragon --workspace "<dir>" --conversation "<cid>" --slice "<id>" --json` 预留。重复请求沿用同一 `attemptId`。契约设置 `sliceId`、`workspaceMode=worktree`、`sandbox=workspace-write`，使用批准的完整写范围、全部输入和必跑的 `verifyCmd`。模型须符合本机策略。
+2. 当前根会话用 `node dist/blueprint-cli.mjs reserve-dragon --workspace "<dir>" --conversation "<cid>" --slice "<id>" --json` 预留。重复请求沿用同一 `attemptId`。契约设置 `sliceId`、`workspaceMode=worktree`、`sandbox=workspace-write`，令 `goal` 等于切片标题，写范围与输入逐项一致，`verifyCommands` 只含获批的 `verifyCmd`。`constraints` 和 `acceptanceCriteria` 留空。模型须符合本机策略。
 3. 主规划在工程根目录分别直接执行以下命令，保留宿主的完整命令与 JSON 回执。使用插件实际路径。先按第 4 节审查候选并生成裁决，应用后核对主目录验证，再批准交回。不要通过脚本包装、串接命令或补写输出。
 
    ```text
@@ -118,3 +118,24 @@ description: >-
 
 4. `approve` 仅交回到 `in_review`。核对 `deliveryRef`，按蓝图要求独立审查当前快照、由主规划重新执行验证，再签收和落地。不能用 `confirm --identity`、作者自测或 `reviewerRef` 替代。
 5. 未绑定的预留可用 `blueprint-cli.mjs abort-dragon --workspace "<dir>" --conversation "<cid>" --attempt "<attemptId>" --json` 撤销。已绑定时按原 run 查询，未写回且确认停止后用整单 `rollback` 收尾。交回中断时先核对文件和验证日志，再用同一裁决重试 `approve`。已写回的撤销须重新授权并核对还原结果。换根、失权、部分恢复或凭据不全时保留现场，禁止重派或手动释放资源。
+
+## M3 分工与跨轮交接
+
+在受信仓启用角色切换。自动唤醒须额外启用“按需注入”。明确的分工句交给 CLI 解析，只传分工和换人条件，禁止拼接用户原文作为 shell 命令。使用安全参数传值。含限制、疑问、歧义或与契约冲突时停止派工，保留原授权边界。先核对 Doctor 的 `dispatchReady` 与 `dispatchReason`，外部复核另需启用采信。授权只覆盖原目标、输入、写范围与验证命令。项目策略不得扩大权限。旧任务按原契约收尾。
+
+例如用户说“猫猫先攻坚，龙娘负责审核。如果猫猫修了两轮还没解决，就交给龙娘继续攻坚，最后双方重新独立审查”。先用 `intent --instruction "<分工句>" --json` 预览。新任务在 `dispatch` 加同一 `--instruction`，已有任务在 `roles` 加本次变更句和当前版本，日常仅指定复核用 `review --instruction`。不要擅自加入授权或忽略限定词。`doctor --executor gemini --reviewer dual` 可在派工前单独预检。若有 `reviewWarning` 先说明未满足的条件。
+
+计数只取当前执行者已交回且通过版本校验的返修裁决。规则 `{"from":"gemini","to":"gpt","after":2,"sameIssue":false}` 使第二次返修时第三轮自动交给龙娘。`after` 为 1 至 4，必须留有接手轮次。指定同一问题时，以文件、行号、规范化触发描述逐项连续计数。明确改派取代旧条件。通过就结束，失败重试不重复计数。配额或下一模型暂不可用时保留上一轮并重试同一裁决。
+
+1. 使用 `worktree` 和已批准的 `workspace-write`，明确根会话、非空 `verifyCommands`。契约用 `executor` 选 `gemini`（猫猫）或 `gpt`（龙娘），用 `reviewer` 独立选 `auto`、`gemini`、`gpt` 或 `dual`。只指定一项时另一项沿用设置。自动审核由另一方承担。指定角色不代表同意外发。禁止在原地混有人工改动时交接。
+2. 两方都只产出统一差异，核心独占写锁并在受管目录重放、验证。龙娘使用新只读会话。猫猫派工返回 `SNAPSHOTTED` 和 `challenge` 后，主规划使用回执中的模型新建只读工程师（`TypeName=research`、`Role=M3 Engineer`），原样传 `delegationPrompt`。它指向按挑战串冻结的 `round-N-handoff.json`，内含已授权任务、累计补丁、验证摘要和返修要求。只给工程师这份材料，不将它转交独立复核者。模型配置见 `plannedModel`，只有宿主可证明时才显示 `actualModel`。工程师不得写盘、运行命令或转派。只向根会话发一条 `send_message`，首行照抄标记，第二行起为相对于当前成果的统一差异。等待其空闲再执行交回。
+3. 主规划查询 `status --run` 核对 `currentRound` 和 `roleRevision`。切换命令仅登记下一轮攻坚人或调整本轮复核方。原要求双审时不得降级。重送使用相同版本。若已通过，直接按原流程验收，不开新轮。需要返修时，把最新 `audit` 的 `runId`、`round`、`candidateDigest` 连同四要素问题放入 `revise` 裁决，再用 `resume`。同一工作树保留全部已核实成果。
+
+```sh
+node dist/catdragon-cli.mjs roles --workspace "<dir>" --conversation-id "<cid>" --run "<id>" --round 1 --version 0 --executor gpt --json
+node dist/catdragon-cli.mjs handoff --workspace "<dir>" --conversation-id "<cid>" --run "<id>" --round 1 --member "<gemini-member>" --json
+```
+
+4. 每轮重新审计，按 `skills/review/SKILL.md` 独立复核累计净差异。任一方交回后，在根会话再次执行 `audit --run <id> --json` 刷新两方状态。核对 `nextAction`。需要审核时分别原样使用 `reviewContract` 与 `geminiPrompt`，不得互传意见。`openIssues` 对同文件、行号、内容的意见合并并保留来源。逐项复现，按四要素写返修要求，分歧未决则阻断，无法复现或达到上限时升级裁决，禁止删除或覆盖反对报告。改版后原反对方还需独立确认，另换审核人不会移除这项要求。只有所需双方各自完整通过同版才可申请写回。一次 `apply --verify` 后重验不重复落盘。失去信任、无法确认停写、版本漂移或接手中断时，停止新派工并保留工作树、凭据及写回日志，不改用原地模式。
+5. 蓝图交回后才发现问题，核对根、轮次和批准范围后运行 `reopen --workspace "<dir>" --conversation-id "<cid>" --run "<id>" --round <n> --json`。它将撤回交付并使相关旧证据失效，保留历史，按原基线恢复候选。必须先 `resume` 新一轮，再重新审查，不得直接重复写回。遇人工改动或不可验证的中断时停下核对。
+6. 开启自动清理时，仅允许清理末轮已确认交回的 Codex 线程。猫猫成员和交接未决的线程不交给 Codex 清理。回退前关闭新派工，逐项核实未结任务、写回及蓝图预留，保留状态查询和受控收尾。待这些事项全部结清后，才能走正式渠道切回兼容版本。

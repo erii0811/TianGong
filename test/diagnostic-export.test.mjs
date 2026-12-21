@@ -54,6 +54,42 @@ async function postRpc(port, token, method, params = {}) {
   return { status: res.status, data };
 }
 
+test('M3 诊断包仅保留角色设置和分方计数，不带委托、路径和复核原文', async t => {
+  const { panelFixture, withPanelSidecar } = await import('./helpers/m2-panel.mjs');
+  const f = panelFixture(t);
+  const secret = 'private-role-reference';
+  const roles = { roleSwitchEnabled: true, externalReviewEnabled: true, defaultExecutor: 'gemini', defaultReviewer: 'dual' };
+  saveSettings({ modules: { catRideDragon: roles } }, f);
+  f.index([
+    f.row(1, { executor: 'gemini', nextExecutor: 'gpt', reviewer: 'dual',
+      openIssueCount: 2, handoffRule: { after: 2, from: 'gemini', to: 'gpt', sameIssue: false, detail: secret },
+      unresolved: [secret], failureStreak: 2,
+      reviewStatus: { gemini: 'passed', gpt: 'pending', detail: secret }, reason: 'independent_review_pending',
+      workspaceName: secret, memberId: secret, threadId: secret, rounds: [{ patch: secret, grantDigest: secret }] }),
+    f.row(2, { executor: 'gpt', state: 'FAILED', reason: 'handoff_unverified' }),
+    f.row(3, { executor: secret, reviewer: secret, reviewStatus: { gemini: secret, gpt: secret } }),
+    f.row(4, { archived: true, openIssueCount: 4 }),
+    f.row(5, { state: 'APPROVED', openIssueCount: 6 }),
+    f.row(6, { reason: 'gemini_model_unavailable' }),
+  ]);
+  appendFileSync(join(f.dataDir, 'events.jsonl'), JSON.stringify({
+    ts: Date.now(), event: 'Stop', rule: 'daily_review', action: 'deny', target: secret,
+    extra: { reviewRef: secret, prompt: secret, findings: secret },
+  }) + '\n');
+  await withPanelSidecar(f, async rpc => {
+    const result = await rpc('panel.exportDiagnostics');
+    const disk = readFileSync(result.filePath, 'utf8');
+    assert.deepEqual(JSON.parse(disk), result.diagnostics);
+    assert.doesNotMatch(disk, /private-role-reference|fixture-run-|workspace-a|reviewRef|grantDigest|memberId/);
+    const { catRideDragon } = result.diagnostics.modules;
+    for (const [key, value] of Object.entries(roles)) assert.equal(catRideDragon[key], value);
+    assert.deepEqual(catRideDragon.runs.byExecutor, { gemini: 1, gpt: 1 });
+    assert.deepEqual(catRideDragon.runs.pendingReviews, { gpt: 1 });
+    assert.equal(catRideDragon.runs.openIssues, 2);
+    assert.deepEqual(catRideDragon.runs.errors, { handoff_unverified: 1, gemini_model_unavailable: 1 });
+  });
+});
+
 test('手动语义提炼从面板到诊断包区分启动失败和跳过，保留失败回合，不带工作区与宿主错误原文', async t => {
   const root = mkdtempSync(join(tmpdir(), 'tg-diag-evolve-'));
   const dataDir = join(root, 'data');

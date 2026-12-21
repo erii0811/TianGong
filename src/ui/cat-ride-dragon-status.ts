@@ -1,5 +1,6 @@
 import type { CatRideDragonStatusResponse } from './insights-types';
-import { formatDurationMs, RUN_STATUS_META, type CatRideDragonControllerOptions } from './cat-ride-dragon-settings';
+import { appendRunRoles, createRunPoll, formatDurationMs, hasActiveRuns, RUN_STATUS_META,
+  type CatRideDragonControllerOptions } from './cat-ride-dragon-settings';
 
 // Keep the refresh button and the focusable scroll region mounted. Only the
 // read-only body changes, independently of the settings page and its filters.
@@ -14,6 +15,7 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
   let sequence = 0;
   let timer: number | null = null;
   let disposed = false;
+  const poll = createRunPoll(shadowRoot, 'crd-status-body', () => { void refresh(false, true); });
 
   function stopLoading() {
     if (timer !== null) window.clearTimeout(timer);
@@ -24,6 +26,7 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
   function invalidate() {
     sequence++;
     stopLoading();
+    poll.stop();
     notice.textContent = '';
   }
 
@@ -53,8 +56,10 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
     const messages = [];
     if (!complete) messages.push('数据不完整，部分记录无法核实。');
     if (pending) messages.push('仍有未审结记录，请在对应工作区核对。');
+    if (summary.openIssues) messages.push((complete ? '' : '至少 ') + summary.openIssues + ' 项意见待处理。');
     if (!runs.length && complete) messages.push('暂无猫猫骑龙运行记录。');
-    notice.textContent = messages.join(' ');
+    const message = messages.join(' ');
+    if (notice.textContent !== message) notice.textContent = message;
     const scroll = region.scrollTop;
     body.textContent = '';
     for (const run of runs.slice(0, 20)) {
@@ -68,6 +73,7 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
       tag.className = 'action-tag ' + (run.archived ? '' : meta?.tagClass || '');
       tag.textContent = (meta?.label || '未知状态') + (run.archived ? ' · 已归档' : '');
       status.appendChild(tag);
+      appendRunRoles(status, run);
       tr.append(name, status);
       for (const value of [run.round + '/' + run.maxRounds, run.changedFilesCount, formatDurationMs(run.durationMs)]) {
         const td = document.createElement('td');
@@ -82,11 +88,11 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
     region.scrollTop = scroll;
   }
 
-  async function refresh(force = false) {
+  async function refresh(force = false, silent = false) {
     if (disposed) return;
-    invalidate();
+    if (!silent) invalidate();
     const request = sequence;
-    timer = window.setTimeout(() => {
+    if (!silent) timer = window.setTimeout(() => {
       if (request !== sequence) return;
       card.setAttribute('aria-busy', 'true');
       notice.textContent = '正在读取本机运行记录…';
@@ -99,6 +105,7 @@ export function createDragonStatusCard({ shadowRoot, callHost }: Pick<CatRideDra
         throw new Error('invalid_summary');
       }
       render(res);
+      if (res.summary.running || res.summary.pending || hasActiveRuns(res.runs)) poll.schedule();
     } catch {
       if (request !== sequence) return;
       get('counts').hidden = badge.hidden = true;

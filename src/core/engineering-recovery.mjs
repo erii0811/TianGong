@@ -239,7 +239,11 @@ function inspectDragon(bp, ctx, add) {
       const { runId } = boundRun(dataDir, att);
       const run = readRunState(dataDir, workspaceHash(bp.workspaceRoot), runId);
       if (run?.blueprint?.attemptId !== att.attemptId || run.runId !== runId) conflict();
-      else if (att.undoPending && run.state !== 'ROLLED_BACK') conflict();
+      else if (run.reopeningRound && run.reopeningRound === run.currentRound && att.reopenedRound === run.currentRound && run.state === 'APPROVED') {
+        issue('dragon_reopen', '恢复尚未完成。保留现场，沿用原任务和原轮次重试 catdragon reopen，禁止另行派工。');
+      } else if (run.reopenedRound && run.reopenedRound === run.currentRound && run.state === 'IN_REVIEW' && !run.applied) {
+        issue('dragon_repair', '原候选已恢复。复核问题并沿用原任务 resume 进入新一轮，重新核验后才能写回。');
+      } else if (att.undoPending && run.state !== 'ROLLED_BACK') conflict();
       else if (run.state === 'APPLIED' && run.applied && run.sourceVerified) {
         issue('dragon_handoff', '核对源目录和验证结果，通过后沿用原 run 与同一裁决补交 approve。');
       } else if (att.status === 'handed_back') {

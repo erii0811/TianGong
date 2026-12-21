@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
+import { parseRoleInstruction } from '../packages/cat-ride-dragon/src/instruction.mjs';
 import { FORK_META, FORK_ORIGIN, FORK_REPOSITORY, UPSTREAM_REPOSITORY_URL } from '../src/core/fork-meta.mjs';
 import { loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { auditFrontendFiles } from '../src/core/ui-static-audit.mjs';
@@ -500,6 +501,7 @@ test('cat-ride-dragon RPC: 子进程 fallback 解析 dist/catdragon-cli.mjs 与�
   writeFileSync(
     fakeCliPath,
     [
+      'if (process.argv.slice(-4).join(" ") !== "--executor gemini --reviewer dual") process.exit(1);',
       'console.log(JSON.stringify({',
       '  ok: false,',
       '  node: { ok: true, version: process.version },',
@@ -524,7 +526,7 @@ test('cat-ride-dragon RPC: 子进程 fallback 解析 dist/catdragon-cli.mjs 与�
   });
 
   try {
-    const res = await bridge.dispatchRpc('panel.catRideDragonDoctor', {});
+    const res = await bridge.dispatchRpc('panel.catRideDragonDoctor', { executor: 'gemini', reviewer: 'dual' });
     assert.equal(res.ok, false);
     assert.equal(res.codexFound, false);
     assert.equal(res.loginStatus, 'not_logged_in');
@@ -723,6 +725,13 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
   const workspaceSel = findAstNodeById([fsCrd], 'crd-workspace-mode');
   assert.deepEqual(workspaceSel[2].filter(n => Array.isArray(n) && n[0] === 'option').map(n => n[1].value),
     ['in-place', 'worktree', 'patch-only']);
+  for (const [id, roles] of [['crd-default-executor', ['gpt', 'gemini']],
+    ['crd-default-reviewer', ['auto', 'gemini', 'gpt', 'dual']],
+    ['crd-doctor-executor', ['', 'gemini', 'gpt']],
+    ['crd-doctor-reviewer', ['', 'auto', 'gemini', 'gpt', 'dual']]]) {
+    const selector = findAstNodeById([fsCrd], id);
+    assert.deepEqual(selector[2].filter(n => Array.isArray(n) && n[0] === 'option').map(n => n[1].value), roles);
+  }
 
   // 打包并运行真实 UI 控制器与 app.ts 交互测试
   const built = await esbuild.build({
@@ -868,6 +877,14 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
               round: 2,
               maxRounds: 3,
               status: 'IN_REVIEW',
+              executor: 'gpt',
+              reviewer: 'dual',
+              reviewStatus: { gemini: 'passed', gpt: 'pending' },
+              openIssueCount: 2,
+              handoffRule: { after: 2, from: 'gpt', to: 'gemini', sameIssue: true },
+              failureStreak: 1,
+              reviewWarning: 'external_review_disabled',
+              waitReason: 'independent_review_pending',
               changedFilesCount: 4,
               durationMs: 4200,
               updatedAt: '2026-12-18T01:00:00.000Z',
@@ -893,15 +910,42 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     assert.equal(sr.getElementById('cat-ride-dragon-fields-area').classList.contains('is-disabled-area'), true);
 
     // 切到 Agent 配置页触发 Runs 首次加载
+    let poll;
+    dom.windowObj.setTimeout = (fn, ms) => {
+      if (ms === 5000) { poll = fn; return -1; }
+      return setTimeout(fn, ms);
+    };
     sr.getElementById('snav-agent').click();
     await waitFor(() => sr.getElementById('crd-runs-tbody').textContent.includes('run-ui-001'));
 
     // 表格结构与只读复制动作（无破坏性回滚按钮）
     const tbody = sr.getElementById('crd-runs-tbody');
+    assert.match(tbody.textContent, /本轮龙娘.*猫猫已复核 · 龙娘待复核.*缺少完整复核证据/);
+    assert.match(tbody.textContent, /连续 2 轮未解决同一问题时转交猫猫.*已连续 1 轮未解决/);
+    assert.match(tbody.textContent, /2 项意见待处理.*未启用龙娘独立复核采信/);
     assert.equal(tbody.querySelectorAll('th').length, 1);
     assert.equal(tbody.querySelector('[data-crd-copy-rollback="run-ui-001"]') !== null, true);
     assert.equal(tbody.querySelector('[data-crd-copy-dir="run-ui-001"]') !== null, true);
     assert.equal(tbody.textContent.includes('执行回滚'), false, 'UI 不得提供无确认一键回滚按钮');
+
+    const beforePoll = rpcLog.filter(c => c.method === 'panel.catRideDragonRuns').length;
+    dom.documentObj.hidden = true;
+    poll();
+    assert.equal(rpcLog.filter(c => c.method === 'panel.catRideDragonRuns').length, beforePoll);
+    dom.documentObj.hidden = false;
+    let resolvePoll;
+    customRunsHandler = () => new Promise(resolve => { resolvePoll = resolve; });
+    poll();
+    assert.equal(rpcLog.filter(c => c.method === 'panel.catRideDragonRuns').length, beforePoll + 1);
+    assert.equal(sr.getElementById('btn-crd-runs-refresh').disabled, false);
+    sr.getElementById('snav-about').click();
+    resolvePoll({ ok: true, runs: [], total: 0 });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.match(tbody.textContent, /run-ui-001/);
+    dom.windowObj.setTimeout = setTimeout;
+    customRunsHandler = null;
+    sr.getElementById('snav-agent').click();
+    await waitFor(() => !sr.getElementById('btn-crd-runs-refresh').disabled);
 
     tbody.querySelector('[data-crd-copy-rollback="run-ui-001"]').click();
     await waitFor(() =>
@@ -984,16 +1028,64 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
       loginStatus: 'logged_in',
       windowsSandbox: 'elevated',
       proxyMode: 'inherit_system',
+      dispatchReady: false,
+      dispatchReason: 'workspace_untrusted',
+      workspaces: [{ key: 'ws1', name: '仓库一' }, { key: 'ws2', name: '仓库二' }],
+      workspaceKey: 'ws1',
+      pendingReviews: { gpt: 1 },
       guidance: ['codex --version']
     });
     await waitFor(() => sr.getElementById('crd-doctor-panel').getAttribute('data-state') === 'normal');
     assert.equal(docBtn.disabled, false);
     assert.match(sr.getElementById('crd-doctor-panel').textContent, /已登录/);
+    const doctor = sr.getElementById('crd-doctor-panel');
+    assert.match(doctor.textContent, /Codex CLI 可用.*暂不可派工.*未受信任.*龙娘待复核/);
+    const workspacePicker = sr.getElementById('crd-doctor-workspace');
+    assert.equal(workspacePicker.value, 'ws1');
+    const previousSaves = rpcLog.filter(c => c.method === 'panel.saveSettings').length;
+    resolveFirstSlowDoctor = null;
+    docBtn.click();
+    await waitFor(() => resolveFirstSlowDoctor);
+    workspacePicker.value = 'ws2';
+    workspacePicker.dispatch('change');
+    resolveFirstSlowDoctor({ ok: true, dispatchReady: true, dispatchReason: 'ready' });
+    await waitFor(() => !docBtn.disabled);
+    assert.doesNotMatch(doctor.textContent, /预检通过|未受信任/);
+    assert.equal(rpcLog.filter(c => c.method === 'panel.saveSettings').length, previousSaves);
+
+    const singleAuthor = sr.getElementById('crd-doctor-executor');
+    singleAuthor.value = 'gemini';
+    singleAuthor.dispatch('change');
+    const singleReviewer = sr.getElementById('crd-doctor-reviewer');
+    singleReviewer.value = 'dual';
+    singleReviewer.dispatch('change');
+    assert.match(sr.getElementById('crd-doctor-warning').textContent, /启用指定分工.*采信已关闭.*无法批准/);
+    resolveFirstSlowDoctor = null;
+    docBtn.click();
+    await waitFor(() => resolveFirstSlowDoctor);
+    assert.deepEqual(rpcLog.filter(c => c.method === 'panel.catRideDragonDoctor').at(-1).params,
+      { workspaceKey: 'ws2', executor: 'gemini', reviewer: 'dual' });
+    resolveFirstSlowDoctor({ ok: false, dispatchReady: true, dispatchReason: 'ready', openIssues: 3,
+      workspaceKey: 'ws2', workspaces: [{ key: 'ws1', name: '仓库一' }, { key: 'ws2', name: '仓库二' }],
+      reviewWarning: 'review_cli_unavailable' });
+    await waitFor(() => !docBtn.disabled);
+    assert.match(doctor.textContent, /单任务派工.*可派工，复核待配置.*复核需要可用的 Codex CLI.*3 项意见待处理/);
+    singleReviewer.value = 'gemini';
+    singleReviewer.dispatch('change');
+    assert.doesNotMatch(doctor.textContent, /预检通过|复核待配置/);
+    assert.doesNotMatch(sr.getElementById('crd-doctor-warning').textContent, /采信已关闭/);
+    const example = sr.getElementById('crd-handoff-example').textContent;
+    sr.getElementById('btn-crd-copy-handoff').click();
+    await waitFor(() => copiedTexts.includes(example));
+    assert.deepEqual(parseRoleInstruction(example).plan, { executor: 'gemini', reviewer: 'gpt',
+      handoffRule: { after: 2, from: 'gemini', to: 'gpt', sameIssue: true } });
+    assert.equal(rpcLog.filter(c => c.method === 'panel.saveSettings').length, previousSaves);
 
     doctorScenario = 'error';
     docBtn.click();
     await waitFor(() => sr.getElementById('crd-doctor-panel').getAttribute('data-state') === 'error');
     assert.ok(sr.getElementById('btn-crd-doctor-retry'));
+    assert.equal(rpcLog.filter(c => c.method === 'panel.catRideDragonDoctor').at(-1).params.workspaceKey, 'ws2');
 
     // Sidecar 返回 ok: false + error（即使附带 nodeVersion）也必须进入 UI Error 态并展示超时提示
     doctorScenario = 'resolved-error';
@@ -1017,12 +1109,33 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
 
     const workspaceInput = sr.getElementById('crd-workspace-mode');
     const syncInput = sr.getElementById('crd-sync-blueprint');
+    const roleFields = [
+      ['crd-role-switch', 'roleSwitchEnabled', 'checked', true, false],
+      ['crd-external-review', 'externalReviewEnabled', 'checked', true, false],
+      ['crd-default-executor', 'defaultExecutor', 'value', 'gemini', 'gpt'],
+      ['crd-default-reviewer', 'defaultReviewer', 'value', 'dual', 'auto'],
+    ];
+    for (const [id, , prop, next, initial] of roleFields) {
+      const el = sr.getElementById(id);
+      assert.equal(el[prop], initial);
+      el[prop] = next;
+      el.dispatch('change');
+    }
     assert.equal(syncInput.checked, false);
+    const defaultWarning = sr.getElementById('crd-default-warning');
+    assert.match(defaultWarning.textContent, /worktree/);
     syncInput.checked = true;
     syncInput.dispatch('change');
     assert.equal(workspaceInput.value, 'in-place');
     workspaceInput.value = 'worktree';
     workspaceInput.dispatch('change');
+    assert.equal(defaultWarning.textContent, '');
+    const external = sr.getElementById('crd-external-review');
+    external.checked = false;
+    external.dispatch('change');
+    assert.match(defaultWarning.textContent, /采信已关闭.*无法批准/);
+    external.checked = true;
+    external.dispatch('change');
     const timeoutInput = sr.getElementById('crd-timeout-sec');
     timeoutInput.value = '1200';
     timeoutInput.dispatch('change');
@@ -1032,6 +1145,7 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     assert.equal(savedCrd.enabled, true);
     assert.equal(savedCrd.defaultWorkspaceMode, 'worktree');
     assert.equal(savedCrd.syncBlueprint, true);
+    for (const [, key, , next] of roleFields) assert.equal(savedCrd[key], next);
     assert.deepEqual(savedCrd.extraDenyReadGlobs, ['secrets/**', '*.local']);
 
     sr.getElementById('btn-crd-reset').click();
@@ -1039,6 +1153,10 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.timeoutSec, 900);
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.defaultWorkspaceMode, 'in-place');
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.syncBlueprint, false);
+    const reset = loadSettings({ dataDir }).modules.catRideDragon;
+    assert.equal(singleAuthor.value, '');
+    assert.equal(singleReviewer.value, '');
+    for (const [, key, , , initial] of roleFields) assert.equal(reset[key], initial);
 
     // 「系统与关于」Fork 基线与只跳 Releases（不改写 repository）
     sr.getElementById('snav-about').click();

@@ -1,7 +1,6 @@
 /**
  * TianGong `catdragon` deterministic CLI entrypoint (bundled to `dist/catdragon-cli.mjs`).
- * Implements all 11 subcommands:
- *   doctor, trust, dispatch, resume, apply, status, audit, approve, escalate, rollback, cancel
+ * Host-bound role handoff and read-only review share the existing run ledger.
  * Zero third-party runtime dependencies (Node.js built-ins only).
  */
 
@@ -18,16 +17,22 @@ import {
   escalateRun,
   getRunStatus,
   resumeRun,
+  setRunRoles,
+  handoffRun,
+  reopenRun,
   rollbackRun,
   runDoctor,
   setWorkspaceTrust,
 } from '../../packages/cat-ride-dragon/src/index.mjs';
+import { parseRoleInstruction, resolveReviewRole } from '../../packages/cat-ride-dragon/src/instruction.mjs';
+import { runRoleSummary } from '../../packages/cat-ride-dragon/src/store.mjs';
 import { COMPACT_RECEIPT_MAX_BYTES } from '../../packages/cat-ride-dragon/src/constants.mjs';
 import {
   createDragonBridgeDeps,
   getPluginDataDir,
   redactDragonText,
 } from '../modules/cat-ride-dragon/bridge.mjs';
+import { runReviewCli } from './dragon-review-cli.mjs';
 import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
 
 const VALID_COMMANDS = new Set([
@@ -35,6 +40,11 @@ const VALID_COMMANDS = new Set([
   'trust',
   'dispatch',
   'resume',
+  'handoff',
+  'reopen',
+  'intent',
+  'roles',
+  'review',
   'apply',
   'status',
   'audit',
@@ -55,6 +65,11 @@ const VALUE_FLAGS = new Set([
   'run',
   'round',
   'reason',
+  'version',
+  'member',
+  'instruction',
+  'executor',
+  'reviewer',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -214,9 +229,14 @@ function formatUsage() {
     'Usage: node dist/catdragon-cli.mjs <command> [options]',
     '',
     'Commands:',
-    '  doctor   [--workspace <dir>] [--data-dir <dir>] [--json]',
+    '  intent   --instruction <role request> [--json]',
+    '  doctor   [--executor gpt|gemini] [--reviewer auto|gpt|gemini|dual] [--workspace <dir>] [--data-dir <dir>] [--json]',
     '  trust    --workspace <dir> [--revoke] [--reason <text>] [--data-dir <dir>] [--json]',
-    '  dispatch --contract <file|-> [--attempt <id>] [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
+    '  dispatch [--instruction <role request>] --contract <file|-> [--attempt <id>] [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
+    '  roles    [--instruction <role request>] --run <id> --workspace <dir> --round <n> [--version <n>] [--executor gpt|gemini] [--reviewer auto|gpt|gemini|dual] --conversation-id <id> [--json]',
+    '  reopen   --run <id> --workspace <dir> --round <n> --conversation-id <id> [--json]',
+    '  handoff  --run <id> --workspace <dir> --round <n> --member <id> --conversation-id <id> [--json]',
+    '  review   [--instruction <role request>] --workspace <dir> --contract <file|-> --conversation-id <id> [--reviewer gpt|gemini|dual] [--json]',
     '  resume   --run <id> --verdict <file|-> [--fresh] [--data-dir <dir>] [--json]',
     '  apply    --run <id> [--round <n>] [--verdict <file|->] [--verify] [--data-dir <dir>] [--json]',
     '  status   [--workspace <dir>] [--run <id>] [--conversation-id <id>] [--data-dir <dir>] [--json]',
@@ -246,6 +266,9 @@ function fitCompactJsonOutput(payload) {
     state: clean.state || '',
     status: clean.status || '',
     ...(clean.reason ? { reason: clean.reason } : {}),
+    ...(clean.challenge ? { challenge: clean.challenge, model: clean.model, delegationPrompt: clean.delegationPrompt } : {}),
+    ...(clean.reviewWarning ? { reviewWarning: clean.reviewWarning } : {}),
+    ...(clean.executor ? { executor: clean.executor, plannedModel: clean.plannedModel, actualModel: clean.actualModel } : {}),
     ...(clean.threadId ? { threadId: clean.threadId } : {}),
     ...(clean.usedFresh !== undefined ? { usedFresh: clean.usedFresh } : {}),
     ...(clean.warnings?.length ? { warnings: clean.warnings } : {}),
@@ -282,6 +305,8 @@ function fitCompactJsonOutput(payload) {
     state: clean.state || '',
     status: clean.status || '',
     ...(clean.reason ? { reason: String(clean.reason).slice(0, 64) } : {}),
+    ...(clean.challenge ? { challenge: clean.challenge, model: clean.model } : {}),
+    ...(clean.reviewWarning ? { reviewWarning: clean.reviewWarning } : {}),
     truncated: true,
   };
   return JSON.stringify(minimal);
@@ -294,6 +319,8 @@ function formatTextOutput(command, result) {
     const files = Array.isArray(rec.changedFiles) ? rec.changedFiles.slice(0, 6).join(', ') : '';
     const lines = [
       `[${command}] runId=${safe.runId || '-'} round=${safe.round ?? '-'} state=${safe.state || '-'} status=${safe.status || '-'} exit=${safe.exitCode}`,
+      ...(safe.reviewWarning ? [safe.reviewWarning] : []),
+      ...(safe.challenge ? ['M3-PATCH ' + safe.challenge] : []),
       ...(safe.reason ? [`reason: ${safe.reason}`] : []),
       ...(safe.message ? [`message: ${safe.message}`] : []),
       ...(safe.warnings || []),
@@ -315,6 +342,18 @@ function formatTextOutput(command, result) {
 
   const header = `[catdragon ${command || 'unknown'}] ok=${Boolean(safe.ok)} exit=${safe.exitCode}${safe.state ? ` state=${safe.state}` : ''}${safe.reason ? ` reason=${safe.reason}` : ''}`;
   const details = [];
+  if (safe.plan) details.push(JSON.stringify(safe.plan));
+  if (safe.reviewWarning) details.push(safe.reviewWarning);
+  if (safe.dispatchReason) details.push('dispatch: ' + safe.dispatchReason);
+  if (safe.run?.roleVersion || safe.executor) {
+    const role = safe.run || safe;
+    details.push('executor: ' + role.executor + '  next: ' + (role.nextExecutor || '-') + '  reviewer: ' + role.reviewer
+      + '  version: ' + (role.roleRevision ?? role.version));
+    if (role.reviewStatus) details.push('reviews: ' + JSON.stringify(role.reviewStatus));
+    if (role.reason) details.push(role.reason);
+  }
+  if (safe.candidateDigest) details.push('candidate: ' + safe.candidateDigest);
+  if (safe.status) details.push('status: ' + safe.status);
   if (safe.run?.cleanupStatus) details.push(`cleanup: ${safe.run.cleanupStatus} ${safe.run.cleanupReason || ''}`.trimEnd());
   if (safe.cleanupStatus) details.push(`cleanup: ${safe.cleanupStatus}`);
   if (safe.message) details.push(String(safe.message));
@@ -419,7 +458,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
     : (typeof flags.conversation === 'string' ? flags.conversation.trim() : '');
   const envConvId = String(env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   if (envConvId && flags['data-dir'] && resolve(dataDir) !== resolve(getPluginDataDir(ioOpts.dataDir)) &&
-      ['dispatch', 'resume', 'apply', 'approve', 'rollback'].includes(command)) {
+      ['dispatch', 'resume', 'handoff', 'reopen', 'roles', 'review', 'apply', 'approve', 'rollback'].includes(command)) {
     return failInvalid(command, 'Host-bound operations must use the host data directory.', { asJson, writeOut });
   }
   const workspace = typeof flags.workspace === 'string' && flags.workspace.trim()
@@ -445,11 +484,20 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   });
 
   try {
+    if (flags.instruction !== undefined && !['intent','dispatch','roles','review'].includes(command)) {
+      return failInvalid(command, 'Unsupported --instruction.', { asJson, writeOut });
+    }
+    if (command === 'intent') {
+      const intent = parseRoleInstruction(flags.instruction, flags.executor);
+      const exitCode = intent.ok ? EXIT_CODES.OK : EXIT_CODES.INVALID_CONTRACT;
+      emitOutput(command, { ...intent, exitCode }, { asJson, writeOut });
+      return exitCode;
+    }
     if (command === 'doctor') {
       const report = await runDoctor(
         {
           dataDir,
-          workspace: workspace || undefined,
+          workspace: workspace || undefined, executor: flags.executor, reviewer: flags.reviewer,
         },
         buildDeps(),
       );
@@ -477,6 +525,44 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
       return exitCode;
     }
 
+    if (['review', 'roles', 'handoff', 'reopen'].includes(command)) {
+      const conversationId = flagConvId || envConvId;
+      if (!workspace || !conversationId || envConvId && envConvId !== conversationId) {
+        return failInvalid(command, 'An owned workspace and matching conversation are required.', { asJson, writeOut });
+      }
+      const common = { dataDir, workspace, conversationId };
+      const deps = buildDeps();
+      let res;
+      if (command === 'review') {
+        if (flags.instruction !== undefined) {
+          const resolved = resolveReviewRole({ reviewer: flags.reviewer, instruction: flags.instruction });
+          if (!resolved.ok) {
+            return failInvalid(command, 'Ambiguous review instruction.', { asJson, writeOut });
+          }
+          flags.reviewer = resolved.reviewer;
+        }
+        const input = await readJsonArg(flags.contract, 'contract', { cwd, ioOpts });
+        if (!input.ok) return failInvalid(command, input.error, { asJson, writeOut });
+        res = await runReviewCli({ ...common, hostConversationId: envConvId, contract: input.value,
+          reviewer: flags.reviewer, appDataDir: ioOpts.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR }, deps);
+      } else {
+        const runId = flags.run?.trim();
+        if (!runId || !roundParsed.value) return failInvalid(command, '--run and --round required.', { asJson, writeOut });
+        const target = { ...common, runId, round: roundParsed.value };
+        if (command === 'roles') {
+          const version = flags.version === '0' ? { ok: true, value: 0 } : parsePositiveIntFlag(flags.version, 'version');
+          if (!version.ok) return failInvalid(command, version.error, { asJson, writeOut });
+          res = await setRunRoles({ ...target, instruction: flags.instruction, version: version.value, executor: flags.executor, reviewer: flags.reviewer }, deps);
+        } else if (command === 'reopen') {
+          res = await reopenRun(target, deps);
+        } else {
+          res = await handoffRun({ ...target, memberId: flags.member }, deps);
+        }
+      }
+      emitOutput(command, res, { asJson, writeOut, compactReceipt: command === 'handoff' });
+      return res.exitCode;
+    }
+
     if (command === 'dispatch') {
       if (flags.contract === undefined) {
         return failInvalid(command, '--contract <file|-> is required for dispatch.', { asJson, writeOut });
@@ -489,6 +575,11 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
         ? { ...parsedContract.value }
         : parsedContract.value;
       if (contract && typeof contract === 'object' && !Array.isArray(contract)) {
+        if (['executor','reviewer'].some(k => flags[k] !== undefined && contract[k] !== undefined && flags[k] !== contract[k])) {
+          return failInvalid(command, 'Role selection conflicts with contract.', { asJson, writeOut });
+        }
+        if (flags.executor !== undefined) contract.executor = flags.executor;
+        if (flags.reviewer !== undefined) contract.reviewer = flags.reviewer;
         if (!contract.workspace && workspace) {
           contract.workspace = workspace;
         }
@@ -500,6 +591,8 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
         {
           dataDir,
           attemptId: flags.attempt,
+          instruction: flags.instruction,
+          workspace,
           contract,
           conversationId: explicitConvId,
         },
@@ -579,6 +672,17 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
         },
         buildDeps(),
       );
+      if (!runId && res.ok) {
+        for (const key of ['runs', 'pending', 'otherPending']) {
+          res[key] = res[key].map(r => ({
+            runId: r.runId, wsHash: r.wsHash, state: r.state, currentRound: r.currentRound,
+            maxRounds: r.maxRounds, workspaceMode: r.workspaceMode, updatedAt: r.updatedAt,
+            archived: r.archived, changedFileCount: r.changedFileCount, ...runRoleSummary(r),
+            ...(/^[a-z_]{1,64}$/.test(r.reason) ? { reason: r.reason } : {}),
+          }));
+        }
+        if (res.activeLock) res.activeLock = { runId: res.activeLock.runId, startedAt: res.activeLock.startedAt };
+      }
       const exitCode = Number.isInteger(res?.exitCode) ? res.exitCode : EXIT_CODES.ERROR;
       emitOutput(command, res, { asJson, writeOut, compactReceipt: false });
       return exitCode;

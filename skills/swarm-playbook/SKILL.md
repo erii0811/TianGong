@@ -106,3 +106,10 @@ disable-slash-command: true
 
 - **暂停与恢复**：临时暂停执行 `blueprint-cli pause`，恢复执行 `blueprint-cli resume` + `status` 核对在途租约与差异；暂停/恢复均不解除主规划者代码写锁，不以超时自动退役成员。
 - **跨根自动接力（`/relay`）**：多阶段蓝图自动绑定 `.tiangong/relay-state.json`。仅当全图无 `in_progress` 切片、无在途/待核实可写尝试、本代际已有新增可恢复成果（含已交回待审）且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时，执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"`：先冻结新增派工，原票据确认后继接管后才递增 `generation`、保持主规划者写锁。未确认时在原后继内 `relay-cli reconcile`，严禁重发。新会话接收「可恢复工作集」（审批指纹、已冻结契约、已验收摘要、待复核/阻塞项与下一批全图就绪候选）。
+
+## M3 跨轮工程切片
+
+- 已批准的 `catdragon` 切片按 `skills/ride-dragon/SKILL.md` 预留。主规划只调度、核实和验收。换人使用同一预留与受管工作树，不能改写已批准的切片定义。逐轮核对根、代际、成员、命令和交回凭据。旧写权交回即失效。扩大范围先修订并重新批准。
+- 写回前按 `skills/review/SKILL.md` 审查累计补丁。交回 `approve` 只进入待审。切片和阶段分别重建独立复核，猫猫用全新 `research`、`M3 Review`。原样转发 `geminiPrompt`，只读封存的累计补丁和授权输入，按提示向根 `send_message` 一份 `M3` 报告。不委托龙娘时可用候选摘要作为唯一委托正文，读完变更或封存补丁后保留现有 `TG-REVIEW` 协议。不得收发其他复核意见。龙娘用 `catdragon review` 逐切片复核，契约省略 `runId`，用已批准目标、该切片全部变更文件、必要输入、`round = checkpoint.repairs + 1` 和当前 `candidateDigest`。切片取 `outputDigest`，阶段取 `checkpoint.digest`。
+- 原交付需受控续修时使用 `catdragon reopen`，核对受影响的阶段、签收及下游证据，保留作者和轮次历史。必须完成新一轮和复审才能重新交回。
+- 同一切片两方都编写过时，双方必须各自以全新只读身份完整审查同版。主规划、历轮作者和获得修复权的成员均回避。无关切片分别判定。保留原双审、额外终审、机检、回归和签认。版本变化后失效的上下游证据须重建。换根、撤权、证据不全或交接中断时冻结新派工，核对原有凭据和预留，不手工释放或代签。

@@ -6,9 +6,12 @@
 
 import type {
   CatRideDragonDoctorResponse,
+  CatRideDragonParty,
   CatRideDragonProxyMode,
   CatRideDragonReasoningEffort,
+  CatRideDragonReviewer,
   CatRideDragonRunItem,
+  CatRideDragonRunRoles,
   CatRideDragonRunsResponse,
   CatRideDragonSandbox,
   CatRideDragonSettings,
@@ -27,6 +30,10 @@ export const DEFAULT_CAT_RIDE_DRAGON_SETTINGS: CatRideDragonSettings = {
   proxyMode: 'inherit_system',
   defaultSandbox: 'workspace-write',
   defaultWorkspaceMode: 'in-place',
+  roleSwitchEnabled: false,
+  externalReviewEnabled: false,
+  defaultExecutor: 'gpt',
+  defaultReviewer: 'auto',
   disableCodexMcp: true,
   autoDeleteThreadOnClose: false,
   extraDenyReadGlobs: [],
@@ -45,6 +52,132 @@ const VALID_EFFORTS = new Set<string>(['', 'low', 'medium', 'high', 'xhigh']);
 const VALID_PROXY_MODES = new Set<string>(['inherit_system', 'none']);
 const VALID_SANDBOXES = new Set<string>(['workspace-write', 'read-only']);
 const VALID_WORKSPACE_MODES = new Set<string>(['in-place', 'worktree', 'patch-only']);
+const PARTIES = { gemini: '猫猫', gpt: '龙娘' };
+const REASONS: Record<string, string> = {
+  disabled: '请先启用天工和猫猫骑龙',
+  workspace_unknown: '无法确认工作区，请选择目标或用 CLI 指定工作区自检',
+  workspace_untrusted: '工作区未受信任，外发前须明确授权',
+  coordinator_write_locked: '工程蓝图已锁定写入，需核对切片授权',
+  lock_conflict: '工作区有写锁，请核对在途任务',
+  cli_unavailable: '请检查 Codex CLI 和登录状态',
+  codex_unavailable: '未找到龙娘攻坚所需的 Codex CLI',
+  low_quota: '额度保护生效，已暂停新派工',
+  worktree_unavailable: '无法确认 Git 仓库或工作树',
+  worktree_required: '指定分工需使用受管工作树',
+  worktree_pending: '上一个任务仍持有工作树，请先核对交回与复核记录',
+  read_only: '只读策略禁止直接写入',
+  windows_sandbox_missing: '尚未配置 Windows 写入沙箱',
+  role_switch_disabled: '未启用指定分工与轮次交接',
+  external_review_disabled: '未启用龙娘独立复核采信',
+  review_cli_unavailable: '龙娘复核需要可用的 Codex CLI，请检查安装和登录状态',
+  invalid_roles: '分工选项无效，请重新指定攻坚方和复核方',
+  role_history_mismatch: '分工记录不一致，请先核对交接历史',
+  role_owner_mismatch: '无法核实任务所属工作区或会话',
+  role_request_stale: '轮次已变化，请刷新后核对当前分工',
+  role_update_busy: '分工正在更新，请稍后刷新',
+  max_rounds_reached: '已达轮次上限，请核对结果或升级人工处理',
+  dual_review_required: '本任务需要双方分别完整复核',
+  waiting_for_gemini: '等待猫猫交回补丁',
+  independent_review_pending: '缺少完整复核证据',
+  independent_review_blocked: '复核未通过，请核对问题',
+  handoff_unverified: '交接证据不足，暂停派工',
+  handoff_patch_conflict: '交回的补丁与工作树冲突',
+  handoff_verification_interrupted: '交接验证中断，需核对工作树',
+  role_model_changed: '执行模型已变更，需核对授权',
+  gemini_model_unavailable: '无法确认猫猫的执行模型',
+  worktree_reconciliation_required: '工作树状态待核对',
+  worktree_source_changed: '源仓发生变更，暂停交接',
+  blueprint_reconciliation_required: '蓝图授权待核对',
+  blueprint_reopen_pending: '蓝图正在重开返修，请等待工作树恢复',
+  blueprint_repair_required: '蓝图已重开，需先返修再复核',
+  reopened_revision_required: '重开后需先返修再复核',
+  source_verification_pending: '等待源仓验证结果',
+  verification_missing: '缺少验证回执',
+  verification_failed: '验证未通过'
+};
+
+function executor(raw: unknown): CatRideDragonParty {
+  return raw === 'gemini' ? 'gemini' : 'gpt';
+}
+
+function reviewer(raw: unknown): CatRideDragonReviewer {
+  return raw === 'gemini' || raw === 'gpt' || raw === 'dual' ? raw : 'auto';
+}
+
+// Both the workspace summary and settings list use the same fixed labels.
+export function appendRunRoles(cell: HTMLElement, run: CatRideDragonRunRoles & {
+  status: string; round: number; archived?: boolean;
+}) {
+  const ended = run.archived || ['APPROVED', 'ESCALATED', 'ROLLED_BACK'].includes(run.status);
+  const details: string[] = [];
+  if (run.executor && Object.hasOwn(PARTIES, run.executor)) {
+    const name = PARTIES[run.executor];
+    const next = !ended && run.nextExecutor && Object.hasOwn(PARTIES, run.nextExecutor) && PARTIES[run.nextExecutor];
+    const progress = run.status === 'RUNNING' && run.round > 1 && !next
+      ? name + '返修中' : '本轮' + name;
+    details.push(progress + (next ? ' · 下一轮' + next : ''));
+  }
+  const handoff = run.lastHandoff;
+  if (handoff && handoff.round + 1 === run.round && handoff.to === run.executor) {
+    details.push('第 ' + handoff.round + ' 轮交回后，' + PARTIES[handoff.from] +
+      (handoff.automatic ? '自动转交' : '转交') + PARTIES[handoff.to]);
+  }
+  const rule = run.handoffRule;
+  if (!ended && rule && run.executor === rule.from && !run.nextExecutor) {
+    details.push(PARTIES[rule.from] + '连续 ' + rule.after + ' 轮未解决' + (rule.sameIssue ? '同一问题' : '') +
+      '时转交' + PARTIES[rule.to] + (run.failureStreak ? '，已连续 ' + run.failureStreak + ' 轮未解决' : ''));
+  }
+  const reports: string[] = [];
+  for (const party of ['gemini', 'gpt'] as const) {
+    const result = run.reviewStatus?.[party];
+    if (result === 'passed') reports.push(PARTIES[party] + '已复核');
+    else if (result === 'failed') reports.push(PARTIES[party] + '未通过');
+    else if (!ended && (result === 'pending' || (run.status === 'IN_REVIEW' &&
+      (run.reviewer === 'dual' || run.reviewer === party)))) reports.push(PARTIES[party] + '待复核');
+  }
+  if (reports.length && run.waitReason !== 'blueprint_repair_required') details.push(reports.join(' · '));
+  else if (!ended && run.reviewer === 'dual') details.push('双方独立复核');
+  else if (!ended && (run.reviewer === 'gemini' || run.reviewer === 'gpt')) {
+    details.push(PARTIES[run.reviewer] + '复核');
+  }
+  if (!ended && run.openIssueCount) details.push('仍有 ' + run.openIssueCount + ' 项意见待处理，换复核方后仍需解决');
+  if (!ended && run.reviewWarning && run.reviewWarning !== run.waitReason && Object.hasOwn(REASONS, run.reviewWarning)) {
+    details.push(REASONS[run.reviewWarning]);
+  }
+  if (!ended && run.waitReason && Object.hasOwn(REASONS, run.waitReason)) details.push(REASONS[run.waitReason]);
+  for (const text of details) {
+    const line = document.createElement('div');
+    line.className = 'hint crd-role-line';
+    line.textContent = text;
+    cell.appendChild(line);
+  }
+}
+
+// Arm the next read only after this one finishes. Pausing on focused row
+// controls avoids removing the user's keyboard target during a refresh.
+export function createRunPoll(root: ShadowRoot, bodyId: string, refresh: () => void) {
+  let timer: number | null = null;
+  function stop() {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+  }
+  function paused() {
+    return document.hidden || !!(root.activeElement && root.getElementById(bodyId)?.contains(root.activeElement));
+  }
+  function schedule() {
+    stop();
+    timer = window.setTimeout(() => {
+      timer = null;
+      if (paused()) schedule();
+      else refresh();
+    }, 5000);
+  }
+  return { schedule, stop, paused };
+}
+
+export function hasActiveRuns(runs: Pick<CatRideDragonRunItem, 'status' | 'archived'>[]) {
+  return runs.some(run => !run.archived && !['APPROVED', 'ESCALATED', 'ROLLED_BACK'].includes(run.status));
+}
 
 export const RUN_STATUS_META: Record<string, { label: string; tagClass: string }> = {
   CONTRACT_FROZEN: { label: '契约冻结', tagClass: 'act-overwrite' },
@@ -171,6 +304,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
 
   const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
     shadowRoot.getElementById(id) as T | null;
+  const poll = createRunPoll(shadowRoot, 'crd-runs-tbody', () => { void refreshRuns(false, true); });
 
   function clearDoctorTimer() {
     if (doctorLoadingTimer !== null) {
@@ -227,6 +361,36 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
   }
 
+  function doctorRoles() {
+    const author = byId<HTMLSelectElement>('crd-doctor-executor')?.value;
+    const audit = byId<HTMLSelectElement>('crd-doctor-reviewer')?.value;
+    return { ...(author ? { executor: executor(author) } : {}), ...(audit ? { reviewer: reviewer(audit) } : {}) };
+  }
+
+  function updateRoleWarnings() {
+    const settings = collect();
+    const preview = doctorRoles();
+    const warning = (author: CatRideDragonParty, audit: CatRideDragonReviewer, task: boolean) => {
+      if (!task && author === 'gpt' && audit === 'auto') return '';
+      const messages = [];
+      if (!settings.roleSwitchEnabled) messages.push('请启用指定分工与轮次交接。');
+      if (settings.defaultWorkspaceMode === 'patch-only' || (!task && settings.defaultWorkspaceMode !== 'worktree')) {
+        messages.push('指定分工需要选择 worktree 模式。');
+      }
+      if (settings.defaultSandbox === 'read-only') messages.push('只读沙箱无法执行攻坚任务。');
+      if (!settings.externalReviewEnabled && (audit === 'gpt' || audit === 'dual' || (audit === 'auto' && author === 'gemini'))) {
+        messages.push('龙娘独立复核采信已关闭，交回后将等待复核，无法批准。');
+      }
+      return messages.join('');
+    };
+    const defaults = byId('crd-default-warning');
+    if (defaults) defaults.textContent = warning(settings.defaultExecutor, settings.defaultReviewer, false);
+    const single = byId('crd-doctor-warning');
+    if (single) single.textContent = preview.executor || preview.reviewer
+      ? warning(preview.executor || settings.defaultExecutor, preview.reviewer || settings.defaultReviewer, true)
+      : '';
+  }
+
   function populate(rawCrd: Partial<CatRideDragonSettings> | undefined | null) {
     const crd = rawCrd && typeof rawCrd === 'object' ? rawCrd : {};
     const enabled = Boolean(crd.enabled);
@@ -250,6 +414,14 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     if (hygieneEl) hygieneEl.checked = crd.runHygieneAudit !== false;
     const syncEl = byId<HTMLInputElement>('crd-sync-blueprint');
     if (syncEl) syncEl.checked = crd.syncBlueprint === true;
+    const rolesEl = byId<HTMLInputElement>('crd-role-switch');
+    if (rolesEl) rolesEl.checked = crd.roleSwitchEnabled === true;
+    const reviewEl = byId<HTMLInputElement>('crd-external-review');
+    if (reviewEl) reviewEl.checked = crd.externalReviewEnabled === true;
+    const executorEl = byId<HTMLSelectElement>('crd-default-executor');
+    if (executorEl) executorEl.value = executor(crd.defaultExecutor);
+    const reviewerEl = byId<HTMLSelectElement>('crd-default-reviewer');
+    if (reviewerEl) reviewerEl.value = reviewer(crd.defaultReviewer);
 
     const codexPathEl = byId<HTMLInputElement>('crd-codex-path');
     if (codexPathEl) {
@@ -294,6 +466,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
 
     byId('cat-ride-dragon-fields-area')?.classList.toggle('is-disabled-area', !enabled);
+    updateRoleWarnings();
   }
 
   function syncNumericFields(rawCrd: Partial<CatRideDragonSettings> | undefined | null, forceAll = false) {
@@ -347,6 +520,10 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       proxyMode: sanitizeProxyMode(strVal('crd-proxy-mode', cur.proxyMode ?? 'inherit_system')),
       defaultSandbox: sanitizeSandbox(strVal('crd-default-sandbox', cur.defaultSandbox ?? 'workspace-write')),
       defaultWorkspaceMode: sanitizeWorkspaceMode(strVal('crd-workspace-mode', cur.defaultWorkspaceMode ?? 'in-place')),
+      roleSwitchEnabled: checked('crd-role-switch', cur.roleSwitchEnabled === true),
+      externalReviewEnabled: checked('crd-external-review', cur.externalReviewEnabled === true),
+      defaultExecutor: executor(strVal('crd-default-executor', cur.defaultExecutor ?? 'gpt')),
+      defaultReviewer: reviewer(strVal('crd-default-reviewer', cur.defaultReviewer ?? 'auto')),
       disableCodexMcp: checked('crd-disable-mcp', cur.disableCodexMcp !== false),
       autoDeleteThreadOnClose: checked('crd-auto-delete-thread', Boolean(cur.autoDeleteThreadOnClose)),
       extraDenyReadGlobs,
@@ -447,7 +624,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
 
     const overallTag = document.createElement('span');
     overallTag.className = `action-tag ${res.ok ? 'act-updated' : 'act-inject'}`;
-    overallTag.textContent = res.ok ? '环境就绪' : '需补齐环境';
+    overallTag.textContent = res.ok ? 'Codex CLI 可用' : 'Codex CLI 未就绪';
 
     const timeText = document.createElement('span');
     timeText.className = 'hint num-cell';
@@ -475,6 +652,55 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       createDoctorMetaBox('代理模式', res.proxyMode || 'inherit_system')
     );
     panel.appendChild(grid);
+
+    const targets = byId('crd-doctor-target');
+    const select = byId<HTMLSelectElement>('crd-doctor-workspace');
+    if (targets && select) {
+      const workspaces = Array.isArray(res.workspaces) ? res.workspaces : [];
+      targets.hidden = !workspaces.length;
+      select.textContent = '';
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '选择自检工作区';
+      select.appendChild(placeholder);
+      for (const ws of workspaces) {
+        const option = document.createElement('option');
+        option.value = ws.key;
+        option.textContent = workspaces.some(other => other !== ws && other.name === ws.name)
+          ? ws.name + ' · ' + ws.key.slice(0, 8) : ws.name;
+        select.appendChild(option);
+      }
+      select.value = res.workspaceKey || '';
+    }
+    const ready = res.dispatchReady === true && res.dispatchReason === 'ready';
+    const reason = res.dispatchReason && Object.hasOwn(REASONS, res.dispatchReason)
+      ? REASONS[res.dispatchReason] : REASONS.workspace_unknown;
+    const roles = doctorRoles();
+    const preview = roles.executor || roles.reviewer;
+    const dispatch = createDoctorMetaBox(preview ? '单任务派工' : '工作区派工', '', {
+      text: ready ? (res.reviewWarning ? '可派工，复核待配置' : '预检通过') : res.dispatchReady === false ? '暂不可派工' : '待确认',
+      tagClass: ready && !res.reviewWarning ? 'act-updated' : 'act-inject'
+    });
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = ready ? (preview ? '本次分工' : '默认分工') + '满足基本条件。派工时仍会核对任务授权、输入和写入范围。' : reason;
+    if (res.reviewWarning === 'external_review_disabled') {
+      hint.textContent += '未启用龙娘复核采信，交回后将等待复核，无法批准。';
+    } else if (res.reviewWarning === 'review_cli_unavailable') {
+      hint.textContent += REASONS.review_cli_unavailable + '。';
+    }
+    if (res.openIssues) hint.textContent += ' 当前工作区至少有 ' + res.openIssues + ' 项意见待处理。';
+    dispatch.appendChild(hint);
+    for (const party of ['gemini', 'gpt'] as const) {
+      const pending = res.pendingReviews?.[party];
+      if (pending) {
+        const message = document.createElement('span');
+        message.className = 'hint';
+        message.textContent = PARTIES[party] + '待复核，至少 ' + pending + ' 条记录仍缺完整证据。';
+        dispatch.appendChild(message);
+      }
+    }
+    panel.appendChild(dispatch);
 
     const guidanceList = Array.isArray(res.guidance) ? res.guidance.filter(Boolean) : [];
     if (guidanceList.length > 0) {
@@ -509,6 +735,12 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
   }
 
+  function invalidateDoctor() {
+    doctorSeq++;
+    clearDoctorTimer();
+    renderDoctorEmpty();
+  }
+
   async function runDoctor() {
     if (disposed || doctorInFlight) return;
     const btn = byId<HTMLButtonElement>('btn-crd-doctor');
@@ -528,7 +760,9 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }, LOADING_DELAY_MS);
 
     try {
-      const res = (await callHost('panel.catRideDragonDoctor', {}, 20_000)) as CatRideDragonDoctorResponse | null;
+      const workspaceKey = byId<HTMLSelectElement>('crd-doctor-workspace')?.value;
+      const params = { ...(workspaceKey ? { workspaceKey } : {}), ...doctorRoles() };
+      const res = (await callHost('panel.catRideDragonDoctor', params, 20_000)) as CatRideDragonDoctorResponse | null;
       clearDoctorTimer();
       if (disposed || reqSeq !== doctorSeq) return;
 
@@ -537,7 +771,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
         return;
       }
       if (res.busy) {
-        showToast(res.error || '环境自检正在进行中，请稍候…', true);
+        renderDoctorError(res.error || '环境自检正在进行中，请稍候…');
         return;
       }
       if (res.error && !res.ok) {
@@ -657,6 +891,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       statusTag.className = `action-tag ${statusMeta.tagClass}`;
       statusTag.textContent = `${statusMeta.label} (${item.status})`;
       tdStatus.appendChild(statusTag);
+      appendRunRoles(tdStatus, item);
 
       const tdRound = document.createElement('td');
       tdRound.className = 'num-cell';
@@ -700,19 +935,20 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
   }
 
-  async function refreshRuns(force = false) {
+  async function refreshRuns(force = false, silent = false) {
     if (disposed) return;
+    poll.stop();
     const reqSeq = ++runsSeq;
     const filterEl = byId<HTMLSelectElement>('crd-runs-status-filter');
     const statusFilter = filterEl ? String(filterEl.value || '').trim() : '';
     const refreshBtn = byId<HTMLButtonElement>('btn-crd-runs-refresh');
-    if (refreshBtn) {
+    if (!silent && refreshBtn) {
       refreshBtn.disabled = true;
       refreshBtn.setAttribute('aria-busy', 'true');
     }
 
     clearRunsTimer();
-    runsLoadingTimer = window.setTimeout(() => {
+    if (!silent) runsLoadingTimer = window.setTimeout(() => {
       runsLoadingTimer = null;
       if (!disposed && reqSeq === runsSeq) {
         renderRunsMessageRow('正在读取最近运行记录…');
@@ -725,6 +961,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       const res = (await callHost('panel.catRideDragonRuns', params)) as CatRideDragonRunsResponse | null;
       if (disposed || reqSeq !== runsSeq) return;
       clearRunsTimer();
+      if (silent && poll.paused()) return poll.schedule();
 
       runsLoadedOnce = true;
       if (res && res.ok === false) {
@@ -754,6 +991,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       } else {
         renderRunsNormal(runs, lastTotalAll, statusFilter);
         if (res.complete === false) setRunsSummary('数据不完整，已显示 ' + runs.length + ' 条');
+        if (hasActiveRuns(runs)) poll.schedule();
       }
     } catch (err: any) {
       if (disposed || reqSeq !== runsSeq) return;
@@ -778,22 +1016,28 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
   }
 
   function cancelRuns() {
+    poll.stop();
+    runsSeq += 1;
+    runsLoadedOnce = false;
     const button = byId<HTMLButtonElement>('btn-crd-runs-refresh');
     if (button?.disabled) {
-      runsSeq += 1;
       clearRunsTimer();
-      runsLoadedOnce = false;
       button.disabled = false;
       button.removeAttribute('aria-busy');
     }
   }
 
   function ensureRunsLoaded() {
-    if (disposed || runsLoadedOnce) return;
+    if (disposed || runsLoadedOnce || byId<HTMLButtonElement>('btn-crd-runs-refresh')?.disabled) return;
     void refreshRuns();
   }
 
   function resetToDefaults() {
+    for (const id of ['crd-doctor-executor', 'crd-doctor-reviewer']) {
+      const field = byId<HTMLSelectElement>(id);
+      if (field) field.value = '';
+    }
+    invalidateDoctor();
     populate(DEFAULT_CAT_RIDE_DRAGON_SETTINGS);
     onSyncDisabledArea?.();
     onScheduleSave?.(0, true);
@@ -801,6 +1045,19 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
   }
 
   function bindEvents() {
+    const changed = () => {
+      invalidateDoctor();
+      updateRoleWarnings();
+    };
+    byId('crd-doctor-workspace')?.addEventListener('change', invalidateDoctor);
+    byId('crd-doctor-executor')?.addEventListener('change', changed);
+    byId('crd-doctor-reviewer')?.addEventListener('change', changed);
+    byId('global-enabled')?.addEventListener('change', invalidateDoctor);
+    byId('cat-ride-dragon-enabled')?.addEventListener('change', invalidateDoctor);
+    byId('cat-ride-dragon-fields-area')?.addEventListener('change', changed);
+    byId('btn-crd-copy-handoff')?.addEventListener('click', () => {
+      void copyWithToast(byId('crd-handoff-example')?.textContent || '', '交接示例');
+    });
     byId('btn-crd-doctor')?.addEventListener('click', () => {
       void runDoctor();
     });
@@ -825,6 +1082,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     runsSeq += 1;
     clearDoctorTimer();
     clearRunsTimer();
+    poll.stop();
     clearToastTimer();
   }
 

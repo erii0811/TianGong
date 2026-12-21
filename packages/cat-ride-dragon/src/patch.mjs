@@ -4,6 +4,7 @@
  * Zero external dependencies (Node.js built-ins only).
  */
 
+import { checkoutGitEnv } from './worktree.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -830,6 +831,7 @@ function adaptPatchEolToWorkspace(patchText, wsReal) {
 function runGitApply(gitCmd, args, workspace, input, gitGlobalArgs = []) {
   const res = spawnSync(gitCmd, [...gitGlobalArgs, 'apply', '-p1', ...args, '-'], {
     cwd: workspace,
+    env: checkoutGitEnv(),
     input: Buffer.from(input, 'utf8'),
     encoding: 'utf8',
     shell: false,
@@ -1176,6 +1178,7 @@ export function applyUnifiedDiff(opts = {}) {
   let lastError = '';
 
   for (const strat of strategies) {
+    if (opts.strict && strat.name === 'ignore-space-change') continue;
     const key = `${strat.args.join(' ')}\0${strat.input}`;
     if (seenInputs.has(key)) continue;
     seenInputs.add(key);

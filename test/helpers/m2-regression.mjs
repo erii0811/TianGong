@@ -107,7 +107,12 @@ export function verifySource(root) {
   const paths = ['rules/AGENTS.md', 'src/mcp', 'mcp_config.json'];
   const server = 'src/mcp/server.mjs';
   const changed = git(root, 'diff', '--name-only', baseCommit, '--', ...paths).split('\n').filter(Boolean);
-  check(changed.every(path => path === server) && !git(root, 'diff', '--summary', baseCommit, '--', ...paths) &&
+  // M2 retained the exact M1 rules. M3 adds one reviewed permanent protocol.
+  // Keep the historical zero-delta check for M2 and reject any other edit.
+  const ruleChanged = changed.includes('rules/AGENTS.md');
+  if (ruleChanged) check(sha256(read('rules/AGENTS.md')) ===
+    '237afa57aa0fd5e00f0008e9a772298ef8d7c9dec78aeecf30512a22c29a51de', 'unexpected M3 rule change');
+  check(changed.every(path => path === server || path === 'rules/AGENTS.md') && !git(root, 'diff', '--summary', baseCommit, '--', ...paths) &&
     !git(root, 'ls-files', '--others', '--exclude-standard', '--', ...paths), 'rules or MCP changed');
   const mcpTools = verifyMcpServer(git(root, 'show', baseCommit + ':' + server) + '\n',
     read(server).toString(), base.version, manifest.version);
@@ -119,7 +124,7 @@ export function verifySource(root) {
     const current = header(read(path).toString());
     check(current && current === header(git(root, 'show', baseCommit + ':' + path)), 'skill header');
   }
-  return { utf8Files: text.length, rulesBytes, installerBom: true, installShLf: true, skills: baseline.length,
+  return { utf8Files: text.length, rulesBytes, ruleChanged, installerBom: true, installShLf: true, skills: baseline.length,
     runtimeModules: entries.length, externalRuntimeImports: 0, reverseCoreImports: 0, mcpTools, newMcpTools: 0 };
 }
 

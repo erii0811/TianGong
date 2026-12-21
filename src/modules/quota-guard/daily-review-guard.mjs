@@ -25,7 +25,11 @@ import {
   resolveWorkspaceHintFromPayload,
   validateBlueprint
 } from '../../core/blueprint.mjs';
-import { unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
+import { collectBlueprintReceipts, unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
+import { dailyReviewReceipts, dailyReviewReports, dailyReviewTasks, updateDailyReviewTask } from '../../core/dragon-review.mjs';
+import { dragonInvocation } from '../../core/dragon-proof.mjs';
+import { resolveReviewRole } from '../../../packages/cat-ride-dragon/src/instruction.mjs';
+import { dailyReviewFileState, evaluateIndependentReviews } from '../../../packages/cat-ride-dragon/src/review.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
@@ -543,6 +547,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     return !relative(proposalPath, resolve(root, raw));
   };
   const reviews = [];
+  const requestedReviewers = new Set();
   const allWrittenFileMap = new Map();
   let pendingTruncatedBatchEdits = 0;
 
@@ -601,6 +606,19 @@ export function analyzeCurrentTurnDailyReview(entries, {
     if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
     for (const tc of entry.tool_calls) {
       if (!tc || typeof tc !== 'object' || !tc.name) continue;
+      if (tc.name === 'run_command') {
+        const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+        const cmd = unwrapString(args.CommandLine ?? args.command);
+        if (/catdragon/i.test(cmd) && /--(?:reviewer|instruction)/i.test(cmd)) {
+          const parsed = dragonInvocation(cmd);
+          const resolved = parsed?.operation === 'review'
+            ? resolveReviewRole({ reviewer: parsed.flags['--reviewer'], instruction: parsed.flags['--instruction'] })
+            : null;
+          if (resolved?.ok && ['dual', 'gemini', 'gpt'].includes(resolved.reviewer)) {
+            requestedReviewers.add(resolved.reviewer);
+          }
+        }
+      }
       const actions = extractDailyReviewActions(tc.name, tc.args ?? tc.arguments ?? tc.input, knownReviewSubagentIds);
       for (const act of actions) {
         seq += 1;
@@ -669,7 +687,9 @@ export function analyzeCurrentTurnDailyReview(entries, {
   const lastWrite = writes[writes.length - 1];
   const writeAnchor = `${lastWrite.stepIndex}_${lastWrite.writeIndex}`;
 
-  const meetsThreshold = substantiveFileCount >= minSubstantiveFiles || totalChangedLines >= minChangedLines;
+  const meetsThreshold = requestedReviewers.size > 0 || substantiveFileCount >= minSubstantiveFiles || totalChangedLines >= minChangedLines;
+  const postStartReviews = reviews.filter((r) => r.seq > firstWriteSeq);
+  onReviewBatch?.({ entries: turnEntries, requests: postStartReviews, writes, requestedReviewers });
   if (!meetsThreshold) {
     return {
       hasSubstantiveWrite: true,
@@ -689,7 +709,6 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   // 仅承认发生在首次实质代码写入之后的独立审查（写入前的探索或历史审查不顶替）
-  const postStartReviews = reviews.filter((r) => r.seq > firstWriteSeq);
   if (postStartReviews.length === 0) {
     return {
       hasSubstantiveWrite: true,
@@ -710,7 +729,6 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   const latestReview = postStartReviews[postStartReviews.length - 1];
-  onReviewBatch?.({ entries: turnEntries, requests: postStartReviews, writes });
   if (latestReview.seq > lastWrite.seq) {
     return {
       hasSubstantiveWrite: true,
@@ -911,6 +929,14 @@ function buildDailyReviewGateReason({
     ? '【天工日常代码审查门禁·提交前拦截】拦截直接 git commit'
     : '【天工日常代码审查门禁·收尾兜底】拦截未经独立盲审直接收尾';
 
+  if (analysis.reasonCode === 'dragon_changes_requested') {
+    return header + '。' + analysis.blockedReviewers.map(p => p === 'gpt' ? '龙娘' : '猫猫').join('、') +
+      '独立复核发现待核实问题。请核对缺陷位置、修复已确认问题，并针对新版本重新复核。';
+  }
+  if (analysis.reasonCode === 'dragon_review_pending') {
+    return header + '。本轮指定的独立复核尚未完成。请核对冻结版本、授权和逐文件回执，待复核方为' +
+      analysis.missingReviewers.map(p => p === 'gpt' ? '龙娘' : '猫猫').join('、') + '。';
+  }
   if (analysis.reasonCode === 'unverified_delegation') {
     const gaps = analysis.missingFiles?.length ? '仅补查以下文件：' + analysis.missingFiles.join('、') + '。' : '未能核实覆盖范围，请先核对本轮业务变更。';
     return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。' + gaps +
@@ -963,7 +989,111 @@ function buildDailyReviewGateReason({
   return lines.join('\n');
 }
 
-function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) {
+// Only a complete report requested strictly after the latest substantive write
+// can replace a native daily delegation. A command line alone is never proof.
+function dailyDragonDecision(batch, payload, ctx) {
+  const selected = batch.requestedReviewers;
+  const required = selected.has('dual') || selected.size > 1 ? ['gemini', 'gpt'] : selected.size ? [...selected] : ['gpt'];
+  const pending = selected.size ? { ok: false, missing: required, blocked: [] } : null;
+  if (!selected.size && !ctx.settings.modules.catRideDragon?.externalReviewEnabled) return null;
+  if (payload.workspacePaths?.length > 1) return pending;
+  try {
+    const workspace = resolveWorkspaceHintFromPayload(payload);
+    if (!workspace || !isAbsolute(workspace)) return pending;
+    const last = batch.writes.at(-1).turnIndex;
+    const after = Date.parse(batch.entries[last].created_at) + 1;
+    const receipts = collectBlueprintReceipts(batch.entries.slice(last + 1), workspace);
+    const files = [...new Set(batch.writes.map(w =>
+      relative(workspace, resolve(workspace, w.rawPath)).replaceAll('\\', '/')))];
+    const reports = dailyReviewReports({ receipts, dataDir: ctx.dataDir, appDataDir: ctx.appDataDir, workspace,
+      conversationId: payload.conversationId, files, after, required });
+    if (!reports.length && selected.size && dailyReviewFileState(workspace, files).clean) {
+      return { ok: true, blocked: [], missing: [] };
+    }
+    if (!reports.length) return pending;
+    return evaluateIndependentReviews({ reports, files, candidateDigest: reports[0].candidateDigest, round: 1, required });
+  } catch { return pending; }
+}
+
+// A user message or a compacted tail ends a turn, not an explicit review.
+// A separate edit in the same conversation is independent unless the commit
+// can also take these files. No successful decision is cached across hooks.
+function durableDailyDecision(opts, analysis, batch, exitKind, targets) {
+  const { workspace } = opts;
+  const pending = required => ({ ok: false, missing: required, blocked: [] });
+  const relativePath = p => normalizeFileKey(relative(workspace, resolve(workspace, p)));
+  const writes = analysis.allWrittenFiles.map(relativePath);
+  const covered = new Set();
+  let tasks;
+  try { tasks = dailyReviewTasks(opts); } catch { return pending(['gemini', 'gpt']); }
+  if (!tasks.length) return null;
+  let receipts;
+  for (const task of tasks) {
+    const { required, files, inputs } = task;
+    try {
+      const keys = files.map(normalizeFileKey);
+      const affected = [...keys, ...inputs.map(normalizeFileKey)];
+      const unrelated = writes.length && !writes.some(file => affected.includes(file));
+      if (unrelated) {
+        if (exitKind === 'stop') continue;
+        if (targets.length && !targets.some(t => t.includesUnstaged) && !dailyReviewFileState(workspace, files).staged) continue;
+      }
+      receipts ??= dailyReviewReceipts(opts);
+      let after = task.after;
+      for (const write of batch?.writes || []) {
+        if (!affected.includes(relativePath(write.rawPath))) continue;
+        const at = Date.parse(batch.entries[write.turnIndex].created_at);
+        if (!Number.isFinite(at)) return pending(required);
+        after = Math.max(after, at + 1);
+      }
+      // A slow CLI startup may follow the host call by several seconds.
+      // Candidate capture (not process creation) must postdate the edit.
+      const reports = dailyReviewReports({ ...opts, receipts, required, files, inputs, scope: task.scope, capturedAfter: after });
+      if (!reports.length && dailyReviewFileState(workspace, files).clean) {
+        updateDailyReviewTask(opts, task, null);
+        continue;
+      }
+      if (after > task.after) updateDailyReviewTask(opts, task, { after });
+      const result = evaluateIndependentReviews({ reports, files, required, round: 1,
+        candidateDigest: reports[0]?.candidateDigest });
+      if (!reports.length) return pending(required);
+      if (!result.ok) return result;
+      for (const key of keys) covered.add(key);
+    } catch { return pending(required); }
+  }
+  if (!covered.size) return null;
+  const complete = (batch?.writes || []).every(w => covered.has(relativePath(w.rawPath)));
+  if (!complete && batch?.requestedReviewers.size) return pending(['gemini', 'gpt']);
+  return complete ? { ok: true, missing: [], blocked: [] } : null;
+}
+
+function scopedDailyDecision(opts, payload, analysis, batch, exitKind, commandText, commandCwd) {
+  const path = raw => typeof raw === 'string' && /^file:\/\//i.test(raw) ? parseWorkspaceUri(raw).path : raw;
+  const hints = Array.isArray(payload.workspacePaths) && payload.workspacePaths.length
+    ? payload.workspacePaths : [resolveWorkspaceHintFromPayload(payload)];
+  const roots = [...new Set(hints.map(path).filter(p => typeof p === 'string' && isAbsolute(p)))];
+  const cwd = path(commandCwd || payload.cwd || (roots.length === 1 ? roots[0] : ''));
+  const targets = exitKind === 'commit' ? inspectGitCommitTargets(commandText, cwd) : [];
+  // Resolve -C, shell directory changes and the host's command cwd. Ambiguous
+  // commands retain every root so ordering workspacePaths cannot hide a task.
+  const destinations = targets.map(t => t.repoPath || cwd);
+  const belongs = (workspace, dest) => {
+    if (!dest || !isAbsolute(dest)) return false;
+    const rel = relative(workspace, dest);
+    return !isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
+  };
+  const resolved = destinations.length && destinations.every(dest => roots.some(root => belongs(root, dest)));
+  let complete;
+  for (const workspace of roots) {
+    if (resolved && !destinations.some(dest => belongs(workspace, dest))) continue;
+    const result = durableDailyDecision({ ...opts, workspace }, analysis, batch, exitKind, targets);
+    if (result && !result.ok) return result;
+    if (result) complete = result;
+  }
+  return complete;
+}
+
+function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, commandText, commandCwd } = {}) {
   const { settings, dataDir, appDataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
   const dr = qg?.dailyReview;
@@ -983,14 +1113,10 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
   if (isSwarmManagedSession(payload, ctx)) return null;
 
-  // 低配额保护区放行，避免与低配额禁新派子代理互相死锁
-  if (isLowQuotaProtected(conversationId, ctx)) return null;
+  const lowQuota = isLowQuotaProtected(conversationId, ctx);
 
   const transcriptPath = resolveTranscriptPath(payload, { appDataDir });
-  if (!transcriptPath) return null;
-
   const rawEntries = readTranscriptTailEntries(transcriptPath);
-  if (rawEntries.length === 0) return null;
 
   const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
   const knownReviewSubagentIds = loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir);
@@ -1009,7 +1135,12 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     knownReviewSubagentIds
   });
 
-  if (!skippedByTag && batch) {
+  const durable = dataDir && scopedDailyDecision({ dataDir, appDataDir, conversationId }, payload, analysis, batch,
+    exitKind, commandText, commandCwd);
+  if (!analysis.meetsThreshold) batch = null;
+  const explicitReview = Boolean(durable || batch?.requestedReviewers.size);
+  if (lowQuota && !explicitReview) return null;
+  if (!skippedByTag && !explicitReview && batch?.requests.length) {
     // 仅保留既有的末轮定向小修豁免。出现新的审查委托后，逐文件重新计算所需版本。
     const latest = batch.requests.at(-1);
     const writes = analysis.reasonCode === 'targeted_fix_after_review'
@@ -1023,6 +1154,16 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     }
   }
 
+  if (durable || (!skippedByTag && batch)) {
+    const review = durable || dailyDragonDecision(batch, payload, ctx);
+    if (review) {
+      analysis.needsReview = !review.ok;
+      analysis.reasonCode = review.ok ? 'reviewed' : review.blocked.length ? 'dragon_changes_requested' : 'dragon_review_pending';
+      analysis.missingReviewers = review.missing;
+      analysis.blockedReviewers = review.blocked;
+    }
+  }
+
   const recordOutcomeOnce = (outcome) => {
     const anchor = analysis.writeAnchor || 'none';
     const statKey = `${conversationId}::dailyReviewStat::${outcome}::${anchor}`;
@@ -1033,7 +1174,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     }, { dataDir, now });
   };
 
-  if (skippedByTag) {
+  if (skippedByTag && !durable) {
     if (analysis.needsReview) {
       recordOutcomeOnce('skippedByTag');
     }
@@ -1083,7 +1224,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
       changedLines: analysis.changedLines
     };
   }, { dataDir, now });
-  if (capped) {
+  if (capped && !explicitReview) {
     recordOutcomeOnce('failOpenCapped');
     return null;
   }
@@ -1193,7 +1334,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 export function evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy } = {}) {
   const commandText = unwrapString(args?.CommandLine ?? args?.command ?? args?.cmd);
   if (!isGitCommitCommand(commandText)) return null;
-  return evaluateDailyReviewCore('commit', payload, ctx, { getHierarchy });
+  return evaluateDailyReviewCore('commit', payload, ctx, { getHierarchy, commandText,
+    commandCwd: unwrapString(args?.Cwd ?? args?.cwd) });
 }
 
 /**

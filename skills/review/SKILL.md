@@ -109,3 +109,16 @@ node "<PLUGIN_ROOT>/dist/hygiene-audit-cli.mjs" --git-diff --text
 
 1. **审前自动装载**：审查前检查工作区根目录是否存在 `docs/review-checklist.md` 或 `.tiangong/review-checklist.md`；存在则将路径交由审查专家逐条核对。
 2. **审后沉淀新暗病**：若本轮审查或实机排错抓出「此前未覆盖的新一类架构隐患」（例如多脚本捕获期 `Escape` 冲突、Sidecar 同步 `git status` 阻塞事件循环、空会话 ID 通配污染），修复完成后主动提议向项目自检清单追加 1 条精炼防回归条目（已有清单直接更新；首次新建优先建议 `docs/review-checklist.md` 纳入版本控制），让历史踩坑转化为后续自动检查项。
+
+## M3 指定只读复核
+
+主会话在受信仓中单独运行下列命令，使用宿主根会话、真实工作目录和独立的审查契约。日常任务可显式指定 `--reviewer gpt`、`gemini` 或 `dual`。未指定时保留原生日常审查。
+
+```sh
+node dist/catdragon-cli.mjs review --workspace "<dir>" --conversation-id "<cid>" --contract "<review.json>" --reviewer dual --json
+```
+
+- 日常契约含 `goal`、`files`（逐项相对路径）、必要的 `inputs` 和 `round: 1`。不能带写范围或验证命令。受管工作树在写回前加上审计返回的 `runId`、`candidateDigest`、实际 `round`，使用全部累计变更文件。工作树与蓝图从已冻结任务获取分工，命令省略 `--reviewer`。龙娘复核只发送冻结差异、目标和必要输入。禁止发送历史日志、原始对话、凭据及其他审查意见。
+- 日常或写回前的猫猫复核用 `invoke_subagent` 新建 `TypeName=research`、`Role=M3 Review` 成员，原样传 `geminiPrompt`，禁止附言、结论或其他复核者的报告。只许 `read_file` 逐行读全当前文件和删除补丁（`deletionPatch` 相对插件数据目录），或读全工作树的 `round-N-candidate.patch`。向根会话用 `send_message` 回报，首行 `M3 <candidateDigest> approve` 或 `M3 <candidateDigest> changes_requested`，通过时下一行写至少十字的依据，返修时下一行写 JSON 数组，每项含 `file`、`line`、`message`。额外输入只能读契约允许项，不能充当变更覆盖。等成员交回空闲后再验收。无内容、截断、错版或有额外工具记录均不采信。
+- 日常指定复核要求跨消息、压缩和重启保留。核对单方 `reviewStatus` 与整体状态。龙娘通过但另一方尚未交回时仍待审。同一范围改动后两份报告都需更新。只要还有未决问题，换审核人或补发一份通过意见均不能结案。
+- 双方共享作者历史的同一任务或切片必须分别全量审查。两份半覆盖、同源两份、同一成员换名、作者和修复授权成员自审均无效。两份报告彼此隔离，收到后由主会话对照实际代码复核。退修后新建两方会话重审。缺证、超时、额度不足或停用外审均保留待审。退出码、角色偏好和单个 `reviewerRef` 均不能证明通过。

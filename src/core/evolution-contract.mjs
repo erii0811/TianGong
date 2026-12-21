@@ -289,6 +289,11 @@ export const REPO_POLICY_BOOL_TRUE_ONLY_KEYS = Object.freeze([
   'catRideDragon.runHygieneAudit'
 ]);
 
+export const REPO_POLICY_BOOL_FALSE_ONLY_KEYS = Object.freeze([
+  'catRideDragon.roleSwitchEnabled',
+  'catRideDragon.externalReviewEnabled'
+]);
+
 export const REPO_POLICY_ENUM_ORDER_MAP = Object.freeze({
   'catRideDragon.defaultSandbox': Object.freeze(['workspace-write', 'read-only']),
   'catRideDragon.defaultWorkspaceMode': Object.freeze(['in-place', 'worktree', 'patch-only'])
@@ -308,7 +313,9 @@ export const CAT_DRAGON_HARD_DENIED_KEYS = Object.freeze([
   'catRideDragon.defaultReasoningEffort',
   'catRideDragon.proxyMode',
   'catRideDragon.autoDeleteThreadOnClose',
-  'catRideDragon.syncBlueprint'
+  'catRideDragon.syncBlueprint',
+  'catRideDragon.defaultExecutor',
+  'catRideDragon.defaultReviewer'
 ]);
 
 // 信号、记忆索引、演进提案与策略文件的尺寸及数量上限

@@ -12,6 +12,7 @@
  *    通过显式 /sculta-3d、首轮硬表面/CAD 3D 建模意图（信号 A）或 .sculta 文件轨迹（信号 B）静默唤醒
  */
 
+import { parseRoleInstruction } from '../../../packages/cat-ride-dragon/src/instruction.mjs';
 import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -165,7 +166,9 @@ export function hasRideDragonSignal(lastUserInput) {
   if (!stripped.trim()) return false;
   if (RIDE_DRAGON_SLASH_RE.test(stripped)) return true;
   if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return false;
-  return RIDE_DRAGON_PHRASE_RE.test(stripped);
+  if (/不要|禁止|别让|别用|举例|[“”「」"]|[?？]/.test(stripped)) return false;
+  return RIDE_DRAGON_PHRASE_RE.test(stripped) || parseRoleInstruction(stripped).ok ||
+    parseRoleInstruction(stripped, 'gemini').ok;
 }
 
 /**
@@ -1238,16 +1241,21 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   // 通道 F：猫猫骑龙（Codex 外部攻坚）按需唤醒（默认关闭；仅 enabled && autoInjectEnabled 且命中显式信号时注入 1 句锚点）
   if (!isChild && !isMonitor && !isNarrator && crd?.enabled === true && crd?.autoInjectEnabled === true) {
     if (hasRideDragonSignal(lastUserInput)) {
+      const parsed = crd.roleSwitchEnabled && parseRoleInstruction(lastUserInput);
+      const contextual = crd.roleSwitchEnabled && !parsed.ok && parseRoleInstruction(lastUserInput, 'gemini');
+      const directive = parsed?.ok || contextual?.ok ? createHash('sha256').update(lastUserInput).digest('hex') : '';
       const dragonKey = `${conversationId}::onDemandRideDragon`;
       const prevDragon = getStateKey(dragonKey, { dataDir, now });
       const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
-      if (!prevDragon || compactionCount > Number(prevDragon.compactionCount || 0)) {
+      if (!prevDragon || (directive && prevDragon.directive !== directive) || compactionCount > Number(prevDragon.compactionCount || 0)) {
         const skillPath = resolveRideDragonSkillPath();
         const cliPath = resolveCatDragonCliPath();
-        markStateKey(dragonKey, { compactionCount, injectedAt: now }, { dataDir, now });
+        const action = directive ? ' 当前分工' + (parsed?.ok ? JSON.stringify(parsed.plan) : '须读取当前执行者') +
+          '。先用 status 核对归属和轮次。已授权任务用 roles --instruction 绑定本轮和版本，新任务用 dispatch --instruction，单独指定日常复核用 review --instruction。仅传本次分工句，保留条件，不推断授权。按回执执行委托、返修、重审，未决问题不得放行。' : '';
+        markStateKey(dragonKey, { compactionCount, directive, injectedAt: now }, { dataDir, now });
         injectSteps.push({
           systemMessage: {
-            systemMessage: `【天工猫猫骑龙唤醒】请按需 read_file 规范 ${skillPath}，经确定性 CLI（node "${cliPath}"）冻结 TaskContract 并调度 Codex 执行与审改闭环（单次跳过未审结门禁可用 #skip-dragon-guard）。`
+            systemMessage: `【天工猫猫骑龙唤醒】请按需 read_file 规范 ${skillPath}，经确定性 CLI（node "${cliPath}"）冻结 TaskContract 并调度 Codex 执行与审改闭环（单次跳过未审结门禁可用 #skip-dragon-guard）。${action}`
           }
         });
         emitInjectSignal('cat_ride_dragon', 'explicit_signal');

@@ -11,6 +11,12 @@ import { appendEvent, clearEvents, getEventsPath, MAX_EVENTS, readEvents } from 
 import { readDailyReviewObservation } from '../src/core/runtime-overview.mjs';
 import { getContextLedgerPath } from '../src/core/context-ledger.mjs';
 import { CONTEXT_LEDGER_VERSION, formatLocalDateKey } from '../src/core/insights-contract.mjs';
+import { reviewFixture } from './helpers/dragon-review-fixture.mjs';
+import { collectBlueprintReceipts } from '../src/core/blueprint-evidence.mjs';
+import { verifiedDragonReviews } from '../src/core/dragon-review.mjs';
+import { evaluateIndependentReviews, validateReviewContract } from '../packages/cat-ride-dragon/src/review.mjs';
+import { appServerReview } from '../packages/cat-ride-dragon/src/review-transport.mjs';
+import { digest } from '../packages/cat-ride-dragon/src/worktree.mjs';
 
 const time = Date.parse('2026-12-10T11:59:50.714+08:00');
 const commit = { event: 'PreToolUse', action: 'deny', rule: 'daily_review_before_commit' };
@@ -25,6 +31,148 @@ function setup(t) {
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }
+
+function isolatedReview(t) {
+  const root = setup(t);
+  return reviewFixture({ workspaceRoot: join(root, 'repo'), dataDir: join(root, 'data'), appDataDir: join(root, 'ag') });
+}
+
+test('M3 App Server 只向确认隔离的全新线程投递，拒绝回退、错轮、工具调用、缺失或截断事件', async t => {
+  const dir = setup(t);
+  const codexPath = join(dir, 'mock.mjs');
+  const log = join(dir, 'sent.txt');
+  const prompt = 'isolated synthetic review';
+  writeFileSync(codexPath, [
+    "import { createInterface } from 'node:readline';",
+    "import { writeFileSync } from 'node:fs';",
+    "import { randomUUID } from 'node:crypto';",
+    "import assert from 'node:assert/strict';",
+    "const variant = process.env.TEST_REVIEW_CASE;",
+    "const threadId = randomUUID(), turnId = randomUUID();",
+    "const notify = (method, data = {}) => console.log(JSON.stringify({ method, params: { threadId, turnId, ...data } }));",
+    "const item = (type, props) => notify('item/completed', { item: { type, ...props } });",
+    "for await (const line of createInterface({ input: process.stdin })) {",
+    "  const { id, method, params } = JSON.parse(line);",
+    "  const reply = result => console.log(JSON.stringify({ id, result }));",
+    "  if (method === 'initialize') reply({});",
+    "  if (method === 'thread/start') {",
+    "    assert.ok(params.isolatedDynamicTools && params.ephemeral && !params.allowProviderModelFallback);",
+    "    assert.deepEqual(params.dynamicTools, []);",
+    "    reply({ cwd: process.cwd(), model: 'gpt-test', modelProvider: 'openai', instructionSources: [], runtimeWorkspaceRoots: [],",
+    "      thread: { id: threadId, ephemeral: true, turns: variant === 'old' ? [{}] : [] },",
+    "      isolatedDynamicTools: variant !== 'tools', sandbox: { type: 'readOnly', networkAccess: variant === 'network' } });",
+    "  }",
+    "  if (method === 'turn/start') {",
+    "    assert.equal(params.threadId, threadId); assert.equal(params.model, 'gpt-test');",
+    "    writeFileSync(process.env.TEST_REVIEW_LOG, params.input[0].text);",
+    "    reply({ turn: { id: turnId, status: 'inProgress' } });",
+    "    notify('turn/started', { turn: { id: turnId } });",
+    "    if (variant === 'rerouted') notify('model/rerouted');",
+    "    if (variant === 'tool') item('commandExecution');",
+    "    if (variant !== 'missing') item('userMessage', { content: variant === 'partial' ? [] : params.input });",
+    "    item('agentMessage', { text: JSON.stringify({ decision: 'approve' }) });",
+    "    if (variant === 'exit') process.exit(0);",
+    "    notify('turn/completed', { turn: { id: variant === 'wrong' ? randomUUID() : turnId, status: 'completed' } });",
+    "  }",
+    "}",
+  ].join('\n'));
+  const review = variant => appServerReview({ prompt, policy: { codexPath, timeoutSec: 10 }, authorized: () => variant !== 'revoked',
+    env: { ...process.env, TEST_REVIEW_CASE: variant, TEST_REVIEW_LOG: log } });
+  for (const variant of ['old', 'tools', 'network', 'revoked']) await assert.rejects(review(variant));
+  assert.throws(() => readFileSync(log), { code: 'ENOENT' });
+  for (const variant of ['rerouted', 'wrong', 'tool', 'missing', 'partial', 'exit']) await assert.rejects(review(variant));
+  const result = await review('ok');
+  assert.equal(result.delivered, digest(prompt));
+  assert.equal(readFileSync(log, 'utf8'), prompt);
+});
+
+test('M3 日常触发只读复核，复核凭据须与宿主、信任、轮次、内容和当前工作区同时一致', async t => {
+  const f = isolatedReview(t);
+  const before = f.git('status', '--porcelain');
+  const result = await f.review();
+  assert.equal(result.status, 'approved', JSON.stringify(result));
+  assert.equal(f.git('status', '--porcelain'), before);
+  assert.equal(readFileSync(join(f.workspace, f.file), 'utf8'), 'export const value = 2;\n');
+  assert.equal(f.issued.length, 1);
+  assert.deepEqual(Object.keys(f.issued[0]), ['goal', 'files', 'inputs']);
+  assert.match(f.issued[0].files[0].before, /value = 1/);
+  assert.match(f.issued[0].files[0].after, /value = 2/);
+  assert.doesNotMatch(JSON.stringify(f.issued), /workspace|reviewerRef|transcript|threadId|host-root/);
+  const receipts = collectBlueprintReceipts(f.entries(result), f.workspace);
+  const reports = patch => verifiedDragonReviews({ ...f, files: [f.file], receipts, ...patch });
+  assert.equal(reports().length, 1);
+  for (const wrong of [{ receipts: [] }, { conversationId: 'foreign' }, { files: ['other.mjs'] },
+    { round: 2 }, { after: f.now + 1 }, { workspace: f.dataDir }, { candidateDigest: result.candidateDigest },
+    { receipts: [{ ...receipts[0], at: f.now + 5000, completedAt: f.now + 6000 }] },
+    { receipts: collectBlueprintReceipts(f.entries({ ...result, reviewRef: 'f'.repeat(64) }), f.workspace) }]) {
+    assert.deepEqual(reports(wrong), []);
+  }
+  writeFileSync(join(f.workspace, f.file), 'value changed');
+  assert.deepEqual(reports(), []);
+  writeFileSync(join(f.workspace, f.file), 'export const value = 2;\n');
+  f.trust(true);
+  assert.deepEqual(reports(), []);
+  assert.equal((await f.review()).reason, 'workspace_untrusted');
+  assert.equal(f.issued.length, 1);
+});
+
+test('M3 已暂存删除后同名文件再出现时，不把工作区内容当作将提交的版本', async t => {
+  const f = isolatedReview(t);
+  f.git('rm', '--cached', '-f', '--', f.file);
+  assert.equal((await f.review()).status, 'advisory');
+  assert.equal(f.issued.length, 0);
+  rmSync(join(f.workspace, f.file));
+  assert.equal((await f.review()).status, 'approved');
+  assert.equal(f.issued[0].files[0].after, null);
+});
+
+test('M3 只读契约拒绝写权、越界、泄露、伪模型、漏读、未完成及使用同一线程重复签收', async t => {
+  const f = isolatedReview(t);
+  const contract = f.opts.contract;
+  for (const patch of [{ writeScopes: ['*'] }, { files: [] }, { inputs: ['.env'] },
+    { inputs: ['../password'] }, { inputs: ['.git/config'] }, { inputs: [f.file] }, { model: 'self' },
+    { runId: 'unbound' }, { round: 2 }, { sandbox: 'workspace-write' }]) {
+    assert.equal(validateReviewContract({ ...contract, ...patch }).ok, false);
+  }
+  const blocked = async patch => assert.equal((await f.review(patch)).status, 'advisory');
+  await blocked({ conversationId: 'spoofed' });
+  await blocked({ contract: { ...contract, goal: 'sk-' + 'z'.repeat(42) } });
+  assert.equal(f.issued.length, 0);
+  const transport = f.deps.reviewTransport;
+  for (const mutate of [r => { delete r.model; }, r => { r.model = 'gemini-test'; },
+    r => { r.answer.coverage.pop(); }, r => { r.answer.coverage[0].receipt = 'fake'; },
+    r => { r.answer.findings.push({ line: 1, file: f.file, message: 'fail' }); },
+    r => { r.delivered = 'other'; }, r => { delete r.turnId; }]) {
+    f.deps.reviewTransport = async opts => { const r = await transport(opts); mutate(r); return r; };
+    await blocked();
+  }
+  const threadId = '12345678-1234-4234-8234-123456789abc';
+  f.deps.reviewTransport = async opts => ({ ...await transport(opts), threadId });
+  assert.equal((await f.review()).status, 'approved');
+  await blocked();
+  f.deps.reviewTransport = async opts => {
+    writeFileSync(join(f.workspace, f.file), 'concurrent edit');
+    return transport(opts);
+  };
+  assert.equal((await f.review()).reason, 'review_target_changed');
+});
+
+test('M3 两方复核独立覆盖同一候选，撤换身份、修复成员、错轮、分歧与失联均待复核', () => {
+  const files = ['first', 'second'];
+  const scope = { candidateDigest: 'f'.repeat(64), files, round: 2 };
+  const gemini = { ...scope, id: 'one', provider: 'gemini', fresh: true, readOnly: true, decision: 'approve' };
+  const gpt = { ...gemini, id: 'two', provider: 'gpt' };
+  const check = (reports, excludedIds) => evaluateIndependentReviews({ ...scope, reports, excludedIds });
+  assert.ok(check([gemini, gpt]).ok);
+  assert.deepEqual(check([gemini]).missing, ['gpt']);
+  assert.equal(check([gemini, gpt], ['two']).ok, false);
+  assert.equal(check([{ ...gemini, files: ['first'] }, { ...gpt, files: ['second'] }]).ok, false);
+  for (const wrong of [{ provider: 'gemini' }, { id: 'one' }, { fresh: false }, { readOnly: false },
+    { decision: 'changes_requested' }, { round: 1 }, { candidateDigest: 'e'.repeat(64) }]) {
+    assert.equal(check([gemini, { ...gpt, ...wrong }]).ok, false);
+  }
+  assert.deepEqual(check([gemini, gpt, { ...gpt, id: 'third', decision: 'changes_requested' }]).blocked, ['gpt']);
+});
 
 // 按计划中已复核的相对先后和条数构造，不假造原事件时间、调用号或改动批次。
 test('旧版 6 条中安装前 4、之后 2，另有 15 条收尾：时间边界可说明，不能宣称逐笔一致或重建批次', t => {

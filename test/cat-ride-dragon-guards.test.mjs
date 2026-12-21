@@ -1513,6 +1513,19 @@ test('stop-and-commit-guards [channel-f-default-off]: Channel F is OFF by defaul
       lastUserInput: '再来一次 /ride-dragon',
     }, { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: settingsOn, now: now + 50 });
     assert.deepEqual(second, {});
+
+    settingsOn.modules.catRideDragon.roleSwitchEnabled = true;
+    const intent = (lastUserInput) => evaluateOnDemandConfigInject({
+      conversationId: 'conv-chf-on', workspacePaths: [env.workspaceRoot], lastUserInput,
+    }, { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: settingsOn, now: now + 100 });
+    const request = '猫猫修复秘密案例，龙娘负责审核。连续两轮没解决同一问题，再换龙娘攻坚。';
+    const first = intent(request)?.injectSteps[0].systemMessage.systemMessage;
+    assert.match(first, /"after":2/);
+    assert.match(first, /"sameIssue":true/);
+    assert.doesNotMatch(first, /秘密案例/);
+    assert.equal(intent(request), null);
+    assert.match(intent('下一轮改由猫猫攻坚')?.injectSteps[0].systemMessage.systemMessage, /roles --instruction/);
+    assert.equal(intent('不要让龙娘修复，猫猫审核'), null);
   } finally {
     env.cleanup();
   }

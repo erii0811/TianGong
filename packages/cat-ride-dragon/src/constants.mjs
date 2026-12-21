@@ -35,6 +35,7 @@ export const TERMINAL_STATES = Object.freeze([
 ]);
 
 export const PENDING_GATE_STATES = Object.freeze([
+  RUN_STATES.SNAPSHOTTED,
   RUN_STATES.IN_REVIEW,
   RUN_STATES.APPLIED,
   RUN_STATES.PATCH_READY,
@@ -153,6 +154,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxDiffLines: 1500,
   runHygieneAudit: true,
   syncBlueprint: false,
+  roleSwitchEnabled: false,
+  externalReviewEnabled: false,
+  defaultExecutor: 'gpt',
+  defaultReviewer: 'auto',
 });
 
 export const DEFAULT_DAILY_REVIEW = Object.freeze({

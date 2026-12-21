@@ -9,12 +9,13 @@ import { execFile } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { redactCredentialText, redactSensitiveText } from '../core/privacy-redact.mjs';
 import { DEFAULT_SETTINGS, getPluginDataDir, getSettingsPath } from '../core/settings.mjs';
+import { workspaceHash } from '../core/workspace-key.mjs';
 import { countsForRuns, createDragonRunReader, readBoundedJson } from './cat-ride-dragon-runs.mjs';
-import { isExpiredPending } from '../../packages/cat-ride-dragon/src/store.mjs';
+import { isExpiredPending, runRoleSummary } from '../../packages/cat-ride-dragon/src/store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,6 +32,21 @@ const DEFAULT_RUNS_LIMIT = 20;
 const MIN_RUNS_LIMIT = 1;
 const MAX_RUNS_LIMIT = 50;
 const MAX_RUNS_RESPONSE_BYTES = 512 * 1024;
+const DISPATCH_REASONS = new Set([
+  'disabled', 'workspace_unknown', 'workspace_untrusted', 'coordinator_write_locked', 'lock_conflict',
+  'cli_unavailable', 'low_quota', 'worktree_unavailable', 'worktree_required', 'worktree_pending', 'read_only',
+  'windows_sandbox_missing', 'role_switch_disabled', 'external_review_disabled', 'gemini_model_unavailable',
+  'invalid_roles'
+]);
+const WAIT_REASONS = new Set([
+  ...DISPATCH_REASONS, 'waiting_for_gemini', 'independent_review_pending', 'independent_review_blocked',
+  'handoff_unverified', 'handoff_patch_conflict', 'handoff_verification_interrupted', 'role_model_changed',
+  'worktree_reconciliation_required', 'worktree_source_changed', 'role_history_mismatch', 'role_owner_mismatch',
+  'review_cli_unavailable', 'role_request_stale', 'role_update_busy',
+  'codex_unavailable', 'max_rounds_reached', 'dual_review_required', 'source_verification_pending',
+  'blueprint_reopen_pending', 'blueprint_repair_required', 'reopened_revision_required',
+  'blueprint_reconciliation_required', 'verification_missing', 'verification_failed'
+]);
 
 const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,16}[A-Za-z]{2,24}(?![A-Za-z0-9-])/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
@@ -81,6 +97,10 @@ export function summarizeCatRideDragonForDiagnostics(settings) {
     proxyMode: option('proxyMode', ['inherit_system', 'none']),
     defaultSandbox: option('defaultSandbox', ['workspace-write', 'read-only']),
     defaultWorkspaceMode: option('defaultWorkspaceMode', ['in-place', 'worktree', 'patch-only']),
+    roleSwitchEnabled: crd.roleSwitchEnabled === true,
+    externalReviewEnabled: crd.externalReviewEnabled === true,
+    defaultExecutor: option('defaultExecutor', ['gemini', 'gpt']),
+    defaultReviewer: option('defaultReviewer', ['auto', 'gemini', 'gpt', 'dual']),
     disableCodexMcp: crd.disableCodexMcp !== false,
     autoDeleteThreadOnClose: crd.autoDeleteThreadOnClose === true,
     extraDenyReadGlobsCount: Array.isArray(crd.extraDenyReadGlobs) ? crd.extraDenyReadGlobs.length : 0,
@@ -220,13 +240,19 @@ function runNumber(value, min = 0) {
   return Number.isSafeInteger(value) && value >= min ? value : min;
 }
 
-function publicRow(entry, userName, now) {
-  const rawName = typeof entry.workspaceName === 'string' ? entry.workspaceName : '';
+function publicWorkspaceName(rawName, userName) {
+  if (typeof rawName !== 'string') return '未命名工作区';
   const leaf = basename(rawName.replace(/\\/g, '/')).trim().slice(0, 256);
   const name = redactDragonText(leaf, { currentUserName: userName }).replace(/[\x00-\x1f\x7f]/g, '');
+  return name.slice(0, 80) || '未命名工作区';
+}
+
+function publicRow(entry, userName, now) {
   return {
-    workspaceName: name.slice(0, 80) || '未命名工作区',
+    workspaceName: publicWorkspaceName(entry.workspaceName, userName),
     status: entry.state,
+    ...runRoleSummary(entry),
+    ...(WAIT_REASONS.has(entry.reason) ? { waitReason: entry.reason } : {}),
     round: runNumber(entry.currentRound, 1),
     maxRounds: runNumber(entry.maxRounds ?? 3, 1),
     changedFilesCount: runNumber(entry.changedFileCount),
@@ -302,9 +328,33 @@ export function createCatRideDragonRpc(ctx = {}) {
     return err;
   }
 
+  // Only resolve a workspace from the host's current catalog. A historical
+  // run, caller-supplied path or the first row of a multi-root list is not a
+  // reliable way to select a repository.
+  function doctorTargets() {
+    const roots = new Map();
+    try {
+      for (const { workspaceHash: key, workspaceRoot } of ctx.collectKnownWorkspaces?.().slice(0, 128) || []) {
+        try {
+          if (workspaceHash(workspaceRoot) === key) roots.set(key, workspaceRoot);
+        } catch { /* Missing or stale root. */ }
+      }
+    } catch { return new Map(); }
+    return roots;
+  }
+
   async function handleDoctor(params = {}) {
     if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
       throw invalidParams('参数必须为对象。');
+    }
+    const roles = {};
+    if (params.executor !== undefined) {
+      if (!['gemini', 'gpt'].includes(params.executor)) throw invalidParams('攻坚方无效。');
+      roles.executor = params.executor;
+    }
+    if (params.reviewer !== undefined) {
+      if (!['gemini', 'gpt', 'auto', 'dual'].includes(params.reviewer)) throw invalidParams('复核方无效。');
+      roles.reviewer = params.reviewer;
     }
 
     if (doctorInFlight) {
@@ -322,7 +372,44 @@ export function createCatRideDragonRpc(ctx = {}) {
     try {
       const resolvedDataDir = getPluginDataDir(dataDir);
       const settings = typeof getSettings === 'function' ? getSettings() : null;
-      const workspaceRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+      const targets = doctorTargets();
+      const key = params.workspaceKey ?? (params.workspaceRoot
+        ? [...targets].find(([, root]) => root === params.workspaceRoot)?.[0]
+        : targets.size === 1 ? targets.keys().next().value : '');
+      const workspaceRoot = targets.get(key) || '';
+      const finish = async raw => {
+        const result = normalizeDoctorResponse(raw, settings, userName);
+        const snapshot = workspaceRoot ? await readRuns(true) : null;
+        const current = doctorTargets();
+        const confirmed = workspaceRoot && current.get(key) === workspaceRoot &&
+          (params.workspaceKey || params.workspaceRoot || current.size === 1);
+        result.workspaces = [...current].map(([key, root]) => ({ key, name: publicWorkspaceName(root, userName) }));
+        result.workspaceKey = confirmed ? key : '';
+        result.dispatchReady = null;
+        result.dispatchReason = 'workspace_unknown';
+        if (raw.enabled === false || settings?.enabled === false || settings?.modules?.catRideDragon?.enabled === false) {
+          result.dispatchReady = false;
+          result.dispatchReason = 'disabled';
+        } else if (confirmed) {
+          if (raw.dispatchReady === true && raw.dispatchReason === 'ready' && raw.trusted === true) {
+            result.dispatchReady = true;
+            result.dispatchReason = 'ready';
+            if (['external_review_disabled', 'review_cli_unavailable'].includes(raw.reviewWarning)) {
+              result.reviewWarning = raw.reviewWarning;
+            }
+          } else if (DISPATCH_REASONS.has(raw.dispatchReason)) {
+            result.dispatchReady = raw.dispatchReady === false ? false : null;
+            result.dispatchReason = raw.dispatchReason;
+          }
+        }
+        if (confirmed && snapshot) {
+          const { entries, complete } = snapshot;
+          const { pendingReviews, openIssues } = countsForRuns({ entries: entries.filter(r => r.wsHash === key), complete });
+          if (pendingReviews) result.pendingReviews = pendingReviews;
+          if (openIssues) result.openIssues = openIssues;
+        }
+        return result;
+      };
       const cliPath = await resolveCliEntryPath(pluginRoot);
 
       if (typeof runDoctorAsync === 'function') {
@@ -330,12 +417,15 @@ export function createCatRideDragonRpc(ctx = {}) {
           dataDir: resolvedDataDir,
           cliPath,
           workspaceRoot,
+          ...roles,
           settings
         });
-        return normalizeDoctorResponse(raw || {}, settings, userName);
+        return await finish(raw || {});
       }
 
       const args = [cliPath, 'doctor', '--data-dir', resolvedDataDir, '--json'];
+      if (roles.executor) args.push('--executor', roles.executor);
+      if (roles.reviewer) args.push('--reviewer', roles.reviewer);
       if (workspaceRoot) {
         args.push('--workspace', workspaceRoot);
       }
@@ -365,10 +455,10 @@ export function createCatRideDragonRpc(ctx = {}) {
       }
 
       if (rawJson && typeof rawJson === 'object') {
-        return normalizeDoctorResponse(rawJson, settings, userName);
+        return await finish(rawJson);
       }
 
-      return normalizeDoctorResponse({
+      return await finish({
         ok: false,
         checkedAt: new Date().toISOString(),
         nodeVersion: process.version,
@@ -380,7 +470,7 @@ export function createCatRideDragonRpc(ctx = {}) {
         proxyMode: settings?.modules?.catRideDragon?.proxyMode || 'inherit_system',
         guidance: ['确认已构建 dist/catdragon-cli.mjs 且本机已安装 @openai/codex。'],
         error: execError
-      }, settings, userName);
+      });
     } finally {
       doctorInFlight = false;
     }
@@ -408,9 +498,10 @@ export function createCatRideDragonRpc(ctx = {}) {
     const user = resolveCurrentUserName();
     const page = filtered.slice(0, limit);
     if (summaryOnly) {
-      const { total, running, pending } = countsForRuns({ entries: filtered, complete }, now);
+      const { total, running, pending, openIssues } = countsForRuns({ entries: filtered, complete }, now);
       return capRunsPayloadSize(page.map(row => publicRow(row, user, now)), {
-        summary: { switches, scope: workspace || status ? 'filtered' : 'all-local-workspaces', total, running, pending, complete },
+        summary: { switches, scope: workspace || status ? 'filtered' : 'all-local-workspaces', total, running, pending, complete,
+          ...(openIssues ? { openIssues } : {}) },
         limit,
       });
     }
