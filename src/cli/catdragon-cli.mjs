@@ -76,6 +76,7 @@ const VALUE_FLAGS = new Set([
 ]);
 
 const BOOL_FLAGS = new Set([
+  'status',
   'json',
   'fresh',
   'verify',
@@ -240,7 +241,7 @@ function formatUsage() {
     '  roles    [--instruction <role request>] --run <id> --workspace <dir> --round <n> [--version <n>] [--executor gpt|gemini] [--reviewer auto|gpt|gemini|dual] --conversation-id <id> [--json]',
     '  reopen   --run <id> --workspace <dir> --round <n> --conversation-id <id> [--json]',
     '  handoff  --run <id> --workspace <dir> --round <n> --member <id> --conversation-id <id> [--json]',
-    '  review   [--instruction <role request>] --workspace <dir> --contract <file|-> --conversation-id <id> [--reviewer gpt|gemini|dual] [--json]',
+    '  review   [--instruction <role request>] --workspace <dir> --contract <file|-> --conversation-id <id> [--reviewer gpt|gemini|dual | --status] [--json]',
     '  resume   --run <id> --verdict <file|-> [--fresh] [--data-dir <dir>] [--json]',
     '  apply    --run <id> [--round <n>] [--verdict <file|->] [--verify] [--data-dir <dir>] [--json]',
     '  status   [--workspace <dir>] [--run <id>] [--conversation-id <id>] [--data-dir <dir>] [--json]',
@@ -444,6 +445,9 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   if (error) {
     return failInvalid(command || 'unknown', error, { asJson, writeOut });
   }
+  if (flags.status && (command !== 'review' || flags.reviewer !== undefined || flags.instruction !== undefined)) {
+    return failInvalid(command, 'Use review --status without --reviewer or --instruction.', { asJson, writeOut });
+  }
   if (flags.cleanup && (command !== 'audit' || flags.hygiene || flags.round !== undefined || flags.force)) {
     return failInvalid(command, 'Use audit --run <id> --cleanup without --force, --hygiene or --round.', { asJson, writeOut });
   }
@@ -563,7 +567,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
         const input = await readJsonArg(flags.contract, 'contract', { cwd, ioOpts });
         if (!input.ok) return failInvalid(command, input.error, { asJson, writeOut });
         res = await runReviewCli({ ...common, hostConversationId: envConvId, contract: input.value,
-          reviewer: flags.reviewer, appDataDir: ioOpts.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR }, deps);
+          reviewer: flags.reviewer, statusOnly: flags.status, appDataDir: ioOpts.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR }, deps);
       } else {
         const runId = flags.run?.trim();
         if (!runId || !roundParsed.value) return failInvalid(command, '--run and --round required.', { asJson, writeOut });

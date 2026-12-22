@@ -732,7 +732,7 @@ async function auditCheckout(ctx, opts, d) {
         }
       }
     } catch (error) {
-      review = { reason: worktreeFailure(error).reason };
+      review = { reason: worktreeFailure(error).reason, ...(error.diffStat && { diffStat: error.diffStat }) };
       violations.push({ path: '*', reason: review.reason });
     }
   }
@@ -2165,7 +2165,7 @@ export async function readReviewCandidate(opts, deps) {
       && sha256File(patchFile) === candidate.patchSha256, 'worktree_review_patch_mismatch');
     const files = candidate.changes.map(c => c.path);
     return { ok: true, baseCommit: state.baseCommit, patchFile, patchSha256: candidate.patchSha256, patch: candidate.patch,
-      files, inputs: reviewInputs(contract, files), candidateDigest, round, goal: contract.goal };
+      files, inputs: reviewInputs(contract, files), candidateDigest, round, goal: contract.goal, diffStat: candidate.diffStat };
   }, true);
 }
 
@@ -2816,6 +2816,7 @@ export async function approveRun(opts = {}, deps) {
     const rReceipt = readRoundReceipt(runDir, r);
     sumEffectiveLines += Number(rReceipt?.diffStat?.totalLines) || 0;
   }
+  const maxDiffLines = Math.min(policy.maxDiffLines, contract.maxDiffLines ?? policy.maxDiffLines);
   let totalLines = sumEffectiveLines;
   const baseBaseline = readRoundBaseline(runDir, baselineRoundForLines);
   if (baseBaseline) {
@@ -2831,6 +2832,7 @@ export async function approveRun(opts = {}, deps) {
         platform: d.platform,
       });
       const netDiff = diffBaselineAndAfter({
+        maxDiffLines,
         baseline: baseBaseline,
         after,
         baselineDir: getBaselineDir(dataDir, found.wsHash, runId, baselineRoundForLines),
@@ -2840,10 +2842,15 @@ export async function approveRun(opts = {}, deps) {
         gitBin,
         platform: d.platform,
       });
+      if (netDiff.scopeViolations.some(v => v.reason === 'text_diff_unavailable')) return needsHuman('text_diff_unavailable');
       totalLines = Number(netDiff.diffStat?.totalLines) || 0;
     } catch {
       totalLines = sumEffectiveLines;
     }
+  }
+
+  if (totalLines > maxDiffLines) {
+    return { ...needsHuman('max_diff_lines_exceeded'), totalLines, maxDiffLines };
   }
 
   // `patch-only` MUST be APPLIED and carry passing verification evidence.

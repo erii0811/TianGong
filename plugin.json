@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "dragon-rider",
   "displayName": "龙骑士",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "龙骑士（Dragon Rider）支持 Antigravity 原生 Swarm 七角色模型路由、Gemini 与外部 Codex/GPT 双向交接、独立盲审、Git Worktree 隔离和两阶段回滚。天工启用或状态未知时自动待命。",
   "logo": "assets/logo.svg",
   "author": {

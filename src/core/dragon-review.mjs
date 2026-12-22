@@ -154,13 +154,28 @@ export function matchesReviewRead(receipt, bytes) {
   return actual === slice.join('\n') || actual === slice.map((line, i) => (from + i) + ': ' + line).join('\n');
 }
 
+function verifiedGptSession(dataDir, item, reviewRef) {
+  try {
+    const reviewed = item.reviewedFiles ?? item.files;
+    if (!Array.isArray(reviewed) || !reviewed.length || new Set(reviewed).size !== reviewed.length ||
+        !reviewed.every(file => item.files.includes(file)) ||
+        (item.decision === 'approve' ? reviewed.length !== item.files.length :
+          item.decision !== 'changes_requested' || !item.issues?.length ||
+          !item.issues.every(issue => reviewed.includes(issue.file)))) return false;
+    return isDigest(item.id) && isDigest(item.turn) && isDigest(item.delivered) && /^gpt-[\w.-]+$/i.test(item.model) &&
+      Array.isArray(item.coverage) && item.coverage.length === reviewed.length && item.coverage.every(isDigest) &&
+      digest(item.issues || []) === item.findings && readRecord(dataDir, 'review-session', item.id) === reviewRef;
+  } catch { return false; }
+}
+
 function verifiedRecords({
   receipts, dataDir, workspace, conversationId, files, inputs, candidateDigest, patchSha256, round = 1, runId = '',
   after = 0, capturedAfter = after, scope,
 }) {
   const reports = [];
-  if (!workspace || !dataDir || !conversationId || !files?.length || !Number.isFinite(after)) return reports;
-  const calls = receipts.filter(r => r.name === 'run_command' && r.passed && !r.skipped && r.at >= after
+  if (!workspace || !dataDir || !conversationId || !files?.length || !Number.isFinite(after) ||
+      !Array.isArray(receipts)) return reports;
+  const calls = receipts.filter(r => r?.name === 'run_command' && r.passed && !r.skipped && r.at >= after
     && r.dragon?.operation === 'review' && isDigest(r.dragon.reviewRef));
   if (!calls.length) return reports;
   const settings = resolveEffectivePolicy(loadSettings({ dataDir }), workspace, { dataDir, emitEvents: false }).settings;
@@ -185,34 +200,37 @@ function verifiedRecords({
           item.round !== round || r.dragon.round !== round || r.dragon.status !== status(item) ||
           !(item.first >= r.at - 999 && item.first >= capturedAfter && item.at >= item.first && item.at <= r.completedAt + 999) ||
           item.candidateDigest !== (candidateDigest || item.snapshot) ||
-          (inputs && !item.inputs.every(file => inputs.includes(file))) ||
+          (inputs && (inputs.length !== item.inputs.length || !item.inputs.every(file => inputs.includes(file)))) ||
+          (runId && files.length !== item.files.length) ||
           !files.every(file => item.files.includes(file))) continue;
-      if (item.reviewer !== 'gemini' &&
-          (!isDigest(item.id) || !isDigest(item.turn) ||
-          !isDigest(item.delivered) || !/^gpt-[\w.-]+$/i.test(item.model) ||
-          item.coverage.length !== item.files.length || !item.coverage.every(isDigest) ||
-          digest(item.issues || []) !== item.findings ||
-          readRecord(dataDir, 'review-session', item.id) !== reviewRef || seen.has(item.id))) continue;
+      // A dual delegation can still identify a valid native report when the
+      // independent external session receipt is unavailable (and vice versa).
+      const native = target === 'daily' && (dual(item) || item.reviewer === 'gemini');
+      const gpt = item.reviewer !== 'gemini' && !seen.has(item.id) && verifiedGptSession(dataDir, item, reviewRef);
+      if (!gpt && !native) continue;
       const checked = validateReviewContract({
         goal: 'recheck', files: item.files, inputs: item.inputs, round, runId, candidateDigest,
       }, policy);
-      const captured = target === 'daily' && (dual(item) || item.reviewer === 'gemini') ? new Map() : undefined;
-      if (!checked.ok || reviewSnapshot({ workspace, contract: checked.contract, captured,
-        candidate: { patchSha256 } }).snapshot !== item.snapshot) continue;
-      seen.add(item.id);
-      reports.push({ item, reviewRef, captured, externalEnabled: policy.externalReviewEnabled });
+      const captured = native ? new Map() : undefined;
+      if (!checked.ok) continue;
+      const { snapshot, legacySnapshot } = reviewSnapshot({ workspace, contract: checked.contract, captured,
+        candidate: { patchSha256 } });
+      if (snapshot !== item.snapshot && (!legacySnapshot || legacySnapshot !== item.snapshot)) continue;
+      if (gpt) seen.add(item.id);
+      reports.push({ item, reviewRef, captured, gpt, current: candidateDigest || snapshot,
+        externalEnabled: policy.externalReviewEnabled });
     } catch { /* A missing or stale local receipt never authenticates another. */ }
   }
   return reports;
 }
 
-function asGpt({ item, reviewRef }) {
-  return { id: item.id, provider: 'gpt', files: item.files, round: item.round, candidateDigest: item.candidateDigest,
+function asGpt({ item, reviewRef, current }) {
+  return { id: item.id, provider: 'gpt', files: item.reviewedFiles || item.files, round: item.round, candidateDigest: current,
     first: item.first, at: item.at, fresh: true, readOnly: true, decision: item.decision, reviewRef,
     findings: item.issues || [] };
 }
 
-const eligibleGpt = r => r.item.reviewer !== 'gemini' && (r.externalEnabled || r.item.decision === 'changes_requested');
+const eligibleGpt = r => r.gpt && (r.externalEnabled || r.item.decision === 'changes_requested');
 
 export function verifiedDragonReviews(opts) {
   return verifiedRecords(opts).filter(eligibleGpt).map(asGpt);
@@ -235,30 +253,39 @@ function geminiReport(member, opts, expectedFiles) {
   if (!member || member.killed || !(member.first >= after) || member.delegations.length !== 1 ||
       member.models.length !== 1 || !/^gemini-[\w.-]+$/i.test(member.models[0]) ||
       member.descriptor.typeName !== 'research' || member.descriptor.role !== 'M3 Review' ||
-      (member.delegations[0].report !== candidateDigest && digest(member.delegations[0].report) !== opts.promptDigest) ||
+      (member.delegations[0].report !== candidateDigest &&
+        ![opts.promptDigest, opts.legacyPromptDigest].includes(digest(member.delegations[0].report))) ||
       member.delegations[0].at < after ||
       member.tools.length !== member.receipts.length ||
       member.tools.some(t => !['read_file', 'send_message'].includes(t))) return null;
   const messages = member.receipts.filter(r => r.name === 'send_message');
   if (messages.length !== 1 || !messages[0].passed || messages[0].recipient !== digest(conversationId)) return null;
   const message = messages[0];
+  if (!(message.at >= member.first && message.completedAt >= message.at)) return null;
   const [header, ...lines] = message.report.trim().split(/\r?\n/);
   const decision = header.split(' ').at(-1);
   if (!['approve', 'changes_requested'].includes(decision) || header !== 'M3 ' + candidateDigest + ' ' + decision ||
       (decision === 'approve' && lines.join('').trim().length < 10)) return null;
   const reads = member.receipts.filter(r => r.name === 'read_file');
   const through = new Map();
+  let readTarget = false;
   for (const receipt of reads.sort((a, b) => a.range?.[0] - b.range?.[0])) {
     const file = receipt.fileDigest;
     const end = through.get(file) || 0;
     const expected = expectedFiles.get(file);
-    if (!expected || !(receipt.at >= member.first) || !(receipt.completedAt <= message.at) ||
+    if (!expected || !(receipt.at >= member.first && receipt.completedAt >= receipt.at && receipt.completedAt <= message.at) ||
         !matchesReviewRead(receipt, expected.bytes)) return null;
     const [from, to] = receipt.range;
-    if (expected.required && from > end + 1) return null;
+    if (expected.required) readTarget = true;
+    if (decision === 'approve' && from > end + 1) return null;
     through.set(file, Math.max(end, to));
   }
-  for (const [file, { bytes, required }] of expectedFiles) if (required && through.get(file) !== lineCount(bytes)) return null;
+  // A reviewer may find a blocker before reaching the final file. Only
+  // approval requires complete coverage by this individual reviewer.
+  if (!readTarget) return null;
+  if (decision === 'approve') {
+    for (const [file, { bytes }] of expectedFiles) if (through.get(file) !== lineCount(bytes)) return null;
+  }
   return { id: member.id, first: member.first, at: message.completedAt, files, round, candidateDigest,
     fresh: true, readOnly: true, provider: 'gemini', decision,
     findings: decision === 'approve' ? [] : nativeFindings(lines.join('\n'), files) };
@@ -266,16 +293,18 @@ function geminiReport(member, opts, expectedFiles) {
 
 function nativeReports(opts, expectedFiles, family) {
   const { conversationId, appDataDir, receipts, workspace, after } = opts;
-  const candidates = new Set(receipts.filter(r => r.created?.role === 'M3 Review' && r.at >= after)
+  const candidates = new Set(receipts.filter(r => r?.created?.role === 'M3 Review' && r.at >= after)
     .map(r => r.created.id));
   if (!candidates.size) return [];
   family ??= readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 });
   const reports = [];
   for (const row of family) {
     if (!candidates.has(digest(row.conversationId))) continue;
-    const member = readDragonMember({ conversationId, memberId: row.conversationId, workspaceRoot: workspace, appDataDir });
-    const report = geminiReport(member, opts, expectedFiles);
-    if (report) reports.push(report);
+    try {
+      const member = readDragonMember({ conversationId, memberId: row.conversationId, workspaceRoot: workspace, appDataDir });
+      const report = geminiReport(member, opts, expectedFiles);
+      if (report) reports.push(report);
+    } catch { /* A malformed member cannot discard another member's report. */ }
   }
   return reports;
 }
@@ -283,10 +312,12 @@ function nativeReports(opts, expectedFiles, family) {
 const lineCount = bytes => bytes.toString('utf8').replace(/\n$/, '').split('\n').length;
 
 export function dailyReviewReports(opts) {
-  const records = verifiedRecords(opts);
+  // The CLI opens the ledger *during* its first host command. The start
+  // time of that command precedes the task. Require a fresh capture instead.
+  const records = verifiedRecords({ ...opts, after: 0, capturedAfter: opts.after });
   const reports = records.filter(eligibleGpt).map(asGpt);
   if (!opts.required.includes('gemini')) return reports;
-  for (const { item, captured } of records) {
+  for (const { item, captured, current } of records) {
     if (!captured) continue;
     const expected = new Map();
     for (const path of item.files) {
@@ -297,13 +328,16 @@ export function dailyReviewReports(opts) {
     if (expected.size !== item.files.length) {
       if (!isDigest(item.deletionDigest)) continue;
       const patch = join(opts.dataDir, 'dragon-blueprints', 'deleted-' + item.deletionDigest + '.patch');
-      const { bytes } = readRegular(patch);
-      if (!bytes || sha256Buffer(bytes) !== item.deletionDigest) continue;
-      expected.set(digest(patch), { bytes, required: true });
+      try {
+        const { bytes } = readRegular(patch);
+        if (!bytes || sha256Buffer(bytes) !== item.deletionDigest) continue;
+        expected.set(digest(patch), { bytes, required: true });
+      } catch { continue; }
     }
     for (const path of item.inputs) expected.set(digest(join(opts.workspace, path)), { bytes: captured.get(path) });
     reports.push(...nativeReports({ ...opts, round: item.round, candidateDigest: item.candidateDigest,
-      promptDigest: item.promptDigest, after: item.first }, expected));
+      promptDigest: item.promptDigest, after: item.first }, expected)
+      .map(report => ({ ...report, candidateDigest: current })));
   }
   return reports;
 }
@@ -317,31 +351,33 @@ export function collectRunReviews(opts) {
     const root = family.find(m => m.conversationId === conversationId);
     if (!root || root.killed || root.parentConversationId || root.isForked || root.workspaceUris.length !== 1 ||
         relative(workspace, fileURLToPath(root.workspaceUris[0]))) return result;
-    const transcript = join(getAntigravityRoot(appDataDir), 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
-    requirePlainPath(transcript);
-    if (statSync(transcript).size > 32 * 1024 * 1024) return result;
-    const entries = readFileSync(transcript, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
-    const receipts = collectDragonReceipts(entries, workspace);
-    const patch = join(getRunDir(dataDir, workspaceHash(workspace), runId), 'round-' + round + '-candidate.patch');
+    const { inputs = [], files, candidateDigest, inputFingerprints = {} } = opts;
+    const settings = resolveEffectivePolicy(loadSettings({ dataDir }), workspace, { dataDir, emitEvents: false }).settings;
+    const policy = settings?.modules?.catRideDragon;
+    if (!runId || !settings?.enabled || !policy?.enabled ||
+        !validateReviewContract({ files, inputs, goal: 'recheck', round, runId, candidateDigest }, policy).ok ||
+        Object.keys(inputFingerprints).length !== inputs.length || !inputs.every(p => Object.hasOwn(inputFingerprints, p))) return result;
+    const key = workspaceHash(workspace);
+    if (!readTrustStore(dataDir).workspaces[key]) return result;
+    const receipts = dailyReviewReceipts(opts);
+    const patch = join(getRunDir(dataDir, key, runId), 'round-' + round + '-candidate.patch');
     const { bytes } = readRegular(patch);
     if (!bytes?.length || sha256Buffer(bytes) !== patchSha256) return result;
-    result.push(...verifiedDragonReviews({ ...opts, receipts }));
     const expected = new Map([[digest(patch), { bytes, required: true }]]);
-    const inputs = opts.inputs || [];
-    if (inputs.length) {
-      const policy = resolveEffectivePolicy(loadSettings({ dataDir }), workspace, { dataDir, emitEvents: false })
-        .settings?.modules?.catRideDragon;
-      if (!validateReviewContract({ files: opts.files, inputs, goal: 'recheck', round, runId,
-        candidateDigest: opts.candidateDigest }, policy).ok) return result;
-      for (const path of inputs) {
-        const file = join(workspace, path);
-        const input = readRegular(file, 256 * 1024);
-        if (!input.bytes || (opts.inputFingerprints && input.fingerprint !== opts.inputFingerprints[path])) return result;
-        expected.set(digest(file), { bytes: input.bytes });
-      }
+    // Both providers must see the dispatch version of every declared input.
+    // A fresh review of edited source bytes cannot rebase a frozen Worktree.
+    for (const path of inputs) {
+      const file = join(workspace, path);
+      const input = readRegular(file, 256 * 1024);
+      if (!input.bytes || input.fingerprint !== inputFingerprints[path]) return result;
+      expected.set(digest(file), { bytes: input.bytes });
     }
-    const promptDigest = opts.goal && digest(buildGeminiReviewPrompt({ ...opts, patchFile: patch }));
-    result.push(...nativeReports({ ...opts, receipts, promptDigest }, expected, family));
+    result.push(...verifiedDragonReviews({ ...opts, inputs, receipts }));
+    // Recognize an outstanding v0.4.0 delegation, but still verify all its reads.
+    const prompt = { ...opts, patchFile: patch };
+    const promptDigest = opts.goal && digest(buildGeminiReviewPrompt(prompt));
+    const legacyPromptDigest = opts.goal && digest(buildGeminiReviewPrompt(prompt, { legacy: true }));
+    result.push(...nativeReports({ ...opts, receipts, promptDigest, legacyPromptDigest }, expected, family));
   } catch { /* Missing host proof keeps every affected provider pending. */ }
   return result;
 }

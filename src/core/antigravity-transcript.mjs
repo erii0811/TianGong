@@ -550,6 +550,13 @@ function delegationBody(args) {
   return String(args[present[0]] || '');
 }
 
+// Only a complete, successful, structured review result is exempt. Findings
+// and file names may contain "1 skipped" without reporting a skipped command.
+function skippedTests(content, proof) {
+  return proof.dragon?.operation !== 'review' &&
+    /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(content || '');
+}
+
 /**
  * 解析 Antigravity `transcript_full.jsonl` 中的宿主回执（供 M3 双向交接与独立复核校验）
  */
@@ -598,6 +605,9 @@ export function collectDragonReceipts(entries, root, { delegation = false, patch
         const explicitCode = entry.exit_code ?? entry.exitCode ?? commandExitCode(header.body);
         const isTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
         const passed = cls === 'completed' && explicitCode === 0 && !isTruncated;
+        const proof = entry.type === 'TASK_COMPLETION' && !tracked.ambiguous && (passed || explicitCode === 3) &&
+          !isTruncated && /catdragon/i.test(tracked.command) && extractBackgroundTaskId(rawBody) === taskId
+          ? dragonCommandReceipt(tracked.command, header.body, explicitCode) : {};
         out.push({
           name: 'run_command',
           taskId,
@@ -605,12 +615,10 @@ export function collectDragonReceipts(entries, root, { delegation = false, patch
           at: tracked.at,
           completedAt: Date.parse(header.completed || entry.created_at),
           passed,
-          skipped: /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(entry.content || ''),
+          skipped: skippedTests(entry.content, proof),
           patches: [],
           path: '',
-          ...(entry.type === 'TASK_COMPLETION' && !tracked.ambiguous && (passed || explicitCode === 3) && !isTruncated &&
-            /catdragon/i.test(tracked.command) && extractBackgroundTaskId(rawBody) === taskId
-            ? dragonCommandReceipt(tracked.command, header.body, explicitCode) : {}),
+          ...proof,
           command: tracked.command,
           cwd: tracked.cwd,
           report: '',
@@ -651,6 +659,8 @@ export function collectDragonReceipts(entries, root, { delegation = false, patch
       }
     }
 
+    const proof = command && (passed || (entry.status === 'DONE' && explicitExit === 3)) && !contentTruncated &&
+      /catdragon/i.test(cmd) ? dragonCommandReceipt(cmd, header.body, explicitExit) : {};
     pending.push({
       name,
       model,
@@ -668,10 +678,9 @@ export function collectDragonReceipts(entries, root, { delegation = false, patch
       path: localPath(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
       command: cmd,
       ...(command && cls === 'started' ? { started: true } : {}),
-      ...(command && (passed || (entry.status === 'DONE' && explicitExit === 3)) && !contentTruncated &&
-        /catdragon/i.test(cmd) ? dragonCommandReceipt(cmd, header.body, explicitExit) : {}),
+      ...proof,
       cwd,
-      skipped: command && /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(entry.content),
+      skipped: command && skippedTests(entry.content, proof),
       report: contentTruncated ? '' : name === 'post_message' ? String(args.text || '').trim()
         : (delegation || patchReads) && name === 'send_message' ? String(args.Message || '')
         : (delegation || patchReads) && name === 'invoke_subagent' ? delegationBody(args) : '',

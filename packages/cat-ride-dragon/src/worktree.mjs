@@ -16,8 +16,12 @@ import {
 } from './path-utils.mjs';
 
 class WorktreeError extends Error {}
-export function requireCheck(condition, reason) {
-  if (!condition) throw new WorktreeError(reason);
+export function requireCheck(condition, reason, diffStat) {
+  if (!condition) {
+    const error = new WorktreeError(reason);
+    if (diffStat) error.diffStat = diffStat;
+    throw error;
+  }
 }
 
 export function worktreeFailure(error) {
@@ -334,7 +338,19 @@ export function checkStagedFile(ctx, scan, change, baseMode, stage) {
 }
 
 export function roundChanges(before, after) {
-  return delta(before.records, after.records);
+  const changes = delta(before.records, after.records);
+  // No on-disk file exists on either side of an index-only addition.
+  // Supply the checked object IDs to the round counter, never to writeback.
+  const only = changes.filter(c => c.staged && !c.before && !c.after);
+  if (only.length) {
+    const stages = side => new Map(side.records.map(([path, , stage]) => [path, stage?.split(':')[1]]));
+    const old = stages(before), current = stages(after);
+    for (const c of only) {
+      c.indexOnly = [old.get(c.path), current.get(c.path)];
+      c.changeType = !c.indexOnly[0] ? 'added' : !c.indexOnly[1] ? 'deleted' : 'modified';
+    }
+  }
+  return changes;
 }
 
 export function recordWorktreeRound(ctx, round, scan) {

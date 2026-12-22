@@ -318,9 +318,12 @@ test('G1 deltas: staged-only, untracked and deleted paths survive inspection; cl
   const result = await f.dispatch();
   assert.equal(result.exitCode, 0, JSON.stringify(result));
   assert.equal(result.receipt.diffStat.filesChanged, 3);
+  assert.equal(result.receipt.diffStat.insertions, 2);
+  assert.equal(result.receipt.diffStat.deletions, 1);
   const net = await auditRun(f.run, f.deps);
   assert.deepEqual(net.changedFiles, ['src/code.txt', 'src/new.txt', 'src/other.txt']);
   assert.equal(net.changes[1].staged, true);
+  assert.equal(net.reason, 'worktree_ambiguous_stage');
   assert.equal(net.changes[0].changeType, 'deleted');
   assert.equal(text(f.sourceFile), 'base\n');
   const other = join(f.root, 'other checkout');

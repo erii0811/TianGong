@@ -10,7 +10,7 @@ import { getLockPath, readLock } from './lock.mjs';
 import { readJsonSafe, realpathWithParent } from './path-utils.mjs';
 import { appendAuditEvent, getRunDir, isTrustedEntry, readRoundReceipt, readRunContract, readRunState, readVerdict } from './store.mjs';
 import { digest, requireCheck, worktreeOwner } from './worktree.mjs';
-import { evaluateIndependentReviews } from './review.mjs';
+import { evaluateIndependentReviews, validateReviewContract } from './review.mjs';
 
 export function initialRoles(raw, contract, policy) {
   if (!contract.roleVersion) return {};
@@ -238,13 +238,10 @@ export function verifyRoundHistory({ state, contract, runDir }) {
 // Changed inputs are already represented by the frozen cumulative patch.
 // Reading them again from the source would supply a different version.
 export function reviewInputs(contract, files) {
-  const key = path => path.normalize('NFC').toLowerCase();
-  const seen = new Set(files.map(key));
-  return contract.contextFiles.filter(path => {
-    if (seen.has(key(path))) return false;
-    seen.add(key(path));
-    return true;
-  });
+  // Do not silently discard a distinct input on case-sensitive filesystems.
+  // Ambiguous aliases must go through the same path checks as the CLI.
+  const changed = new Set(files);
+  return [...new Set(contract.contextFiles)].filter(path => !changed.has(path));
 }
 
 export async function checkIndependentReviews(ctx, candidate, d, base) {
@@ -255,13 +252,18 @@ export async function checkIndependentReviews(ctx, candidate, d, base) {
   const round = state.currentRound;
   const { candidateDigest } = candidate;
   const inputs = reviewInputs(contract, files);
+  requireCheck(validateReviewContract({ files, inputs, goal: 'recheck', round, runId, candidateDigest }, policy).ok,
+    'invalid_review_contract');
   const query = { dataDir, workspace: contract.workspace, conversationId: contract.conversationId, runId,
     files, candidateDigest, inputs, goal: contract.goal,
     inputFingerprints: Object.fromEntries(base.filter(([p]) => inputs.includes(p)).map(([p,f]) => [p,f])),
     patchSha256: candidate.patchSha256, round, after: Date.parse(state.rounds.at(-1).handedBackAt) };
   let reports = [];
-  try { reports = await d.collectRunReviews?.(query) || []; } catch { /* unavailable remains pending */ }
-  if (!policy.externalReviewEnabled) reports = reports.filter(r => r.provider !== 'gpt' || r.decision === 'changes_requested');
+  try {
+    const collected = await d.collectRunReviews?.(query);
+    if (Array.isArray(collected)) reports = collected;
+  } catch { /* unavailable remains pending */ }
+  if (!policy.externalReviewEnabled) reports = reports.filter(r => r?.provider !== 'gpt' || r.decision === 'changes_requested');
   const excludedIds = [digest(contract.conversationId), ...state.rounds.map(r => r.memberId)];
   const result = evaluateIndependentReviews({ reports, files, candidateDigest, round, excludedIds, required });
   const history = state.blockedPatches ??= {};

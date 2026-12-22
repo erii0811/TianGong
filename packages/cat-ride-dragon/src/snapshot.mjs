@@ -23,6 +23,7 @@ import {
 import { dirname, join, relative, resolve } from 'node:path';
 import { resolveGitBinary } from './codex-discovery.mjs';
 import { checkoutGitEnv } from './worktree.mjs';
+import { addTextStat, textDiff } from './text-diff.mjs';
 import {
   EXIT_CODES,
   IGNORED_WALK_DIRS,
@@ -643,46 +644,12 @@ export function scanWorkspaceAfter(opts = {}) {
   };
 }
 
-function estimateLineDelta(beforeText, afterText) {
-  const a = beforeText ? beforeText.split(/\r?\n/) : [];
-  const b = afterText ? afterText.split(/\r?\n/) : [];
-  let start = 0;
-  const minLen = Math.min(a.length, b.length);
-  while (start < minLen && a[start] === b[start]) start += 1;
-  let endA = a.length - 1;
-  let endB = b.length - 1;
-  while (endA >= start && endB >= start && a[endA] === b[endB]) {
-    endA -= 1;
-    endB -= 1;
-  }
-  const deletions = Math.max(0, endA - start + 1);
-  const insertions = Math.max(0, endB - start + 1);
-  return { insertions, deletions };
-}
-
-function countFileLinesSafe(absPath, maxBytes = 2 * 1024 * 1024) {
-  try {
-    const lst = lstatSync(absPath);
-    if (!lst.isFile() || lst.size > maxBytes) return null;
-    const text = readFileSync(absPath, 'utf8');
-    if (text.includes('\0')) return null; // binary
-    if (!text) return 0;
-    return text.split(/\r?\n/).length;
-  } catch {
-    return null;
-  }
-}
-
-function readTextSafe(absPath, maxBytes = 2 * 1024 * 1024) {
-  try {
-    const lst = lstatSync(absPath);
-    if (!lst.isFile() || lst.size > maxBytes) return null;
-    const text = readFileSync(absPath, 'utf8');
-    if (text.includes('\0')) return null;
-    return text;
-  } catch {
-    return null;
-  }
+function readTextSafe(absPath, expectedHash) {
+  const lst = lstatSync(absPath);
+  if (!lst.isFile() || lst.size > SNAPSHOT_LIMITS.maxFileBytes) throw Error('text_diff_unavailable');
+  const bytes = readFileSync(absPath);
+  if (expectedHash && sha256Buffer(bytes) !== expectedHash) throw Error('text_diff_unavailable');
+  return bytes.toString('utf8');
 }
 
 /**
@@ -917,10 +884,9 @@ export function diffBaselineAndAfter(opts = {}) {
   let added = 0;
   let modified = 0;
   let deleted = 0;
-  let insertions = 0;
-  let deletions = 0;
-
-  const gitCmd = baseline?.isGit ? getGitCmd(gitBin) : null;
+  const stats = { insertions: 0, deletions: 0, totalLines: 0, eolChangedFiles: 0, eolOnlyFiles: 0, finalNewlineChangedFiles: 0 };
+  const gitCmd = getGitCmd(gitBin);
+  const staged = new Map((opts.checkoutChanges || []).filter(c => c.staged).map(c => [c.path, c.indexOnly]));
 
   for (const ch of changes) {
     if (ch.changeType === 'added') added += 1;
@@ -941,42 +907,48 @@ export function diffBaselineAndAfter(opts = {}) {
       });
     }
 
-    // Line counts: skip reading sensitive/protected file contents.
+    const xy = after.status?.[ch.path]?.xy;
+    if (staged.has(ch.path) || (xy && ![' ', '?', '!'].includes(xy[0]))) ch.staged = true;
     if (ch.protectedOrSensitive || ch.oversized) continue;
 
-    if (ch.changeType === 'added') {
-      const n = countFileLinesSafe(join(wsReal, ch.path));
-      if (n !== null) insertions += n;
-    } else if (ch.changeType === 'deleted') {
-      if (ch.backedUp && baselineDir && ch.backupRel) {
-        const n = countFileLinesSafe(join(baselineDir, ch.backupRel));
-        if (n !== null) deletions += n;
+    // A round compares the actual before/after bytes, never its dirty index.
+    // For patch-only preflight there may be no backup of a clean tracked file.
+    const file = join(wsReal, ch.path);
+    try {
+      let current = null, original = null;
+      if (staged.get(ch.path)) {
+        ch.indexOnly = true;
+        [original, current] = staged.get(ch.path).map(oid => oid
+          ? runGit(gitCmd, ['cat-file', 'blob', oid], wsReal, SNAPSHOT_LIMITS.maxFileBytes) : null);
+      } else if (ch.changeType !== 'deleted') {
+        current = readTextSafe(file, ch.afterHash);
       }
-    } else if (ch.changeType === 'modified') {
-      if (ch.backedUp && baselineDir && ch.backupRel) {
-        const beforeText = readTextSafe(join(baselineDir, ch.backupRel));
-        const afterText = readTextSafe(join(wsReal, ch.path));
-        if (beforeText !== null && afterText !== null) {
-          const delta = estimateLineDelta(beforeText, afterText);
-          insertions += delta.insertions;
-          deletions += delta.deletions;
-        }
-      } else if (gitCmd && baseline?.hasHead && ch.wasTracked && !ch.wasDirtyBefore) {
-        try {
-          const out = runGit(gitCmd, ['diff', '--numstat', 'HEAD', '--', ch.path], wsReal, 1024 * 1024).trim();
-          const parts = out.split('\t');
-          if (parts.length >= 2 && parts[0] !== '-' && parts[1] !== '-') {
-            insertions += Number(parts[0]) || 0;
-            deletions += Number(parts[1]) || 0;
-          }
-        } catch {
-          // Best effort.
+      if (!ch.indexOnly && ch.changeType !== 'added') {
+        if (ch.backedUp && baselineDir && ch.backupRel) {
+          original = readTextSafe(join(baselineDir, ch.backupRel), ch.beforeHash);
+        } else if (gitCmd && baseline?.hasHead && ch.wasTracked && !ch.wasDirtyBefore) {
+          original = runGit(gitCmd, ['cat-file', 'blob', 'HEAD:./' + ch.path], wsReal, SNAPSHOT_LIMITS.maxFileBytes);
         }
       }
+      if ((original === null && ch.changeType !== 'added') ||
+          (current === null && ch.changeType !== 'deleted')) throw Error('text_diff_unavailable');
+      if (original?.includes('\0') || current?.includes('\0')) {
+        stats.unmeasuredFiles = (stats.unmeasuredFiles || 0) + 1;
+        continue;
+      }
+      const delta = textDiff(original, current, { gitBin: gitCmd });
+      addTextStat(stats, delta);
+      if (delta.eolChanged) ch.eolChanged = true;
+      if (delta.eolOnly) ch.eolOnly = true;
+      if (delta.finalNewlineChanged) ch.finalNewlineChanged = true;
+    } catch {
+      // Keep the manifest for rollback even when the comparison cannot finish.
+      scopeViolations.push({ path: ch.path, reason: 'text_diff_unavailable',
+        message: 'Could not verify the changed line count.' });
     }
   }
 
-  const totalLines = insertions + deletions;
+  const { totalLines } = stats;
   if (Number.isFinite(maxDiffFiles) && changedFiles.length > maxDiffFiles) {
     scopeViolations.push({
       path: '*',
@@ -1001,9 +973,9 @@ export function diffBaselineAndAfter(opts = {}) {
       added,
       modified,
       deleted,
-      insertions,
-      deletions,
-      totalLines,
+      ...stats,
+      basis: 'round',
+      maxDiffLines,
     },
   };
 }

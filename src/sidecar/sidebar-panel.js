@@ -24,7 +24,7 @@ import { mountDragonRiderPanel } from '../ui/app.ts';
 
   const CLIENT_VERSION = typeof __DRAGON_RIDER_CLIENT_VERSION__ !== 'undefined'
     ? __DRAGON_RIDER_CLIENT_VERSION__
-    : '0.4.0';
+    : '0.4.1';
   const PANEL_TEMPLATE_AST = typeof __DRAGON_RIDER_PANEL_TEMPLATE_AST__ !== 'undefined'
     ? __DRAGON_RIDER_PANEL_TEMPLATE_AST__
     : null;

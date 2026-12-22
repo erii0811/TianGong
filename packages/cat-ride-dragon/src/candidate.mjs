@@ -5,6 +5,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { SNAPSHOT_LIMITS, isProtectedWritePath } from './constants.mjs';
 import { matchWriteScope } from './contract.mjs';
+import { addTextStat, textDiff } from './text-diff.mjs';
 import { validatePatchPaths } from './patch.mjs';
 import { isPathInside, sha256Buffer } from './path-utils.mjs';
 import { getBaselineDir, readRoundBaseline } from './store.mjs';
@@ -81,7 +82,10 @@ export function buildCandidate(ctx, scan) {
   const dir = getBaselineDir(dataDir, wsHash, runId, 1);
   const stages = new Map(scan.records.map(([path, , stage]) => [path, stage]));
   const baseModes = new Map(scan.base.map(([path, , stage]) => [path, stage.split(':')[0]]));
-  const stats = { filesChanged: changes.length, added: 0, deleted: 0, modified: 0, insertions: 0, deletions: 0, totalLines: 0 };
+  const maxDiffLines = Math.min(contract.maxDiffLines ?? policy.maxDiffLines, policy.maxDiffLines);
+  const stats = { filesChanged: changes.length, added: 0, deleted: 0, modified: 0, basis: 'candidate',
+    insertions: 0, deletions: 0, totalLines: 0, maxDiffLines, eolChangedFiles: 0, eolOnlyFiles: 0, finalNewlineChangedFiles: 0,
+    patchInsertions: 0, patchDeletions: 0, patchBytes: 0 };
   const seen = new Set();
   let patch = '';
   let bytes = 0;
@@ -105,18 +109,22 @@ export function buildCandidate(ctx, scan) {
     const b = textFile(ctx, newFile, after);
     bytes += Math.max(a?.length || 0, b?.length || 0);
     requireCheck(bytes <= Math.min(SNAPSHOT_LIMITS.maxTotalBytes, ctx.limits.maxTotalBytes), 'worktree_diff_limit');
+    const delta = textDiff(a?.toString('utf8'), b?.toString('utf8'), { gitBin: ctx.gitBin });
+    addTextStat(stats, delta);
+    // The physical patch, its digest, and the transaction still bind exact bytes.
     const body = hunks(ctx, oldFile, newFile, a, b);
     stats[change.changeType]++;
-    stats.insertions += (body.match(/^\+/gm) || []).length;
-    stats.deletions += (body.match(/^-/gm) || []).length;
-    stats.totalLines = stats.insertions + stats.deletions;
-    requireCheck(stats.totalLines <= (contract.maxDiffLines ?? policy.maxDiffLines), 'worktree_diff_limit');
+    stats.patchInsertions += (body.match(/(?:^|\n)\+/g) || []).length;
+    stats.patchDeletions += (body.match(/(?:^|\n)-/g) || []).length;
     patch += 'diff --git a/' + path + ' b/' + path + '\n';
     if (!before) patch += 'new file mode ' + gitMode(after) + '\n';
     if (!after) patch += 'deleted file mode ' + gitMode(before) + '\n';
     if (body) patch += '--- ' + (before ? 'a/' + path : '/dev/null') + '\n+++ '
       + (after ? 'b/' + path : '/dev/null') + '\n' + body;
   }
+  stats.patchBytes = Buffer.byteLength(patch);
+  // Report the cumulative count, even when the latest round alone passed.
+  requireCheck(stats.totalLines <= maxDiffLines, 'worktree_diff_limit', stats);
   const validated = validatePatchPaths(patch, { workspace: scan.root,
     writeScopes: contract.writeScopes, extraDenyReadGlobs: ctx.globs });
   requireCheck(validated.ok && digest(validated.files) === digest(changes.map(c => c.path)), 'worktree_invalid_patch');

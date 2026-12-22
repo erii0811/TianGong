@@ -10,13 +10,14 @@ import { readRegular } from '../../packages/cat-ride-dragon/src/candidate.mjs';
 import { readTrustStore } from '../../packages/cat-ride-dragon/src/store.mjs';
 import {
   buildGeminiReviewPrompt,
+  evaluateIndependentReviews,
   reviewSnapshot,
   runReadOnlyReview,
   validateReviewContract
 } from '../../packages/cat-ride-dragon/src/review.mjs';
 import { readReviewCandidate } from '../../packages/cat-ride-dragon/src/runner.mjs';
 import { issueRecord } from '../core/dragon-proof.mjs';
-import { requestDailyReview } from '../core/dragon-review.mjs';
+import { dailyReviewReceipts, dailyReviewReports, dailyReviewTasks, requestDailyReview } from '../core/dragon-review.mjs';
 
 const denied = (reason) => ({
   ok: false,
@@ -74,6 +75,26 @@ function nativeDelegation({ dataDir, workspace, contract, material, snapshot }, 
   return { geminiPrompt, proof: { ...deleted, promptDigest: digest(geminiPrompt) } };
 }
 
+// A status query never requests a reviewer, closes a task or grants writeback.
+function replayDailyReview(target, contract) {
+  const { workspace, conversationId } = target;
+  const key = digest([...contract.files].sort());
+  const task = dailyReviewTasks(target).find(t => t.key === key);
+  if (!task || task.scope !== digest([contract.goal, [...contract.inputs].sort()])) return denied('review_scope_mismatch');
+  const { snapshot } = reviewSnapshot({ workspace, contract });
+  let receipts = [];
+  try { receipts = dailyReviewReceipts(target); } catch { /* No transcript means no proof. */ }
+  const reports = dailyReviewReports({ ...target, ...task, receipts });
+  const result = evaluateIndependentReviews({ ...task, reports, candidateDigest: snapshot, round: contract.round,
+    excludedIds: [digest(conversationId)] });
+  if (reviewSnapshot({ workspace, contract }).snapshot !== snapshot) return denied('review_target_changed');
+  const status = result.blocked.length ? 'changes_requested' : result.ok ? 'approved' : 'pending';
+  const reviewStatus = Object.fromEntries(task.required.map(name => [name,
+    result.blocked.includes(name) ? 'failed' : result.passed.includes(name) ? 'passed' : 'pending']));
+  return { ok: true, exitCode: 0, status, statusScope: 'daily', overallStatus: status, reviewStatus,
+    candidateDigest: snapshot, round: contract.round, findings: result.issues || [] };
+}
+
 export async function runReviewCli(opts, deps) {
   const { dataDir, workspace, conversationId, hostConversationId, appDataDir, reviewer = '' } = opts;
   if (!dataDir || !workspace || !isAbsolute(workspace) || !conversationId
@@ -110,11 +131,16 @@ export async function runReviewCli(opts, deps) {
       }
       return null;
     };
+    if (opts.statusOnly && (reviewer || contract.candidateDigest || hostConversationId !== conversationId)) {
+      return denied('invalid_daily_status');
+    }
     const before = await candidate();
     if (before && !before.ok) return denied(before.reason || 'review_candidate_invalid');
-    if (contract.runId && (!before.goal || contract.inputs.some((file) => !before.inputs.includes(file)))) {
+    if (contract.runId && (!before.goal || contract.inputs.length !== before.inputs.length ||
+        contract.inputs.some((file) => !before.inputs.includes(file)))) {
       return denied('review_candidate_invalid');
     }
+    if (opts.statusOnly) return replayDailyReview(target, contract);
     const now = deps.now || Date.now;
     const first = now();
     const preStatus = Object.fromEntries((reviewer === 'dual' ? ['gemini', 'gpt'] : [reviewer || 'gpt']).map((name) => [name, 'pending']));
@@ -122,9 +148,11 @@ export async function runReviewCli(opts, deps) {
     if ((await deps.checkLowQuota({ dataDir, conversationId })).blocked) return denied('low_quota');
     if (local && deps.redact(contract.goal) !== contract.goal) return denied('review_sensitive_or_large');
 
-    const request = !contract.candidateDigest && hostConversationId === conversationId
-      ? requestDailyReview({ ...target, first, contract, reviewer })
-      : {};
+    const daily = !contract.candidateDigest && hostConversationId === conversationId;
+    // Do not freeze a typo or an unreadable dependency into a new ledger.
+    // Validate before persisting, and still capture fresh bytes for delivery.
+    if (daily) reviewSnapshot({ workspace, contract });
+    const request = daily ? requestDailyReview({ ...target, first, contract, reviewer }) : {};
     const { scope, reviewers } = request;
     const dual = reviewers?.length === 2;
     const reviewStatus = Object.fromEntries((reviewers || ['gpt']).map((name) => [name, 'pending']));
@@ -226,7 +254,7 @@ export async function runReviewCli(opts, deps) {
       overallStatus: !approved && evidence.hostBound ? 'changes_requested' : 'pending',
       reviewStatus,
       model: record.model,
-      reviewedFiles: record.files.length,
+      reviewedFiles: record.reviewedFiles.length,
       geminiPrompt: before?.geminiPrompt || geminiPrompt,
       deletionPatch: proof.deletionPatch,
       findings,

@@ -6,7 +6,7 @@
 
 import { renderModelRouting, type HostModel } from './swarm-routing';
 
-export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.4.0';
+export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.4.1';
 
 export interface AstNode {
   tag?: string;

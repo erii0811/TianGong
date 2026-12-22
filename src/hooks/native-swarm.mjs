@@ -4,6 +4,7 @@ import { stripCodeBlocksAndInlineCode } from '../core/shell-parse.mjs';
 import { getStateKey, markStateKey } from '../core/state.mjs';
 import { isSafeConversationId } from '../core/plugin-meta.mjs';
 import { formatRoleTable, routeTool, sanitizeRouting } from '../core/swarm-routing.mjs';
+import { attachMonitorGuide, isMonitorCoordinator, MONITOR_NOTICE } from '../core/swarm-monitor.mjs';
 import { recordDecision, recordToolCompletion, verifyPending } from '../core/swarm-receipts.mjs';
 import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
 
@@ -23,7 +24,8 @@ function roleTable(payload, ctx) {
     /^(?:swarm[-_])?(monitor|narrator)(?:[-_]?\d+)?$/i.test(self?.agentName)) return;
   if (!explicit && !family.some(row => row.parentConversationId === id && row.isRunning && row.agentName)) return;
   const routing = sanitizeRouting(ctx.settings.modules?.quotaGuard?.modelRouting);
-  const digest = createHash('sha256').update(JSON.stringify(routing)).digest('hex').slice(0, 16);
+  const notice = isMonitorCoordinator(payload, self) ? MONITOR_NOTICE : '';
+  const digest = createHash('sha256').update(JSON.stringify(routing)).update(notice).digest('hex').slice(0, 16);
   const compactions = countTranscriptCompactions(id, ctx);
   if (previous?.digest === digest && previous.compactions === compactions) return;
   markStateKey(key, { digest, compactions }, ctx);
@@ -33,6 +35,7 @@ function roleTable(payload, ctx) {
     routing.requireExplicitSwarmModel ? '创建成员须显式提供 model。' : '创建时可省略 model。',
     routing.autoFillModelByRoleName && routing.requireExplicitSwarmModel ? '可识别角色漏填时自动补齐。' : '',
     routing.enforceMonitorModel ? 'monitor 与 narrator 锁定看门狗模型。' : '',
+    notice,
     '审查员独立只读，不得自审放行。Monitor 只观察并报告停滞，任务结束停止轮询。原生派工不授权外部 Codex，禁止借派工绕过工作区信任与沙箱。',
   ].filter(Boolean).join('\n'))] };
 }
@@ -58,7 +61,8 @@ export const nativeSwarm = {
         }
       }
       try { recordDecision(payload, route, ctx); } catch { /* logging is optional */ }
-      return route.result;
+      try { return attachMonitorGuide(payload, route, ctx); }
+      catch { return route.result; } // Optional guidance cannot weaken model routing.
     },
     PostToolUse(payload, ctx) { recordToolCompletion(payload, ctx); },
     Stop(payload, ctx) { verifyPending(payload.conversationId, ctx); },

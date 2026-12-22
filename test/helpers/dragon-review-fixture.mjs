@@ -24,7 +24,6 @@ export function reviewFixture({ workspaceRoot: workspace, dataDir, appDataDir },
   writeFileSync(join(workspace, file), 'export const value = 2;\n');
   const settings = cloneDefaults();
   Object.assign(settings.modules.catRideDragon, { enabled: true, externalReviewEnabled: true });
-  settings.modules.quotaGuard.quota.enabled = false;
   const save = () => saveSettings(settings, { dataDir });
   save();
   const now = Date.now();
