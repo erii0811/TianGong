@@ -19,7 +19,10 @@ if (!globalThis.__tiangongTestHomeIsolated) {
   const profile = join(home, 'profile');
   process.env.HOME = profile;
   process.env.USERPROFILE = profile;
-  process.env.PLUGIN_DATA = join(profile, '.gemini', 'antigravity', 'plugin_data', 'tiangong');
+  for (const key of ['AGY_CONFIG_DIR', 'ANTIGRAVITY_CONFIG_DIR', 'PLUGIN_ROOT', 'AGY_PLUGIN_ROOT', 'GEMINI_HOME', 'ANTIGRAVITY_WORKSPACE_ROOT']) {
+    delete process.env[key];
+  }
+  process.env.PLUGIN_DATA = join(profile, '.gemini', 'antigravity', 'plugin_data', 'dragon-rider');
   process.env.TIANGONG_HOME = home;
   process.env.TIANGONG_HOME_PER_DATA_DIR = '1';
   process.env.CLAUDE_CONFIG_DIR = join(home, 'no-claude-config');

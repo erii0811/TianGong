@@ -4,6 +4,7 @@ release/
 /references/
 coverage/
 .tmp/
+.swarm/
 *.log
 *.tmp
 *.tgz

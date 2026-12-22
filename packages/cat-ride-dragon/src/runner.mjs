@@ -1273,7 +1273,14 @@ async function executeRound({
       runRes = await applyProposal(ctx, { d, adapter, adapterOpts, proposal, authorize,
         verify: d.runVerifyCommand || execVerifyCommandDefault });
     } else {
-      runRes = mode === 'resume' ? await adapter.resume(adapterOpts) : await adapter.exec(adapterOpts);
+      // Admission may have changed during checkout preparation. An already
+      // running adapter still finishes its scan and writes a rollback receipt.
+      const current = normalizePolicy(await d.resolveEffectivePolicy({ dataDir, workspace: contract.workspace }));
+      if (!current.globalEnabled || !current.policy.enabled) {
+        runRes = { spawnError: 'dispatch_disabled', exitCode: null };
+      } else {
+        runRes = mode === 'resume' ? await adapter.resume(adapterOpts) : await adapter.exec(adapterOpts);
+      }
     }
   } catch (error) {
     if (!checkout) throw error;

@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## v0.4.0（2026-12-22）
+
+- 新增原生 Swarm 七角色与独立子代理模型设置。默认方案对齐天工 v1.10.1，保留已有龙骑士配置。
+- `/swarm` 按需同步角色表，校验模型和思考强度，锁定 Monitor 与 narrator 的轻量模型。默认要求显式声明模型，可在面板开启按角色名称补填。
+- 天工启用或状态不明时自动待命。通过 `mode --json` 查看互斥判定，通过脱敏诊断核对派工与成员执行型号。
+- 保留 Gemini 与 Codex 双向交接、盲审、Worktree 隔离和回滚。原生派工与外部 Codex 分别授权。龙骑士使用独立插件名和数据目录，无需改动天工。
+- **升级提示**　静态规则改为主动模式下按需注入。更新会改变宿主规则清单，可能重算已有会话的 Prompt Cache。覆盖解压会遗留旧规则，建议使用完整分发包和随附安装脚本。
+
+## v0.3.0（2026-12-22）
+
+### 独立插件化：「龙骑士（Dragon Rider）」正式从天工 Fork 抽离
+
+- **零冲突独立插件形态**：插件标识独立为 `dragon-rider`（中文显示名「龙骑士」），安装目录 `~/.gemini/config/plugins/dragon-rider`、数据目录 `~/.gemini/antigravity/plugin_data/dragon-rider`、项目策略 `.dragon-rider/policy.json`（只读兼容 `.tiangong/policy.json` 与 `.tiangong/swarm-blueprint.json` 写锁），与原版天工（`tiangong`）和平双开、互不干扰。
+- **专属徽标与原生左侧栏控制台**：新增原创几何「龙骑士」SVG 徽标（`assets/logo.svg`）与独立被动式 Sidecar（`sidecars/dragon-bridge`，命名空间 `__dragonRider*` / `/dragon-rider` / `.dr-*`），内置总览与体检（Doctor）、运行记录与脱敏诊断导出、M3 策略配置及已信任工作区管理。
+- **精简零冗余分发**：移除与原版天工冲突的 10 个重名技能、重名 MCP 服务及非核心模块，仅保留 `skills/ride-dragon`、精简 `rules/AGENTS.md` 与专属 `hooks.json`，完整保留猫猫骑龙 M1/M2/M3 引擎、Worktree 隔离写回、双向角色交接与独立双审能力。
+
 ## v0.2.0（2026-12-19）
 
 **基于上游 `jlxzl/TianGong` `v1.0.1`（`05cba78`）创建的独立 Fork 版本（天工 · 猫猫骑龙 / `erii08110821/TianGong-cat-ride-dragon`）。**

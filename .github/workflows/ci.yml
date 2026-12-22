@@ -1,4 +1,4 @@
-name: Verify TianGong
+name: Verify Dragon Rider
 
 on:
   push:
@@ -24,12 +24,9 @@ jobs:
             profile: core
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
-      TG_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -42,15 +39,17 @@ jobs:
           if (!(Test-Path -LiteralPath 'C:\Program Files\nodejs')) {
             New-Item -ItemType Junction -Path 'C:\Program Files\nodejs' -Target $nodeDir | Out-Null
           }
-          & 'C:\Program Files\nodejs\npm.cmd' ci
+          npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/ci-verify.mjs ${{ matrix.profile }}
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ('${{ matrix.profile }}' -eq 'core') {
+            npm test -- test/cat-ride-dragon-core.test.mjs test/swarm-routing.test.mjs
+          } else {
+            npm test
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/verify-distribution.mjs
           exit $LASTEXITCODE
-      - name: Keep only sanitized counts and checksums
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checks-${{ matrix.os }}-${{ matrix.node }}
-          path: coverage/ci/summary.json
-          if-no-files-found: error
-          retention-days: 14

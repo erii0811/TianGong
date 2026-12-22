@@ -356,7 +356,8 @@ describe('packages/cat-ride-dragon architectural & license hygiene', () => {
 describe('constants, glob matching, denyReadGlobs, protected write paths, and contract validation', () => {
   test('BUILTIN_DENY_READ_GLOBS has 16 entries, blocks sensitive files, exempts .example/.sample/.template/.dist', () => {
     assert.equal(BUILTIN_DENY_READ_GLOBS.length, 16);
-    assert.equal(PROTECTED_WRITE_GLOBS.length, 5);
+    assert.equal(PROTECTED_WRITE_GLOBS.length, 6);
+    assert.equal(isProtectedWritePath('.dragon-rider/policy.json'), true);
 
     assert.equal(isDeniedReadPath('.env'), true);
     assert.equal(isDeniedReadPath('.env.local'), true);

@@ -6,7 +6,10 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
-import { isFrontendUiPath } from '../modules/quota-guard/helpers.mjs';
+const UI_EXTS = new Set(['.html', '.htm', '.css', '.scss', '.less', '.vue', '.svelte', '.astro', '.tsx', '.jsx', '.ts', '.js']);
+function isFrontendUiPath(filePath) {
+  return UI_EXTS.has(extname(String(filePath || '')).toLowerCase());
+}
 import { normalizePositiveInt } from './cli-contract.mjs';
 import { auditDisplayText, displayFinding } from './audit-display.mjs';
 

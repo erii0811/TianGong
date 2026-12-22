@@ -1,217 +1,93 @@
 /**
- * TianGong <-> cat-ride-dragon dependency injection bridge.
- * Connects `packages/cat-ride-dragon` (zero reverse dependencies) to TianGong's
- * settings, project-policy, workspace-key, privacy-redact, untrusted-fence,
- * hygiene-audit, and low-quota protection.
- * Zero third-party runtime dependencies (Node.js built-ins only).
+ * 龙骑士（Dragon Rider）<-> packages/cat-ride-dragon 依赖注入桥接层
+ * - 零第三方运行时依赖（仅 Node.js 内置模块）
+ * - 完全独立于原版天工，同时只读礼让 `.tiangong/swarm-blueprint.json` 写锁
  */
 
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, parse, resolve } from 'node:path';
-import { readQuotaSamples } from '../../core/antigravity-db.mjs';
-import { getBlueprintBinding, readBlueprint } from '../../core/blueprint.mjs';
-import { REPO_FILE_NAMES, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
+import { activation } from '../../core/activation.mjs';
+import { parse } from 'node:path';
+import {
+  readDragonMember,
+  readTianGongWriteLockReadOnly
+} from '../../core/antigravity-transcript.mjs';
+import { collectRunReviews } from '../../core/dragon-review.mjs';
 import { resolveEffectivePolicy } from '../../core/project-policy.mjs';
 import { redactCredentialText, redactSensitiveText } from '../../core/privacy-redact.mjs';
 import { auditWorkspaceHygiene, formatHygieneFindings } from '../../core/repo-hygiene-audit.mjs';
 import { DEFAULT_SETTINGS, getPluginDataDir, loadSettings } from '../../core/settings.mjs';
 import { wrapUntrustedContent } from '../../core/untrusted-fence.mjs';
-import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
-import { isConversationInWindDown } from '../quota-guard/helpers.mjs';
+import { workspaceHash } from '../../core/workspace-key.mjs';
 import { readMemberProposal } from '../../../packages/cat-ride-dragon/src/handoff.mjs';
-import { readDragonMember } from '../../core/blueprint-evidence.mjs';
-import { collectRunReviews } from '../../core/dragon-review.mjs';
-import { dragonAction } from './blueprint.mjs';
 
 /**
- * Redacts credentials, Bidi controls, conversation URIs, and personal home paths.
- *
- * @param {unknown} input
- * @returns {string}
+ * 脱敏凭据、Bidi 控制符、会话 URI 与个人用户目录路径
  */
 export function redactDragonText(input) {
-  // Isolated profiles and self-hosted runners may live outside standard home roots.
   let raw = String(input ?? '');
   const home = homedir();
   if (home && home !== parse(home).root) {
     const literal = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = process.platform === 'win32' ? literal.replaceAll('\\\\', '[\\\\/]+') : literal;
-    raw = raw.replace(new RegExp(pattern + '(?=$|[\\\\/\\s"\\x27:;,)}\\]>])', process.platform === 'win32' ? 'gi' : 'g'), '<USER_HOME>');
+    raw = raw.replace(
+      new RegExp(pattern + '(?=$|[\\\\/\\s"\\x27:;,)}\\]>])', process.platform === 'win32' ? 'gi' : 'g'),
+      '<USER_HOME>'
+    );
   }
   const step1 = redactSensitiveText(raw);
   return redactCredentialText(step1);
 }
 
-// Read only. resolveBlueprintPath can migrate legacy files, and a conversation
-// binding alone can point away from the actual target. Neither is authorization.
-export function findDragonWriteLock({ workspaces, conversationIds, workspacePaths = [], dataDir, now }) {
-  const paths = new Set();
-  const roots = new Set(workspaces.filter(dir => typeof dir === 'string' && dir.trim() && !dir.includes('\0')));
-  for (const id of new Set(conversationIds)) {
-    if (!id) continue;
-    const binding = getBlueprintBinding(id, { dataDir, now });
-    if (binding?.blueprintPath && existsSync(binding.blueprintPath)) {
-      paths.add(binding.blueprintPath);
-      if (binding.workspaceRoot) roots.add(binding.workspaceRoot);
-    }
-  }
-  // A window can list unrelated repositories. Prefer an explicit target or
-  // current binding there. The runner always supplies actual paths directly.
-  if (workspacePaths.length === 1 || roots.size === 0) {
-    for (const path of workspacePaths) roots.add(path);
-  }
-  function addRoot(root) {
-    const path = getRepoTiangongPath(root, 'blueprint');
-    paths.add(existsSync(path) ? path : join(root, '.claude', REPO_FILE_NAMES.blueprint));
-  }
-  for (const workspace of roots) {
-    if (typeof workspace !== 'string' || !workspace.trim() || workspace.includes('\0')) continue;
-    const root = normalizeWorkspaceRoot(workspace, { collapseWorktree: false, requireExists: false });
-    for (let dir = resolve(root); ; dir = dirname(dir)) {
-      addRoot(dir);
-      if (existsSync(join(dir, '.git'))) {
-        addRoot(resolveGitMainWorktreeRoot(dir));
-        break;
-      }
-      if (dirname(dir) === dir) break;
-    }
-  }
-  for (const path of paths) {
-    const bp = readBlueprint(path);
-    if (bp?.kind === 'engineering' && bp.runtime?.coordinatorWriteLocked === true
-        && !['draft', 'completed', 'abandoned'].includes(bp.status)) return bp;
-  }
-  return null;
+/**
+ * 纯只读检查目标工作区是否存在活跃的天工工程蓝图写锁（和平共存礼让）
+ */
+export function findDragonWriteLock({ workspaces = [], workspacePaths = [] } = {}) {
+  return readTianGongWriteLockReadOnly({ workspaces, workspacePaths });
 }
 
 /**
- * Resolves effective `catRideDragon` and `dailyReview` policy for a workspace.
- * Falls back Fail-Open to global sanitized settings when workspace policy cannot be resolved.
- *
- * @param {{ workspace?: string, dataDir?: string, now?: number }} [opts]
+ * 解析龙骑士在指定工作区下的生效策略（全局设置 + 项目级单调收紧层）
  */
-export function resolveDragonEffectivePolicy({ workspace = '', dataDir, now = Date.now() } = {}) {
+export function resolveDragonEffectivePolicy({ workspace = '', dataDir } = {}) {
   const resolvedDataDir = getPluginDataDir(dataDir);
   const base = loadSettings({ dataDir: resolvedDataDir });
   let effective = base;
 
   if (typeof workspace === 'string' && workspace.trim()) {
     try {
-      const merged = resolveEffectivePolicy(base, workspace.trim(), {
-        dataDir: resolvedDataDir,
-        now,
-        emitEvents: false
-      });
-      if (merged?.settings) {
-        effective = merged.settings;
-      }
+      const merged = resolveEffectivePolicy(base, workspace.trim());
+      if (merged?.settings) effective = merged.settings;
     } catch {
-      // Fail-Open to global settings when workspace path cannot be hashed.
+      // Fail-Open 回退全局安全设置
     }
   }
 
   return {
-    globalEnabled: Boolean(effective?.enabled),
+    globalEnabled: activation({ settings: effective, roots: workspace ? [workspace] : [] }).active,
     catRideDragon: effective?.modules?.catRideDragon || { ...DEFAULT_SETTINGS.modules.catRideDragon },
-    dailyReview: effective?.modules?.quotaGuard?.dailyReview || { ...DEFAULT_SETTINGS.modules.quotaGuard.dailyReview },
-    settings: effective
+    dailyReview: effective?.dailyReview || { ...DEFAULT_SETTINGS.dailyReview },
+    settings: effective,
   };
 }
 
 /**
- * Checks TianGong low-quota soft-freeze / hard-stop state for `dispatch` / `resume`.
- * Read/closeout commands (`status` / `audit` / `rollback` / `cancel` / `escalate`) do not call this gate.
- *
- * @param {{ dataDir?: string, appDataDir?: string, quotaSamplesPath?: string, conversationId?: string, now?: number }} [opts]
- * @returns {{ blocked: boolean, mode: string, reason: string }}
+ * 独立龙骑士模式不接管天工额度守卫，默认放行（保留可覆写 DI 钩子）
  */
-export function checkDragonLowQuota({
-  dataDir,
-  appDataDir,
-  quotaSamplesPath,
-  conversationId = '',
-  now = Date.now()
-} = {}) {
-  try {
-    const resolvedDataDir = getPluginDataDir(dataDir);
-    const settings = loadSettings({ dataDir: resolvedDataDir });
-    const qg = settings?.modules?.quotaGuard;
-    if (!qg?.enabled || !qg?.quota?.enabled) {
-      return { blocked: false, mode: 'normal', reason: '' };
-    }
-
-    const quota = readQuotaSamples({
-      quotaSamplesPath,
-      dataDir: resolvedDataDir,
-      appDataDir,
-      forProtection: true,
-      freshnessMinutes: qg.quota.freshnessMinutes,
-      now
-    });
-
-    if (quota?.byok?.active) {
-      return { blocked: false, mode: 'byok', reason: '' };
-    }
-
-    const convId = String(conversationId || '').trim();
-    const inWindDown = isConversationInWindDown(convId, quota, qg, {
-      dataDir: resolvedDataDir,
-      now,
-      includeSoftFreeze: true
-    });
-
-    if (!inWindDown) {
-      return { blocked: false, mode: 'normal', reason: '' };
-    }
-
-    const isHard = isConversationInWindDown(convId, quota, qg, {
-      dataDir: resolvedDataDir,
-      now,
-      includeSoftFreeze: false
-    });
-
-    const parts = [];
-    if (quota?.fiveHour?.fresh) {
-      parts.push(`5h remaining ${quota.fiveHour.remainingPct}%`);
-    }
-    if (quota?.weekly?.fresh) {
-      parts.push(`weekly remaining ${quota.weekly.remainingPct}%`);
-    }
-    const mode = isHard ? 'hard_stop' : 'soft_freeze';
-    const summary = parts.length > 0 ? ` (${parts.join(', ')})` : '';
-    return {
-      blocked: true,
-      mode,
-      reason: `Blocked by TianGong low-quota protection (${mode})${summary}. Closeout commands (status/audit/rollback/cancel/escalate) remain allowed.`
-    };
-  } catch {
-    return { blocked: false, mode: 'normal', reason: '' };
-  }
+export function checkDragonLowQuota() {
+  return { blocked: false, mode: 'normal', reason: '' };
 }
 
 /**
- * Creates the dependency-injection container for `packages/cat-ride-dragon/src/index.mjs`.
- *
- * @param {{
- *   dataDir?: string,
- *   appDataDir?: string,
- *   quotaSamplesPath?: string,
- *   conversationId?: string,
- *   hostConversationId?: string,
- *   now?: () => number,
- *   overrides?: Record<string, unknown>
- * }} [opts]
+ * 构造 `packages/cat-ride-dragon/src/index.mjs` 所需的依赖注入容器
  */
 export function createDragonBridgeDeps(opts = {}) {
   const {
     dataDir,
     appDataDir,
-    quotaSamplesPath,
     conversationId = '',
     hostConversationId = '',
     now,
-    overrides = {}
+    overrides = {},
   } = opts || {};
 
   const getNowMs = typeof now === 'function' ? now : () => Date.now();
@@ -221,49 +97,55 @@ export function createDragonBridgeDeps(opts = {}) {
       const resolved = resolveDragonEffectivePolicy({
         workspace,
         dataDir: callDataDir || dataDir,
-        now: getNowMs()
       });
+      // Closing an existing job retains the original trust/sandbox checks.
+      // A peer taking over must not remove the ability to recover a journal.
+      if (opts.closing) resolved.globalEnabled = resolved.settings.enabled;
       if (typeof overrides?.codexPath === 'string' && overrides.codexPath.trim()) {
         resolved.catRideDragon = {
           ...resolved.catRideDragon,
-          codexPath: overrides.codexPath.trim()
+          codexPath: overrides.codexPath.trim(),
         };
       }
       return resolved;
     },
 
     hostConversationId,
-    resolveGeminiModel: ({ workspace, dataDir: dir }) => resolveDragonEffectivePolicy({
-      workspace, dataDir: dir || dataDir,
-    }).settings.modules.quotaGuard.modelRouting.roles.l1Core,
-    readGeminiProposal: request => {
+
+    resolveGeminiModel: ({ workspace, dataDir: dir }) => {
+      const resolved = resolveDragonEffectivePolicy({ workspace, dataDir: dir || dataDir });
+      return resolved.settings?.geminiModel || DEFAULT_SETTINGS.geminiModel;
+    },
+
+    readGeminiProposal: (request) => {
       if (!hostConversationId || hostConversationId !== request.conversationId || request.dataDir !== dataDir
-        || conversationId && conversationId !== hostConversationId) return null;
+        || (conversationId && conversationId !== hostConversationId)) {
+        return null;
+      }
       const member = readDragonMember({ ...request, appDataDir });
       return readMemberProposal(member, request);
     },
-    collectRunReviews: request => {
+
+    collectRunReviews: (request) => {
       if (!hostConversationId || hostConversationId !== request.conversationId || request.dataDir !== dataDir
-        || conversationId && conversationId !== hostConversationId) return [];
+        || (conversationId && conversationId !== hostConversationId)) {
+        return [];
+      }
       return collectRunReviews({ ...request, appDataDir });
     },
 
     workspaceKey: (workspace) => workspaceHash(workspace, { requireExists: false }),
 
-    blueprintAction: (op, request) => {
-      const root = request.contract?.conversationId;
-      if (!hostConversationId || root !== hostConversationId || (conversationId && conversationId !== root)
-          || request.dataDir !== dataDir) return { ok: false, code: 'DRAGON_ROOT_MISMATCH' };
-      return dragonAction(op, { ...request, conversationId: root, hostConversationId, appDataDir, now: getNowMs() });
-    },
+    blueprintAction: () => ({
+      ok: false,
+      code: 'DRAGON_BLUEPRINT_UNAVAILABLE',
+      reason: 'standalone_dragon_rider_no_blueprint',
+    }),
 
-    isCoordinatorWriteLocked: ({ workspaces, conversationIds, dataDir: callDataDir }) =>
-      Boolean(findDragonWriteLock({
-        workspaces,
-        conversationIds: [...conversationIds, conversationId, hostConversationId],
-        dataDir: callDataDir || dataDir,
-        now: getNowMs(),
-      })),
+    isCoordinatorWriteLocked: ({ workspaces = [], workspacePaths = [] } = {}) =>
+      Boolean(findDragonWriteLock({ workspaces, workspacePaths })) ||
+      (!opts.closing && !activation({ settings: loadSettings({ dataDir }),
+        roots: [...workspaces, ...workspacePaths].filter(Boolean) }).active),
 
     redact: (input) => redactDragonText(input),
 
@@ -275,13 +157,13 @@ export function createDragonBridgeDeps(opts = {}) {
         const settings = loadSettings({ dataDir: resolvedDataDir });
         const report = auditWorkspaceHygiene(Array.isArray(files) ? files : [], {
           workspaceRoot: workspace,
-          settings
+          settings,
         });
         const formatted = formatHygieneFindings(report);
         return {
           ok: report.blockCount === 0,
           ...report,
-          formatted
+          formatted,
         };
       } catch (err) {
         return {
@@ -290,22 +172,15 @@ export function createDragonBridgeDeps(opts = {}) {
           findings: [],
           blockCount: 0,
           warnCount: 0,
-          error: redactDragonText(err?.message || 'hygiene_audit_failed')
+          error: redactDragonText(err?.message || 'hygiene_audit_failed'),
         };
       }
     },
 
-    checkLowQuota: async ({ dataDir: callDataDir, conversationId: callConvId } = {}) =>
-      checkDragonLowQuota({
-        dataDir: callDataDir || dataDir,
-        appDataDir,
-        quotaSamplesPath,
-        conversationId: callConvId ?? conversationId,
-        now: getNowMs()
-      }),
+    checkLowQuota: async () => checkDragonLowQuota(),
 
     ...(typeof now === 'function' ? { now } : {}),
-    ...(overrides && typeof overrides === 'object' ? overrides : {})
+    ...(overrides && typeof overrides === 'object' ? overrides : {}),
   };
 }
 

@@ -1,7 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import { randomUUID } from 'node:crypto';
 import { parseRoleInstruction } from '../packages/cat-ride-dragon/src/instruction.mjs';
-import { hasRideDragonSignal } from '../src/modules/quota-guard/on-demand-inject.mjs';
+import { hasRideDragonSignal } from '../src/modules/cat-ride-dragon/guard.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

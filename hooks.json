@@ -1,13 +1,13 @@
 {
-  "tiangong": {
+  "dragon-rider": {
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "^(swarm|invoke_subagent|run_workflow|run_command|edit_file|write_file|write_to_file|patch_file|apply_patch|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits|mcp__agy-fast__fast_apply_edits|fast_apply_edits|call_mcp_tool)$",
+        "matcher": "^(run_command|swarm|invoke_subagent)$",
         "hooks": [
           {
             "type": "command",
-            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{\\\"decision\\\":\\\"allow\\\"}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreToolUse')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{\\\"decision\\\":\\\"allow\\\"}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR)?p.join(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR,'plugins','dragon-rider'):'',e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','dragon-rider'):'',h?p.join(h,'.gemini','config','plugins','dragon-rider'):'',p.join('.agents','plugins','dragon-rider')]){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='dragon-rider'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreToolUse')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
             "timeout": 8
           }
         ]
@@ -16,15 +16,27 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node --no-lazy -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreInvocation')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+        "command": "node --no-lazy -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR)?p.join(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR,'plugins','dragon-rider'):'',e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','dragon-rider'):'',h?p.join(h,'.gemini','config','plugins','dragon-rider'):'',p.join('.agents','plugins','dragon-rider')]){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='dragon-rider'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreInvocation')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
         "timeout": 8
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('Stop')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR)?p.join(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR,'plugins','dragon-rider'):'',e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','dragon-rider'):'',h?p.join(h,'.gemini','config','plugins','dragon-rider'):'',p.join('.agents','plugins','dragon-rider')]){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='dragon-rider'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('Stop')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
         "timeout": 8
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(swarm|invoke_subagent)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR)?p.join(e.ANTIGRAVITY_CONFIG_DIR||e.AGY_CONFIG_DIR,'plugins','dragon-rider'):'',e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','dragon-rider'):'',h?p.join(h,'.gemini','config','plugins','dragon-rider'):'',p.join('.agents','plugins','dragon-rider')]){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='dragon-rider'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PostToolUse')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+            "timeout": 8
+          }
+        ]
       }
     ]
   }

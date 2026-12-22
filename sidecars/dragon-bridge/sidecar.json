@@ -1,0 +1,14 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "龙骑士原生桥接",
+  "description": "龙骑士跨模型双核协同控制台原生桥接守护进程",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

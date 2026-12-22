@@ -1,36 +1,37 @@
 /**
- * 天工（TianGong）统一钩子调度入口
- * - 按模块注册表顺序分发 PreToolUse / PreInvocation / Stop
- * - 全链路 Fail-Open：任何异常绝不阻断客户端运行，永远在 stdout 输出合法 JSON 并以 0 退出
+ * 龙骑士（Dragon Rider）统一钩子调度入口
+ * - 仅分发龙骑士自身的 PreToolUse / PreInvocation / Stop，与原版天工零冲突并行
+ * - 全链路 Fail-Open：任何异常绝不阻断宿主运行，永远在 stdout 输出合法 JSON 并以 0 退出
  */
 
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { loadSettings, getPluginDataDir } from '../core/settings.mjs';
-import { quotaGuardModule } from '../modules/quota-guard/index.mjs';
+import { dragonRiderHookModule } from '../modules/cat-ride-dragon/guard.mjs';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
+import { activation, hookWorkspaces } from '../core/activation.mjs';
+import { cachedCatalog, rememberCatalog, refreshCatalog } from '../core/host-catalog.mjs';
+import { nativeSwarm } from './native-swarm.mjs';
 
 export const REGISTERED_MODULES = Object.freeze([
-  quotaGuardModule
+  nativeSwarm,
+  dragonRiderHookModule,
 ]);
 
 export function defaultHookResult(eventName) {
   return eventName === 'PreToolUse' ? { decision: 'allow' } : {};
 }
 
-/**
- * 合并多个模块对同一钩子事件的输出
- */
 function mergeHookResults(eventName, results, prepareInjection) {
   if (!results.length) return defaultHookResult(eventName);
   if (eventName === 'PreToolUse') {
     let decision = '';
+    let overwrite;
     const reasons = [];
-    let overwrite = null;
     for (const r of results) {
       if (!r || typeof r !== 'object') continue;
-      if (r.overwrite && typeof r.overwrite === 'object') {
-        overwrite = { ...(overwrite || {}), ...r.overwrite };
+      if (r.overwrite && typeof r.overwrite === 'object' && !Array.isArray(r.overwrite)) {
+        overwrite = { ...overwrite, ...r.overwrite };
       }
       if (r.reason) reasons.push(redactCredentialText(r.reason));
       if (r.decision === 'deny') {
@@ -45,32 +46,23 @@ function mergeHookResults(eventName, results, prepareInjection) {
       }
     }
     const out = { decision: decision || 'allow' };
-    if (reasons.length) out.reason = reasons.join('\n');
-    // 只输出已检查的改写。执行参数一旦有凭据或不能无损检查，就放弃该次改写，不给宿主下发占位命令。
     if (overwrite) {
       const checked = redactCredentialsDeep(overwrite);
       if (!checked.failed && !checked.count && JSON.stringify(checked.value) === JSON.stringify(overwrite)) {
         out.overwrite = overwrite;
       }
     }
+    if (reasons.length) out.reason = reasons.join('\n');
     return out;
   }
 
   if (eventName === 'PreInvocation') {
     const injectSteps = [];
-    let terminationBehavior = '';
     for (const r of results) {
       if (!r || typeof r !== 'object') continue;
       if (Array.isArray(r.injectSteps)) injectSteps.push(...r.injectSteps);
-      if (r.terminationBehavior === 'terminate') {
-        terminationBehavior = 'terminate';
-        break;
-      }
     }
-    const out = {};
-    if (injectSteps.length) out.injectSteps = injectSteps.map(prepareInjection);
-    if (terminationBehavior) out.terminationBehavior = terminationBehavior;
-    return out;
+    return injectSteps.length ? { injectSteps: injectSteps.map(prepareInjection) } : {};
   }
 
   if (eventName === 'Stop') {
@@ -92,11 +84,15 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
   try {
     const dataDir = getPluginDataDir(options.dataDir);
     const settings = options.settings || loadSettings({ dataDir });
-    if (!settings.enabled) return defaultHookResult(eventName);
+    const roots = hookWorkspaces(payload, dataDir);
+    const gate = activation({ settings, roots, env: options.env, configDir: options.configDir });
+    if (!settings.enabled || !gate.active) return defaultHookResult(eventName);
+    const now = options.now ?? Date.now();
+    const catalog = options.catalog ?? (payload.availableModels
+      ? rememberCatalog(payload.availableModels, dataDir, now) : cachedCatalog(dataDir, now));
 
-    // 情境提醒必须在预算内完成出口检查，其他模块（含早退的熔断分支）在合并时统一检查。
     const prepared = new WeakSet();
-    const prepareInjection = (step) => prepared.has(step) ? step : redactCredentialsDeep(step).value;
+    const prepareInjection = (step) => (prepared.has(step) ? step : redactCredentialsDeep(step).value);
     const ctx = {
       prepareSystemMessage(text) {
         const message = Object.freeze({ systemMessage: redactCredentialText(text) });
@@ -107,11 +103,8 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
       settings,
       dataDir,
       appDataDir: options.appDataDir,
-      quotaSamplesPath: options.quotaSamplesPath,
-      now: options.now ?? Date.now(),
-      // 可注入的单调时钟与 AG 配置目录（单测与回放用；线上缺省为 performance.now 与 ~/.gemini/config）
-      ...(typeof options.perfNow === 'function' ? { perfNow: options.perfNow } : {}),
-      ...(options.agConfigRoot ? { agConfigRoot: options.agConfigRoot } : {})
+      now,
+      catalog,
     };
 
     const results = [];
@@ -122,13 +115,10 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
         const res = handler(payload || {}, ctx);
         if (res && typeof res === 'object' && Object.keys(res).length > 0) {
           results.push(res);
-          // 遇到硬阻断（deny / terminate）立即短路
-          if (res.decision === 'deny' || res.terminationBehavior === 'terminate') {
-            break;
-          }
+          if (res.decision === 'deny' || res.terminationBehavior === 'terminate') break;
         }
       } catch {
-        // 单模块异常 Fail-Open，不影响其他模块
+        // 单模块异常 Fail-Open
       }
     }
     return mergeHookResults(eventName, results, prepareInjection);
@@ -150,9 +140,7 @@ function readStdinUtf8() {
 function safeWriteStdout(text) {
   try {
     process.stdout.write(text);
-  } catch {
-    // 忽略 EPIPE 等管道提前关闭错误
-  }
+  } catch { /* ignore EPIPE */ }
 }
 
 export async function runCli(eventOverride = '') {
@@ -167,20 +155,28 @@ export async function runCli(eventOverride = '') {
       payload = {};
     }
     const eventName = cliEventName || payload.hookEventName || '';
+    if (process.env.ANTIGRAVITY_CSRF_TOKEN && !payload.availableModels &&
+        (eventName === 'PreInvocation' && /\/swarm\b/i.test(payload.lastUserInput) ||
+         eventName === 'PreToolUse' && ['swarm', 'invoke_subagent'].includes(payload.toolCall?.name))) {
+      const dataDir = getPluginDataDir();
+      if (!cachedCatalog(dataDir).length && activation({ settings: loadSettings({ dataDir }), roots: hookWorkspaces(payload, dataDir) }).active) {
+        await refreshCatalog(dataDir);
+      }
+    }
     const result = dispatchHookEvent(eventName, payload);
-    safeWriteStdout(JSON.stringify(result || defaultHookResult(eventName)) + '\n');
+    safeWriteStdout(`${JSON.stringify(result || defaultHookResult(eventName))}\n`);
   } catch {
-    safeWriteStdout(JSON.stringify(defaultHookResult(cliEventName)) + '\n');
+    safeWriteStdout(`${JSON.stringify(defaultHookResult(cliEventName))}\n`);
   }
 }
 
 const isDirectEntry = Boolean(
-  process.argv[1] &&
-  resolve(fileURLToPath(import.meta.url)).toLowerCase() === resolve(process.argv[1]).toLowerCase()
+  process.argv[1]
+  && resolve(fileURLToPath(import.meta.url)).toLowerCase() === resolve(process.argv[1]).toLowerCase()
 );
 
 if (isDirectEntry) {
   runCli().catch(() => {
-    safeWriteStdout(JSON.stringify(defaultHookResult(process.argv[2] || '')) + '\n');
+    safeWriteStdout(`${JSON.stringify(defaultHookResult(process.argv[2] || ''))}\n`);
   });
 }

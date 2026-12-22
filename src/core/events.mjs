@@ -15,7 +15,7 @@ import {
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
-import { safeSignalIdentifier } from './friction-log.mjs';
+import { safeSignalIdentifier } from './plugin-meta.mjs';
 
 export const MAX_EVENTS = 200;
 const COMPACT_TRIGGER_BYTES = 48 * 1024;
@@ -108,6 +108,7 @@ export function appendEvent(entry, { dataDir, reviewRetry = false } = {}) {
       rule: safeSignalIdentifier(entry?.rule || 'unknown'),
       action: safeSignalIdentifier(entry?.action || 'info'),
       conversationId: safeSignalIdentifier(entry?.conversationId || ''),
+      ...swarmFields(entry),
       ...(review ? { reviewBatchId: entry.reviewBatchId, reviewVersion: version } : {}),
       ...(entry?.event === 'Blueprint' && /^[a-f0-9]{16}$/.test(entry?.workspaceHash)
         ? { workspaceHash: entry.workspaceHash } : {}),
@@ -145,6 +146,19 @@ export function appendEvent(entry, { dataDir, reviewRetry = false } = {}) {
   } catch {
     return null;
   }
+}
+
+// Shared allowlist for disk and exported diagnostics. No tool arguments or workspace paths.
+export function swarmFields(entry) {
+  if (!['SwarmRoute', 'SwarmReceipt'].includes(entry?.event)) return {};
+  const model = v => /^gemini-[a-z0-9._-]{1,100}$/.test(v) ? v : '';
+  return {
+    trace: /^[a-f0-9]{16}$/.test(entry.trace) ? entry.trace : '',
+    role: /^(?:l1Core|codeReviewer|lightReviewer|visualReviewer|l2Worker|fixer|monitor|subagent)$/.test(entry.role) ? entry.role : '',
+    requestedModel: model(entry.requestedModel),
+    routedModel: model(entry.routedModel),
+    actualModel: model(entry.actualModel),
+  };
 }
 
 /**

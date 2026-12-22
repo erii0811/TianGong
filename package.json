@@ -1,21 +1,20 @@
 {
-  "name": "tiangong",
-  "version": "0.2.0",
+  "name": "dragon-rider",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
-  "description": "TianGong (天工) - Antigravity 2.0 可扩展多模块个人增强插件底座",
+  "description": "龙骑士（Dragon Rider）- Antigravity 独立跨模型双核协同与独立盲审插件",
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:release": "node scripts/build-release.mjs",
     "test": "node scripts/test.mjs",
+    "test:routing": "node scripts/compare-routing.mjs",
+    "test:swarm:live": "node scripts/verify-native-swarm.mjs",
     "test:quick": "node scripts/test.mjs --quick",
     "test:related": "node scripts/test.mjs --related",
-    "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\""
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "zod": "^3.24.0"
+    "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\"",
+    "uninstall:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/uninstall.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\""
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

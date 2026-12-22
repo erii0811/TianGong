@@ -81,6 +81,7 @@ export const SEC_EXEMPT_SUFFIX_RE = /\.(?:example|sample|template|dist)$/i;
 
 export const PROTECTED_WRITE_GLOBS = Object.freeze([
   '.git/**',
+  '.dragon-rider/**',
   '.tiangong/**',
   '.agents/**',
   '.codex/**',
@@ -89,6 +90,7 @@ export const PROTECTED_WRITE_GLOBS = Object.freeze([
 
 export const PROTECTED_WRITE_DIRS = Object.freeze([
   '.git',
+  '.dragon-rider',
   '.tiangong',
   '.agents',
   '.codex',

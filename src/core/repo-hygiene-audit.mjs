@@ -10,7 +10,6 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { normalizePositiveInt } from './cli-contract.mjs';
 import { auditDisplayText, displayFinding } from './audit-display.mjs';
-import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
 import {
   matchGlob,
   matchPathGlob,
@@ -18,11 +17,10 @@ import {
   normalizeGlobSegments,
   normalizeSlashes
 } from './path-glob.mjs';
-import {
-  MAX_HYGIENE_RULE_FILES,
-  MAX_HYGIENE_RULE_MESSAGE_CHARS,
-  MAX_HYGIENE_RULE_PATTERN_CHARS
-} from './evolution-contract.mjs';
+
+const MAX_HYGIENE_RULE_FILES = 64;
+const MAX_HYGIENE_RULE_MESSAGE_CHARS = 200;
+const MAX_HYGIENE_RULE_PATTERN_CHARS = 256;
 import {
   ADJACENT_PREFIX_PLACEHOLDER_RE,
   ADJACENT_SUFFIX_PLACEHOLDER_RE,
@@ -420,8 +418,9 @@ export function loadProjectHygieneConfig(workspaceRoot) {
   try {
     if (!workspaceRoot || typeof workspaceRoot !== 'string') return null;
     const absRoot = resolve(workspaceRoot);
-    ensureRepoTiangongMigrated(absRoot);
-    const cfgPath = getRepoTiangongPath(absRoot, 'hygiene');
+    const dragonCfg = join(absRoot, '.dragon-rider', 'hygiene.json');
+    const legacyCfg = join(absRoot, '.tiangong', 'hygiene.json');
+    const cfgPath = existsSync(dragonCfg) ? dragonCfg : legacyCfg;
     if (!existsSync(cfgPath)) return null;
     if (!isPathInsideWorkspace(absRoot, cfgPath)) return null;
     const st = statSync(cfgPath);

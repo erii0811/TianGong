@@ -52,14 +52,12 @@ export async function withPanelSidecar(f, callback) {
   mkdirSync(workspace);
   mkdirSync(appDataDir);
   const handle = await startSidecar({
-    dataDir, appDataDir, claudeConfigDir: join(root, 'mock-host'), pluginRoot: join(root, 'plugin'),
-    workspaceRoots: [workspace], registerSignals: false, exitProcess: false,
-    disablePricingSync: true, disableQuotaSampler: true, disableCacheMonitor: true, disableContextLedger: true,
-    disableEvolution: true, disableReminderEngine: true, disableSessionSearch: true,
-    cdpBridgeOptions: {
-      portFile: join(root, 'none.port'), pollIntervalMs: 60_000, skipHubProbe: true,
-      maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] }),
-    },
+    dataDir,
+    pluginRoot: join(root, 'plugin'),
+    registerSignals: false,
+    enableCdp: false,
+    watchSettings: false,
+    portFileOverride: join(root, 'none.port'),
   });
   async function rpc(method, params = {}) {
     const result = await fetch('http://127.0.0.1:' + handle.port + '/rpc', {

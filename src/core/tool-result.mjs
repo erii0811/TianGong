@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { unwrapJsonString } from './insights-contract.mjs';
+import { unwrapJsonString } from './plugin-meta.mjs';
 
 const STARTED = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task|(?:Command|Task) (?:has been )?started (?:in (?:the )?background|with (?:task )?id))\b/i;
 const DENIED = /^(?:Encountered error in step execution:|tool call denied\b|permission denied\b|access denied\b|not authorized\b|error(?:\b|:)|failed\b|拒绝访问|权限不足|无权访问|工具调用失败|记忆读取失败)/i;

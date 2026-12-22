@@ -3,13 +3,17 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityRoot, readConversationFamilySummaries } from './antigravity-db.mjs';
-import { collectBlueprintReceipts, readDragonMember } from './blueprint-evidence.mjs';
+import {
+  collectDragonReceipts,
+  getAntigravityRoot,
+  readConversationFamilySummaries,
+  readDragonMember
+} from './antigravity-transcript.mjs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { issueRecord, readRecord } from './dragon-proof.mjs';
+import { requirePlainPath } from './plugin-meta.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
-import { requirePlainPath } from './secret-scan.mjs';
 import { loadSettings } from './settings.mjs';
 import { workspaceHash } from './workspace-key.mjs';
 import { readRegular } from '../../packages/cat-ride-dragon/src/candidate.mjs';
@@ -129,8 +133,8 @@ export function dailyReviewReceipts({ workspace, appDataDir, conversationId }) {
   const transcript = join(getAntigravityRoot(appDataDir), 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
   requirePlainPath(transcript);
   if (statSync(transcript).size > 32 * 1024 * 1024) return [];
-  const entries = readFileSync(transcript, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
-  return collectBlueprintReceipts(entries, workspace);
+  const entries = readFileSync(transcript, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+  return collectDragonReceipts(entries, workspace);
 }
 
 // The host either numbers every line or returns a verbatim range. Check one
@@ -316,8 +320,8 @@ export function collectRunReviews(opts) {
     const transcript = join(getAntigravityRoot(appDataDir), 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
     requirePlainPath(transcript);
     if (statSync(transcript).size > 32 * 1024 * 1024) return result;
-    const entries = readFileSync(transcript, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
-    const receipts = collectBlueprintReceipts(entries, workspace);
+    const entries = readFileSync(transcript, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+    const receipts = collectDragonReceipts(entries, workspace);
     const patch = join(getRunDir(dataDir, workspaceHash(workspace), runId), 'round-' + round + '-candidate.patch');
     const { bytes } = readRegular(patch);
     if (!bytes?.length || sha256Buffer(bytes) !== patchSha256) return result;

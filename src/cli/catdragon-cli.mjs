@@ -33,9 +33,12 @@ import {
   redactDragonText,
 } from '../modules/cat-ride-dragon/bridge.mjs';
 import { runReviewCli } from './dragon-review-cli.mjs';
+import { activation, hookWorkspaces } from '../core/activation.mjs';
+import { loadSettings } from '../core/settings.mjs';
 import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
 
 const VALID_COMMANDS = new Set([
+  'mode',
   'doctor',
   'trust',
   'dispatch',
@@ -225,11 +228,12 @@ async function readJsonArg(spec, label, { cwd, ioOpts }) {
 
 function formatUsage() {
   return [
-    'TianGong catdragon CLI (Codex external execution & review gate)',
+    'Dragon Rider (龙骑士) catdragon CLI (cross-model Codex/Gemini execution & review gate)',
     'Usage: node dist/catdragon-cli.mjs <command> [options]',
     '',
     'Commands:',
     '  intent   --instruction <role request> [--json]',
+    '  mode     [--workspace <dir>] [--json]',
     '  doctor   [--executor gpt|gemini] [--reviewer auto|gpt|gemini|dual] [--workspace <dir>] [--data-dir <dir>] [--json]',
     '  trust    --workspace <dir> [--revoke] [--reason <text>] [--data-dir <dir>] [--json]',
     '  dispatch [--instruction <role request>] --contract <file|-> [--attempt <id>] [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
@@ -471,6 +475,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   }
 
   const buildDeps = (convIdHint = flagConvId || envConvId) => createDragonBridgeDeps({
+    closing: ['audit', 'cancel', 'rollback', 'escalate', 'status'].includes(command),
     dataDir,
     appDataDir: ioOpts.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR,
     quotaSamplesPath: ioOpts.quotaSamplesPath,
@@ -484,6 +489,20 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   });
 
   try {
+    const roots = hookWorkspaces({ conversationId: envConvId, cwd: workspace || cwd }, dataDir);
+    const gate = activation({ settings: loadSettings({ dataDir }), roots });
+    if (command === 'mode') {
+      emitOutput(command, { ok: true, exitCode: 0, ...gate, status: gate.active ? 'active' : 'passive' },
+        { asJson, writeOut, compactReceipt: false });
+      return EXIT_CODES.OK;
+    }
+    if (!gate.active && !['audit', 'cancel', 'rollback', 'escalate', 'status', 'intent'].includes(command)
+      && !(command === 'trust' && flags.revoke)) {
+      emitOutput(command, { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: gate.reason,
+        message: '龙骑士待命。暂停新增工作，保留状态、审计、取消、撤销信任、回滚和人工升级。' },
+      { asJson, writeOut, compactReceipt: false });
+      return EXIT_CODES.NEEDS_HUMAN;
+    }
     if (flags.instruction !== undefined && !['intent','dispatch','roles','review'].includes(command)) {
       return failInvalid(command, 'Unsupported --instruction.', { asJson, writeOut });
     }

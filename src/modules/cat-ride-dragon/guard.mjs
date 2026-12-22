@@ -1,40 +1,46 @@
 /**
- * TianGong cat-ride-dragon hook guards:
- * 1. `evaluateDragonPendingGate`: shared Stop + PreToolUse(git commit) gate for unclosed Codex runs.
- *    - Strictly scoped by exact non-empty `conversationId` (never wildcards empty ID).
- *    - Pending runs from other conversations in the same workspace emit a lightweight non-blocking hint only.
- *    - Supports `#skip-dragon-guard` single-turn bypass (with audit event).
- * 2. `evaluateDragonCoordinatorLockGate`: preflights dispatch, resume and apply.
- *    The runner checks the actual contract again independently of the shell.
- * Zero third-party runtime dependencies (Node.js built-ins only).
+ * 龙骑士（Dragon Rider）独立 Hook 守卫与按需注入模块
+ * 1. PreToolUse (run_command):
+ *    - 礼让检查活跃的天工工程蓝图只读写锁（dispatch/resume/handoff/roles/reopen/apply）
+ *    - 当前会话存在未审结龙骑士任务时拦截 git commit（支持 #skip-dragon-guard）
+ * 2. PreInvocation:
+ *    - 命中 /ride-dragon、骑龙/龙骑士/派给龙娘/codex 攻坚或 M3 自然语言分工句时按需注入 1 句协议锚点
+ * 3. Stop:
+ *    - 当前会话存在未审结龙骑士任务时拦截结束对话（仅顶层非子代理/非自动化会话，支持 #skip-dragon-guard）
+ * 零第三方运行时依赖，全链路 Fail-Open
  */
 
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PENDING_GATE_STATES,
   listPendingRuns,
 } from '../../../packages/cat-ride-dragon/src/index.mjs';
+import { parseRoleInstruction } from '../../../packages/cat-ride-dragon/src/instruction.mjs';
 import {
+  countTranscriptCompactions,
   getConversationHierarchy,
   isAutomationHookPayload,
-  readQuotaSamples,
-} from '../../core/antigravity-db.mjs';
+} from '../../core/antigravity-transcript.mjs';
 import { appendEvent } from '../../core/events.mjs';
-import { workspaceHash } from '../../core/workspace-key.mjs';
-import {
-  getCustomSubagentTypes,
-  hasEscapeHatch,
-  isConversationInWindDown,
-  resolvePolicyWorkspaceRoot,
-} from '../quota-guard/helpers.mjs';
+import { getDefaultPluginRoot } from '../../core/plugin-meta.mjs';
+import { resolveEffectivePolicy } from '../../core/project-policy.mjs';
 import {
   extractFirstProgram,
+  extractNestedSubcommands,
+  extractWrappedShellInnerCommand,
+  hasEscapeHatch,
+  isGitCommitCommand,
   splitPipelineStages,
   splitShellSegments,
+  stripCodeBlocksAndInlineCode,
   tokenizeShellArgs,
-} from '../quota-guard/live-verification-guard.mjs';
-import { extractWrappedShellInnerCommand } from '../quota-guard/repo-hygiene-guard.mjs';
+} from '../../core/shell-parse.mjs';
+import { getStateKey, markStateKey } from '../../core/state.mjs';
+import { workspaceHash } from '../../core/workspace-key.mjs';
 import { findDragonWriteLock, redactDragonText } from './bridge.mjs';
-import { dragonHookAllowed } from './blueprint.mjs';
 
 const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume', 'handoff', 'roles', 'reopen', 'apply']);
 const NODE_BINARIES = new Set(['node', 'node.exe', 'bun', 'deno', 'tsx']);
@@ -50,28 +56,63 @@ const CATDRAGON_VALUE_FLAGS = new Set([
 ]);
 const WRAPPED_SHELL_PROGRAMS = new Set(['pwsh', 'powershell', 'cmd', 'bash', 'sh', 'zsh']);
 
-function isDragonLowQuotaExempt(conversationId, effectiveCtx) {
-  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx || {};
-  const qg = settings?.modules?.quotaGuard;
-  if (!qg?.enabled || !qg?.quota?.enabled) return false;
-  try {
-    const quota = readQuotaSamples({
-      quotaSamplesPath,
-      dataDir,
-      appDataDir,
-      forProtection: true,
-      freshnessMinutes: qg.quota.freshnessMinutes,
-      now,
-    });
-    if (quota?.byok?.active) return false;
-    return isConversationInWindDown(conversationId, quota, qg, {
-      dataDir,
-      now,
-      includeSoftFreeze: true,
-    });
-  } catch {
-    return false;
+const RIDE_DRAGON_SLASH_RE = /(?:^|[\s(\[{\u3000,;，；])\/ride-dragon(?=$|[\s)\]}\u3000,;，；.!。！？?])/i;
+const RIDE_DRAGON_PHRASE_RE = /(?:猫猫骑龙|龙骑士|骑龙|派给龙娘|让龙娘(?:写|改|修|攻坚|审查|复核)|codex\s*攻坚)/i;
+const NON_EDIT_DISCUSSION_RE = /(?:只读|别改|不要改|先别动|仅讨论|仅评估|介绍一下|解释一下|什么是)/;
+const PURE_QUESTION_LEAD_RE = /^(?:请问|想问|为什么|怎么|如何|能不能|是否|有没有)/;
+
+function isReadOnlyDiscussionOrQuestion(text) {
+  const stripped = stripCodeBlocksAndInlineCode(String(text || '')).trim();
+  if (!stripped) return false;
+  if (NON_EDIT_DISCUSSION_RE.test(stripped)) return true;
+  if (PURE_QUESTION_LEAD_RE.test(stripped) && /[？?]\s*$/.test(stripped)) return true;
+  return false;
+}
+
+/**
+ * 检测用户输入是否命中龙骑士显式触发或 M3 分工指令信号
+ */
+export function hasRideDragonSignal(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput.trim()) return false;
+  const stripped = stripCodeBlocksAndInlineCode(lastUserInput);
+  if (!stripped.trim()) return false;
+  if (RIDE_DRAGON_SLASH_RE.test(stripped)) return true;
+  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return false;
+  if (/不要|禁止|别让|别用|举例|[“”「」"]|[?？]/.test(stripped)) return false;
+  return RIDE_DRAGON_PHRASE_RE.test(stripped)
+    || parseRoleInstruction(stripped).ok
+    || parseRoleInstruction(stripped, 'gemini').ok;
+}
+
+export function resolvePluginRootDir() {
+  const envRoot = String(process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT || '').trim();
+  if (envRoot && existsSync(join(envRoot, 'plugin.json'))) {
+    return envRoot.replace(/\\/g, '/').replace(/\/+$/, '');
   }
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const parent = resolve(here, '..');
+    if (existsSync(join(parent, 'plugin.json'))) return parent.replace(/\\/g, '/');
+    const repoRoot = resolve(here, '../../..');
+    if (existsSync(join(repoRoot, 'plugin.json'))) return repoRoot.replace(/\\/g, '/');
+  } catch { /* ignore */ }
+  return getDefaultPluginRoot().replace(/\\/g, '/');
+}
+
+export function resolveRideDragonSkillPath() {
+  const root = resolvePluginRootDir();
+  const candidate = `${root}/skills/ride-dragon/SKILL.md`;
+  if (existsSync(candidate)) return candidate;
+  return join(getDefaultPluginRoot(), 'skills', 'ride-dragon', 'SKILL.md').replace(/\\/g, '/');
+}
+
+export function resolveCatDragonCliPath() {
+  const root = resolvePluginRootDir();
+  const distCandidate = `${root}/dist/catdragon-cli.mjs`;
+  if (existsSync(distCandidate)) return distCandidate;
+  const srcCandidate = `${root}/src/cli/catdragon-cli.mjs`;
+  if (existsSync(srcCandidate)) return srcCandidate;
+  return join(getDefaultPluginRoot(), 'dist', 'catdragon-cli.mjs').replace(/\\/g, '/');
 }
 
 function formatRunSummaryList(runs) {
@@ -81,12 +122,13 @@ function formatRunSummaryList(runs) {
     .join(', ');
 }
 
-function buildPendingBlockReason(pendingRuns, mode, cliHint = 'node dist/catdragon-cli.mjs') {
+function buildPendingBlockReason(pendingRuns, mode) {
+  const cliHint = `node "${resolveCatDragonCliPath()}"`;
   const summary = formatRunSummaryList(pendingRuns);
   const firstRun = pendingRuns[0]?.runId || '<runId>';
   const actionLabel = mode === 'commit' ? 'git commit' : '结束本轮对话';
   return [
-    `【天工猫猫骑龙未审结门禁】检测到当前会话仍有未结案 Codex 任务：${summary}。`,
+    `【龙骑士未审结门禁】检测到当前会话仍有未结案任务：${summary}。`,
     `在未完成审查放行（approve）、回滚（rollback）或转人工升级（escalate）前，拦截本次 ${actionLabel}：`,
     `- 核查差异与审计：${cliHint} audit --run ${firstRun} --json`,
     `- 审查通过结案：${cliHint} approve --run ${firstRun} --verdict <verdict.json> --json`,
@@ -99,21 +141,39 @@ function buildPendingBlockReason(pendingRuns, mode, cliHint = 'node dist/catdrag
 function buildOtherPendingHint(otherPendingRuns) {
   const summary = formatRunSummaryList(otherPendingRuns);
   const firstRun = otherPendingRuns[0]?.runId || '<runId>';
-  return `【猫猫骑龙提示】当前工作区存在其他历史会话的未结案回合（不阻塞本会话）：${summary}。如需处理可运行 catdragon status --run ${firstRun} 或 catdragon rollback --run ${firstRun}。`;
+  return `【龙骑士提示】当前工作区存在其他历史会话的未结案回合（不阻塞本会话）：${summary}。如需处理可运行 catdragon status --run ${firstRun} 或 catdragon rollback --run ${firstRun}。`;
+}
+
+function resolvePayloadWorkspace(payload = {}) {
+  const candidates = [
+    payload?.workspaceRoot,
+    payload?.cwd,
+    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return '';
+}
+
+function resolveHookEffectiveCtx(payload, ctx) {
+  const workspaceRoot = resolvePayloadWorkspace(payload);
+  let settings = ctx?.settings;
+  if (settings && workspaceRoot) {
+    try {
+      const merged = resolveEffectivePolicy(settings, workspaceRoot);
+      if (merged?.settings) settings = merged.settings;
+    } catch { /* Fail-Open */ }
+  }
+  return {
+    ...ctx,
+    settings,
+    workspaceRoot,
+  };
 }
 
 /**
- * Evaluates whether the current conversation has unclosed `cat-ride-dragon` runs
- * blocking `Stop` or `PreToolUse(git commit)`.
- *
- * @param {{
- *   payload?: object,
- *   effectiveCtx?: object,
- *   mode?: 'stop' | 'commit',
- *   skipByTag?: boolean,
- *   getHierarchy?: () => object,
- *   dryRun?: boolean
- * }} [params]
+ * 评估未审结任务拦截门禁（Stop 与 PreToolUse git commit 共用）
  */
 export function evaluateDragonPendingGate({
   payload = {},
@@ -136,51 +196,30 @@ export function evaluateDragonPendingGate({
   const appDataDir = effectiveCtx?.appDataDir;
   const conversationId = String(payload?.conversationId || '').trim();
 
-  // Subagent & automation exemptions
   if (conversationId && payload?.rootConversationId && payload.rootConversationId !== conversationId) {
     return null;
   }
   const hierarchy = typeof getHierarchy === 'function'
     ? getHierarchy()
-    : (conversationId
-        ? getConversationHierarchy(conversationId, {
-            appDataDir,
-            resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now }),
-          })
-        : null);
+    : (conversationId ? getConversationHierarchy(conversationId, { appDataDir }) : null);
   if (hierarchy?.self?.isChild) return null;
   if (hierarchy?.self?.isAutomation || isAutomationHookPayload(payload)) return null;
-
-  // Low-quota exemption to prevent deadlocks during wind-down
-  if (conversationId && isDragonLowQuotaExempt(conversationId, effectiveCtx)) {
-    return null;
-  }
 
   const listDeps = {
     workspaceKey: (w) => workspaceHash(w, { requireExists: false }),
     now: () => now,
   };
 
-  // Current conversation's own pending runs are queried across ALL workspaces (never scoped to workspacePaths[0]).
-  // Strict non-empty exact conversationId match: empty conversationId NEVER wildcard-matches.
   const ownPendingRes = conversationId
-    ? listPendingRuns(
-        {
-          dataDir,
-          conversationId,
-          includeOtherConversations: false,
-        },
-        listDeps,
-      )
+    ? listPendingRuns({ dataDir, conversationId, includeOtherConversations: false }, listDeps)
     : { pending: [] };
   const pendingRuns = (ownPendingRes?.pending || []).filter((r) => Boolean(
     conversationId
     && r?.conversationId
     && r.conversationId === conversationId
-    && PENDING_GATE_STATES.includes(r.state),
+    && PENDING_GATE_STATES.includes(r.state)
   ));
 
-  // Lightweight non-blocking hints cover all workspace roots in the window, deduplicated by workspace hash & runId.
   const wsCandidates = [
     payload?.cwd,
     ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
@@ -194,20 +233,14 @@ export function evaluateDragonPendingGate({
     try {
       const hash = workspaceHash(clean, { requireExists: false });
       if (hash) wsHashes.add(hash);
-    } catch {
-      // ignore unhashable candidate path
-    }
+    } catch { /* ignore */ }
   }
+
   const seenOtherRunIds = new Set();
   const otherPendingRuns = [];
   for (const wsHash of wsHashes) {
     const hintRes = listPendingRuns(
-      {
-        dataDir,
-        conversationId,
-        workspaceKey: wsHash,
-        includeOtherConversations: true,
-      },
+      { dataDir, conversationId, workspaceKey: wsHash, includeOtherConversations: true },
       listDeps,
     );
     for (const r of (Array.isArray(hintRes?.otherPending) ? hintRes.otherPending : [])) {
@@ -246,10 +279,9 @@ export function evaluateDragonPendingGate({
         action: 'skip',
         conversationId,
         target: targetLabel,
-        reason: `使用 #skip-dragon-guard 单次跳过猫猫骑龙未审结门禁（${mode}）`,
+        reason: `使用 #skip-dragon-guard 单次跳过龙骑士未审结门禁（${mode}）`,
       }, { dataDir });
     }
-
     return {
       blocked: false,
       skipped: true,
@@ -270,7 +302,7 @@ export function evaluateDragonPendingGate({
       action: mode === 'commit' ? 'deny' : 'continue',
       conversationId,
       target: targetLabel,
-      reason: `检测到当前会话存在未审结猫猫骑龙任务（${targetLabel}），已拦截 ${mode}`,
+      reason: `检测到当前会话存在未审结龙骑士任务（${targetLabel}），已拦截 ${mode}`,
     }, { dataDir });
   }
 
@@ -313,13 +345,18 @@ function detectBlockedCatDragonSubcommand(commandText, depth = 0) {
   const raw = String(commandText || '');
   if (!raw || depth > 3 || !/catdragon/i.test(raw)) return '';
 
+  for (const nested of extractNestedSubcommands(raw)) {
+    const hit = detectBlockedCatDragonSubcommand(nested, depth + 1);
+    if (hit) return hit;
+  }
+
   for (const seg of splitShellSegments(raw)) {
     for (const stage of splitPipelineStages(seg)) {
-      const { program, rest } = extractFirstProgram(stage);
+      const { program, tokens } = extractFirstProgram(stage);
       if (!program) continue;
 
       if (WRAPPED_SHELL_PROGRAMS.has(program)) {
-        const inner = extractWrappedShellInnerCommand(program, rest);
+        const inner = extractWrappedShellInnerCommand(program, tokens);
         if (inner) {
           const hit = detectBlockedCatDragonSubcommand(inner, depth + 1);
           if (hit) return hit;
@@ -327,7 +364,6 @@ function detectBlockedCatDragonSubcommand(commandText, depth = 0) {
         continue;
       }
 
-      const tokens = tokenizeShellArgs(rest);
       if (program === 'catdragon' || program === 'catdragon-cli') {
         const sub = findCatDragonSubcommandInTokens(tokens, 0);
         if (BLOCKED_COORDINATOR_SUBCOMMANDS.has(sub)) return sub;
@@ -357,13 +393,11 @@ function detectBlockedCatDragonSubcommand(commandText, depth = 0) {
       }
     }
   }
-
   return '';
 }
 
 /**
- * A child identity or syncBlueprint switch never grants external write authority.
- * Allows read/closeout commands (`status`, `audit`, `rollback`, `cancel`, `doctor`, etc.).
+ * 与官方天工共存时的只读主规划写锁礼让门禁
  */
 export function evaluateDragonCoordinatorLockGate({
   payload = {},
@@ -372,34 +406,29 @@ export function evaluateDragonCoordinatorLockGate({
 } = {}) {
   const settings = effectiveCtx?.settings;
   const crd = settings?.modules?.catRideDragon;
-  if (!settings?.enabled || !crd?.enabled) {
-    return null;
-  }
+  if (!settings?.enabled || !crd?.enabled) return null;
 
   const effectiveArgs = args && typeof args === 'object' ? args : (payload?.toolCall?.args || {});
-  const cmdText = String(effectiveArgs?.CommandLine ?? effectiveArgs?.commandLine ?? effectiveArgs?.command ?? effectiveArgs?.cmd ?? '').trim();
+  const cmdText = String(
+    effectiveArgs?.CommandLine ?? effectiveArgs?.commandLine ?? effectiveArgs?.command ?? effectiveArgs?.cmd ?? ''
+  ).trim();
   if (!cmdText) return null;
 
   const blockedSubcommand = detectBlockedCatDragonSubcommand(cmdText);
   if (!blockedSubcommand) return null;
 
-  const conversationId = String(payload?.conversationId || '').trim();
-  const dataDir = effectiveCtx?.dataDir;
-  const now = effectiveCtx?.now ?? Date.now();
   const bp = findDragonWriteLock({
     workspaces: [effectiveArgs.Cwd, effectiveArgs.cwd, payload.workspaceRoot, payload.cwd],
     workspacePaths: Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
-    conversationIds: [conversationId, payload.rootConversationId],
-    dataDir,
-    now,
   });
   if (!bp) return null;
-  if (crd.syncBlueprint && (!payload.rootConversationId || payload.rootConversationId === conversationId)
-      && dragonHookAllowed(bp, cmdText, { conversationId, dataDir, now })) return null;
 
+  const conversationId = String(payload?.conversationId || '').trim();
+  const dataDir = effectiveCtx?.dataDir;
+  const now = effectiveCtx?.now ?? Date.now();
   const reason = [
-    `【天工主规划写锁联动】工程蓝图（${bp.id}）写锁生效，catdragon ${blockedSubcommand} 缺少外部派工授权。syncBlueprint 开关不能授予写权。`,
-    '只读查询与收口命令（status / audit / rollback / cancel / doctor）仍可直接执行；如需派单修改代码，请按工程蓝图切片派工或先结案当前蓝图。',
+    `【龙骑士写锁礼让】检测到工作区存在活跃的天工工程蓝图（${bp.id || 'unknown'}）写锁，已拦截独立调用 catdragon ${blockedSubcommand}。`,
+    '只读查询与收口命令（status / audit / rollback / cancel / doctor）仍可直接执行；如需派单修改代码，请先结案当前蓝图。',
   ].join('\n');
 
   appendEvent({
@@ -408,9 +437,108 @@ export function evaluateDragonCoordinatorLockGate({
     rule: 'dragon_coordinator_lock',
     action: 'deny',
     conversationId,
-    target: `catdragon ${blockedSubcommand} (${bp.id})`,
-    reason: `拦截主规划写锁期直接调用 catdragon ${blockedSubcommand}`,
+    target: `catdragon ${blockedSubcommand} (${bp.id || 'unknown'})`,
+    reason: `礼让天工蓝图写锁，拦截 catdragon ${blockedSubcommand}`,
   }, { dataDir });
 
   return { decision: 'deny', reason };
 }
+
+/**
+ * 评估龙骑士按需唤醒（PreInvocation）
+ */
+export function evaluateDragonOnDemandInject(payload = {}, ctx = {}) {
+  const effectiveCtx = resolveHookEffectiveCtx(payload, ctx);
+  const settings = effectiveCtx.settings;
+  const crd = settings?.modules?.catRideDragon;
+  if (!settings?.enabled || !crd?.enabled || !crd?.autoInjectEnabled) return null;
+
+  const conversationId = String(payload?.conversationId || '').trim();
+  if (!conversationId) return null;
+  if (payload?.rootConversationId && payload.rootConversationId !== conversationId) return null;
+
+  const hierarchy = getConversationHierarchy(conversationId, { appDataDir: effectiveCtx.appDataDir });
+  if (hierarchy?.self?.isChild || hierarchy?.self?.isAutomation || isAutomationHookPayload(payload)) {
+    return null;
+  }
+
+  const lastUserInput = String(payload?.lastUserInput || '').trim();
+  if (!lastUserInput || !hasRideDragonSignal(lastUserInput)) return null;
+
+  const parsed = crd.roleSwitchEnabled && parseRoleInstruction(lastUserInput);
+  const contextual = crd.roleSwitchEnabled && !parsed?.ok && parseRoleInstruction(lastUserInput, 'gemini');
+  const directive = parsed?.ok || contextual?.ok
+    ? createHash('sha256').update(lastUserInput).digest('hex')
+    : '';
+
+  const dataDir = effectiveCtx.dataDir;
+  const now = effectiveCtx.now ?? Date.now();
+  const stateKey = `${conversationId}::onDemandDragonRider`;
+  const prev = getStateKey(stateKey, { dataDir, now });
+  const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: effectiveCtx.appDataDir });
+
+  if (prev && (!directive || prev.directive === directive) && compactionCount <= Number(prev.compactionCount || 0)) {
+    return null;
+  }
+
+  const skillPath = resolveRideDragonSkillPath();
+  const cliPath = resolveCatDragonCliPath();
+  const action = directive
+    ? ` 当前分工${parsed?.ok ? JSON.stringify(parsed.plan) : '须读取当前执行者'}。先用 status 核对归属和轮次。已授权任务用 roles --instruction 绑定本轮和版本，新任务用 dispatch --instruction，单独指定日常复核用 review --instruction。仅传本次分工句，保留条件，不推断授权。`
+    : '';
+
+  markStateKey(stateKey, { compactionCount, directive, injectedAt: now }, { dataDir, now });
+  const rules = typeof __DRAGON_RIDER_RULES__ !== 'undefined' ? __DRAGON_RIDER_RULES__ : '';
+  const text = `【龙骑士唤醒】请按需 read_file 规范 ${skillPath}，经确定性 CLI（node "${cliPath}"）冻结 TaskContract 并执行双模型攻坚与审改闭环（单次跳过未审结门禁可用 #skip-dragon-guard）。${action}\n${rules}`;
+  const step = typeof ctx.prepareSystemMessage === 'function'
+    ? ctx.prepareSystemMessage(text)
+    : { systemMessage: { systemMessage: text } };
+
+  return { injectSteps: [step] };
+}
+
+/**
+ * 龙骑士独立 Hook 模块（注册到 src/hooks/dispatch.mjs）
+ */
+export const dragonRiderHookModule = Object.freeze({
+  id: 'dragon-rider',
+  handlers: {
+    PreToolUse(payload = {}, ctx = {}) {
+      const toolName = String(payload?.toolCall?.name || payload?.toolName || '').trim().toLowerCase();
+      if (toolName !== 'run_command') return { decision: 'allow' };
+
+      const effectiveCtx = resolveHookEffectiveCtx(payload, ctx);
+      const args = payload?.toolCall?.args || {};
+      const cmdText = String(args?.CommandLine ?? args?.commandLine ?? args?.command ?? args?.cmd ?? '').trim();
+      if (!cmdText) return { decision: 'allow' };
+
+      const lockBlock = evaluateDragonCoordinatorLockGate({ payload, args, effectiveCtx });
+      if (lockBlock) return lockBlock;
+
+      if (isGitCommitCommand(cmdText)) {
+        const pendingRes = evaluateDragonPendingGate({ payload, effectiveCtx, mode: 'commit' });
+        if (pendingRes?.blocked) {
+          return { decision: 'deny', reason: pendingRes.reason };
+        }
+      }
+      return { decision: 'allow' };
+    },
+
+    PreInvocation(payload = {}, ctx = {}) {
+      return evaluateDragonOnDemandInject(payload, ctx) || {};
+    },
+
+    Stop(payload = {}, ctx = {}) {
+      if (payload?.fullyIdle === false || payload?.continuationActive === true) return {};
+      const execNum = Number(payload?.executionNum ?? 0);
+      if (Number.isFinite(execNum) && execNum > 0) return {};
+
+      const effectiveCtx = resolveHookEffectiveCtx(payload, ctx);
+      const pendingRes = evaluateDragonPendingGate({ payload, effectiveCtx, mode: 'stop' });
+      if (pendingRes?.blocked) {
+        return { decision: 'continue', reason: pendingRes.reason };
+      }
+      return {};
+    },
+  },
+});

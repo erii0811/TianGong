@@ -13,7 +13,7 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
-import { safeSignalIdentifier } from './friction-log.mjs';
+import { safeSignalIdentifier } from './plugin-meta.mjs';
 import { findContextualTriggerCredentials, redactCredentialsDeep } from './privacy-redact.mjs';
 
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;

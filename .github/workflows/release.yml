@@ -1,4 +1,4 @@
-name: Release TianGong Plugin
+name: Release Dragon Rider
 
 on:
   push:
@@ -35,15 +35,18 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          version=$(node --input-type=module -e "import {releaseVersion} from './scripts/verify-distribution.mjs'; console.log(releaseVersion())")
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
           npm ci
           npm run build
           npm run build:release
-          node scripts/extract-release-notes.mjs "$version" release/notes.md --strict
+          node scripts/verify-distribution.mjs
+          awk -v target="$tag" '/^## / { if (keep) exit; keep = ($2 == target || index($2, target "（") == 1); next } keep {print}' CHANGELOG.md > release/notes.md
+          grep -q '[^[:space:]]' release/notes.md
           cd release
-          sha256sum "tiangong-$tag.zip" "tiangong-$tag.bundle.gz" "tiangong-$tag.bundle.gz.sha256" notes.md > checksums
+          sha256sum "dragon-rider-$tag.zip" "dragon-rider-$tag.bundle.gz" "dragon-rider-$tag.bundle.gz.sha256" notes.md > checksums
           echo "manifest=$(sha256sum checksums | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -56,7 +59,7 @@ jobs:
   publish:
     needs: [verify, package]
     if: >-
-      github.repository == 'erii08110821/TianGong-cat-ride-dragon' &&
+      github.repository == 'erii0811/TianGong' &&
       github.ref_type == 'tag' && github.ref_protected &&
       github.ref_name == needs.package.outputs.tag &&
       (github.event_name == 'push' || inputs.publish == true)
@@ -86,9 +89,9 @@ jobs:
           sha256sum --check checksums
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)" = "$GITHUB_SHA"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists"
-            exit 1
+            echo "Release already exists, preserving published files"
+            exit 0
           fi
           gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" \
-            "tiangong-$tag.zip" "tiangong-$tag.bundle.gz" "tiangong-$tag.bundle.gz.sha256" \
-            --title "天工 · 猫猫骑龙 $tag" --notes-file notes.md
+            "dragon-rider-$tag.zip" "dragon-rider-$tag.bundle.gz" "dragon-rider-$tag.bundle.gz.sha256" \
+            --title "龙骑士 Dragon Rider $tag" --notes-file notes.md
