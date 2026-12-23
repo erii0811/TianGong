@@ -277,6 +277,17 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
 
   const mountedRef = React.useRef(true);
   const listSeqRef = React.useRef(0);
+  const pendingStats = React.useRef(false);
+  const recoverStats = () => {
+    if (!pendingStats.current) return;
+    pendingStats.current = false;
+    onMemoriesMutated?.();
+  };
+  const markMutation = () => {
+    pendingStats.current = true;
+    listSeqRef.current++;
+    if (!mountedRef.current) recoverStats();
+  };
   const listAbortRef = React.useRef(null);
   const loadingTimerRef = React.useRef(null);
   const searchTimerRef = React.useRef(null);
@@ -290,6 +301,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      recoverStats();
       listAbortRef.current?.abort();
       listAbortRef.current = null;
       safeClearTimeout(loadingTimerRef.current);
@@ -364,7 +376,10 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
           hasLoaded: true,
         });
         if (data?.stats && typeof data.stats === 'object' && typeof onStatsLoaded === 'function') {
+          pendingStats.current = false;
           onStatsLoaded(data.stats);
+        } else {
+          recoverStats();
         }
       } catch (err) {
         if (
@@ -375,6 +390,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         ) {
           return;
         }
+        recoverStats();
         setLoadError({
           code: typeof err?.code === 'string' ? err.code : 'tiangong/memory-load-failed',
           message: formatMemoryError(err, t),
@@ -438,10 +454,10 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     setDuplicateInfo(null);
     setActionError('');
     setStatusMessage('');
-    setEditor(createEmptyFormDraft(
+    setEditor({ workspaceRoot: listState.workspaceRoot, ...createEmptyFormDraft(
       scopeFilter === 'global' ? 'global' : 'project',
       typeFilter !== 'all' ? typeFilter : 'lesson',
-    ));
+    ) });
   };
 
   const openEditForm = (item) => {
@@ -451,7 +467,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     setActionError('');
     setStatusMessage('');
     setConfirmDeleteKey('');
-    setEditor(createEditFormDraft(item));
+    setEditor({ workspaceRoot: listState.workspaceRoot, ...createEditFormDraft(item) });
   };
 
   const closeEditor = () => {
@@ -542,7 +558,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     try {
       if (editor.mode === 'edit') {
         const updatePayload = {
-          id: editor.targetId,
+          workspaceRoot: editor.workspaceRoot,          id: editor.targetId,
           key: editor.targetKey,
           expectedHash: editor.expectedHash || '',
           patch: {
@@ -563,12 +579,13 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
           updatePayload,
         );
         unwrapRpcResult(raw, 'Failed to update memory');
+        markMutation();
         if (!mountedRef.current) return;
         setEditor(null);
         setStatusMessage(t('memory.status.updated'));
       } else {
         const savePayload = {
-          scope: editor.scope,
+          workspaceRoot: editor.workspaceRoot,          scope: editor.scope,
           memoryType: editor.memoryType,
           title,
           body,
@@ -586,14 +603,12 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
           savePayload,
         );
         unwrapRpcResult(raw, 'Failed to save memory');
+        markMutation();
         if (!mountedRef.current) return;
         setEditor(null);
         setStatusMessage(t('memory.status.saved'));
       }
       triggerReload();
-      if (typeof onMemoriesMutated === 'function') {
-        onMemoriesMutated();
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       if (err?.code === 'tiangong/memory-duplicate' && editor.mode === 'create') {
@@ -631,15 +646,13 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.pin,
-        { id: item.id, key: item.key, pinned: !item.pinned },
+        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key, pinned: !item.pinned },
       );
       unwrapRpcResult(raw, 'Failed to update pin state');
+      markMutation();
       if (!mountedRef.current) return;
       setStatusMessage(t('memory.status.pinned'));
       triggerReload();
-      if (typeof onMemoriesMutated === 'function') {
-        onMemoriesMutated();
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(formatMemoryError(err, t));
@@ -661,15 +674,13 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.setDisabled,
-        { id: item.id, key: item.key, disabled: !item.disabled },
+        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key, disabled: !item.disabled },
       );
       unwrapRpcResult(raw, 'Failed to update disabled state');
+      markMutation();
       if (!mountedRef.current) return;
       setStatusMessage(t('memory.status.toggled'));
       triggerReload();
-      if (typeof onMemoriesMutated === 'function') {
-        onMemoriesMutated();
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(formatMemoryError(err, t));
@@ -691,16 +702,14 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.forget,
-        { id: item.id, key: item.key },
+        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key },
       );
       unwrapRpcResult(raw, 'Failed to delete memory');
+      markMutation();
       if (!mountedRef.current) return;
       setConfirmDeleteKey('');
       setStatusMessage(t('memory.status.deleted'));
       triggerReload();
-      if (typeof onMemoriesMutated === 'function') {
-        onMemoriesMutated();
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(formatMemoryError(err, t));
@@ -983,7 +992,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     const itemKey = String(item?.key || `${item?.scope || 'project'}:${item?.id ?? item?.title ?? ''}`);
     const isReadOnly = isReadOnlyMemory(item);
     const isExpanded = expandedKeys.has(itemKey);
-    const isConfirmingDelete = !isReadOnly && confirmDeleteKey === itemKey;
+    const isConfirmingDelete = !isReadOnly && confirmDeleteKey === JSON.stringify([listState.workspaceRoot, itemKey]);
     const isRowMutating = mutatingKey === itemKey;
     const isAnyMutating = Boolean(mutatingKey);
     const triggerChips = collectTriggerChips(item, t);
@@ -1134,7 +1143,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
                         className: 'tg-dsh-button tg-dsh-buttonDanger',
                         disabled: isAnyMutating,
                         'aria-busy': isRowMutating ? 'true' : undefined,
-                        onClick: () => setConfirmDeleteKey(itemKey),
+                        onClick: () => setConfirmDeleteKey(JSON.stringify([listState.workspaceRoot, itemKey])),
                       },
                       t('memory.actions.delete'),
                     ),

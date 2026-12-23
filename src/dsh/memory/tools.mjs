@@ -5,11 +5,13 @@
  *   错误时 throw 经 createMemoryError 脱敏的 Error、输出文本经 redactCredentialText 脱敏
  */
 
+import { remoteWorkspace } from '../shared/workspace.mjs';
 import {
   MEMORY_LIMITS,
   MEMORY_SCOPES,
   MEMORY_TYPES,
 } from '../shared/constants.mjs';
+import { getMemorySettings } from './store-access.mjs';
 import {
   MEMORY_ERROR_CODES,
   assertNoSecretsInMemoryInput,
@@ -179,6 +181,9 @@ function readDefaultWorkspaceRoot(defaultWorkspaceRoot) {
 
 function resolveEffectiveWorkspace(ctx, args, exec, defaultWorkspaceRoot, onWorkspaceResolved, fallbackCtx) {
   const fromArgs = typeof args?.workspaceRoot === 'string' ? stripControlAndBidi(args.workspaceRoot).trim() : '';
+  if (remoteWorkspace(getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory'), exec)) {
+    throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, '远程工作区不能操作本地文件。');
+  }
   const fromExec = resolveWorkspaceFromExec(ctx, exec, fallbackCtx);
   if (fromExec && typeof onWorkspaceResolved === 'function') {
     try {
@@ -196,7 +201,7 @@ async function assertMemoryEnabled(store) {
   if (typeof store?.ready === 'function') {
     await store.ready();
   }
-  if (store?.getSettings?.()?.memory?.enabled === false) {
+  if (store?.readOnly || getMemorySettings(store).enabled === false) {
     throw createMemoryError(MEMORY_ERROR_CODES.DISABLED, 'TianGong memory is disabled in settings.');
   }
 }

@@ -5,11 +5,11 @@
  * - 单会话首轮冻结（WeakMap<session> + 有界 LRU Map<sessionId>），保护 Prompt 前缀 KV Cache 零失效
  */
 
+import { remoteWorkspace } from '../shared/workspace.mjs';
 import {
   MEMORY_LIMITS,
   MEMORY_PROMPT_SECTION_NAME,
   MEMORY_PROMPT_SECTION_ORDER,
-  createDefaultSettings,
 } from '../shared/constants.mjs';
 import { asksForProjectConventions } from '../guards/escape-hatch.mjs';
 import { compareMemoryDeliveryPriority } from '../../upstream/evolution-contract.mjs';
@@ -22,7 +22,8 @@ import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { normalizeWorkspaceRoot } from '../../upstream/workspace-key.mjs';
 import { readLegacyMemories } from './legacy-source.mjs';
 import { listRootMemories } from './markdown-repo.mjs';
-import { resolveGlobalMemoryDir, resolveMemoryMetaKey, resolveProjectMemoryDir } from './paths.mjs';
+import { resolveGlobalMemoryDir, resolveProjectMemoryDir } from './paths.mjs';
+import { createMetaReader, getMemorySettings } from './store-access.mjs';
 import { redactMemoryRecord, redactTextForOutput, stripControlAndBidi } from './types.mjs';
 
 export const COLD_INDEX_LOOKUP_NOTICE = '【天工·约定查找】本次没有可展示的项目索引。只核对本项目说明和项目范围的 memory_search；查不到就按用户给出的缺省要求回应，未指定则说明缺口。不要猜测、枚举短词、翻查历史、插件源码或底层库。';
@@ -37,26 +38,6 @@ function getService(ctx, key) {
     }
   }
   return ctx[key];
-}
-
-function safeGetSettings(store) {
-  try {
-    const raw = store?.getSettings?.();
-    if (raw && typeof raw === 'object') return raw;
-  } catch {
-    // 回退默认配置，避免阻断系统提示词拼装
-  }
-  return createDefaultSettings();
-}
-
-function safeGetMetaMap(store) {
-  try {
-    const map = store?.listMemoryMeta?.();
-    if (map instanceof Map) return map;
-  } catch {
-    // ignore
-  }
-  return new Map();
 }
 
 function extractPathString(val) {
@@ -107,7 +88,7 @@ function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspa
   }
 
   const wdService = getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory');
-  const session = context?.session ?? context?.agent?.session;
+  const session = extractSessionObject(context);
   if (wdService && typeof wdService.get === 'function') {
     if (session !== undefined && session !== null) {
       try {
@@ -134,7 +115,7 @@ function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspa
     }
   }
 
-  const agentCwd = extractPathString(context?.agent?.cwd);
+  const agentCwd = extractPathString(context?.agent?.cwd) || extractPathString(session?.header?.cwd);
   if (agentCwd) {
     notifyWorkspaceResolved(onWorkspaceResolved, agentCwd);
     return agentCwd;
@@ -294,8 +275,9 @@ function resolvePromptTaskText(context, sessionInputTracker) {
  */
 export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = '', taskText = '' } = {}) {
   try {
-    const settings = safeGetSettings(store);
-    if (settings?.memory?.enabled === false || settings?.memory?.injectIndex === false) {
+    if (store?.readOnly) return '';
+    const memory = getMemorySettings(store);
+    if (memory.enabled === false || memory.injectIndex === false) {
       return '';
     }
 
@@ -331,9 +313,9 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
 
     let legacyProject = [];
     let legacyGlobal = [];
-    if (settings?.memory?.mountLegacyTiangong === true) {
+    if (memory.mountLegacyTiangong === true) {
       const legacyAll = readLegacyMemories({
-        legacyPath: String(settings?.memory?.legacyTiangongPath || ''),
+        legacyPath: String(memory.legacyTiangongPath || ''),
         workspaceRoot: normalizedWs || cleanWs,
       });
       legacyProject = sortSourceRecordsDeterministically(legacyAll.filter((item) => item.source === 'legacy-project'));
@@ -341,18 +323,16 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
     }
 
     const cleanTaskText = typeof taskText === 'string' ? stripControlAndBidi(taskText) : '';
-    const maxTokens = clampTokenBudget(settings?.memory?.maxIndexTokens);
+    const maxTokens = clampTokenBudget(memory.maxIndexTokens);
     const orderedRaw = [...nativeProject, ...nativeGlobal, ...legacyProject, ...legacyGlobal];
     const activeEntries = [];
 
     if (orderedRaw.length > 0) {
       const assignedIds = assignDeterministicIds(orderedRaw);
-      const metaMap = safeGetMetaMap(store);
-      const metaWorkspace = normalizedWs || cleanWs;
+      const readMeta = createMetaReader(store, normalizedWs || cleanWs);
 
       for (const rec of orderedRaw) {
-        const metaKey = !rec.readOnly ? resolveMemoryMetaKey(rec.key, metaWorkspace) : '';
-        const meta = metaKey ? metaMap.get(metaKey) : null;
+        const meta = readMeta(rec);
         if (!rec.readOnly && meta?.disabled) continue;
         const mergedTriggers = !rec.readOnly && meta?.triggers
           ? {
@@ -418,6 +398,13 @@ export function installMemoryPromptSection(
   const sessionIdCache = new Map();
   let disposed = false;
 
+  // 原生 Session 按对象隔离。同一对象也可能换目录；只有旧版缺对象的调用才按 ID 回退。
+  // 这里只检查同步宿主值，不在冻结命中时访问工作树、Markdown 或旧源。
+  const identity = (session, id, workspaceRoot, memory) => JSON.stringify([
+    id, workspaceRoot, session?.header?.createdAt, session?.header?.cwd,
+    memory.mountLegacyTiangong === true ? String(memory.legacyTiangongPath || '') : null,
+  ]);
+
   const getFrozenIndexForSession = (sessionOrId) => {
     if (disposed || sessionOrId === undefined || sessionOrId === null) {
       return undefined;
@@ -428,14 +415,12 @@ export function installMemoryPromptSection(
       return lruGet(sessionIdCache, sid)?.text;
     }
     if (typeof sessionOrId === 'object') {
-      const sObj = extractSessionObject(sessionOrId) ?? sessionOrId;
-      if (sessionObjCache.has(sObj)) {
-        return sessionObjCache.get(sObj);
-      }
       const sid = extractSessionId(sessionOrId);
-      if (sid) {
-        return lruGet(sessionIdCache, sid)?.text;
-      }
+      const session = extractSessionObject(sessionOrId);
+      const cached = session ? sessionObjCache.get(session) : lruGet(sessionIdCache, sid);
+      if (!cached || remoteWorkspace(getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory'), sessionOrId)) return undefined;
+      const root = resolveWorkspaceForPrompt(ctx, sessionOrId, defaultWorkspaceRoot, null, fallbackCtx);
+      if (cached.identity === identity(session, sid, root, getMemorySettings(store))) return cached.text;
     }
     return undefined;
   };
@@ -469,31 +454,25 @@ export function installMemoryPromptSection(
   };
 
   const renderSectionText = (context) => {
-    if (disposed) return '';
+    if (disposed || store?.readOnly) return '';
+    const memory = getMemorySettings(store);
+    if (memory?.enabled === false || memory?.injectIndex === false) return '';
 
+    if (remoteWorkspace(getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory'), context)) return '';
     const sessionObj = extractSessionObject(context);
     const sessionId = extractSessionId(context);
-
-    if (sessionObj && sessionObjCache.has(sessionObj)) {
-      return sessionObjCache.get(sessionObj);
-    }
-    if (sessionId && sessionIdCache.has(sessionId)) {
-      const cached = lruGet(sessionIdCache, sessionId);
-      if (cached) {
-        if (sessionObj) {
-          sessionObjCache.set(sessionObj, cached.text);
-        }
-        return cached.text;
-      }
-    }
 
     const workspaceRoot = resolveWorkspaceForPrompt(
       ctx,
       context,
       defaultWorkspaceRoot,
-      onWorkspaceResolved,
+      null,
       fallbackCtx,
     );
+    const stamp = identity(sessionObj, sessionId, workspaceRoot, memory);
+    const cached = sessionObj ? sessionObjCache.get(sessionObj) : lruGet(sessionIdCache, sessionId);
+    if (cached?.identity === stamp) return cached.text;
+    notifyWorkspaceResolved(onWorkspaceResolved, workspaceRoot);
     const taskText = resolvePromptTaskText(context, sessionInputTracker);
     const renderedText = buildSessionMemoryIndexText({
       store,
@@ -510,15 +489,14 @@ export function installMemoryPromptSection(
       }
     }
 
-    if (sessionObj) {
-      sessionObjCache.set(sessionObj, renderedText);
-    }
+    const entry = { text: renderedText, identity: stamp };
+    if (sessionObj) sessionObjCache.set(sessionObj, entry);
     if (sessionId) {
       const sessionRef = sessionObj && typeof WeakRef === 'function' ? new WeakRef(sessionObj) : null;
       lruSet(
         sessionIdCache,
         sessionId,
-        { text: renderedText, sessionRef },
+        { ...entry, sessionRef },
         MEMORY_LIMITS.maxSessionCacheEntries,
       );
     }

@@ -32,6 +32,7 @@ import {
   formatCompactTokens,
   formatCostDisplay,
   formatDurationMs,
+  measureTurnTime,
   formatExactTokens,
   formatPercent,
 } from '../../usage/pricing.mjs';
@@ -121,10 +122,9 @@ function toNonNegativeNumber(value, fallback = 0) {
   return num;
 }
 
-function toPositiveNumberOrNull(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  return num;
+function reportedTokens(value) {
+  const count = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
 function getService(target, key) {
@@ -164,18 +164,6 @@ function extractUsageBuckets(tokenUsage) {
   return normalizeTokenBuckets(tokenUsage);
 }
 
-function extractBreakdown(contextBreakdown) {
-  if (!isPlainRecord(contextBreakdown)) return null;
-  const raw = isPlainRecord(contextBreakdown.breakdown)
-    ? contextBreakdown.breakdown
-    : contextBreakdown;
-  return {
-    systemTokens: toNonNegativeInt(raw.systemTokens, 0),
-    toolsTokens: toNonNegativeInt(raw.toolsTokens, 0),
-    messageTokens: toNonNegativeInt(raw.messageTokens, 0),
-  };
-}
-
 function summarizeTiangongUsageMetrics(tiangongUsage) {
   if (!isPlainRecord(tiangongUsage)) {
     return {
@@ -185,13 +173,13 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
       toolMs: 0,
       reasoningTokens: 0,
       primaryModel: '',
-      primaryReasoningEffort: '',
       recentTurns: [],
     };
   }
 
   const turnsMap = isPlainRecord(tiangongUsage.turns) ? tiangongUsage.turns : {};
   const turnEntries = [];
+  let turnCount = 0;
   let stepCountFromTurns = 0;
   let llmMsFromTurns = 0;
   let toolMsFromTurns = 0;
@@ -207,9 +195,15 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
     llmMsFromTurns += toNonNegativeNumber(rec.llmMs, 0);
     toolMsFromTurns += toNonNegativeNumber(rec.toolMs, 0);
     reasoningTokensFromTurns += normalizeReasoningTokens(rec.reasoningTokens, rec.outputTokens);
-    turnEntries.push({ turnNo, rec });
+    turnCount++;
+    // 面板只呈现最新五轮，避免每次流更新时复制并排序所有轮次。
+    let index = turnEntries.length;
+    while (index > 0 && turnEntries[index - 1].turnNo < turnNo) index--;
+    if (index < 5) {
+      turnEntries.splice(index, 0, { turnNo, rec });
+      if (turnEntries.length > 5) turnEntries.pop();
+    }
   }
-  turnEntries.sort((a, b) => b.turnNo - a.turnNo);
 
   const byModelMap = isPlainRecord(tiangongUsage.byModel) ? tiangongUsage.byModel : {};
   let stepCountFromModels = 0;
@@ -230,34 +224,16 @@ function summarizeTiangongUsageMetrics(tiangongUsage) {
     }
   }
 
-  const byReasoningMap = isPlainRecord(tiangongUsage.byReasoning) ? tiangongUsage.byReasoning : {};
-  let primaryReasoningEffort = '';
-  let primaryReasoningTokens = -1;
-  for (const [effortKey, entry] of Object.entries(byReasoningMap)) {
-    if (!isPlainRecord(entry)) continue;
-    const cleanEffort = normalizeReasoningEffort(effortKey);
-    if (!cleanEffort || cleanEffort === UNSPECIFIED_REASONING_EFFORT) continue;
-    const tokens = sumTotalTokens(entry);
-    if (tokens > primaryReasoningTokens) {
-      primaryReasoningTokens = tokens;
-      primaryReasoningEffort = cleanEffort;
-    }
-  }
-  if (!primaryReasoningEffort && turnEntries.length > 0) {
-    primaryReasoningEffort = normalizeReasoningEffort(turnEntries[0].rec?.reasoningEffort);
-  }
-
   const topReasoningTokens = toNonNegativeInt(tiangongUsage.reasoningTokens, 0);
 
   return {
-    turnCount: turnEntries.length,
+    turnCount,
     stepCount: Math.max(stepCountFromModels, stepCountFromTurns),
     llmMs: Math.max(llmMsFromModels, llmMsFromTurns),
     toolMs: Math.max(toolMsFromModels, toolMsFromTurns),
     reasoningTokens: Math.max(topReasoningTokens, reasoningTokensFromTurns),
     primaryModel,
-    primaryReasoningEffort,
-    recentTurns: turnEntries.slice(0, 5),
+    recentTurns: turnEntries,
   };
 }
 
@@ -305,28 +281,31 @@ export function RightContextTab({
     );
   }
 
-  const used = toNonNegativeNumber(
-    contextPressure?.projectedTokens
-      ?? contextPressure?.pressureTokens
-      ?? contextPressure?.surfaceTokens
-      ?? 0,
-    0,
-  );
-  const windowLimit = toPositiveNumberOrNull(contextPressure?.contextWindow);
-  const ratio = windowLimit !== null ? Math.min(1, Math.max(0, used / windowLimit)) : null;
+  const used = reportedTokens(contextPressure?.projectedTokens)
+    ?? reportedTokens(contextPressure?.pressureTokens)
+    ?? reportedTokens(contextPressure?.surfaceTokens);
+  const windowLimit = reportedTokens(contextPressure?.contextWindow) || null;
+  const ratio = windowLimit !== null && used !== null ? Math.min(1, used / windowLimit) : null;
   const pressureLevel = ratio === null
     ? 'normal'
     : (ratio >= 0.85 ? 'high' : ratio >= 0.65 ? 'warn' : 'normal');
   const pressureText = pressureLevel === 'high'
     ? t('contextTab.pressureHigh')
     : (pressureLevel === 'warn' ? t('contextTab.pressureWarn') : t('contextTab.pressureNormal'));
-  const remaining = windowLimit !== null ? Math.max(0, windowLimit - used) : null;
+  const remaining = ratio !== null ? Math.max(0, windowLimit - used) : null;
 
-  const breakdown = extractBreakdown(contextBreakdown);
-  const systemTokens = breakdown?.systemTokens ?? 0;
-  const toolsTokens = breakdown?.toolsTokens ?? 0;
-  const messageTokens = breakdown?.messageTokens ?? 0;
-  const breakdownTotal = systemTokens + toolsTokens + messageTokens;
+  const breakdown = contextBreakdown?.breakdown ?? contextBreakdown;
+  const breakdownItems = [
+    { kind: 'system', label: t('contextTab.breakdownSystem'), tokens: reportedTokens(breakdown?.systemTokens) },
+    { kind: 'tools', label: t('contextTab.breakdownTools'), tokens: reportedTokens(breakdown?.toolsTokens) },
+    { kind: 'messages', label: t('contextTab.breakdownMessages'), tokens: reportedTokens(breakdown?.messageTokens) },
+  ];
+  const reported = breakdownItems.filter(item => item.tokens !== null);
+  const subtotal = reported.reduce((sum, item) => sum + item.tokens, 0);
+  // 占用估算值与构成统计的口径不同。仅用同口径的 surfaceTokens 核对分项。
+  const surface = reportedTokens(contextBreakdown?.surfaceTokens) ?? reportedTokens(contextPressure?.surfaceTokens);
+  const complete = reported.length === breakdownItems.length && (surface === null || subtotal === surface);
+  const breakdownTotal = complete ? subtotal : null;
 
   const builtinBuckets = extractUsageBuckets(tokenUsage);
   const tgBuckets = isPlainRecord(tiangongUsage?.totals)
@@ -348,35 +327,22 @@ export function RightContextTab({
   const tgSelection = normalizeModelSelectionView(tiangongUsage?.modelSelection);
   const lastUsedSel = dshSelection?.lastUsed ?? tgSelection?.lastUsed ?? null;
   const nextSel = dshSelection?.next ?? tgSelection?.next ?? lastUsedSel;
-  const activeSel = lastUsedSel ?? nextSel;
-
-  const activeModel = (activeSel?.model && !FORBIDDEN_MODEL_KEYS.has(activeSel.model) ? activeSel.model : '')
+  const activeModel = lastUsedSel?.model
     || (tgMetrics.primaryModel && tgMetrics.primaryModel !== 'unknown' ? tgMetrics.primaryModel : '');
 
   const tgMatchesLastUsedModel = Boolean(
     lastUsedSel
     && tgSelection?.lastUsed?.model
     && tgSelection.lastUsed.model === lastUsedSel.model
-    && (!lastUsedSel.provider || !tgSelection.lastUsed.provider || tgSelection.lastUsed.provider === lastUsedSel.provider),
+    && tgSelection.lastUsed.provider === lastUsedSel.provider,
   );
   const lastUsedEffort = normalizeReasoningEffort(lastUsedSel?.reasoningEffort || '');
-  const effectiveLastUsedEffort = normalizeReasoningEffort(
-    lastUsedEffort
-      || (tgMatchesLastUsedModel ? tgSelection?.lastUsed?.reasoningEffort : '')
-      || '',
-  );
-  const tgMatchesActiveModel = Boolean(
-    tgSelection?.lastUsed?.model && activeModel && tgSelection.lastUsed.model === activeModel,
-  );
-  const activeReasoningEffort = normalizeReasoningEffort(
-    activeSel?.reasoningEffort
-      || (tgMatchesActiveModel ? tgSelection?.lastUsed?.reasoningEffort : '')
-      || tgMetrics.primaryReasoningEffort
-      || '',
-  );
+  // 当前档位只取同供应商、同模型的最近选择。会话历史分布混有其他模型。
+  const activeReasoningEffort = lastUsedEffort
+    || (tgMatchesLastUsedModel ? tgSelection.lastUsed.reasoningEffort : '');
   const activeEffortDefaulted = Boolean(
-    activeSel?.reasoningEffortDefaulted
-      || (!activeSel?.reasoningEffort && tgMatchesActiveModel && tgSelection?.lastUsed?.reasoningEffortDefaulted),
+    lastUsedSel?.reasoningEffortDefaulted
+      || (!lastUsedEffort && tgMatchesLastUsedModel && tgSelection.lastUsed.reasoningEffortDefaulted),
   );
   const activeEffortDisplay = activeReasoningEffort
     ? (activeEffortDefaulted
@@ -397,29 +363,27 @@ export function RightContextTab({
     && (
       lastUsedEffort
         ? nextEffort !== lastUsedEffort
-        : Boolean(nextEffort && (!sameModelAndProvider || nextEffort !== effectiveLastUsedEffort))
+        : Boolean(nextEffort && (!sameModelAndProvider || nextEffort !== activeReasoningEffort))
     ),
   );
-  const hasPendingSwitch = Boolean(
-    lastUsedSel
-    && nextSel
-    && (!sameModelAndProvider || effortChanged),
-  );
-  const nextEffortLabel = nextEffort
-    ? formatReasoningEffortLabel(nextEffort, t)
-    : (effortChanged ? t('contextTab.metricReasoningUnspecified') : '');
-  const nextSwitchTarget = hasPendingSwitch
-    ? [nextSel.model, nextEffortLabel].filter(Boolean).join(' · ')
-    : '';
+  const hasPendingSwitch = nextSel && (!sameModelAndProvider || effortChanged);
+  const pendingSwitch = hasPendingSwitch
+    ? h(
+        'p',
+        { className: 'tg-dsh-ctxNextSwitch', role: 'status' },
+        t('contextTab.nextSwitchBanner', { target: `${nextSel.model} · ${formatReasoningEffortLabel(nextEffort, t)}` }),
+      )
+    : null;
 
   const reasoningTokens = normalizeReasoningTokens(
     tgMetrics.reasoningTokens,
     usageBuckets.outputTokens,
   );
-  const reasoningShare = computeReasoningShare(reasoningTokens, usageBuckets.outputTokens);
+  const reasoningShare = tiangongUsage?.unknownReasoningSteps > 0 ? null : computeReasoningShare(reasoningTokens, usageBuckets.outputTokens);
 
   const hasAnyData = used > 0
-    || breakdownTotal > 0
+    || windowLimit !== null
+    || reported.length > 0
     || totalTokens > 0
     || turns > 0
     || steps > 0
@@ -458,6 +422,7 @@ export function RightContextTab({
             : null,
         ),
       ),
+      pendingSwitch,
       h(
         'div',
         { className: 'tg-dsh-ctxEmpty' },
@@ -466,12 +431,6 @@ export function RightContextTab({
       ),
     );
   }
-
-  const breakdownItems = [
-    { kind: 'system', label: t('contextTab.breakdownSystem'), tokens: systemTokens },
-    { kind: 'tools', label: t('contextTab.breakdownTools'), tokens: toolsTokens },
-    { kind: 'messages', label: t('contextTab.breakdownMessages'), tokens: messageTokens },
-  ];
 
   const settings = settingsOverride ?? settingsState?.data;
   const safeModelKey = activeModel && !FORBIDDEN_MODEL_KEYS.has(activeModel) ? activeModel : 'unknown';
@@ -580,13 +539,7 @@ export function RightContextTab({
           : null,
       ),
     ),
-    hasPendingSwitch
-      ? h(
-          'p',
-          { className: 'tg-dsh-ctxNextSwitch', role: 'status' },
-          t('contextTab.nextSwitchBanner', { target: nextSwitchTarget }),
-        )
-      : null,
+    pendingSwitch,
     h(
       'section',
       { className: 'tg-dsh-ctxSection' },
@@ -605,7 +558,7 @@ export function RightContextTab({
             )
           : null,
       ),
-      windowLimit !== null
+      ratio !== null
         ? h(
             React.Fragment,
             null,
@@ -642,9 +595,13 @@ export function RightContextTab({
             'p',
             {
               className: 'tg-dsh-ctxHint tg-dsh-tabular',
-              title: formatExactTokens(used),
+              title: used !== null ? formatExactTokens(used) : undefined,
             },
-            t('contextTab.occupancyUnknown', { used: formatCompactTokens(used) }),
+            used !== null
+              ? t('contextTab.occupancyUnknown', { used: formatCompactTokens(used) })
+              : windowLimit !== null
+                ? t('contextTab.occupancyUsed', { used: '—', window: formatCompactTokens(windowLimit) })
+                : t('contextTab.metricModelUnknown'),
           ),
     ),
     h(
@@ -665,11 +622,12 @@ export function RightContextTab({
             )
           : null,
       ),
-      breakdownTotal > 0
+      reported.length > 0
         ? h(
             React.Fragment,
             null,
-            h(
+            !complete ? h('p', { className: 'tg-dsh-ctxHint' }, t('contextTab.breakdownPartial')) : null,
+            breakdownTotal > 0 ? h(
               'div',
               { className: 'tg-dsh-ctxStackBar' },
               breakdownItems
@@ -682,11 +640,11 @@ export function RightContextTab({
                     style: { width: `${((item.tokens / breakdownTotal) * 100).toFixed(2)}%` },
                     title: `${item.label}: ${formatExactTokens(item.tokens)} (${formatPercent(item.tokens / breakdownTotal)})`,
                   })),
-            ),
+            ) : null,
             h(
               'div',
               { className: 'tg-dsh-ctxLegend' },
-              breakdownItems.map((item) =>
+              reported.map((item) =>
                 h(
                   'div',
                   {
@@ -707,7 +665,9 @@ export function RightContextTab({
                   h(
                     'span',
                     null,
-                    `${formatCompactTokens(item.tokens)} (${formatPercent(item.tokens / breakdownTotal)})`,
+                    breakdownTotal > 0
+                      ? `${formatCompactTokens(item.tokens)} (${formatPercent(item.tokens / breakdownTotal)})`
+                      : formatCompactTokens(item.tokens),
                   ),
                 )),
             ),
@@ -805,7 +765,7 @@ export function RightContextTab({
               const turnReasoningTokens = normalizeReasoningTokens(rec.reasoningTokens, rec.outputTokens);
               const turnEffort = normalizeReasoningEffort(rec.reasoningEffort);
               const turnCacheHit = computeCacheHitRate(rec);
-              const turnDurationMs = toNonNegativeNumber(rec.llmMs, 0) + toNonNegativeNumber(rec.toolMs, 0);
+              const { ms: turnDurationMs, key: durationKey } = measureTurnTime(rec);
               const summaryParts = [
                 t('turnTail.tokens', { total: formatCompactTokens(turnTokens) }),
               ];
@@ -819,7 +779,7 @@ export function RightContextTab({
                 summaryParts.push(t('turnTail.cacheHit', { rate: formatPercent(turnCacheHit) }));
               }
               if (turnDurationMs > 0) {
-                summaryParts.push(formatDurationMs(turnDurationMs));
+                summaryParts.push(t(durationKey, { time: formatDurationMs(turnDurationMs) }));
               }
               return h(
                 'div',

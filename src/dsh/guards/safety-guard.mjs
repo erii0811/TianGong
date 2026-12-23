@@ -8,7 +8,13 @@
  * - 任何回显到 `reason` 的命令/路径片段直接传原串给 `redactTextForOutput` 脱敏（保留 Bidi 切点感知）并截断，绝不写磁盘。
  */
 
-import { createDefaultSettings } from '../shared/constants.mjs';
+import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
+import { remoteWorkspace } from '../shared/workspace.mjs';
+import { isAbsolute, resolve } from 'node:path';
+import { createSessionInputTracker } from './session-input.mjs';
+import { inspectRepoHygiene } from './repo-hygiene.mjs';
+import { buildDailyReviewReason, needsDailyReview } from './daily-review.mjs';
+import { createDefaultSettings, GUARD_LIMITS } from '../shared/constants.mjs';
 import { redactTextForOutput, stripControlAndBidi } from '../memory/types.mjs';
 import { hasActiveEscapeMarker } from './escape-hatch.mjs';
 
@@ -127,6 +133,12 @@ function isPlainRecord(value) {
 
 function safeGetSettings(store) {
   try {
+    const snapshot = store?.getSettingsSnapshot?.();
+    if (snapshot && typeof snapshot === 'object') return snapshot;
+  } catch {
+    // 兼容旧仓库与暂不可用的快照。
+  }
+  try {
     const raw = store?.getSettings?.();
     if (raw && typeof raw === 'object') return raw;
   } catch {
@@ -138,10 +150,11 @@ function safeGetSettings(store) {
 function summarizeRedactedSnippet(rawText, maxChars = MAX_SNIPPET_CHARS) {
   if (typeof rawText !== 'string' || !rawText) return '';
   // 必须直接将原始串传给 redactTextForOutput，保留 Bidi 切点感知以防粘连绕过
-  const redacted = redactTextForOutput(rawText);
+  const redacted = redactSensitiveText(redactTextForOutput(rawText));
   const singleLine = redacted.replace(/\s+/g, ' ').trim();
-  if (!singleLine) return '';
-  const chars = Array.from(singleLine);
+  if (singleLine.length <= maxChars) return singleLine;
+  // 最多检查 maxChars + 1 个码点，长命令不再展开整个已脱敏字符串。
+  const chars = Array.from(singleLine.slice(0, 2 * (maxChars + 1)));
   if (chars.length <= maxChars) return singleLine;
   return `${chars.slice(0, Math.max(1, maxChars - 3)).join('')}...`;
 }
@@ -189,12 +202,6 @@ function isCommandToolName(toolName) {
   return COMMAND_TOOL_EXACT_RE.test(toolName) || COMMAND_TOOL_SUFFIX_RE.test(toolName);
 }
 
-function isReadFileToolName(toolName) {
-  if (!toolName) return false;
-  if (isCommandToolName(toolName)) return false;
-  return READ_FILE_TOOL_RE.test(toolName);
-}
-
 function formatCommandValue(val) {
   if (typeof val === 'string' && val.trim()) return val;
   if (Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === 'string')) {
@@ -203,12 +210,7 @@ function formatCommandValue(val) {
   return '';
 }
 
-function extractRawCommandString(exec, argsObj) {
-  const toolName = extractRawToolName(exec);
-  if (toolName && !isCommandToolName(toolName) && NON_COMMAND_TOOL_PREFIX_RE.test(toolName)) {
-    return '';
-  }
-
+function extractRawCommandString(exec, argsObj, commandTool) {
   const candidates = [
     argsObj?.CommandLine,
     argsObj?.commandLine,
@@ -216,8 +218,8 @@ function extractRawCommandString(exec, argsObj) {
     argsObj?.Command,
     argsObj?.cmd,
     argsObj?.commandText,
-    isCommandToolName(toolName) ? argsObj?.input : undefined,
-    isCommandToolName(toolName) ? argsObj?.script : undefined,
+    commandTool ? argsObj?.input : undefined,
+    commandTool ? argsObj?.script : undefined,
     exec?.CommandLine,
     exec?.commandLine,
     exec?.command,
@@ -230,12 +232,23 @@ function extractRawCommandString(exec, argsObj) {
   return '';
 }
 
-function isCommandExecution(exec, argsObj) {
+// 仅在本次同步评估中共享命令解析，不跨调用保留参数或决策。
+function prepareToolCall(exec) {
+  if (!exec || typeof exec !== 'object') return null;
   const toolName = extractRawToolName(exec);
-  if (toolName && NON_COMMAND_TOOL_PREFIX_RE.test(toolName)) return false;
-  if (isCommandToolName(toolName)) return true;
-  if (toolName && isReadFileToolName(toolName)) return false;
-  return Boolean(extractRawCommandString(exec, argsObj));
+  const argsObj = extractRawArguments(exec);
+  const commandTool = isCommandToolName(toolName);
+  const readTool = !commandTool && READ_FILE_TOOL_RE.test(toolName);
+  return { exec, toolName, argsObj, readTool, commandTool, rawCmd: '', commands: null };
+}
+
+function getCommands(call) {
+  if (call.commands) return call.commands;
+  if (!call.readTool && (call.commandTool || !NON_COMMAND_TOOL_PREFIX_RE.test(call.toolName))) {
+    call.rawCmd = extractRawCommandString(call.exec, call.argsObj, call.commandTool);
+  }
+  call.commands = call.rawCmd ? normalizeCommand(call.rawCmd) : [];
+  return call.commands;
 }
 
 function extractReadToolPaths(argsObj) {
@@ -267,10 +280,10 @@ function extractReadToolPaths(argsObj) {
   return rawPaths;
 }
 
-function extractDirectSqlTexts(exec, argsObj) {
-  const toolName = extractRawToolName(exec);
+function extractDirectSqlTexts(toolName, argsObj) {
+  if (!argsObj || (argsObj.sql == null && argsObj.sqlQuery == null && argsObj.statement == null
+    && argsObj.sqlStatement == null && argsObj.query == null)) return [];
   if (toolName && NON_SQL_TOOL_RE.test(toolName)) return [];
-  if (!argsObj) return [];
 
   const texts = [];
   for (const key of ['sql', 'sqlQuery', 'statement', 'sqlStatement']) {
@@ -306,20 +319,24 @@ function readQuotedSpan(src, startIdx) {
   const quote = src[startIdx];
   let unquoted = '';
 
+  // 只按原串坐标切片。成对单引号和转义双引号仍按各自语义处理。
   if (quote === "'") {
-    for (let i = startIdx + 1; i < src.length; i += 1) {
-      const ch = src[i];
-      if (ch === "'" && src[i + 1] === "'") {
-        unquoted += "'";
-        i += 1;
-        continue;
-      }
-      if (ch === "'") {
-        return { rawSlice: src.slice(startIdx, i + 1), unquoted, endIdx: i, closed: true };
-      }
-      unquoted += ch;
+    let end = src.indexOf("'", startIdx + 1);
+    let doubled = false;
+    while (end >= 0 && src[end + 1] === "'") {
+      doubled = true;
+      end = src.indexOf("'", end + 2);
     }
-    return { rawSlice: src.slice(startIdx), unquoted, endIdx: src.length - 1, closed: false };
+    const closed = end !== -1;
+    const stop = closed ? end : src.length;
+    const body = src.slice(startIdx + 1, stop);
+    return { rawSlice: src.slice(startIdx, stop + 1), unquoted: doubled ? body.replaceAll("''", "'") : body,
+      endIdx: closed ? end : stop - 1, closed };
+  }
+  const end = src.indexOf('"', startIdx + 1);
+  if (end >= 0 && src[end - 1] !== '\\') {
+    const body = src.slice(startIdx + 1, end);
+    if (!body.includes('`')) return { rawSlice: src.slice(startIdx, end + 1), unquoted: body, endIdx: end, closed: true };
   }
 
   const startsWithWinPath = /^(?:[A-Za-z]:\\|\\\\)/.test(src.slice(startIdx + 1, startIdx + 4));
@@ -383,8 +400,9 @@ function stripStopParsingToken(rawCmd) {
 
 function splitSegmentsRespectQuotes(commandText) {
   const src = String(commandText || '');
+  if (!/[\n\r;&]|\|\|/.test(src)) return src.trim() ? [src.trim()] : [];
   const segments = [];
-  let cur = '';
+  let start = 0;
   let parenDepth = 0;
   let braceDepth = 0;
 
@@ -392,7 +410,6 @@ function splitSegmentsRespectQuotes(commandText) {
     const ch = src[i];
     if (ch === "'" || ch === '"') {
       const span = readQuotedSpan(src, i);
-      cur += span.rawSlice;
       i = span.endIdx;
       continue;
     }
@@ -402,14 +419,16 @@ function splitSegmentsRespectQuotes(commandText) {
     else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
 
     if ((ch === '\n' || ch === '\r' || ch === ';') && parenDepth === 0 && braceDepth === 0) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
+      const part = src.slice(start, i).trim();
+      if (part) segments.push(part);
+      start = i + 1;
       continue;
     }
     if (((ch === '&' && src[i + 1] === '&') || (ch === '|' && src[i + 1] === '|')) && parenDepth === 0 && braceDepth === 0) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
+      const part = src.slice(start, i).trim();
+      if (part) segments.push(part);
       i += 1;
+      start = i + 1;
       continue;
     }
     if (
@@ -421,23 +440,24 @@ function splitSegmentsRespectQuotes(commandText) {
       && src[i + 1] !== '>'
       && parenDepth === 0
       && braceDepth === 0
-      && cur.trim().length > 0
-      && !/https?:\/\/\S+$/i.test(cur)
+      && src.slice(start, i).trim().length > 0
+      && !/https?:\/\/\S+$/i.test(src.slice(start, i))
     ) {
-      segments.push(cur.trim());
-      cur = '';
+      segments.push(src.slice(start, i).trim());
+      start = i + 1;
       continue;
     }
-    cur += ch;
   }
-  if (cur.trim()) segments.push(cur.trim());
+  const tail = src.slice(start).trim();
+  if (tail) segments.push(tail);
   return segments;
 }
 
 function splitPipelineRespectQuotes(segment) {
   const src = String(segment || '');
+  if (!src.includes('|')) return src.trim() ? [src.trim()] : [];
   const stages = [];
-  let cur = '';
+  let start = 0;
   let parenDepth = 0;
   let braceDepth = 0;
 
@@ -445,7 +465,6 @@ function splitPipelineRespectQuotes(segment) {
     const ch = src[i];
     if (ch === "'" || ch === '"') {
       const span = readQuotedSpan(src, i);
-      cur += span.rawSlice;
       i = span.endIdx;
       continue;
     }
@@ -455,13 +474,14 @@ function splitPipelineRespectQuotes(segment) {
     else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
 
     if (ch === '|' && src[i + 1] !== '|' && src[i - 1] !== '|' && parenDepth === 0 && braceDepth === 0) {
-      if (cur.trim()) stages.push(cur.trim());
-      cur = '';
+      const part = src.slice(start, i).trim();
+      if (part) stages.push(part);
+      start = i + 1;
       continue;
     }
-    cur += ch;
   }
-  if (cur.trim()) stages.push(cur.trim());
+  const tail = src.slice(start).trim();
+  if (tail) stages.push(tail);
   return stages;
 }
 
@@ -483,6 +503,7 @@ function stripOutQuotePsBackticks(token) {
 
 function tokenizeArgsSafe(text) {
   const src = String(text || '');
+  if (!/['"`]/.test(src)) return src.match(/\S+/g) ?? [];
   const tokens = [];
   let cur = '';
   let hasToken = false;
@@ -972,12 +993,12 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands }) {
   const segments = splitSegmentsRespectQuotes(cleaned);
   for (const seg of segments) {
     const stages = splitPipelineRespectQuotes(seg);
-    const parsedStages = stages.map((st) => ({ raw: st, head: parseStageHead(st) }));
-    const pipelinePrograms = parsedStages.map((s) => s.head.program).filter(Boolean);
+    const heads = stages.map(parseStageHead);
+    const pipelinePrograms = heads.map((head) => head.program);
 
-    for (let idx = 0; idx < parsedStages.length; idx += 1) {
-      const { raw: stageRaw, head } = parsedStages[idx];
-      const { program, rest } = head;
+    for (let idx = 0; idx < stages.length; idx += 1) {
+      const stageRaw = stages[idx];
+      const { program, rest } = heads[idx];
       if (!program) continue;
 
       if (
@@ -986,10 +1007,10 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands }) {
         && idx > 0
         && depth < MAX_RECURSION_DEPTH
       ) {
-        const prevStage = parsedStages[idx - 1];
-        let prevLit = extractQuotedLiteral(prevStage.raw);
-        if (prevLit === null && SQL_PRINT_ONLY_PROGRAMS.has(prevStage.head.program)) {
-          prevLit = extractQuotedLiteral(prevStage.head.rest);
+        const prevHead = heads[idx - 1];
+        let prevLit = extractQuotedLiteral(stages[idx - 1]);
+        if (prevLit === null && SQL_PRINT_ONLY_PROGRAMS.has(prevHead.program)) {
+          prevLit = extractQuotedLiteral(prevHead.rest);
         }
         if (prevLit !== null) {
           expandCommandText(prevLit, { depth: depth + 1, inPowershell: true, inCmd, commands });
@@ -1049,13 +1070,14 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands }) {
         program,
         canonicalProgram,
         args,
+        git: program === 'git' ? parseGitSubcommand(args) : null,
         rawRest: rest,
         pipelinePrograms,
         inPowershell: Boolean(inPowershell),
         inCmd: Boolean(inCmd),
       });
 
-      if (depth < MAX_RECURSION_DEPTH) {
+      if (depth < MAX_RECURSION_DEPTH && /[({`]/.test(stageRaw)) {
         const blocks = extractEmbeddedBlocks(stageRaw);
         for (const blk of blocks) {
           expandCommandText(blk, {
@@ -1073,7 +1095,18 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands }) {
 function normalizeCommand(rawCmd) {
   const bounded = stripControlAndBidi(String(rawCmd || '')).slice(0, MAX_COMMAND_CHARS);
   const commands = [];
-  if (bounded.trim()) {
+  const line = bounded.trim();
+  // 无管道、转义、包装器或引号的简单命令只分词一次。仍交给原有全部分类规则。
+  const plain = /^([a-zA-Z][a-zA-Z0-9_-]*)(?: +([a-zA-Z0-9_./*-][a-zA-Z0-9_./* -]*))?$/.exec(line);
+  if (plain && !/^(?:env|sudo|doas|command|nice|nohup|time|exec|then|else|do|timeout|powershell|pwsh|cmd|bash|sh|zsh|dash|iex|invoke-expression|xargs)$/i.test(plain[1])) {
+    const program = plain[1].toLowerCase();
+    const rawRest = plain[2] || '';
+    const args = rawRest ? rawRest.split(/ +/) : [];
+    return [{ text: line, program, canonicalProgram: ALIAS_MAP[program] || program,
+      args, git: program === 'git' ? parseGitSubcommand(args) : null, rawRest,
+      pipelinePrograms: [program], inPowershell: false, inCmd: false }];
+  }
+  if (line) {
     expandCommandText(bounded, { depth: 0, inPowershell: false, inCmd: false, commands });
   }
   return commands;
@@ -1150,7 +1183,7 @@ function isDotWorktreeTarget(tok) {
 
 function isGitCleanRecursiveForce(cmd) {
   if (cmd.program !== 'git') return false;
-  const { subCmd, subArgs } = parseGitSubcommand(cmd.args);
+  const { subCmd, subArgs } = cmd.git;
   if (subCmd !== 'clean') return false;
 
   const flags = collectFlagsBeforeDoubleDash(subArgs, GIT_CLEAN_VALUE_FLAGS);
@@ -1248,7 +1281,7 @@ function parseUnixRmFlags(args) {
   return { recursive, force };
 }
 
-function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
+function checkRecursiveDeleteRule(cmd) {
   const { program, canonicalProgram, args } = cmd;
 
   if (program === 'rm') {
@@ -1259,7 +1292,6 @@ function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
         category: 'recursive_delete',
         ruleId: 'tiangong_danger_recursive_delete',
         summary: '递归强删目录/文件树 (rm)',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1272,7 +1304,6 @@ function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
         category: 'recursive_delete',
         ruleId: 'tiangong_danger_recursive_delete',
         summary: `递归强删目录/文件树 (${program})`,
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1286,7 +1317,6 @@ function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
         category: 'recursive_delete',
         ruleId: 'tiangong_danger_recursive_delete',
         summary: `递归强删目录 (${program})`,
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1303,7 +1333,6 @@ function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
         category: 'recursive_delete',
         ruleId: 'tiangong_danger_recursive_delete',
         summary: `递归强删文件树 (${program})`,
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1314,7 +1343,6 @@ function checkRecursiveDeleteRule(cmd, rawCmdSnippet) {
       category: 'recursive_delete',
       ruleId: 'tiangong_danger_recursive_delete',
       summary: 'git clean 强制清理未跟踪目录与文件',
-      snippet: rawCmdSnippet,
     };
   }
 
@@ -1502,7 +1530,7 @@ function parseCommandSecretReadTargets(cmd) {
   return targets;
 }
 
-function checkCommandSecretReadRule(cmd, rawCmdSnippet) {
+function checkCommandSecretReadRule(cmd) {
   if (!SEC_READ_PROGRAMS.has(cmd.canonicalProgram)) return null;
   const targets = parseCommandSecretReadTargets(cmd);
   for (const target of targets) {
@@ -1511,7 +1539,6 @@ function checkCommandSecretReadRule(cmd, rawCmdSnippet) {
         category: 'secret_read',
         ruleId: 'tiangong_danger_secret_read',
         summary: `${cmd.program} 尝试明文读取敏感凭据/私钥文件`,
-        snippet: rawCmdSnippet,
       };
     }
   }
@@ -1769,14 +1796,14 @@ function collectCommandSqlChunks(cmd) {
   return chunks;
 }
 
-function checkCommandSqlRule(cmd, rawCmdSnippet) {
+function checkCommandSqlRule(cmd) {
   if (SQL_NON_EXEC_PROGRAMS.has(cmd.program)) return null;
+  if (!/\b(?:drop|truncate|delete)\b/i.test(cmd.text)) return null;
   const hasSqlClientInPipe = Array.isArray(cmd.pipelinePrograms)
     && cmd.pipelinePrograms.some((p) => SQL_CLIENT_PROGRAMS.has(p));
   if (SQL_PRINT_ONLY_PROGRAMS.has(cmd.program) && !hasSqlClientInPipe) {
     return null;
   }
-  if (!/\b(?:drop|truncate|delete)\b/i.test(cmd.text)) return null;
 
   const isNodeOrPython = cmd.program === 'node' || /^python(?:\d(?:\.\d+)?)?$|^py$/.test(cmd.program);
   const hasInlineFlag = isNodeOrPython && hasInlineScriptFlag(cmd.program, cmd.args || []);
@@ -1805,7 +1832,6 @@ function checkCommandSqlRule(cmd, rawCmdSnippet) {
           category: 'destructive_sql',
           ruleId: 'tiangong_danger_destructive_sql',
           summary: `破坏性 SQL 操作 (${op})`,
-          snippet: rawCmdSnippet,
         };
       }
     }
@@ -1823,7 +1849,6 @@ function checkCommandSqlRule(cmd, rawCmdSnippet) {
         category: 'destructive_sql',
         ruleId: 'tiangong_danger_destructive_sql',
         summary: `破坏性 SQL 操作 (${op})`,
-        snippet: rawCmdSnippet,
       };
     }
   }
@@ -1838,7 +1863,7 @@ function hasHelpFlag(flags) {
   return flags.some((f) => f === '--help' || f === '-h');
 }
 
-function checkDangerousGitRule(cmd, rawCmdSnippet) {
+function checkDangerousGitRule(cmd) {
   if (cmd.program === 'git-filter-repo') {
     const flags = collectFlagsBeforeDoubleDash(cmd.args, null);
     if (hasHelpFlag(flags)) return null;
@@ -1846,11 +1871,10 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
       category: 'dangerous_git',
       ruleId: 'tiangong_danger_git_history',
       summary: 'git-filter-repo 重写 Git 历史',
-      snippet: rawCmdSnippet,
     };
   }
   if (cmd.program !== 'git') return null;
-  const { subCmd, subArgs } = parseGitSubcommand(cmd.args);
+  const { subCmd, subArgs } = cmd.git;
   if (!subCmd) return null;
 
   if (subCmd === 'reset') {
@@ -1861,7 +1885,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
         category: 'dangerous_git',
         ruleId: 'tiangong_danger_git_history',
         summary: 'git reset --hard 永久丢弃未提交改动',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1879,7 +1902,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
         category: 'dangerous_git',
         ruleId: 'tiangong_danger_git_history',
         summary: 'git push --force / -f 强制覆盖远端历史',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1894,7 +1916,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
         category: 'dangerous_git',
         ruleId: 'tiangong_danger_git_history',
         summary: 'git checkout . 丢弃全部工作区修改',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1912,7 +1933,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
         category: 'dangerous_git',
         ruleId: 'tiangong_danger_git_history',
         summary: 'git restore . 丢弃全部工作区修改',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1929,7 +1949,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
         category: 'dangerous_git',
         ruleId: 'tiangong_danger_git_history',
         summary: 'git branch -D 强制删除分支',
-        snippet: rawCmdSnippet,
       };
     }
     return null;
@@ -1942,7 +1961,6 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
       category: 'dangerous_git',
       ruleId: 'tiangong_danger_git_history',
       summary: `git ${subCmd} 重写仓库历史`,
-      snippet: rawCmdSnippet,
     };
   }
 
@@ -1951,7 +1969,7 @@ function checkDangerousGitRule(cmd, rawCmdSnippet) {
 
 function isCommandStageGitCommit(cmd) {
   if (cmd.program !== 'git') return false;
-  const { subCmd, subArgs } = parseGitSubcommand(cmd.args);
+  const { subCmd, subArgs } = cmd.git;
   if (subCmd !== 'commit') return false;
   for (let i = 0; i < subArgs.length; i += 1) {
     const tok = subArgs[i];
@@ -1981,12 +1999,19 @@ function isCommandStageGitCommit(cmd) {
  * @returns {{ category: string, ruleId: string, summary: string, snippet: string } | null}
  */
 export function classifyDangerousToolCall(exec) {
-  if (!exec || typeof exec !== 'object') return null;
+  const hit = classifyPreparedDanger(prepareToolCall(exec));
+  if (!hit) return null;
+  const { category, ruleId, summary, target } = hit;
+  return { category, ruleId, summary, snippet: summarizeRedactedSnippet(target) };
+}
 
-  const toolName = extractRawToolName(exec);
-  const argsObj = extractRawArguments(exec);
+const COMMAND_RULES = [checkRecursiveDeleteRule, checkCommandSecretReadRule, checkCommandSqlRule, checkDangerousGitRule];
 
-  if (isReadFileToolName(toolName)) {
+// 原始目标仅供本次同步判断，确认需要回显后再脱敏。放行审计仅记录规则摘要。
+function classifyPreparedDanger(call) {
+  if (!call) return null;
+  const { toolName, argsObj, readTool } = call;
+  if (readTool) {
     const rawPaths = extractReadToolPaths(argsObj);
     for (const rawPath of rawPaths) {
       if (isSensitiveSecretPath(rawPath)) {
@@ -1994,13 +2019,13 @@ export function classifyDangerousToolCall(exec) {
           category: 'secret_read',
           ruleId: 'tiangong_danger_secret_read',
           summary: `${toolName} 尝试明文读取敏感凭据/私钥文件`,
-          snippet: summarizeRedactedSnippet(rawPath),
+          target: rawPath,
         };
       }
     }
   }
 
-  const sqlTexts = extractDirectSqlTexts(exec, argsObj);
+  const sqlTexts = extractDirectSqlTexts(toolName, argsObj);
   for (const rawSql of sqlTexts) {
     const op = detectDestructiveSqlOperation(rawSql);
     if (op) {
@@ -2008,34 +2033,19 @@ export function classifyDangerousToolCall(exec) {
         category: 'destructive_sql',
         ruleId: 'tiangong_danger_destructive_sql',
         summary: `破坏性 SQL 操作 (${op})`,
-        snippet: summarizeRedactedSnippet(rawSql),
+        target: rawSql,
       };
     }
   }
 
-  if (!isCommandExecution(exec, argsObj)) return null;
-  const rawCmd = extractRawCommandString(exec, argsObj);
-  if (!rawCmd || !rawCmd.trim()) return null;
-
-  const commands = normalizeCommand(rawCmd);
-  if (commands.length === 0) return null;
-
-  const rawCmdSnippet = summarizeRedactedSnippet(rawCmd);
-  for (const cmd of commands) {
-    const hit = checkRecursiveDeleteRule(cmd, rawCmdSnippet);
-    if (hit) return hit;
-  }
-  for (const cmd of commands) {
-    const hit = checkCommandSecretReadRule(cmd, rawCmdSnippet);
-    if (hit) return hit;
-  }
-  for (const cmd of commands) {
-    const hit = checkCommandSqlRule(cmd, rawCmdSnippet);
-    if (hit) return hit;
-  }
-  for (const cmd of commands) {
-    const hit = checkDangerousGitRule(cmd, rawCmdSnippet);
-    if (hit) return hit;
+  const commands = getCommands(call);
+  if (!commands.length) return null;
+  // 优先级跨所有命令段生效，回显时仍需处理完整原串。
+  for (const check of COMMAND_RULES) {
+    for (const cmd of commands) {
+      const hit = check(cmd);
+      if (hit) return { ...hit, target: call.rawCmd };
+    }
   }
 
   return null;
@@ -2047,85 +2057,249 @@ export function classifyDangerousToolCall(exec) {
  * @returns {boolean}
  */
 export function isGitCommitToolCall(exec) {
-  if (!exec || typeof exec !== 'object') return false;
-  const argsObj = extractRawArguments(exec);
-  if (!isCommandExecution(exec, argsObj)) return false;
-
-  const rawCmd = extractRawCommandString(exec, argsObj);
-  if (!rawCmd || !rawCmd.trim()) return false;
-
-  const commands = normalizeCommand(rawCmd);
-  return commands.some(isCommandStageGitCommit);
+  const call = prepareToolCall(exec);
+  return Boolean(call && getCommands(call).some(isCommandStageGitCommit));
 }
 
-function resolveUserInput(exec, options) {
-  if (typeof exec?.lastUserInput === 'string') return exec.lastUserInput;
-  if (typeof options?.lastUserInput === 'string') return options.lastUserInput;
-  if (typeof options?.userInput === 'string') return options.userInput;
+function resolveUserInput(exec, options, runtime) {
+  if (!runtime && typeof exec?.lastUserInput === 'string') return exec.lastUserInput;
+  if (!runtime && typeof options?.lastUserInput === 'string') return options.lastUserInput;
+  if (!runtime && typeof options?.userInput === 'string') return options.userInput;
   try {
-    const tracked = options?.sessionInputTracker?.getLatestUserInput?.(exec);
+    const tracker = options?.sessionInputTracker;
+    const tracked = tracker?.getAuthorizedUserInput?.(exec) ?? (!runtime ? tracker?.getLatestUserInput?.(exec) : '');
     return typeof tracked === 'string' ? tracked : '';
   } catch {
     return '';
   }
 }
 
-function buildDangerReason(hit) {
-  const parts = [`【天工安全围栏】检测到高危操作（${hit.summary}），需要确认后方可执行。`];
-  if (hit.snippet) parts.push(`目标/命令片段：${hit.snippet}`);
-  parts.push('如本轮确需跳过围栏放行一次，请在用户消息正文附上 #allow-danger。');
+
+const AUDIT_RULE = {
+  recursive_delete: 'safety_fence_fs',
+  secret_read: 'safety_fence_secret',
+  destructive_sql: 'safety_fence_sql',
+  dangerous_git: 'safety_fence_git',
+};
+
+function recordAudit(auditStore, exec, rule, action, reason, target = 'git commit') {
+  if (!auditStore) return;
+  try {
+    const rawId = exec?.agent?.session?.id ?? exec?.session?.id ?? exec?.sessionId ?? '';
+    const id = redactTextForOutput(String(rawId));
+    const sessionId = /^[a-z0-9_.-]{1,100}$/i.test(id) ? id : '';
+    const pending = auditStore.record({
+      hook: 'pre-execute', rule, action, sessionId,
+      target: redactTextForOutput(target).slice(0, GUARD_LIMITS.maxTargetChars),
+      reason: redactTextForOutput(reason).slice(0, GUARD_LIMITS.maxReasonChars),
+    });
+    pending?.catch?.(() => {});
+  } catch {
+    // 审计存储故障不改变已计算的决定。
+  }
+}
+
+function currentDirectory(ctx, exec, call, defaultWorkspaceRoot) {
+  const session = exec?.agent?.session ?? exec?.session;
+  let base;
+  try {
+    const directory = ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory;
+    base = directory?.get?.(session);
+  } catch {
+    // 允许缺失的 workingDirectory 服务。
+  }
+  base = base || session?.header?.cwd || session?.cwd;
+  if (!base) base = typeof defaultWorkspaceRoot === 'function' ? defaultWorkspaceRoot() : defaultWorkspaceRoot;
+  const directory = call.argsObj?.workdir ?? call.argsObj?.cwd ?? exec?.cwd;
+  if (typeof directory === 'string' && directory) {
+    if (isAbsolute(directory)) return directory;
+    if (typeof base === 'string' && isAbsolute(base)) return resolve(base, directory);
+  }
+  return typeof base === 'string' && isAbsolute(base) ? base : '';
+}
+
+function commitTargets(call, commits, runtime) {
+  if (remoteWorkspace(runtime.ctx?.get?.('workingDirectory') ?? runtime.ctx?.workingDirectory, call.exec)) return [];
+  const base = currentDirectory(runtime.ctx, call.exec, call, runtime.defaultWorkspaceRoot);
+  const targets = [];
+  for (const stage of commits) {
+    let root = base;
+    const end = stage.args.length - stage.git.subArgs.length - 1;
+    for (let i = 0; i < end; i++) {
+      const flag = stage.args[i];
+      if (flag.startsWith('-C')) {
+        const dir = flag === '-C' ? stage.args[++i] : flag.slice(2);
+        if (dir) root = isAbsolute(dir) ? dir : root ? resolve(root, dir) : '';
+      } else if (GIT_GLOBAL_VALUE_FLAGS.has(flag)) {
+        i++;
+      }
+    }
+    const flags = collectFlagsBeforeDoubleDash(stage.git.subArgs, GIT_COMMIT_VALUE_FLAGS);
+    const all = flags.some((flag) => flag === '--all' || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(flag));
+    const paths = [];
+    const args = stage.git.subArgs;
+    for (let i = 0; i < args.length; i++) {
+      const token = args[i];
+      if (token === '--') { paths.push(...args.slice(i + 1)); break; }
+      if (GIT_COMMIT_VALUE_FLAGS.has(token) || /^-[a-zA-Z]*[mFcCt]$/.test(token)) i++;
+      else if (!token.startsWith('-')) paths.push(token);
+    }
+    const include = flags.some(flag => flag === '--include' || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(flag));
+    if (root) targets.push([root, { includeTracked: all, paths, include }]);
+  }
+  return targets;
+}
+
+function buildDangerReason(hit, kind) {
+  const action = kind === 'ask' ? '需要确认后方可执行'
+    : hit.category === 'dangerous_git' ? '本轮危险 Git 确认次数已达上限，已阻止执行' : '已阻止执行';
+  const parts = ['【天工安全围栏】检测到高危操作（' + hit.summary + '），' + action + '。'];
+  const snippet = summarizeRedactedSnippet(hit.target);
+  if (snippet) parts.push('目标/命令片段：' + snippet);
+  parts.push('如本轮确需放行，请在用户消息正文附上 #allow-danger。');
   return redactTextForOutput(parts.join(' '));
 }
 
-function buildCommitReviewReason(snippet) {
-  const parts = ['【天工提交前审查确认】检测到即将执行 git commit，请先核对当前快照的 git diff、独立代码审查结论与最新测试结果（改过代码不自证放行）后再确认提交。'];
-  if (snippet) parts.push(`命令片段：${snippet}`);
-  parts.push('如本轮需跳过审查门禁，请在用户消息正文附上 #skip-review。');
-  return redactTextForOutput(parts.join(' '));
+function readActivity(tracker, exec) {
+  try {
+    return tracker?.getTurnActivity?.(exec);
+  } catch {
+    return null;
+  }
 }
 
-/**
- * 纯函数评估单次工具调用是否命中事中安全围栏或 `git commit` 审查门禁。
- * @param {object} exec
- * @param {{ settings?: object, store?: object, sessionInputTracker?: object, lastUserInput?: string, userInput?: string }} [options]
- * @returns {{ kind: 'allow' } | { kind: 'ask', reason: string, category: string, ruleId: string }}
- */
-export function evaluatePreExecuteGuard(exec, options = {}) {
-  const settings = options?.settings && typeof options.settings === 'object'
-    ? options.settings
-    : safeGetSettings(options?.store);
-  const guardsCfg = settings?.guards || {};
-  const userInput = resolveUserInput(exec, options);
+function isSilenced(auditStore, rule) {
+  try {
+    return (auditStore?.isRuleSilenced?.(rule) ?? auditStore?.getSilenceStatus?.()?.active) === true;
+  } catch {
+    return false;
+  }
+}
 
-  if (guardsCfg.dangerousCommandEnabled !== false) {
-    const dangerHit = classifyDangerousToolCall(exec);
-    if (dangerHit && !hasActiveEscapeMarker(userInput, '#allow-danger')) {
-      return {
-        kind: 'ask',
-        reason: buildDangerReason(dangerHit),
-        category: dangerHit.category,
-        ruleId: dangerHit.ruleId,
-      };
+function checkCommitQuality(call, commits, cfg, options, runtime, userInput, activity) {
+  const { exec } = call;
+  const { sessionInputTracker: tracker } = options;
+  const auditStore = runtime?.auditStore;
+  const warnings = [];
+  let workspace = '';
+  if (runtime) {
+    for (const [cwd, selection] of commitTargets(call, commits, runtime)) {
+      workspace ||= cwd;
+      if (cfg.repoHygieneEnabled === false) continue;
+      const scan = inspectRepoHygiene(cwd, { personalPaths: cfg.repoHygienePersonalPaths, ...selection });
+      workspace = scan.root || workspace;
+      warnings.push(...scan.warn);
+      const rule = 'repo_hygiene_commit';
+      const silent = isSilenced(auditStore, rule);
+      if (!scan.block.length) {
+        tracker?.noteHygiene?.(exec, scan.root, '');
+        if (scan.warn.length) recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow', scan.warn.join('、'));
+        continue;
+      }
+      const summary = scan.block.slice(0, 4).join('、');
+      if (silent || hasActiveEscapeMarker(userInput, '#skip-hygiene')) {
+        recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow',
+          (silent ? '临时静默' : '#skip-hygiene') + '，已跳过仓库卫生门禁。' + summary);
+        continue;
+      }
+      const reason = redactTextForOutput('【天工仓库卫生】已阻止提交。' + summary
+        + '。请修复并重新暂存。本轮如需放行，请在用户消息正文附上 #skip-hygiene。');
+      // 同一指纹只去重审计，重复尝试不能绕过未修复的泄露风险。
+      let first = true;
+      try { first = tracker?.noteHygiene?.(exec, scan.root, scan.fingerprint) !== false; } catch {}
+      if (first) recordAudit(auditStore, exec, rule, 'deny', reason);
+      return { kind: 'deny', category: 'repo_hygiene', ruleId: rule, reason };
     }
   }
+  if (!needsDailyReview(activity, cfg)) return null;
+  const rule = 'daily_review_commit';
+  const silent = isSilenced(auditStore, rule);
+  if (silent || hasActiveEscapeMarker(userInput, '#skip-review')) {
+    recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow',
+      silent ? '临时静默，已跳过本轮提交审查。' : '用户指定 #skip-review，已跳过本轮提交审查。');
+    return null;
+  }
+  if (runtime?.hostAsked) return null;
+  if (runtime && tracker?.claimReviewAsk?.(exec) === false) {
+    recordAudit(auditStore, exec, rule, 'allow', '同一写入锚点已提示两次。');
+    return null;
+  }
+  const reason = buildDailyReviewReason(activity, {
+    root: workspace,
+    warnings,
+    snippet: summarizeRedactedSnippet(call.rawCmd),
+    showVerification: cfg.liveVerificationEnabled !== false && !hasActiveEscapeMarker(userInput, '#skip-verify'),
+  });
+  recordAudit(auditStore, exec, rule, 'ask', reason);
+  return { kind: 'ask', reason, category: 'commit_review', ruleId: 'tiangong_commit_review' };
+}
 
-  if (guardsCfg.commitReviewEnabled !== false && isGitCommitToolCall(exec)) {
-    if (!hasActiveEscapeMarker(userInput, '#skip-review')) {
-      const argsObj = extractRawArguments(exec);
-      const rawCmd = extractRawCommandString(exec, argsObj);
-      return {
-        kind: 'ask',
-        reason: buildCommitReviewReason(summarizeRedactedSnippet(rawCmd)),
-        category: 'commit_review',
-        ruleId: 'tiangong_commit_review',
-      };
+function evaluateGuard(exec, options, runtime) {
+  const settings = options?.settings && typeof options.settings === 'object' ? options.settings : safeGetSettings(options?.store);
+  const cfg = settings?.guards || {};
+  const call = prepareToolCall(exec);
+  if (!call) return { kind: 'allow' };
+  const tracker = options?.sessionInputTracker;
+  const hit = cfg.dangerousCommandEnabled === false ? null : classifyPreparedDanger(call);
+  const commits = cfg.commitReviewEnabled === false && (!runtime || cfg.repoHygieneEnabled === false)
+    ? [] : getCommands(call).filter(isCommandStageGitCommit);
+  if (!hit && !commits.length) return { kind: 'allow' };
+
+  // 宿主钩子只信任会话原生用户消息，禁止从工具参数或回显读取逃生口。
+  const userInput = resolveUserInput(exec, options, runtime);
+  const activity = options.activity ?? readActivity(tracker, exec);
+  const auditStore = runtime?.auditStore;
+  let pending = null;
+  if (hit) {
+    const rule = AUDIT_RULE[hit.category];
+    if (hasActiveEscapeMarker(userInput, '#allow-danger')) {
+      recordAudit(auditStore, exec, rule, 'allow', '用户指定 #allow-danger，本轮放行。', hit.summary);
+    } else {
+      const limit = Number.isInteger(cfg.dangerousGitMaxAskPerTurn)
+        ? Math.max(0, Math.min(3, cfg.dangerousGitMaxAskPerTurn)) : GUARD_LIMITS.defaultMaxGitAskPerTurn;
+      const ask = hit.category === 'dangerous_git' && (activity?.gitAskCount || 0) < limit;
+      const kind = ask ? 'ask' : 'deny';
+      const reason = buildDangerReason(hit, kind);
+      pending = { kind, reason, category: hit.category, ruleId: hit.ruleId };
+      if (!ask) {
+        recordAudit(auditStore, exec, rule, kind, reason, hit.summary);
+        return pending;
+      }
     }
   }
-
+  if (commits.length) {
+    let quality;
+    try {
+      quality = checkCommitQuality(call, commits, cfg, options, runtime, userInput, activity);
+    } catch {
+      // 质量门禁异常绝不能放宽前面已作出的安全决定。
+    }
+    if (quality?.kind === 'deny') return quality;
+    if (!pending && quality) return quality;
+    if (quality) pending.reason += ' ' + quality.reason;
+  }
+  if (pending) {
+    try {
+      if (runtime && tracker?.claimGitAsk?.(exec, cfg.dangerousGitMaxAskPerTurn ?? GUARD_LIMITS.defaultMaxGitAskPerTurn) === false) {
+        pending.kind = 'deny';
+        pending.reason = buildDangerReason(hit, 'deny');
+      }
+    } catch {
+      // 即使计数器不可用，也保留已计算出的 ask。
+    }
+    recordAudit(auditStore, exec, AUDIT_RULE[hit.category], pending.kind, pending.reason, hit.summary);
+    return pending;
+  }
   return { kind: 'allow' };
 }
 
+/** 纯分类入口不读盘、不计数。挂载的宿主钩子增加真实暂存检查、次数限制和审计。 */
+export function evaluatePreExecuteGuard(exec, options = {}) {
+  return evaluateGuard(exec, options ?? {}, null);
+}
+
 function normalizeDecisionKind(rawKind) {
+  if (rawKind === 'allow' || rawKind === 'deny' || rawKind === 'ask' || rawKind === 'cancel') return rawKind;
   if (typeof rawKind !== 'string') return '';
   const clean = stripControlAndBidi(rawKind).trim().toLowerCase();
   if (clean === 'cancel' || clean === 'deny' || clean === 'ask' || clean === 'allow') {
@@ -2135,13 +2309,13 @@ function normalizeDecisionKind(rawKind) {
 }
 
 /**
- * 在 DSH Host 上挂载 P3 事中安全围栏与 `git commit` 审查确认门禁（监听 `tools/pre-execute`）。
+ * 在 DSH Host 上挂载 M5 事中安全围栏与 `git commit` 审查确认门禁（监听 `tools/pre-execute`）。
  * 严格遵循「只收紧不放宽」（`cancel / deny > ask > allow`），返回幂等 `dispose()`。
  * @param {object} ctx
- * @param {{ store?: object, sessionInputTracker?: object, logger?: object }} [options]
+ * @param {{ store?: object, sessionInputTracker?: object, auditStore?: object, logger?: object, defaultWorkspaceRoot?: string | Function }} [options]
  * @returns {() => void}
  */
-export function installSafetyGuards(ctx, { store, sessionInputTracker, logger } = {}) {
+export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStore, logger, defaultWorkspaceRoot } = {}) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-safety-guard') : ctx?.logger);
   let disposed = false;
   let offPreExecute = null;
@@ -2152,6 +2326,10 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, logger } 
       disposed = true;
     };
   }
+
+  const ownedTracker = sessionInputTracker ? null : createSessionInputTracker(ctx, { logger: activeLogger });
+  const options = { store, sessionInputTracker: sessionInputTracker ?? ownedTracker };
+  const runtime = { ctx, auditStore, defaultWorkspaceRoot };
 
   const onPreExecute = async (exec, next) => {
     const runNext = () => (typeof next === 'function' ? next() : undefined);
@@ -2165,27 +2343,26 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, logger } 
     }
 
     const downstreamKind = normalizeDecisionKind(downstream?.kind ?? downstream?.decision);
-    if (downstreamKind === 'deny' || downstreamKind === 'cancel' || downstreamKind === 'ask') {
+    if (downstreamKind === 'deny' || downstreamKind === 'cancel') {
       return downstream;
     }
 
     try {
-      const evaluated = evaluatePreExecuteGuard(exec, { store, sessionInputTracker });
-      if (evaluated.kind === 'ask') {
+      const evaluated = evaluateGuard(exec, options, downstreamKind === 'ask' ? { ...runtime, hostAsked: true } : runtime);
+      if (evaluated.kind === 'deny' || (evaluated.kind === 'ask' && downstreamKind !== 'ask')) {
         const base = isPlainRecord(downstream) ? downstream : {};
         const merged = {
           ...base,
-          kind: 'ask',
+          kind: evaluated.kind,
           reason: evaluated.reason,
         };
-        if (Object.hasOwn(merged, 'decision') && normalizeDecisionKind(merged.decision) === 'allow') {
-          delete merged.decision;
-        }
+        delete merged.decision;
+        if (evaluated.kind === 'deny') delete merged.displayReason;
         return merged;
       }
       return downstream;
-    } catch (err) {
-      activeLogger?.warn?.(`[tiangong-safety-guard] pre-execute guard error: ${err?.message ?? err}`);
+    } catch {
+      activeLogger?.warn?.('[tiangong-safety-guard] pre-execute guard failed.');
       return downstream;
     }
   };
@@ -2206,6 +2383,7 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, logger } 
   return () => {
     if (disposed) return;
     disposed = true;
+    ownedTracker?.dispose();
     const off = offPreExecute;
     offPreExecute = null;
     try {

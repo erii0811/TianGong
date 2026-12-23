@@ -369,8 +369,8 @@ describe('isGitCommitToolCall & 审查确认门禁', () => {
     }
   });
 
-  it('git commit 命中返回 ask 并提示核对 git diff / 审查 / 测试与 #skip-review', () => {
-    const res = evaluatePreExecuteGuard(makeCmdExec('git commit -m "feat: w2"', { lastUserInput: '请提交代码' }));
+  it('git commit 变更达阈值时命中返回 ask 并提示核对 git diff / 审查 / 测试与 #skip-review', () => {
+    const res = evaluatePreExecuteGuard(makeCmdExec('git commit -m "feat: w2"', { lastUserInput: '请提交代码' }), { activity: reviewActivity() });
     assert.equal(res.kind, 'ask');
     assert.equal(res.category, 'commit_review');
     assert.match(res.reason, /git diff/);
@@ -379,6 +379,10 @@ describe('isGitCommitToolCall & 审查确认门禁', () => {
     assert.match(res.reason, /#skip-review/);
   });
 });
+
+function reviewActivity() {
+  return { files: 3, changedLines: 8, writeSeq: 1, writeAnchor: 'a', reviewed: false, verification: 'none' };
+}
 
 describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离', () => {
   it('#allow-danger 仅在真实正文放行，在代码块/行内代码/引用行/引号示例中绝不放行', () => {
@@ -390,7 +394,7 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
     );
     assert.equal(
       evaluatePreExecuteGuard({ ...dangerExec, lastUserInput: '本轮跳过审查 #skip-review' }).kind,
-      'ask',
+      'deny',
     );
 
     const fakeInputs = [
@@ -406,7 +410,7 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
 
     for (const lastUserInput of fakeInputs) {
       const res = evaluatePreExecuteGuard({ ...dangerExec, lastUserInput });
-      assert.equal(res.kind, 'ask', `must not allow danger for fake input: ${lastUserInput}`);
+      assert.equal(res.kind, 'deny', `must not allow danger for fake input: ${lastUserInput}`);
     }
   });
 
@@ -414,21 +418,21 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
     const commitExec = makeCmdExec('git commit -m "feat: x"');
 
     assert.equal(
-      evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '已完成审查与测试，直接提交 #skip-review' }).kind,
+      evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '已完成审查与测试，直接提交 #skip-review' }, { activity: reviewActivity() }).kind,
       'allow',
     );
     assert.equal(
-      evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '允许危险操作 #allow-danger' }).kind,
+      evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '允许危险操作 #allow-danger' }, { activity: reviewActivity() }).kind,
       'ask',
     );
 
     // 组合命令同时含高危删除与 git commit：仅放行 #allow-danger 时仍需过 commit 审查门禁；同时放行两个标记才放行
     const comboExec = makeCmdExec('rm -rf ./dist && git commit -m "build"');
-    const comboOnlyDanger = evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除 #allow-danger' });
+    const comboOnlyDanger = evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除 #allow-danger' }, { activity: reviewActivity() });
     assert.equal(comboOnlyDanger.kind, 'ask');
     assert.equal(comboOnlyDanger.category, 'commit_review');
     assert.equal(
-      evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除并跳过审查 #allow-danger #skip-review' }).kind,
+      evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除并跳过审查 #allow-danger #skip-review' }, { activity: reviewActivity() }).kind,
       'allow',
     );
 
@@ -442,7 +446,7 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
     ];
 
     for (const lastUserInput of fakeInputs) {
-      const res = evaluatePreExecuteGuard({ ...commitExec, lastUserInput });
+      const res = evaluatePreExecuteGuard({ ...commitExec, lastUserInput }, { activity: reviewActivity() });
       assert.equal(res.kind, 'ask', `must not skip commit review for fake input: ${lastUserInput}`);
     }
   });
@@ -452,7 +456,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
   it('设置开关独立控制：关闭 dangerousCommandEnabled 不影响 commitReviewEnabled，反之亦然', async () => {
     const ctx = createMockHookContext();
     const store = createMockStore({ dangerousCommandEnabled: false, commitReviewEnabled: true });
-    const dispose = installSafetyGuards(ctx, { store });
+    const dispose = installSafetyGuards(ctx, { store, sessionInputTracker: { getTurnActivity: reviewActivity } });
 
     const dangerPass = await ctx.emitHook(
       'tools/pre-execute',
@@ -493,6 +497,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
     const tracker = createSessionInputTracker(ctx);
     const dispose = installSafetyGuards(ctx, { store, sessionInputTracker: tracker });
 
+    tracker.getTurnActivity = reviewActivity;
     const sess = { id: 'sess-merge' };
 
     const hostDenied = { kind: 'deny', reason: '宿主策略禁止', info: { code: 'HOST_DENY' } };
@@ -525,7 +530,8 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec('rm -rf /', { session: sess }),
       async () => hostAsked,
     );
-    assert.deepEqual(resHostAsk, hostAsked);
+    assert.equal(resHostAsk.kind, 'deny');
+    assert.equal(Object.hasOwn(resHostAsk, 'displayReason'), false);
 
     const resMerged = await ctx.emitHook(
       'tools/pre-execute',
@@ -548,7 +554,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
     // 通过 sessionInputTracker 读取本轮 #allow-danger 放行标记
     await ctx.emitHook('session/event', sess, {
       type: 'user/message',
-      data: { turn: 2, content: '清理构建目录 #allow-danger' },
+      data: { turn: 2, source: { kind: 'user' }, content: '清理构建目录 #allow-danger' },
     });
     const resAllowedByTracker = await ctx.emitHook(
       'tools/pre-execute',
@@ -573,7 +579,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
     const creds = makeTestCredentials();
     const ctx = createMockHookContext();
     const store = createMockStore();
-    const dispose = installSafetyGuards(ctx, { store });
+    const dispose = installSafetyGuards(ctx, { store, sessionInputTracker: { getTurnActivity: reviewActivity } });
 
     assert.equal(ctx.listeners.get('tools/pre-execute')?.length, 1);
 
@@ -583,7 +589,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec(stickyCmd),
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(cmdRes.kind, 'ask');
+    assert.equal(cmdRes.kind, 'deny');
     assert.equal(cmdRes.reason.includes('9a8b7c6d5e4f3g2h1j0k1l2m3n'), false);
     assert.equal(cmdRes.reason.includes('9a8b7c6d5e4f3g2h1j0k1l2m'), false);
     assert.equal(cmdRes.reason.includes('\u202E'), false);
@@ -596,7 +602,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       { toolName: 'read_file', arguments: { path: stickyReadPath } },
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(readRes.kind, 'ask');
+    assert.equal(readRes.kind, 'deny');
     assert.equal(readRes.reason.includes('9a8b7c6d5e4f3g2h1j0k1l2m3n'), false);
     assert.equal(readRes.reason.includes('\u202E'), false);
     assert.match(readRes.reason, /\[已脱敏:/);
@@ -653,7 +659,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec('rm -rf ./dist', { sessionId: 's-err' }),
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(res.kind, 'ask');
+    assert.equal(res.kind, 'deny');
     dispose();
   });
 });

@@ -2,7 +2,7 @@
  * 天工 DSH（@erii0811/tiangong-dsh）v0.29.0 通用改进与推理/模型选择全链路同步测试套件
  * 覆盖：
  * 1. 上游 v0.29.0 通用改进：command-retry 后台终态头剥离、定时唤醒/非终态过滤（不误清 repeatTracker）、reminders 错误噪声过滤、git commit 独立复核提示
- * 2. tiangongUsage v2 投影：modelSelection / request/header（含 adapterDefaults.reasoningEffort）/ reasoningEffort / reasoningTokens 五方守恒、retry 替换语义与 Object.is 稳定性
+ * 2. tiangongUsage v3 投影：modelSelection / request/header（含 adapterDefaults.reasoningEffort）/ reasoningEffort / reasoningTokens 五方守恒、retry 替换语义与 Object.is 稳定性
  * 3. aggregator 聚合与 RPC：v1/历史兜底会话自动继承 modelSelection.reasoningEffort、按 reasoningEffort 筛选、分模型推理分布、Bidi 凭据脱敏防护
  * 4. Client UI（真实 lib/client.js）：RightContextTab（当前+待切换模型/推理档/推理 Token）、TurnTailBar、UsageTab（按推理档分布与联动筛选）
  */
@@ -492,7 +492,7 @@ describe('Suite 1: Upstream v0.29.0 General Hardening (command-retry / reminders
   it('safety-guard git commit prompt reflects v0.29.0 non-self-approval review discipline', () => {
     const res = evaluatePreExecuteGuard(
       { name: 'run_command', arguments: { CommandLine: 'git commit -m "feat: sync"' } },
-      { settings: createDefaultSettings(), lastUserInput: '请帮我提交改动' },
+      { settings: createDefaultSettings(), lastUserInput: '请帮我提交改动', activity: { files: 3, changedLines: 8 } },
     );
     assert.equal(res.kind, 'ask');
     assert.equal(res.category, 'commit_review');
@@ -503,14 +503,14 @@ describe('Suite 1: Upstream v0.29.0 General Hardening (command-retry / reminders
 });
 
 // ---------------------------------------------------------------------------
-// 2. tiangongUsage v2 投影：modelSelection / reasoningEffort / reasoningTokens 精确折叠
+// 2. tiangongUsage v3 投影：modelSelection / reasoningEffort / reasoningTokens 精确折叠
 // ---------------------------------------------------------------------------
-describe('Suite 2: tiangongUsage v2 Projection (modelSelection, reasoningEffort, reasoningTokens)', () => {
+describe('Suite 2: tiangongUsage v3 Projection (modelSelection, reasoningEffort, reasoningTokens)', () => {
   it('tracks modelSelection, adapterDefaults, reasoningEffort, and reasoningTokens with 5-way conservation and retry semantics', () => {
     const def = createTiangongUsageProjectionDefinition();
     assert.equal(def.key, USAGE_PROJECTION_KEY);
     assert.equal(def.stateVersion, USAGE_PROJECTION_VERSION);
-    assert.equal(USAGE_PROJECTION_VERSION, 2);
+    assert.equal(USAGE_PROJECTION_VERSION, 3);
 
     const baseTime = new Date(2026, 11, 16, 14, 0, 0).getTime();
     let state = def.init({ createdAt: baseTime }, 0);
@@ -956,7 +956,7 @@ describe('Suite 3: Usage Aggregator & RPC Reasoning Effort Synchronization', () 
         },
       }), 'utf8');
 
-      assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 2);
+      assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 3);
       const agg = createUsageAggregator({
         dshHome,
         store: {
@@ -1104,6 +1104,7 @@ describe('Suite 3: Usage Aggregator & RPC Reasoning Effort Synchronization', () 
 
       const agg = createUsageAggregator({
         dshHome,
+        persistSummaries: true,
         store: {
           async ready() {},
           getSettings: () => createDefaultSettings(),
@@ -1130,9 +1131,9 @@ describe('Suite 3: Usage Aggregator & RPC Reasoning Effort Synchronization', () 
         1500,
       );
 
-      // 等待防抖落盘后应写回 schemaVersion=2
+      // 等待防抖落盘后应写回当前 schemaVersion
       await new Promise((r) => setTimeout(r, 180));
-      assert.ok(persistedWrites.some((w) => w.id === 'sess-multiday' && w.rec.schemaVersion === 2));
+      assert.ok(persistedWrites.some((w) => w.id === 'sess-multiday' && w.rec.schemaVersion === USAGE_SUMMARY_SCHEMA_VERSION));
       agg.dispose();
     });
   });

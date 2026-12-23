@@ -1,8 +1,7 @@
 /**
  * 天工 DSH 对话输入框右侧记忆速览按钮与非阻塞浮层槽位（W2-S3）
  * - 挂载至 `conversation.input.right`（id: SLOTS.composerMemoryId, order: 40, locale: LOCALE_NAMESPACE）。
- * - 严禁顶层静态导入 `react-dom`：仅在浮层展开且存在 `document.body` 时按需尝试获取 `createPortal`，
- *   不可用时平滑降级为 `position: fixed` 行内渲染。
+ * - 仅在自身槽位内渲染，键盘事件只处理本组件内的目标。
  * - 支持 Esc 关闭、点外部关闭、关闭后焦点归还触发按钮；内置 180ms 防闪烁、AbortController 与 requestSeq。
  */
 
@@ -144,29 +143,6 @@ function placeOverlayPanel(anchorRect, viewport) {
   };
 }
 
-function resolveCreatePortal() {
-  if (typeof globalThis?.ReactDOM?.createPortal === 'function') {
-    return globalThis.ReactDOM.createPortal;
-  }
-  if (typeof globalThis?.window?.ReactDOM?.createPortal === 'function') {
-    return globalThis.window.ReactDOM.createPortal;
-  }
-  try {
-    if (typeof require === 'function') {
-      const reactDom = require('react-dom');
-      if (typeof reactDom?.createPortal === 'function') {
-        return reactDom.createPortal;
-      }
-      if (typeof reactDom?.default?.createPortal === 'function') {
-        return reactDom.default.createPortal;
-      }
-    }
-  } catch {
-    // 沙箱/单测无 react-dom 时降级为行内固定定位渲染，不抛出异常。
-  }
-  return null;
-}
-
 /**
  * 对话输入框右侧天工记忆速览按钮与非阻塞浮层组件。
  */
@@ -270,38 +246,10 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
       if (overlayRef.current?.contains?.(target)) return;
       closeOverlay(false);
     };
-    const hasExternalModalOrDialog = (event) => {
-      const doc = typeof globalThis.document !== 'undefined' ? globalThis.document : null;
-      const overlayEl = overlayRef.current;
-      const btnEl = buttonRef.current;
-      const inOwnScope = (node) => Boolean(
-        node && (overlayEl?.contains?.(node) || btnEl?.contains?.(node)),
-      );
-      const target = event?.target;
-      if (target && !inOwnScope(target) && typeof target.closest === 'function') {
-        if (target.closest('[aria-modal="true"], dialog[open], [role="dialog"]')) {
-          return true;
-        }
-      }
-      const activeEl = doc?.activeElement;
-      if (activeEl && !inOwnScope(activeEl) && typeof activeEl.closest === 'function') {
-        if (activeEl.closest('[aria-modal="true"], dialog[open], [role="dialog"]')) {
-          return true;
-        }
-      }
-      if (doc && typeof doc.querySelectorAll === 'function') {
-        const modals = doc.querySelectorAll('[aria-modal="true"], dialog[open]');
-        for (const modal of modals) {
-          if (modal && modal !== overlayEl && !overlayEl?.contains?.(modal)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
     const onKeyDown = (event) => {
       if (event?.key === 'Escape') {
-        if (event.defaultPrevented || hasExternalModalOrDialog(event)) {
+        if (event.defaultPrevented || (event.target && !buttonRef.current?.contains?.(event.target)
+          && !overlayRef.current?.contains?.(event.target))) {
           return;
         }
         event.preventDefault?.();
@@ -660,15 +608,7 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
     ),
   );
 
-  let renderedOverlay = overlayNode;
-  if (typeof globalThis.document !== 'undefined' && globalThis.document.body) {
-    const createPortal = resolveCreatePortal();
-    if (typeof createPortal === 'function') {
-      renderedOverlay = createPortal(overlayNode, globalThis.document.body);
-    }
-  }
-
-  return h(React.Fragment, null, triggerButton, renderedOverlay);
+  return h(React.Fragment, null, triggerButton, overlayNode);
 }
 
 /**

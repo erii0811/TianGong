@@ -313,18 +313,15 @@ export function SidebarTrailing({
     activeSettings.getSnapshot,
     activeSettings.getSnapshot,
   );
-  const statsState = React.useSyncExternalStore(
-    activeStats.subscribe,
-    activeStats.getSnapshot,
-    activeStats.getSnapshot,
-  );
-  const todayState = React.useSyncExternalStore(
-    activeToday.subscribe,
-    activeToday.getSnapshot,
-    activeToday.getSnapshot,
-  );
-
   const trailingMode = settingsState?.data?.ui?.sidebarTrailing || 'todayTokens';
+  const activeResource = !wide ? FALLBACK_RESOURCE_CONTROLLER
+    : trailingMode === 'memoryCount' ? activeStats
+    : trailingMode === 'todayTokens' ? activeToday : FALLBACK_RESOURCE_CONTROLLER;
+  const resource = React.useSyncExternalStore(
+    activeResource.subscribe,
+    activeResource.getSnapshot,
+    activeResource.getSnapshot,
+  );
   const mountLegacy = Boolean(settingsState?.data?.memory?.mountLegacyTiangong);
   const legacyPath = String(settingsState?.data?.memory?.legacyTiangongPath || '');
 
@@ -347,8 +344,8 @@ export function SidebarTrailing({
   if (!wide || trailingMode === 'none') return null;
 
   if (trailingMode === 'todayTokens') {
-    if (todayState?.status === 'error') return null;
-    const todayData = todayState?.data;
+    if (resource?.status === 'error') return null;
+    const todayData = resource?.data;
     if (!todayData || typeof todayData !== 'object') return null;
     if (typeof todayData.dayKey === 'string' && todayData.dayKey && todayData.dayKey !== formatLocalDayKey(Date.now())) {
       return null;
@@ -378,7 +375,7 @@ export function SidebarTrailing({
 
   if (trailingMode !== 'memoryCount') return null;
 
-  const statsData = statsState?.data;
+  const statsData = resource?.data;
   if (!statsData || typeof statsData !== 'object') return null;
 
   const rawCount = statsData.active ?? statsData.total;

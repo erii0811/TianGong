@@ -22,3 +22,12 @@
 - **初始化失败回滚必置 `disposed = true`**：任何持有延迟 `ctx.inject` 回调的运行时，在 `catch` 回滚首行必须设置 `disposed = true`，防止后到的 `inject` 回调泄漏工具或提示段。
 - **React 7 原语与单外部依赖**：`lib/client.js` 顶层仅允许 `require('react')`，仅使用 `Fragment / Component / createElement / useState / useRef / useEffect / useSyncExternalStore`，严禁 `innerHTML` 与硬编码 hex/rgb/hsl 色值。
 - **捕获期全局监听礼让宿主**：非模态浮层的 `window` 捕获期 `Escape` 监听须礼让宿主顶层 `[aria-modal="true"]` / `dialog[open]` / 其他 `[role="dialog"]`；捕获期 `scroll` 监听须忽略浮层内部滚动容器；独立滚动容器配置 `overscroll-behavior: contain`；所有按钮类显式声明 `font: inherit` 与 `:focus-visible`。
+
+## 工程证据与数据一致性
+
+- 反复展示同一用户消息后，源码改动量、危险 Git 次数和审查锚点保持不变。预步历史和插件通知不得授予放行权限。
+- 用临时 Git 仓库比较暂存版本、工作树、显式路径和全量跟踪提交选项。不得提交或修改日常仓库。
+- 在保存和审批排队期间取消，检查无新版本、无新正文。撤销遇到并行置顶、内容变化或文件重建时保留原件。
+- 只存在远程会话时禁止将同名本机目录认作当前工作区。切换项目时不得保留指向上一项目的待提交草稿。
+- 工具开始后修改文件、变更测试入口、重跑失败或结果被阻断，旧回执均不能作为当前验收依据。重启后校验来源和时间。
+- 在独立 DSH 配置中跑通标准预设、真实工具、回执与人工确认。实测后检查控制台、监听清理、日常构建产物哈希及字典键。

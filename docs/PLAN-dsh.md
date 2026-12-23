@@ -1,12 +1,12 @@
 # 天工（TianGong）→ DeepSeek Harness 原生重写计划
 
-- 计划版本：v1.1（2026-12-17 同步上游 v0.29.0 与推理/模型选择适配）
+- 计划版本：v1.2（2026-12-17 新增 M5 通用 Agent 守卫增强与轻量协议注入规划）
 - 目标宿主：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`（实测 `0.3.0-rc.1`），profile `desktop` / `web`
 - 参考实现：<https://github.com/jlxzl/TianGong> `v0.29.0`（`upstream/main@a0df6c9`，Antigravity 2.0 插件，GPL-3.0）
 - fork：`erii0811/TianGong`，分支 `dsh`（origin = fork，upstream = jlxzl/TianGong）
 - 许可证：GPL-3.0-only（继承上游，已确认接受）
 - 当前版本：`0.2.0-alpha.0`
-- 状态：**M0 / M1 / M2 / M2.5 / M3 / M4 已全部落地（全量核心能力与隔离保护完成）**
+- 状态：**M0 / M1 / M2 / M2.5 / M3 / M4 已全部落地；M5 详细实施计划已冻结（见 [docs/PLAN-m5.md](PLAN-m5.md)）**
 
 ## 0. 前提与边界
 
@@ -22,11 +22,15 @@
 | 记忆 `memory_*` + 首轮注入 + 触发提醒 + 会话内速览 | ✅ 已落地（M1 / M2.5 / M3） | `ctx.tools.register`（5 工具）+ `ctx.systemPrompt.section()` + `agent/pre-step` + `tools/post-execute` + 双根 Markdown + 会话内速览浮层/分栏 |
 | 用量洞察（token / 成本 / 热力图 / 跨会话检索 / 余额提醒） | ✅ 已落地（M2 / M3） | `sessionProjectionCache` + `tiangongUsage` 投影 + `sessionQuery` + `deepseekAccount` + 主面板/设置/角标 |
 | 单会话上下文构成 / 轮次用量为体 | ✅ 已落地（M2） | 原生 `tokenUsage`/`contextPressure`/`contextBreakdown`/`sessionStats` + `sidebar.right.pane.tab` / `conversation.chat.turnTail` |
-| 事中安全围栏（危险命令拦截）与命令纠偏 | ✅ 已落地（M2.5 / M3） | `tools/pre-execute` 返回 `ask`（`#allow-danger` 放行）+ `tools/post-execute` 非阻断纠偏 |
-| 提交前审查门禁 | ✅ 已落地（M3） | `tools/pre-execute` 识别真实 `git commit` 返回 `ask`（`#skip-review` 放行） |
+| 事中安全围栏（危险命令拦截）与命令纠偏 | ✅ 已落地（M2.5 / M3）→ 📋 M5 增强 | `tools/pre-execute`（M5 升级为 FS/凭据/SQL `deny`、危险 Git `ask` 同轮超限降 `deny`，`#allow-danger` 放行）+ `tools/post-execute` 非阻断纠偏 |
+| 提交前审查门禁 | ✅ 基础版（M3）→ 📋 M5 升级 | M3 无条件 `git commit` `ask`；M5 升级为按阈值（≥3 实质文件或 ≥60 行）+ 双路径智能判定（优先审查子代理，附自检清单与卫生 `warn` 摘要，`#skip-review`） |
+| 提交前仓库卫生与防泄露门禁 | 📋 规划中（M5） | `src/dsh/guards/repo-hygiene.mjs`（凭据/Bidi/JSON BOM/个人路径/规则体积，`block` 返回 `deny`，`#skip-hygiene`；仅只读回退 `.tiangong/hygiene.json`） |
+| 实机流程验证兜底提醒 | 📋 规划中（M5） | `src/dsh/guards/live-verification.mjs`（先探查 DSH 续跑钩子，不支持则降级 `tools/post-execute` 一次性提醒 + 协议约束；要求降级披露 4 项高危风险，`#skip-verify`） |
+| 守卫拦截审计日志与临时静默 1h | 📋 规划中（M5） | 独立存储域 `tiangong_dsh_guards` + `/api/tiangong-dsh/guards` + 主面板第 5 页签 `GuardAuditTab.js`（静默绝不跳过安全围栏） |
+| 轻量常驻行为协议注入 | 📋 规划中（M5） | 独立 `systemPrompt.section`（`tiangong:protocol`，~350–500 token，单会话冻结保 KV Cache），覆盖记忆/开发服务/实机验证/审查与反假完工 |
 | 开发服务器管理（写隔离 `launch.json` / 依赖编排 / 就绪探针 / 脱敏日志） | ✅ 已落地（M4） | `src/dsh/dev-servers/*` + 5 个 `dev_server_*` 工具 + `/api/tiangong-dsh/dev-servers` + 主面板第 4 页签 `DevServersTab.js` |
 | 配额守卫 / 3P 池 / 冷启动熔断 / 账号隔离 | ❌ 明确不做 | 依赖 Antigravity LS 采样与模型池，DSH 仅提供「`deepseekAccount` 余额卡 + 低水位提醒」轻量能力 |
-| 会话三 Tab 胶囊、CDP 面板、Sidecar、Flow 生图、Swarm 蓝图 / relay / pause-resume | ❌ 明确不做 | 属于宿主 UI 改造或 Antigravity 专属编排 |
+| 会话三 Tab 胶囊、CDP 面板、Sidecar、Flow 生图、Swarm 蓝图 / 写锁 / relay / pause-resume | ❌ 明确不做 | 属于宿主 UI 改造或 Antigravity 专属重型多代理编排 |
 
 ## 2. 总体架构
 
@@ -110,6 +114,15 @@ session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view �
 - **核心引擎与工具**：`src/dsh/dev-servers/`（`config.mjs` / `detector.mjs` / `log-buffer.mjs` / `ports.mjs` / `supervisor.mjs`），注册 5 个工具：`dev_server_list`、`dev_server_configure`、`dev_server_start`、`dev_server_stop`、`dev_server_logs`。
 - **RPC 与界面**：`/api/tiangong-dsh/dev-servers` Loopback RPC 与主面板第 4 页签「开发服务」（`DevServersTab.js`），覆盖启停、行内脱敏日志抽屉、新增/编辑、只读来源徽章、行内二次确认删除与只读项目探测一键采纳；Windows `taskkill /T /F` 与 POSIX 进程组清理确保 `dispose()` 零残留。
 
+### P5 通用 Agent 守卫增强与轻量协议注入（M5 · 📋 规划中）
+
+详细契约、波次分工与验收清单见 [docs/PLAN-m5.md](PLAN-m5.md)，核心目标：
+
+- **分级安全围栏与仓库卫生门禁**：FS/凭据/SQL 与提交前仓库卫生 `block` 项（凭据、Bidi、JSON BOM、本机个人路径、规则体积）返回 `deny`；危险 Git 返回 `ask`（同轮超限默认 1 次后降级 `deny`）；项目定制规则仅只读回退 `.tiangong/hygiene.json`，绝不迁移或写 `.tiangong/`。
+- **智能日常审查与实机流程验证兜底**：升级 `commitReview` 按阈值（≥3 实质文件或 ≥60 行）与双路径判定触发（附自检清单与卫生 `warn` 摘要）；实机验证与收尾审查先探查 DSH 是否提供原生续跑钩子，不支持则确定性降级为 `tools/post-execute` 一次性提醒 + `git commit` 门禁 + 协议约束（要求降级时披露 4 项高危风险）。
+- **轻量协议注入**：注册独立 `systemPrompt.section`（`tiangong:protocol`，约 350–500 token，单会话首轮冻结保 KV Cache），按开关动态裁剪并支持独立关闭。
+- **守卫审计与临时静默 1h**：独立 `storageDomain`（`tiangong_dsh_guards`）留存脱敏审计流 + `/api/tiangong-dsh/guards` Loopback RPC + 主面板第 5 页签「守卫审计」（`GuardAuditTab.js`）与设置页细项开关；静默仅跳过质量门禁，**绝不**跳过安全围栏。
+
 ## 4. 验证清单（每阶段通用）
 
 1. 执行 `npm run check`（依次完成 `build`、`node --test`、`verify:upstream`、`verify:package`）。
@@ -128,6 +141,10 @@ session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view �
 | D4 | 成本估算 | A 只展示 token / B token + 可配置价格表算成本 | ✅ 已定 **B**，价格表放设置域，默认关闭 |
 | D5 | 代码来源 | A 全自写 / B fork + 白名单复用 | ✅ 已定 **B**（14 模块零修改，接受 GPL-3.0） |
 | D6 | P4 `launch.json` 读写边界 | A 直接读写 `.tiangong/launch.json` / B 仅写 `.tiangong-dsh/launch.json` 并只读继承 `.tiangong/launch.json` | ✅ 已定 **B**，严格隔离，绝不改动 `.tiangong/` |
+| D7 | M5 能力边界 | A 仅强固现有围栏 / B 通用守卫 + 轻量协议注入 / C 含重型多代理编排（蓝图/写锁/接力） | ✅ 已定 **B**（补齐仓库卫生、智能审查、实机验证、审计/静默 1h 与 `tiangong:protocol`，暂不做重型多代理编排） |
+| D8 | M5 `tools/pre-execute` 拦截力度 | A 全 `ask` / B 分级拦截 / C 除危险 Git 首次外全 `deny` | ✅ 已定 **B**（FS/凭据/SQL/卫生 `block` 用 `deny`；危险 Git 与审查用 `ask`，危险 Git 同轮超限降 `deny`） |
+| D9 | M5 回合收尾兜底方式 | A 强绑原生续跑钩子 / B 探针优先 + 确定性降级 / C 仅过程提醒 | ✅ 已定 **B**（先探查 DSH 原生续跑支持，不支持则降级为 `post-execute` 一次性提醒 + `git commit` 门禁 + 协议约束） |
+| D10 | M5 审计与静默 UI 落点 | A 新增主面板第 5 页签「守卫审计」+ 设置页参数 / B 收口在设置页 / C 仅后端 RPC | ✅ 已定 **A**（独立存储域 `tiangong_dsh_guards` + `GuardAuditTab.js` + `SettingsSection.js` 细项扩展） |
 
 ## 6. 明确不做
 
@@ -144,3 +161,7 @@ session events → 自建 tiangongUsage 投影（增量折叠）→ wire.view �
 - 依赖的 Host 服务：`connection`、`tools`、`systemPrompt`、`sessionProjections`、`sessionProjectionCache`、`storageDomain`、`sessions`、`agents`、`sessionQuery`、`deepseekAccount`、`workingDirectory`
 - 依赖的 Client 槽位：`sidebar.panellist`、`sidebar.panellist.trailing`、`main`、`plugins.detail.actions`、`settings.section`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`、`conversation.chat.turnTail`、`conversation.input.right`、`conversation.session.panel.section`
 - DSH 升版后按 `dsh-upgrade-plugin` 回归；Slot 与 Service 契约以升级后 `cordis_inspect` 为准
+
+## 8. 工程阶段二至四的实施记录
+
+保留以上历史规划和原有 M5 设计。当前实现的阶段划分与原里程碑编号各自独立。用量投影已升至 v3，守卫按风险返回拒绝或确认，记忆评审与工程蓝图已接入。标准预设可完成真实 PowerShell 测试回执验收。具体差距、取舍与复现方法见[继承矩阵](INHERITANCE.md)和[阶段验收](PHASES-2-4.md)。自动编排、完整协作中心与外部扩展未启用。

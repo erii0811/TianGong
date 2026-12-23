@@ -6,6 +6,7 @@
 
 import * as React from 'react';
 import {
+  GUARD_LIMITS,
   DEFAULT_PRICE_TABLE,
   MEMORY_LIMITS,
   PACKAGE_NAME,
@@ -112,6 +113,13 @@ function buildDefaultSettings() {
       commandRetryEnabled: true,
       dangerousCommandEnabled: true,
       commitReviewEnabled: true,
+      repoHygieneEnabled: true,
+      liveVerificationEnabled: true,
+      protocolInjectEnabled: true,
+      repoHygienePersonalPaths: 'remote_only',
+      commitReviewMinFiles: GUARD_LIMITS.defaultMinReviewFiles,
+      commitReviewMinLines: GUARD_LIMITS.defaultMinReviewLines,
+      dangerousGitMaxAskPerTurn: GUARD_LIMITS.defaultMaxGitAskPerTurn,
     },
   };
 }
@@ -227,15 +235,8 @@ function mergeWithDefaults(raw) {
       balanceAlertThreshold,
     },
     guards: {
-      commandRetryEnabled: typeof guards.commandRetryEnabled === 'boolean'
-        ? guards.commandRetryEnabled
-        : defaults.guards.commandRetryEnabled,
-      dangerousCommandEnabled: typeof guards.dangerousCommandEnabled === 'boolean'
-        ? guards.dangerousCommandEnabled
-        : defaults.guards.dangerousCommandEnabled,
-      commitReviewEnabled: typeof guards.commitReviewEnabled === 'boolean'
-        ? guards.commitReviewEnabled
-        : defaults.guards.commitReviewEnabled,
+      ...Object.fromEntries(Object.entries(defaults.guards).map(([k, fallback]) =>
+        [k, typeof guards[k] === typeof fallback ? guards[k] : fallback])),
     },
   };
 }
@@ -336,6 +337,7 @@ export function createSettingsController(connection) {
       const { settings, legacyStatus } = extractSettingsPayload(value);
       setState({
         ...state,
+        readOnly: value?.readOnly === true,
         status: 'ready',
         data: settings,
         legacyStatus: legacyStatus ?? state.legacyStatus,
@@ -972,7 +974,7 @@ export function SettingsSection({
     },
   ];
 
-  const isSaving = Boolean(settingsState.saving);
+  const isSaving = Boolean(settingsState.saving || settingsState.readOnly);
   const isPriceTableSecretError = settingsState.saveStatus === 'error'
     && settingsState.saveError?.code === 'tiangong/secret-detected'
     && lastFailedAction?.type === 'update'
@@ -1007,7 +1009,7 @@ export function SettingsSection({
             {
               type: 'button',
               className: 'tg-dsh-button',
-              disabled: probeState.status === 'loading' || settingsState.status === 'loading' || isSaving,
+              disabled: probeState.status === 'loading' || settingsState.status === 'loading' || settingsState.saving,
               onClick: handleRefreshAll,
             },
             probeState.status === 'error' ? t('probe.retry') : t('probe.refresh'),
@@ -1092,6 +1094,7 @@ export function SettingsSection({
             : null,
         ),
       ),
+      settingsState.readOnly ? h('p', { role: 'status', className: 'tg-dsh-cardSubtitle' }, t('settings.readOnly')) : null,
       settingsState.status === 'error'
         ? h(
             'div',
@@ -1544,6 +1547,34 @@ export function SettingsSection({
             }),
           ),
         ),
+        ...['repoHygieneEnabled', 'liveVerificationEnabled', 'protocolInjectEnabled'].map(key =>
+          h('div', { key, className: 'tg-dsh-settingRow' },
+            h('div', { className: 'tg-dsh-settingInfo' },
+              h('span', { className: 'tg-dsh-settingLabel' }, t('settings.guards.' + key)),
+              h('p', { className: 'tg-dsh-settingDesc' }, t('settings.guards.' + key + 'Hint'))),
+            renderToggleSwitch({ label: t('settings.guards.' + key), checked: settings.guards[key],
+              disabled: isSaving, onLabel: t('settings.toggleOn'), offLabel: t('settings.toggleOff'),
+              onToggle: () => void applyPatch({ guards: { [key]: !settings.guards[key] } }) }))),
+        h('div', { className: 'tg-dsh-workRow' },
+          ...[['dangerousGitMaxAskPerTurn', [0, 1, 2, 3]],
+            ['repoHygienePersonalPaths', ['remote_only', 'always', 'warn_only']]].map(([key, items]) =>
+            h('label', { key, className: 'tg-dsh-workField' }, t('settings.guards.' + key),
+              h('select', { className: 'tg-dsh-input', disabled: isSaving, value: settings.guards[key],
+                onChange: e => void applyPatch({ guards: { [key]: typeof items[0] === 'number'
+                  ? Number(e.target.value) : e.target.value } }) },
+              items.map(x => h('option', { key: x, value: x },
+                typeof x === 'number' ? x : t('settings.guards.' + x)))))),
+          ...[['commitReviewMinFiles', GUARD_LIMITS.minReviewFiles, GUARD_LIMITS.maxReviewFiles],
+            ['commitReviewMinLines', GUARD_LIMITS.minReviewLines, GUARD_LIMITS.maxReviewLines]].map(([key, min, max]) =>
+            h('label', { key, className: 'tg-dsh-workField' }, t('settings.guards.' + key),
+              h('input', { className: 'tg-dsh-input', key: settings.guards[key], type: 'number', min, max,
+                defaultValue: settings.guards[key], disabled: isSaving, onBlur: e => {
+                  const value = Number(e.target.value);
+                  e.target.value = String(settings.guards[key]);
+                  if (Number.isInteger(value) && value >= min && value <= max && settings.guards[key] !== value) {
+                    void applyPatch({ guards: { [key]: value } });
+                  }
+                } })))),
       ),
     ),
     h(

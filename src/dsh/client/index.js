@@ -20,6 +20,7 @@ import { createTranslator, registerTiangongLocale } from './i18n.js';
 import { installTiangongStyles } from './styles.js';
 import { installTiangongPluginPage, TiangongSidebarIcon } from './slots/PluginPage.js';
 import { MemoryTab } from './panels/MemoryTab.js';
+import { WorkbenchTab } from './panels/WorkbenchTab.js';
 import { UsageTab } from './panels/UsageTab.js';
 import { SearchTab } from './panels/SearchTab.js';
 import { DevServersTab } from './panels/DevServersTab.js';
@@ -552,6 +553,7 @@ function ProbeStatusCard({ connection, probeController, t }) {
 }
 
 function TiangongMainView({
+  ctx,
   connection,
   probeController,
   settingsController,
@@ -561,6 +563,11 @@ function TiangongMainView({
   t,
 }) {
   const [activeTab, setActiveTab] = React.useState('usage');
+  const [openFailed, setOpenFailed] = React.useState(false);
+  const open = id => {
+    setOpenFailed(false);
+    return Promise.resolve(onOpenSession(id)).then(ok => { if (!ok) setOpenFailed(true); });
+  };
   const settingsState = React.useSyncExternalStore(
     settingsController.subscribe,
     settingsController.getSnapshot,
@@ -576,11 +583,8 @@ function TiangongMainView({
     { id: 'memory', label: t('tabs.memory') },
     { id: 'search', label: t('tabs.search') },
     { id: 'devServers', label: t('tabs.devServers') },
+    ...['review', 'engineering', 'guards'].map(id => ({ id, label: t('tabs.' + id) })),
   ];
-
-  const handleMemoriesMutated = () => {
-    void memoryStatsController.refresh();
-  };
 
   return h(
     'div',
@@ -628,31 +632,37 @@ function TiangongMainView({
             className: 'tg-dsh-tab',
             'aria-selected': activeTab === tab.id,
             'aria-controls': `tg-dsh-tabpanel-${tab.id}`,
-            onClick: () => setActiveTab(tab.id),
+            onClick: () => { setOpenFailed(false); setActiveTab(tab.id); },
           },
           tab.label,
         )),
     ),
-    activeTab === 'usage'
+    h('div', { role: 'alert', hidden: !openFailed, className: openFailed ? 'tg-dsh-errorBox' : undefined }, openFailed ? t('usage.openFailed') : ''),
+    ['review', 'engineering', 'guards'].includes(activeTab)
+      ? h(WorkbenchTab, { key: activeTab, connection, t, kind: activeTab,
+          onMemoriesMutated: () => { void memoryStatsController.refresh(); } })
+      : activeTab === 'usage'
       ? h(UsageTab, {
+          ctx,
           connection,
           settings: settingsState?.data,
           t,
           onTodaySync: (todayData) => todayUsageController?.syncToday?.(todayData),
-          onOpenSession,
+          onOpenSession: open,
         })
       : activeTab === 'memory'
         ? h(MemoryTab, {
             connection,
             t,
             settings: settingsState?.data,
-            onMemoriesMutated: handleMemoriesMutated,
+            // 仅在写后的列表回读未完成时补查角标。
+            onMemoriesMutated: () => { void memoryStatsController.refresh(); },
             onStatsLoaded: (stats) => memoryStatsController?.syncStats?.(stats),
           })
         : activeTab === 'search'
           ? h(SearchTab, {
               connection,
-              onOpenSession,
+              onOpenSession: open,
               t,
             })
           : h(DevServersTab, {
@@ -729,6 +739,7 @@ function createLocaleSubscription(ctx) {
 }
 
 function TiangongMainRoot({
+  ctx,
   connection,
   probeController,
   settingsController,
@@ -747,6 +758,7 @@ function TiangongMainRoot({
     TiangongErrorBoundary,
     { t },
     h(TiangongMainView, {
+      ctx,
       connection,
       probeController,
       settingsController,
@@ -832,35 +844,22 @@ export function apply(ctx) {
 
       const t = createTranslator(ctx);
 
-      const handleOpenSession = (sessionId) => {
-        const sessions = getService(ctx, 'sessions');
-        if (sessionId && sessions && typeof sessions === 'object') {
-          try {
-            const switchSession = typeof sessions.open === 'function'
-              ? sessions.open(sessionId)
-              : (typeof sessions.select === 'function'
-                  ? sessions.select(sessionId)
-                  : (typeof sessions.selectSession === 'function'
-                      ? sessions.selectSession(sessionId)
-                      : (typeof sessions.setActive === 'function'
-                          ? sessions.setActive(sessionId)
-                          : (typeof sessions.activate === 'function'
-                              ? sessions.activate(sessionId)
-                              : undefined))));
-            if (switchSession && typeof switchSession.then === 'function') {
-              void switchSession.catch(() => {});
-            }
-          } catch {
-            // Ignore session switching errors and still return to conversation view.
-          }
-        }
-        const layout = getService(ctx, 'layout');
-        if (typeof layout?.selectPanel === 'function') {
-          layout.selectPanel(null);
-        }
+      const handleOpenSession = async sessionId => {
+        try {
+          const sessions = getService(ctx, 'sessions');
+          const method = ['open', 'select', 'selectSession', 'setActive', 'activate']
+            .find(name => typeof sessions?.[name] === 'function');
+          if (!method || !sessionId || disposed) return false;
+          const result = sessions[method](sessionId);
+          const switched = result?.then ? await result : result;
+          if (disposed || switched === false || switched?.ok === false) return false;
+          getService(ctx, 'layout')?.selectPanel?.(null);
+          return true;
+        } catch { return false; }
       };
 
       const renderMainPanel = () => h(TiangongMainRoot, {
+        ctx,
         connection,
         probeController,
         settingsController,

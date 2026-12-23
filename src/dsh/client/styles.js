@@ -7,6 +7,48 @@
 export const TIANGONG_STYLE_ID = 'tiangong-dsh-styles';
 
 export const TIANGONG_STYLES_CSS = String.raw`
+.tg-dsh-workStack, .tg-dsh-workItem, .tg-dsh-workField {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary);
+}
+.tg-dsh-workStack { gap: 16px; }
+.tg-dsh-coopGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.tg-dsh-coop summary { cursor: pointer; overflow-wrap: anywhere; }
+.tg-dsh-coop .tg-dsh-workRow > *, .tg-dsh-resources .tg-dsh-workRow > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.tg-dsh-coop .tg-dsh-usageMetaChip, .tg-dsh-resources .tg-dsh-usageMetaChip { white-space: normal; }
+.tg-dsh-coop details[open] > summary { margin-bottom: 10px; }
+.tg-dsh-coop summary:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); }
+
+.tg-dsh-workRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.tg-dsh-workItem {
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  padding-block: 12px;
+  align-items: stretch;
+}
+.tg-dsh-workField { gap: 6px; font-size: 13px; }
+.tg-dsh-workRow > .tg-dsh-workField { flex: 1 1 160px; }
+.tg-dsh-workField .tg-dsh-input { width: 100%; box-sizing: border-box; min-width: 0; }
+.tg-dsh-workField textarea { resize: vertical; min-height: 96px; }
+.tg-dsh-workText { white-space: pre-wrap; margin: 0; }
 .tg-dsh-sidebarIcon {
   display: block;
   flex: none;

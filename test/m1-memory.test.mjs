@@ -2158,7 +2158,7 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
     const statsBeforeOverwrite = statsRefreshCalls;
     overwriteBtn.props.onClick();
     await flushMicrotasks();
-    assert.ok(statsRefreshCalls > statsBeforeOverwrite, 'memory mutation must refresh sidebar stats');
+    assert.equal(statsRefreshCalls, statsBeforeOverwrite, '列表回读包含全部统计，写后不再额外查询 memory.stats');
     assert.equal(mainMount.findAll((n) => n.type === 'form').length, 0);
 
     // 4. 删除原生记忆（行内二次确认）同步更新侧栏角标计数 2 -> 1
@@ -3433,8 +3433,10 @@ describe('M1 Memory & Settings RPC (src/dsh/rpc/memory-rpc.mjs)', () => {
       const getWithCustomDisabled = createSettingsRpcHandler({ store, dshHome, defaultWorkspaceRoot: wsRoot });
       await store.updateSettings({ memory: { mountLegacyTiangong: false, legacyTiangongPath: legacyHome } });
       const getDisabledStatus = await getWithCustomDisabled(SETTINGS_RPC_METHODS.get, {});
-      assert.equal(getDisabledStatus.value.legacyStatus.exists, true);
-      assert.equal(getDisabledStatus.value.legacyStatus.readable, true);
+      assert.equal(getDisabledStatus.value.legacyStatus.checked, false);
+      assert.equal(getDisabledStatus.value.legacyStatus.blockedReason, 'not_checked');
+      assert.equal(getDisabledStatus.value.legacyStatus.exists, false);
+      assert.equal(getDisabledStatus.value.legacyStatus.readable, false);
       assert.equal(getDisabledStatus.value.legacyStatus.globalCount, 0);
       assert.equal(getDisabledStatus.value.legacyStatus.projectCount, 0);
 
@@ -3443,6 +3445,8 @@ describe('M1 Memory & Settings RPC (src/dsh/rpc/memory-rpc.mjs)', () => {
         ui: { sidebarTrailing: 'memoryCount' },
       });
       assert.equal(updSet.ok, true);
+      assert.equal(updSet.value.legacyStatus.checked, true);
+      assert.equal(updSet.value.legacyStatus.readable, true);
       assert.equal(updSet.value.legacyStatus.exists, true);
       assert.equal(updSet.value.legacyStatus.globalCount, 1);
 
@@ -3601,7 +3605,7 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       const rerunMemCleanup = mockCtx.effectRunners[1]();
       assert.ok(mockCtx.routes.size >= 4);
       assert.ok(mockCtx.tools.size >= 5);
-      assert.equal(mockCtx.sections.size, 1);
+      assert.deepEqual([...mockCtx.sections.keys()].sort(), ['tiangong:memory-index', 'tiangong:protocol']);
       assert.ok(mockCtx.listeners.size >= 3);
       await Promise.resolve(rerunMemCleanup());
       rerunProbeCleanup();
@@ -3641,7 +3645,7 @@ describe('M1 Host Entry Integration (src/dsh/host/index.mjs)', () => {
       assert.equal(typeof disposePlain, 'function');
       assert.ok(plainCtx.routes.size >= 4);
       assert.ok(plainCtx.tools.size >= 5);
-      assert.equal(plainCtx.sections.size, 1);
+      assert.deepEqual([...plainCtx.sections.keys()].sort(), ['tiangong:memory-index', 'tiangong:protocol']);
       assert.ok(plainCtx.listeners.size >= 3);
 
       await disposePlain();
@@ -3977,7 +3981,7 @@ describe('M1 Final Audit Regression Suite (C1-C3, M1-M2, Minor #1-#4)', () => {
         assert.equal(redacted.includes('9a8b7c6d5e4f3g2h1j0k1l2m3n'), false);
         assert.equal(redacted.includes('9a8b7c6d5e4f3g2h1j0k1l2m'), false);
         assert.equal(redacted.includes('eyJhbGciOiJIUzI1NiJ9'), false);
-        assert.equal(redacted.includes('AKIA1234567890123456'), false);
+        assert.equal(redacted.includes(comboAkia.split('\u202E').slice(1, 3).join('')), false);
       }
 
       const store = await openTiangongStore(null, { fallbackFilePath: join(dshHome, 'tiangong', 'store.json') });

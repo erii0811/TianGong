@@ -383,7 +383,7 @@ function createClientCtx(rpcHandler) {
   };
 }
 
-describe('W3 Client DevServersTab & 4-Tab Main Panel Integration', () => {
+describe('W3 Client DevServersTab & 7-Tab Main Panel Integration', () => {
   it('exposes all 12 .tg-dsh-dev* classes and warn/stopped status pill styles without hardcoded colors', () => {
     const requiredClasses = [
       '.tg-dsh-devTab',
@@ -410,7 +410,7 @@ describe('W3 Client DevServersTab & 4-Tab Main Panel Integration', () => {
     assert.equal(/\brgba?\s*\(/.test(TIANGONG_STYLES_CSS), false, 'Must not contain hardcoded rgb/rgba colors');
   });
 
-  it('renders 4 main tabs and exercises DevServersTab list, legacy readonly, start/stop, logs, adopt, secret draft preservation, and inline delete', async () => {
+  it('renders 7 main tabs and exercises DevServersTab list, legacy readonly, start/stop, logs, adopt, secret draft preservation, and inline delete', async () => {
     const { React, mount } = createMockReactHarness();
     const { exportsObj, requiredIds } = loadClientBundle(React);
     assert.deepEqual([...new Set(requiredIds)], ['react']);
@@ -539,11 +539,12 @@ describe('W3 Client DevServersTab & 4-Tab Main Panel Integration', () => {
     const mainMount = mount(() => React.createElement(mainEntry.component, mainEntry.meta.inject()));
     await flushMicrotasks();
 
-    // Verify 4 tabs exist
+    // Verify 7 tabs exist
     const tabBtns = findNodes(mainMount.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && String(n.props?.id || '').startsWith('tg-dsh-tab-'));
     assert.deepEqual(
       tabBtns.map((b) => b.props.id),
-      ['tg-dsh-tab-usage', 'tg-dsh-tab-memory', 'tg-dsh-tab-search', 'tg-dsh-tab-devServers'],
+      ['tg-dsh-tab-usage', 'tg-dsh-tab-memory', 'tg-dsh-tab-search', 'tg-dsh-tab-devServers',
+        'tg-dsh-tab-review', 'tg-dsh-tab-engineering', 'tg-dsh-tab-guards'],
     );
 
     // Switch to Dev Servers tab
@@ -551,7 +552,7 @@ describe('W3 Client DevServersTab & 4-Tab Main Panel Integration', () => {
     await flushMicrotasks();
 
     const initialText = collectText(mainMount.getTree());
-    assert.match(initialText, /v0\.2 · M0–M4/);
+    assert.match(initialText, /DSH 原生/);
     assert.match(initialText, /Web Vite/);
     assert.match(initialText, /Legacy API/);
     assert.match(initialText, /只读 · \.tiangong/);

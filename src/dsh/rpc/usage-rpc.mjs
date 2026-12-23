@@ -150,7 +150,11 @@ export function createUsageRpcHandler({
           if (typeof p.locale === 'string' && p.locale.trim()) {
             balOpts.locale = p.locale.trim();
           }
+          const generation = balSvc.generation?.();
           value = await balSvc.getBalance(balOpts);
+          if (value?.ok && generation !== balSvc.generation?.()) {
+            value = { ok: false, available: false, wallets: [], reason: 'account_changed', fetchedAt: Date.now() };
+          }
           break;
         }
         default: {

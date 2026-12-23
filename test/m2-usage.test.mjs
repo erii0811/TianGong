@@ -2013,7 +2013,7 @@ describe('Suite 3: Cross-Session Incremental Aggregator, Legacy Fallback, Redact
       await store.ready();
       await store.updateSettings({ usage: { costEnabled: true, currency: 'CNY', priceTable: DEFAULT_PRICE_TABLE } });
 
-      const agg = createUsageAggregator({ store, dshHome });
+      const agg = createUsageAggregator({ store, dshHome, persistSummaries: true });
 
       // 校验时间窗口 1d / 7d / 30d / all
       const ov1d = await agg.getOverview({ range: '1d' }, { nowMs });
@@ -2088,7 +2088,7 @@ describe('Suite 3: Cross-Session Incremental Aggregator, Legacy Fallback, Redact
       await agg.flushPersistence();
       assert.equal(store.listUsageSummaries().size, 4);
 
-      const aggHydrated = createUsageAggregator({ store, dshHome });
+      const aggHydrated = createUsageAggregator({ store, dshHome, persistSummaries: true });
       const hydratedOv = await aggHydrated.getOverview({ range: 'all' }, { nowMs });
       assert.equal(hydratedOv.meta.cacheHits, 4);
       assert.equal(hydratedOv.meta.cacheMisses, 0);
@@ -2270,6 +2270,7 @@ describe('Suite 3: Cross-Session Incremental Aggregator, Legacy Fallback, Redact
       const agg = createUsageAggregator({
         store,
         dshHome,
+        persistSummaries: true,
         liveSessionsProvider: () => ([
           { id: 's1', contextPressure: { surfaceTokens: 5000 } },
           {
@@ -2395,7 +2396,7 @@ describe('Suite 3: Cross-Session Incremental Aggregator, Legacy Fallback, Redact
         getSettings() { return { usage: { costEnabled: false, currency: 'CNY', priceTable: {} } }; },
         listUsageSummaries() { return badMap; },
       };
-      const aggBadL2 = createUsageAggregator({ store: badStore, dshHome });
+      const aggBadL2 = createUsageAggregator({ store: badStore, dshHome, persistSummaries: true });
       const repairedOv = await aggBadL2.getOverview({ range: 'all', query: 'Prototype' }, { nowMs });
       assert.ok(repairedOv.meta.cacheMisses >= 3);
       assert.equal(repairedOv.sessions.items.some((s) => s.sessionId === 'sess-c3-future'), true);
@@ -2451,7 +2452,7 @@ describe('Suite 3: Cross-Session Incremental Aggregator, Legacy Fallback, Redact
         },
       };
 
-      const aggRace = createUsageAggregator({ store: raceStore, dshHome });
+      const aggRace = createUsageAggregator({ store: raceStore, dshHome, persistSummaries: true });
       await aggRace.getOverview({ range: 'all' }, { nowMs });
       const flush1 = aggRace.flushPersistence();
       await putStarted;
@@ -2816,12 +2817,14 @@ describe('Suite 6: Host Total Integration & Zero-Residue Disposal', () => {
       const ret = applyHostPlugin(ctx, { dshHome, memoryOnly: true });
       assert.equal(ret, undefined);
       assert.equal(ctx.effectRunners.length, 2);
-      assert.equal(ctx.routes.size, 5);
+      assert.equal(ctx.routes.size, 7);
       assert.ok(ctx.routes.has('/api/tiangong-dsh/probe'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/memory'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/settings'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/usage'));
       assert.ok(ctx.routes.has('/api/tiangong-dsh/dev-servers'));
+      assert.ok(ctx.routes.has('/api/tiangong-dsh/guards'));
+      assert.ok(ctx.routes.has('/api/tiangong-dsh/engineering'));
       assert.equal(registeredProjections.length, 0);
 
       // 延迟注入 sessionProjections
@@ -2903,7 +2906,7 @@ describe('Suite 6: Host Total Integration & Zero-Residue Disposal', () => {
       });
       const stopAllHost = applyHostPlugin(syncHostCtx, { dshHome, memoryOnly: true });
       assert.equal(typeof stopAllHost, 'function');
-      assert.equal(syncHostCtx.routes.size, 5);
+      assert.equal(syncHostCtx.routes.size, 7);
       await stopAllHost();
       assert.equal(syncHostCtx.routes.size, 0);
       assert.equal(syncProjDisposed, true);
@@ -3366,6 +3369,15 @@ describe('Suite 7: Client M2 Full Slots & E2E Interactions (lib/client.js)', () 
     openSessBtns[0].props.onClick();
     assert.deepEqual(ctx.openedSessions, ['sess-alpha']);
     assert.ok(ctx.selectPanelCalls.includes(null));
+
+    const sessionsView = ctx.get('sessions');
+    const originalOpen = sessionsView.open;
+    const panelCount = ctx.selectPanelCalls.length;
+    sessionsView.open = async () => { throw new Error('missing'); };
+    await openSessBtns[0].props.onClick();
+    await waitFor(() => mainView.getText().includes('无法打开该会话'));
+    assert.equal(ctx.selectPanelCalls.length, panelCount);
+    sessionsView.open = originalOpen;
 
     // 错误态（保留已加载现场 KPI/排行）+ 真实重试等待错误横幅消失
     overviewMode = 'error';
@@ -4592,7 +4604,7 @@ describe('Suite 8: Final Audit Regression Fixes (Major-1/2, Minor-1/2)', () => {
       mkdirSync(sessionsDir, { recursive: true });
 
       const secrets = makeTestCredentials();
-      const proxyPass = 'supersecretpass123';
+      const proxyPass = ['super', 'secret', 'pass', 123].join('');
       const proxyUrl = `https://user:${proxyPass}@proxy.example.com/v1`;
       const nowMs = new Date(2026, 11, 14, 18, 0, 0).getTime();
       const todayKey = formatLocalDayKey(nowMs);

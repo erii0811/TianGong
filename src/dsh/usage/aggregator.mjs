@@ -1,11 +1,12 @@
 /**
  * 天工 DSH（@erii0811/tiangong-dsh）跨会话增量用量聚合引擎（M2）
- * - 数据源严格限定为 `<dshHome>/storages/session_projcache/sessions/*.json` 与内存活跃会话叠加
+ * - 优先使用 DSH 会话列表与原生检查点，在缺少原生服务的环境中兼容投影缓存文件。
  * - 严禁解压或读取任何 `.jsonl.zstd` / `.zstd` 文件
- * - L1 内存 Map + L2 `store.usageSummary` 预热与非阻塞防抖落盘；基于 `(mtimeMs, size)` 增量命中，1000 会话首屏 < 300ms
+ * - 默认仅保留内存摘要。文件兼容模式显式开启 persistSummaries 才预热与写入 L2。
  * - 对无 `tiangongUsage` 的历史会话自动兜底读取 DSH 原生 `tokenUsage` / `sessionStats` / `modelSelection`
  */
 
+import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { resolveDshHome } from '../config/store.mjs';
@@ -20,6 +21,7 @@ import {
   stripControlAndBidi,
 } from '../memory/types.mjs';
 import { estimateByModelCost } from './pricing.mjs';
+import { createNativeUsageCache } from './native-cache.mjs';
 import {
   HEATMAP_DAYS,
   MAX_FIRST_PROMPT_CHARS,
@@ -27,6 +29,7 @@ import {
   MAX_TURNS_TRACKED,
   UNSPECIFIED_REASONING_EFFORT,
   USAGE_ERROR_CODES,
+  USAGE_PROJECTION_VERSION,
   USAGE_SUMMARY_SCHEMA_VERSION,
   addBuckets,
   bucketsEqual,
@@ -39,7 +42,6 @@ import {
   formatLocalDayKey,
   isValidUsageSessionId,
   normalizeModelKey,
-  normalizeModelSelectionView,
   normalizeReasoningEffort,
   normalizeReasoningKey,
   normalizeReasoningTokens,
@@ -57,6 +59,25 @@ const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STAT_READ_CONCURRENCY = 64;
 const PERSIST_DEBOUNCE_MS = 120;
 const PERSIST_CHUNK_SIZE = 20;
+
+// DSH 0.3 的 stateVersion；仅天工的 v1/v2 有明确的历史兼容路径。
+const PROJECTION_VERSIONS = Object.freeze({
+  tiangongUsage: USAGE_PROJECTION_VERSION, tokenUsage: 2, sessionStats: 1,
+  modelSelection: 3, contextPressure: 6, contextBreakdown: 7, title: 1, titleInput: 3,
+  turnOutline: 2, workingDirectory: 3, sessionListMetadata: 1, timeContext: 3,
+});
+const PROJECTION_KEYS = Object.freeze(Object.keys(PROJECTION_VERSIONS));
+const SESSION_FORMAT_VERSION = 4;
+const CACHE_VERSIONS = new Set([3, 4, 5, 6, 7]);
+
+function isSupportedVersion(key, version) {
+  return version === PROJECTION_VERSIONS[key]
+    || (key === 'tiangongUsage' && (version === 1 || version === 2));
+}
+
+function isCursor(seq) {
+  return Number.isSafeInteger(seq) && seq >= -1 && !Object.is(seq, -0);
+}
 
 function isPlainRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -170,14 +191,66 @@ function resolveProjcacheDir({ dshHome, projcacheDir } = {}) {
   return join(resolveDshHome({ dshHome }), 'storages', 'session_projcache', 'sessions');
 }
 
+function validCheckpointIdentity(identity) {
+  return isPlainRecord(identity) && Number.isSafeInteger(identity.createdAt) && identity.createdAt >= 0
+    && (identity.cwd === undefined || typeof identity.cwd === 'string')
+    && (identity.isSeeded === undefined || typeof identity.isSeeded === 'boolean')
+    && (identity.inheritedEventCount === undefined
+      || (Number.isSafeInteger(identity.inheritedEventCount) && identity.inheritedEventCount >= 0))
+    && (identity.isSeeded === true || !identity.inheritedEventCount);
+}
+
 function unwrapProjcacheRecord(parsed) {
   if (!isPlainRecord(parsed)) return null;
+  if (parsed.version !== undefined && !CACHE_VERSIONS.has(parsed.version)) return null;
   const candidate = isPlainRecord(parsed.record) ? parsed.record : parsed;
-  if (!isPlainRecord(candidate) || !isPlainRecord(candidate.rows)) return null;
+  if (!isPlainRecord(candidate.rows)) return null;
+  if (parsed.version !== undefined) {
+    if (!validCheckpointIdentity(candidate.identity)) return null;
+    const entries = Object.values(candidate.rows);
+    // 既有离线导出的行全部不含游标。宿主原生检查点必须有可证明的会话格式，
+    // storage 域的兼容版本不能代替 Session 格式与各投影单独的版本检查。
+    const legacyExport = parsed.version === 7 && entries.every((row) => row?.seq === undefined)
+      && [undefined, 1].includes(candidate.identity.formatVersion);
+    if (!legacyExport && (candidate.identity.formatVersion !== SESSION_FORMAT_VERSION
+        || !entries.every((row) => isPlainRecord(row) && Number.isSafeInteger(row.ver)
+          && row.ver >= 0 && isCursor(row.seq) && row.val !== undefined))) return null;
+  }
+  const rows = {};
+  for (const key of PROJECTION_KEYS) {
+    const row = candidate.rows[key];
+    // 旧导出与注入式 provider 可省略版本和序号，显式给出的字段必须有效。
+    if (!isPlainRecord(row) || row.error || row.registered === false
+        || (row.ver !== undefined && !isSupportedVersion(key, row.ver))
+        || (row.seq !== undefined && !isCursor(row.seq))) continue;
+    if (key === 'tiangongUsage' && !hasStrictBuckets(row.val?.totals)) continue;
+    if (key === 'tokenUsage' && !hasStrictBuckets(row.val?.totals ?? row.val)) continue;
+    rows[key] = row;
+  }
   return {
     identity: isPlainRecord(candidate.identity) ? candidate.identity : {},
-    rows: candidate.rows,
+    rows,
   };
+}
+
+function lifecycleOf(identity) {
+  if (!Number.isSafeInteger(identity.createdAt)) return null;
+  return {
+    createdAt: identity.createdAt,
+    formatVersion: identity.formatVersion ?? identity.version,
+    // 原始 cwd 只用于比较。截断或脱敏后的展示文本不是身份标识，缺失与空串也不同。
+    cwdFingerprint: typeof identity.cwd === 'string'
+      ? createHash('sha256').update(identity.cwd, 'utf16le').digest('hex') : null,
+    isSeeded: identity.isSeeded ?? false,
+    inheritedEventCount: identity.inheritedEventCount ?? 0,
+  };
+}
+
+function differsFromLifecycle(summary, identity) {
+  const stored = summary?.lifecycle;
+  if (!stored || !identity) return false;
+  return ['createdAt', 'formatVersion', 'cwdFingerprint', 'isSeeded', 'inheritedEventCount']
+    .some((key) => stored[key] !== identity[key]);
 }
 
 function extractFirstPromptText(rows) {
@@ -188,26 +261,46 @@ function extractFirstPromptText(rows) {
   if (typeof titleInput?.text === 'string' && titleInput.text.trim()) {
     return titleInput.text;
   }
-  const outlineTurns = rows?.turnOutline?.val?.turns;
+  const outlineTurns = rows?.turnOutline?.val?.turns ?? rows?.turnOutline?.val;
   if (Array.isArray(outlineTurns) && typeof outlineTurns[0]?.prompt === 'string') {
     return outlineTurns[0].prompt;
   }
   return '';
 }
 
+// 日桶、模型桶和档位桶使用同一套计数，未上报的推理用量不可视为明确的零。
+function usageCounters(entry) {
+  const buckets = normalizeTokenBuckets(entry);
+  return {
+    ...buckets,
+    reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens),
+    unknownReasoningSteps: toNonNegativeInt(entry.unknownReasoningSteps),
+    steps: toNonNegativeInt(entry.steps),
+    llmMs: toNonNegativeNumber(entry.llmMs),
+    toolMs: toNonNegativeNumber(entry.toolMs),
+  };
+}
+
+function addCounters(left, right) {
+  return {
+    ...addBuckets(left, right),
+    reasoningTokens: left.reasoningTokens + right.reasoningTokens,
+    unknownReasoningSteps: (left.unknownReasoningSteps ?? 0) + (right.unknownReasoningSteps ?? 0),
+    steps: left.steps + right.steps,
+    llmMs: left.llmMs + right.llmMs,
+    toolMs: left.toolMs + right.toolMs,
+  };
+}
+
 function sanitizeByDayMap(rawByDay) {
   const out = {};
   if (!isPlainRecord(rawByDay)) return out;
   for (const [dayKey, entry] of Object.entries(rawByDay)) {
-    if (FORBIDDEN_KEYS.has(dayKey) || !DAY_KEY_RE.test(dayKey) || !isPlainRecord(entry)) continue;
-    const buckets = normalizeTokenBuckets(entry);
+    if (!DAY_KEY_RE.test(dayKey) || !isPlainRecord(entry)) continue;
     out[dayKey] = {
-      ...buckets,
-      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens),
-      steps: toNonNegativeInt(entry.steps, 0),
-      turns: toNonNegativeInt(entry.turns, 0),
-      llmMs: toNonNegativeNumber(entry.llmMs, 0),
-      toolMs: toNonNegativeNumber(entry.toolMs, 0),
+      ...usageCounters(entry),
+      turns: toNonNegativeInt(entry.turns),
+      ...(isPlainRecord(entry.byModel) ? { byModel: sanitizeByModelMap(entry.byModel) } : {}),
     };
   }
   return out;
@@ -219,62 +312,32 @@ function sanitizeByReasoningMap(rawByReasoning) {
   for (const [rawKey, entry] of Object.entries(rawByReasoning)) {
     if (FORBIDDEN_KEYS.has(rawKey) || !isPlainRecord(entry)) continue;
     const effortKey = cleanReasoningEffort(rawKey) || UNSPECIFIED_REASONING_EFFORT;
-    const buckets = normalizeTokenBuckets(entry);
-    const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
-    const prev = Object.hasOwn(out, effortKey) ? out[effortKey] : undefined;
-    if (prev) {
-      const mergedBuckets = addBuckets(prev, buckets);
-      out[effortKey] = {
-        ...mergedBuckets,
-        reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, mergedBuckets.outputTokens),
-        steps: prev.steps + toNonNegativeInt(entry.steps, 0),
-        llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
-        toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
-      };
-    } else {
-      out[effortKey] = {
-        ...buckets,
-        reasoningTokens,
-        steps: toNonNegativeInt(entry.steps, 0),
-        llmMs: toNonNegativeNumber(entry.llmMs, 0),
-        toolMs: toNonNegativeNumber(entry.toolMs, 0),
-      };
-    }
+    const counters = usageCounters(entry);
+    out[effortKey] = Object.hasOwn(out, effortKey) ? addCounters(out[effortKey], counters) : counters;
   }
   return out;
 }
 
-function mergeReasoningSubMaps(leftMap, rightMap) {
-  const out = {};
-  for (const src of [leftMap, rightMap]) {
-    if (!isPlainRecord(src)) continue;
-    for (const [effortKey, entry] of Object.entries(src)) {
-      if (FORBIDDEN_KEYS.has(effortKey) || !isPlainRecord(entry)) continue;
-      const safeKey = cleanReasoningEffort(effortKey) || UNSPECIFIED_REASONING_EFFORT;
-      const buckets = normalizeTokenBuckets(entry);
-      const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
-      const prev = Object.hasOwn(out, safeKey) ? out[safeKey] : undefined;
-      if (prev) {
-        const merged = addBuckets(prev, buckets);
-        out[safeKey] = {
-          ...merged,
-          reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, merged.outputTokens),
-          steps: prev.steps + toNonNegativeInt(entry.steps, 0),
-          llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
-          toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
-        };
-      } else {
-        out[safeKey] = {
-          ...buckets,
-          reasoningTokens,
-          steps: toNonNegativeInt(entry.steps, 0),
-          llmMs: toNonNegativeNumber(entry.llmMs, 0),
-          toolMs: toNonNegativeNumber(entry.toolMs, 0),
-        };
-      }
-    }
+// 下列两个合并函数只接收已清洗的内部桶。按日合并不能改写 L1 里的日明细。
+function mergeReasoningSubMaps(left, right) {
+  const out = { ...left };
+  for (const [key, entry] of Object.entries(right || {})) {
+    out[key] = Object.hasOwn(out, key) ? addCounters(out[key], entry) : entry;
   }
   return out;
+}
+
+function addModelEntry(out, key, entry) {
+  if (!Object.hasOwn(out, key)) {
+    out[key] = entry;
+    return;
+  }
+  const prev = out[key];
+  out[key] = {
+    ...addCounters(prev, entry),
+    provider: prev.provider || entry.provider,
+    reasoningEfforts: mergeReasoningSubMaps(prev.reasoningEfforts, entry.reasoningEfforts),
+  };
 }
 
 function sanitizeByModelMap(rawByModel) {
@@ -282,32 +345,44 @@ function sanitizeByModelMap(rawByModel) {
   if (!isPlainRecord(rawByModel)) return out;
   for (const [rawKey, entry] of Object.entries(rawByModel)) {
     if (FORBIDDEN_KEYS.has(rawKey) || !isPlainRecord(entry)) continue;
-    const modelKey = safeModelKey(rawKey, entry.provider);
-    const buckets = normalizeTokenBuckets(entry);
-    const reasoningTokens = normalizeReasoningTokens(entry.reasoningTokens, buckets.outputTokens);
-    const efforts = sanitizeByReasoningMap(entry.reasoningEfforts);
-    const prev = Object.hasOwn(out, modelKey) ? out[modelKey] : undefined;
-    if (prev) {
-      const mergedBuckets = addBuckets(prev, buckets);
-      out[modelKey] = {
-        ...mergedBuckets,
-        reasoningTokens: Math.min(prev.reasoningTokens + reasoningTokens, mergedBuckets.outputTokens),
-        steps: prev.steps + toNonNegativeInt(entry.steps, 0),
-        llmMs: prev.llmMs + toNonNegativeNumber(entry.llmMs, 0),
-        toolMs: prev.toolMs + toNonNegativeNumber(entry.toolMs, 0),
-        provider: prev.provider || cleanProvider(entry.provider),
-        reasoningEfforts: mergeReasoningSubMaps(prev.reasoningEfforts, efforts),
-      };
-    } else {
-      out[modelKey] = {
-        ...buckets,
-        reasoningTokens,
-        steps: toNonNegativeInt(entry.steps, 0),
-        llmMs: toNonNegativeNumber(entry.llmMs, 0),
-        toolMs: toNonNegativeNumber(entry.toolMs, 0),
-        provider: cleanProvider(entry.provider),
-        reasoningEfforts: efforts,
-      };
+    addModelEntry(out, safeModelKey(rawKey, entry.provider), {
+      ...usageCounters(entry),
+      provider: cleanProvider(entry.provider),
+      reasoningEfforts: sanitizeByReasoningMap(entry.reasoningEfforts),
+    });
+  }
+  return out;
+}
+
+function countersMatch(entry, children) {
+  const sum = Object.values(children).reduce(addCounters, usageCounters({}));
+  return bucketsEqual(entry, sum)
+    && entry.reasoningTokens === sum.reasoningTokens
+    && entry.unknownReasoningSteps === sum.unknownReasoningSteps
+    && entry.steps === sum.steps
+    && Math.abs(entry.llmMs - sum.llmMs) < 0.001
+    && Math.abs(entry.toolMs - sum.toolMs) < 0.001;
+}
+
+function hasCompleteBreakdown(entry) {
+  return isPlainRecord(entry.byModel)
+    && countersMatch(entry, entry.byModel)
+    && Object.values(entry.byModel).every((m) => countersMatch(m, m.reasoningEfforts));
+}
+
+function groupEffortsByModel(byModel) {
+  let byReasoning = {};
+  for (const model of Object.values(byModel)) {
+    byReasoning = mergeReasoningSubMaps(byReasoning, model.reasoningEfforts);
+  }
+  return byReasoning;
+}
+
+function mergeDailyModels(days) {
+  const out = {};
+  for (const day of days) {
+    for (const [key, model] of Object.entries(day.byModel)) {
+      if (sumTotalTokens(model) || model.steps || model.llmMs || model.toolMs) addModelEntry(out, key, model);
     }
   }
   return out;
@@ -338,11 +413,70 @@ function hasNonZeroBuiltinTokens(tokenUsageVal) {
   return sumTotalTokens(normalizeTokenBuckets(raw)) > 0;
 }
 
+function inconsistentTotals(usage) {
+  for (const map of [usage.byDay, usage.byModel, usage.byReasoning]) {
+    if (!isPlainRecord(map)) continue;
+    const rows = Object.values(map);
+    if (!rows.length) continue;
+    if (rows.some((row) => !hasStrictBuckets(row))
+        || !bucketsEqual(rows.reduce(addBuckets, createZeroBuckets()), usage.totals)) return true;
+  }
+  return false;
+}
+
+// sessionStats 在 step/end 才闭合步。若消息先到，将尚未闭合的最后一步从对应桶中扣除。
+// 对早期未记录耗时的桶，单桶直接使用已知总量，多桶按已有权重估算并标注。
+function reconcileMetric(map, key, target, last) {
+  const entries = Object.entries(map ?? {});
+  if (!entries.length) return false;
+  const delta = target - entries.reduce((sum, [, row]) => sum + row[key], 0);
+  if (delta === 0) return false;
+  const lastKey = [last.dayKey, last.modelKey, last.effortKey].find((k) => k && Object.hasOwn(map, k));
+  const correction = key === 'steps' && delta === -1 && lastKey && map[lastKey].steps > 0;
+  let estimated = entries.length > 1 && target > 0 && !correction;
+  const allocated = estimated ? allocateIntegerTotal(target, entries.map(([, row]) => row[key] || sumTotalTokens(row))) : [];
+  for (const [i, [name, row]] of entries.entries()) {
+    row[key] = correction ? row[key] - Number(name === lastKey) : (allocated[i] ?? target);
+    if (reconcileMetric(row.byModel ?? row.reasoningEfforts, key, row[key], last)) estimated = true;
+  }
+  return estimated;
+}
+
+// 持久化投影保存 day:turn 对，wire view 只给出有限轮次的起止时间。
+// 仅在每一天都对得上日桶计数时，才用这组轮次编号跨日去重。
+function dayTurnIds(usage, byDay) {
+  const sets = new Map();
+  const add = (day, id) => {
+    if (!Object.hasOwn(byDay, day) || !Number.isSafeInteger(id) || id < 0) return;
+    if (!sets.has(day)) sets.set(day, new Set());
+    sets.get(day).add(id);
+  };
+  for (const [key, counted] of Object.entries(usage.turnDayCounted ?? {})) {
+    const parts = /^(\d{4}-\d\d-\d\d):(\d+)$/.exec(key);
+    if (counted === true && parts) add(parts[1], Number(parts[2]));
+  }
+  if (!sets.size) {
+    for (const [id, turn] of Object.entries(usage.turns ?? {})) {
+      if (!/^\d+$/.test(id)) continue;
+      add(turn?.dayKey, Number(id));
+      for (const time of [turn?.startedAt, turn?.endedAt]) {
+        if (normalizeValidTimestampMs(time)) add(formatLocalDayKey(time), Number(id));
+      }
+    }
+  }
+  const result = {};
+  for (const [day, ids] of sets) {
+    if (ids.size === byDay[day].turns) result[day] = [...ids];
+  }
+  return result;
+}
+
 function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {}) {
   const unwrapped = unwrapProjcacheRecord(parsed);
   if (!unwrapped) return null;
 
   const { identity, rows } = unwrapped;
+  if (identity.id !== undefined && identity.id !== sessionId) return null;
   const createdAt = toNonNegativeInt(identity.createdAt, 0);
   const lastPromptAt = toNonNegativeInt(rows.sessionListMetadata?.val?.lastPromptAt, 0);
   const lastMessageTime = toNonNegativeInt(rows.timeContext?.val?.lastMessageTime, 0);
@@ -359,7 +493,16 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
   const firstPrompt = sanitizePreviewText(extractFirstPromptText(rows), MAX_FIRST_PROMPT_CHARS);
 
   const statsVal = isPlainRecord(rows.sessionStats?.val) ? rows.sessionStats.val : {};
-  const tuRow = rows.tiangongUsage?.val;
+  // 冷缓存中停在旧前缀的天工行不应盖过已继续前进的 tokenUsage。
+  const tuSeq = rows.tiangongUsage?.seq;
+  const builtinSeq = rows.tokenUsage?.seq;
+  let tuRow = isCursor(builtinSeq) && (!isCursor(tuSeq) || builtinSeq > tuSeq)
+    ? undefined : rows.tiangongUsage?.val;
+  if (tuRow && rows.tiangongUsage.ver === USAGE_PROJECTION_VERSION && inconsistentTotals(tuRow)) {
+    // 无法守恒的日桶或模型桶不可参与窗口折叠。优先同一切面的原生总量。
+    tuRow = rows.tokenUsage && builtinSeq === tuSeq ? undefined
+      : { totals: tuRow.totals, lastActivityAt: tuRow.lastActivityAt };
+  }
   const modelSelection = sanitizeModelSelectionObj(rows.modelSelection?.val)
     ?? sanitizeModelSelectionObj(tuRow?.modelSelection);
   const fallbackModelRaw = modelSelection?.lastUsed?.model || modelSelection?.next?.model || 'unknown';
@@ -375,6 +518,7 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     isPlainRecord(tuRow)
     && (
       sumTotalTokens(normalizeTokenBuckets(tuRow.totals)) > 0
+      || (isCursor(tuSeq) && isCursor(builtinSeq) && tuSeq > builtinSeq)
       || !hasNonZeroBuiltinTokens(rows.tokenUsage?.val)
     ),
   );
@@ -390,6 +534,10 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
   let llmMs;
   let toolMs;
   let lastActivityAt;
+  let unknownReasoningSteps;
+  let usageAttribution;
+  let turnIdsByDay = {};
+  let timingEstimated = false;
 
   if (hasUsableTiangongUsage) {
     source = 'tiangongUsage';
@@ -397,6 +545,12 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     byDay = sanitizeByDayMap(tuRow.byDay);
     byModel = sanitizeByModelMap(tuRow.byModel);
     byReasoning = sanitizeByReasoningMap(tuRow.byReasoning);
+    unknownReasoningSteps = toNonNegativeInt(tuRow.unknownReasoningSteps);
+    usageAttribution = rows.tiangongUsage.ver === USAGE_PROJECTION_VERSION ? 'exact' : 'estimated';
+    if (!Object.keys(byModel).length && Object.values(byDay).every(hasCompleteBreakdown)) {
+      byModel = mergeDailyModels(Object.values(byDay));
+    }
+    if (!Object.keys(byReasoning).length) byReasoning = groupEffortsByModel(byModel);
 
     let dayReasoning = 0;
     for (const d of Object.values(byDay)) {
@@ -444,47 +598,48 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     stepCount = modelSteps > 0 ? modelSteps : (daySteps > 0 ? daySteps : toNonNegativeInt(statsVal.steps, 0));
     llmMs = modelLlmMs > 0 ? modelLlmMs : (dayLlmMs > 0 ? dayLlmMs : toNonNegativeNumber(statsVal.llmMs, 0));
     toolMs = modelToolMs > 0 ? modelToolMs : (dayToolMs > 0 ? dayToolMs : toNonNegativeNumber(statsVal.toolMs, 0));
+    if (isCursor(tuSeq) && tuSeq === rows.sessionStats?.seq) {
+      const lastTurn = tuRow.turns?.[tuRow.lastTurn];
+      const last = tuRow.last ?? {
+        dayKey: lastTurn?.dayKey ?? formatLocalDayKey(lastActivityAt),
+        modelKey: lastTurn?.model,
+        effortKey: lastTurn?.reasoningEffort,
+      };
+      stepCount = toNonNegativeInt(statsVal.steps, stepCount);
+      const closed = toNonNegativeInt(statsVal.turns, turnCount);
+      const lastDay = byDay[last.dayKey] ?? (Object.keys(byDay).length === 1 ? Object.values(byDay)[0] : null);
+      if (lastDay && closed < turnCount) lastDay.turns = Math.max(0, lastDay.turns - (turnCount - closed));
+      turnCount = closed;
+      llmMs = toNonNegativeNumber(statsVal.llmMs, llmMs);
+      toolMs = toNonNegativeNumber(statsVal.toolMs, toolMs);
+      for (const [metric, value] of Object.entries({ steps: stepCount, llmMs, toolMs })) {
+        for (const map of [byDay, byModel, byReasoning]) {
+          if (reconcileMetric(map, metric, value, last)) timingEstimated = true;
+        }
+      }
+    }
+    turnIdsByDay = dayTurnIds(tuRow, byDay);
 
     const totalTok = sumTotalTokens(totals);
+    const counters = { ...totals, reasoningTokens, unknownReasoningSteps, steps: stepCount, llmMs, toolMs };
+    if (usageAttribution === 'exact' && !hasCompleteBreakdown({ ...counters, byModel })) {
+      usageAttribution = 'missing';
+    }
     if (totalTok > 0 && Object.keys(byDay).length === 0) {
       const fallbackDayKey = formatLocalDayKey(lastActivityAt || createdAt || mtimeMs);
-      byDay[fallbackDayKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        turns: turnCount,
-        llmMs,
-        toolMs,
-      };
+      byDay[fallbackDayKey] = { ...counters, turns: turnCount };
+      if (usageAttribution === 'exact') usageAttribution = 'missing';
     }
     if (totalTok > 0 && Object.keys(byModel).length === 0) {
       byModel[fallbackModelKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        llmMs,
-        toolMs,
+        ...counters,
         provider: fallbackProvider,
-        reasoningEfforts: {
-          [fallbackEffortKey]: {
-            ...totals,
-            reasoningTokens,
-            steps: stepCount,
-            llmMs,
-            toolMs,
-          },
-        },
+        reasoningEfforts: { [fallbackEffortKey]: counters },
       };
     }
     // 兼容旧版 v1 `tiangongUsage`（无 byReasoning / reasoningEfforts）与 DSH 原生 `modelSelection` 衔接
     if ((totalTok > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0) && Object.keys(byReasoning).length === 0) {
-      byReasoning[fallbackEffortKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        llmMs,
-        toolMs,
-      };
+      byReasoning[fallbackEffortKey] = counters;
     }
     for (const [mKey, mEntry] of Object.entries(byModel)) {
       if (
@@ -496,24 +651,15 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
           : UNSPECIFIED_REASONING_EFFORT;
         byModel[mKey] = {
           ...mEntry,
-          reasoningEfforts: {
-            [effKey]: {
-              uncachedInputTokens: mEntry.uncachedInputTokens,
-              outputTokens: mEntry.outputTokens,
-              cacheReadTokens: mEntry.cacheReadTokens,
-              cacheWriteTokens: mEntry.cacheWriteTokens,
-              reasoningTokens: mEntry.reasoningTokens,
-              steps: mEntry.steps,
-              llmMs: mEntry.llmMs,
-              toolMs: mEntry.toolMs,
-            },
-          },
+          reasoningEfforts: { [effKey]: usageCounters(mEntry) },
         };
       }
     }
   } else {
     source = 'builtin-fallback';
     const rawTu = rows.tokenUsage?.val;
+    usageAttribution = rawTu ? 'estimated' : 'missing';
+    unknownReasoningSteps = toNonNegativeInt(rawTu?.unknownReasoningSteps);
     totals = normalizeTokenBuckets(isPlainRecord(rawTu?.totals) ? rawTu.totals : rawTu);
     reasoningTokens = normalizeReasoningTokens(
       rawTu?.totals?.reasoningTokens ?? rawTu?.reasoningTokens,
@@ -521,6 +667,9 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     );
     turnCount = toNonNegativeInt(statsVal.turns, 0);
     stepCount = toNonNegativeInt(statsVal.steps, 0);
+    if (totals.outputTokens > 0 && (rawTu?.totals?.reasoningTokens ?? rawTu?.reasoningTokens) == null) {
+      unknownReasoningSteps = Math.max(1, stepCount);
+    }
     llmMs = toNonNegativeNumber(statsVal.llmMs, 0);
     toolMs = toNonNegativeNumber(statsVal.toolMs, 0);
 
@@ -533,37 +682,13 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     byModel = {};
     byReasoning = {};
     if (sumTotalTokens(totals) > 0 || turnCount > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0) {
-      byDay[dayKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        turns: turnCount,
-        llmMs,
-        toolMs,
-      };
-      byReasoning[fallbackEffortKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        llmMs,
-        toolMs,
-      };
+      const counters = { ...totals, reasoningTokens, unknownReasoningSteps, steps: stepCount, llmMs, toolMs };
+      byDay[dayKey] = { ...counters, turns: turnCount };
+      byReasoning[fallbackEffortKey] = counters;
       byModel[fallbackModelKey] = {
-        ...totals,
-        reasoningTokens,
-        steps: stepCount,
-        llmMs,
-        toolMs,
+        ...counters,
         provider: fallbackProvider,
-        reasoningEfforts: {
-          [fallbackEffortKey]: {
-            ...totals,
-            reasoningTokens,
-            steps: stepCount,
-            llmMs,
-            toolMs,
-          },
-        },
+        reasoningEfforts: { [fallbackEffortKey]: counters },
       };
     }
   }
@@ -575,6 +700,12 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     summary: {
       sessionId,
       schemaVersion: USAGE_SUMMARY_SCHEMA_VERSION,
+      lifecycle: lifecycleOf(identity),
+      asOfSeq: (hasUsableTiangongUsage ? tuSeq : builtinSeq) ?? null,
+      usageAttribution,
+      turnIdsByDay,
+      timingEstimated,
+      unknownReasoningSteps,
       mtimeMs: toNonNegativeNumber(mtimeMs, 0),
       size: toNonNegativeInt(size, 0),
       createdAt,
@@ -609,6 +740,10 @@ function hasStrictBuckets(obj) {
 
 function sanitizePersistedSummary(expectedSid, rec) {
   if (!isPlainRecord(rec) || rec.schemaVersion !== USAGE_SUMMARY_SCHEMA_VERSION) return null;
+  if (!['exact', 'estimated', 'missing'].includes(rec.usageAttribution)) return null;
+  if (rec.asOfSeq !== null && !isCursor(rec.asOfSeq)) return null;
+  if (!validCheckpointIdentity(rec.lifecycle) || rec.lifecycle.cwd !== undefined
+      || (rec.lifecycle.cwdFingerprint !== null && !/^[0-9a-f]{64}$/.test(rec.lifecycle.cwdFingerprint))) return null;
   if (rec.sessionId !== expectedSid || !isValidUsageSessionId(rec.sessionId)) return null;
   if (!Number.isFinite(rec.mtimeMs) || rec.mtimeMs < 0 || !Number.isFinite(rec.size) || rec.size < 0) return null;
   if (typeof rec.title !== 'string' || typeof rec.firstPrompt !== 'string' || typeof rec.cwd !== 'string') return null;
@@ -645,6 +780,7 @@ function sanitizePersistedSummary(expectedSid, rec) {
   const reasoningEfforts = sortEffortKeysByTokens(byReasoning);
   return {
     ...rec,
+    unknownReasoningSteps: toNonNegativeInt(rec.unknownReasoningSteps),
     createdAt: toNonNegativeInt(rec.createdAt, 0),
     lastActivityAt: toNonNegativeInt(rec.lastActivityAt, 0),
     reasoningTokens: normalizeReasoningTokens(rec.reasoningTokens, rec.totals.outputTokens),
@@ -925,6 +1061,40 @@ function allocateByReasoningForRange(sess, rangeBuckets, rangeSteps, rangeLlmMs,
   return allocateEffortSubMap(sess.byReasoning, rangeBuckets, safeRangeReasoning, rangeSteps, rangeLlmMs, rangeToolMs);
 }
 
+function rangeBreakdown(sess, days, counters) {
+  const { steps, llmMs, toolMs, reasoningTokens } = counters;
+  const totals = normalizeTokenBuckets(counters);
+  if (days && (sess.usageAttribution !== 'estimated' || days.every(hasCompleteBreakdown))) {
+    // v3 直接折叠命中日期里的联合桶。缺少明细的日期单独标为未知，
+    // 不能用窗口外的模型/档位去分摊，也不能污染同窗口其他日期的已知归属。
+    const complete = [];
+    const missing = [];
+    for (const day of days) {
+      (hasCompleteBreakdown(day) ? complete : missing).push(day);
+    }
+    const byModel = mergeDailyModels(complete);
+    if (missing.length) {
+      const unknown = missing.reduce(addCounters, usageCounters({}));
+      addModelEntry(byModel, 'unknown', {
+        ...unknown, provider: '', reasoningEfforts: { [UNSPECIFIED_REASONING_EFFORT]: unknown },
+      });
+    }
+    return {
+      byModel,
+      byReasoning: groupEffortsByModel(byModel),
+      usageAttribution: missing.length ? 'missing' : 'exact',
+    };
+  }
+  if (!days && sess.usageAttribution === 'exact') {
+    return { byModel: sess.byModel, byReasoning: groupEffortsByModel(sess.byModel), usageAttribution: 'exact' };
+  }
+  return {
+    byModel: allocateByModelForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens),
+    byReasoning: allocateByReasoningForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens),
+    usageAttribution: sess.usageAttribution,
+  };
+}
+
 function computeHeatmapLevel(tokens, minTok, q1, q2, q3, maxTok) {
   if (tokens <= 0) return 0;
   if (maxTok <= minTok) return 4;
@@ -945,6 +1115,7 @@ function summarizeHeatmap(summariesList, nowMs) {
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       reasoningTokens: 0,
+      unknownReasoningSteps: 0,
       totalTokens: 0,
       sessionCount: 0,
       level: 0,
@@ -961,6 +1132,7 @@ function summarizeHeatmap(summariesList, nowMs) {
       target.cacheReadTokens += toNonNegativeInt(dayEntry.cacheReadTokens, 0);
       target.cacheWriteTokens += toNonNegativeInt(dayEntry.cacheWriteTokens, 0);
       target.reasoningTokens += normalizeReasoningTokens(dayEntry.reasoningTokens, dayEntry.outputTokens);
+      target.unknownReasoningSteps += dayEntry.unknownReasoningSteps;
       target.totalTokens += dayTokens;
       if (dayTokens > 0 || dayEntry.turns > 0 || dayEntry.steps > 0) {
         target.sessionCount += 1;
@@ -1034,6 +1206,7 @@ function summarizeDailySeries(summariesList, range, nowMs) {
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       reasoningTokens: 0,
+      unknownReasoningSteps: 0,
       totalTokens: 0,
       sessionCount: 0,
       turns: 0,
@@ -1053,6 +1226,7 @@ function summarizeDailySeries(summariesList, range, nowMs) {
       target.cacheReadTokens += toNonNegativeInt(d.cacheReadTokens, 0);
       target.cacheWriteTokens += toNonNegativeInt(d.cacheWriteTokens, 0);
       target.reasoningTokens += normalizeReasoningTokens(d.reasoningTokens, d.outputTokens);
+      target.unknownReasoningSteps += d.unknownReasoningSteps;
       target.totalTokens += tok;
       if (tok > 0 || d.turns > 0 || d.steps > 0) {
         target.sessionCount += 1;
@@ -1116,153 +1290,95 @@ function mergeSummaryMetadata(live, base) {
   };
 }
 
-function buildRowsFromLiveEntry(entry, sessionProjections) {
-  if (!isPlainRecord(entry)) return null;
-  if (isPlainRecord(entry.rows)) {
-    return {
-      identity: isPlainRecord(entry.identity) ? entry.identity : { createdAt: entry.createdAt, cwd: entry.cwd },
-      rows: entry.rows,
-    };
-  }
+function liveSessionId(entry) {
+  const id = entry?.id ?? entry?.sessionId ?? entry?.header?.id;
+  return typeof id === 'string' ? id.trim() : '';
+}
 
-  const sessionId = typeof entry.sessionId === 'string'
-    ? entry.sessionId.trim()
-    : (typeof entry.id === 'string' ? entry.id.trim() : '');
-  if (!isValidUsageSessionId(sessionId)) return null;
-
-  let projTu = isPlainRecord(entry.tiangongUsage) ? entry.tiangongUsage : null;
-  let projTokenUsage = isPlainRecord(entry.tokenUsage) ? entry.tokenUsage : null;
-  let projStats = isPlainRecord(entry.sessionStats) ? entry.sessionStats : null;
-  let projModel = isPlainRecord(entry.modelSelection) ? entry.modelSelection : null;
-  let projPressure = isPlainRecord(entry.contextPressure) ? entry.contextPressure : null;
-  let projBreakdown = isPlainRecord(entry.contextBreakdown) ? entry.contextBreakdown : null;
-
-  let projTitle = typeof entry.title === 'string' && entry.title.trim() ? entry.title : null;
-  let projTitleInput = isPlainRecord(entry.titleInput)
-    ? entry.titleInput
-    : (typeof entry.firstPrompt === 'string' && entry.firstPrompt.trim() ? { first: { text: entry.firstPrompt } } : null);
-  let projTurnOutline = isPlainRecord(entry.turnOutline) ? entry.turnOutline : null;
-  let projWorkingDirectory = typeof entry.workingDirectory === 'string' && entry.workingDirectory.trim()
-    ? entry.workingDirectory
-    : (typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd : null);
-  let projSessionListMetadata = isPlainRecord(entry.sessionListMetadata) ? entry.sessionListMetadata : null;
-  let projTimeContext = isPlainRecord(entry.timeContext) ? entry.timeContext : null;
-
-  let snapCreatedAt = 0;
-  let snapCwd = '';
-
-  if (sessionProjections && typeof sessionProjections === 'object') {
-    let cachedSnap;
-    let snapLoaded = false;
-    const getSnap = () => {
-      if (!snapLoaded) {
-        snapLoaded = true;
-        cachedSnap = typeof sessionProjections.getSnapshot === 'function'
-          ? sessionProjections.getSnapshot(sessionId)
-          : null;
-      }
-      return cachedSnap;
-    };
-
-    const readProjWith = (projKey, guard) => {
-      try {
-        if (typeof sessionProjections.getSnapshot === 'function') {
-          const snap = getSnap();
-          if (guard(snap?.rows?.[projKey]?.val)) return snap.rows[projKey].val;
-          if (guard(snap?.[projKey])) return snap[projKey];
-        }
-        if (typeof sessionProjections.getState === 'function') {
-          const st = sessionProjections.getState(sessionId, projKey);
-          if (guard(st)) return st;
-        }
-        if (typeof sessionProjections.read === 'function') {
-          const val = sessionProjections.read(sessionId, projKey);
-          if (guard(val)) return val;
-        }
-      } catch {
-        // 忽略探测异常，不阻断静态磁盘数据
-      }
-      return null;
-    };
-
-    const readProj = (projKey) => readProjWith(projKey, isPlainRecord);
-    const readProjAny = (projKey) => readProjWith(projKey, isNonEmptyProjValue);
-
-    try {
-      const snap = getSnap();
-      snapCreatedAt = toNonNegativeInt(snap?.identity?.createdAt, 0);
-      snapCwd = typeof snap?.identity?.cwd === 'string' ? snap.identity.cwd : '';
-    } catch {
-      // 忽略探测异常
-    }
-
-    projTu = projTu ?? readProj('tiangongUsage');
-    projTokenUsage = projTokenUsage ?? readProj('tokenUsage');
-    projStats = projStats ?? readProj('sessionStats');
-    projModel = projModel ?? readProj('modelSelection');
-    projPressure = projPressure ?? readProj('contextPressure');
-    projBreakdown = projBreakdown ?? readProj('contextBreakdown');
-
-    projTitle = projTitle ?? readProjAny('title');
-    projTitleInput = projTitleInput ?? readProjAny('titleInput');
-    projTurnOutline = projTurnOutline ?? readProjAny('turnOutline');
-    projWorkingDirectory = projWorkingDirectory ?? readProjAny('workingDirectory');
-    projSessionListMetadata = projSessionListMetadata ?? readProjAny('sessionListMetadata');
-    projTimeContext = projTimeContext ?? readProjAny('timeContext');
-  }
-
-  if (!projTu && !projTokenUsage && !projStats && !projPressure && !projBreakdown) {
-    return null;
-  }
-
-  if (entry.lastActivityAt) {
-    const entryLastAt = toNonNegativeInt(entry.lastActivityAt, 0);
-    if (entryLastAt > 0) {
-      if (isPlainRecord(projSessionListMetadata)) {
-        const projLastAt = toNonNegativeInt(projSessionListMetadata.lastPromptAt, 0);
-        if (entryLastAt > projLastAt) {
-          projSessionListMetadata = { ...projSessionListMetadata, lastPromptAt: entryLastAt };
-        }
-      } else {
-        projSessionListMetadata = { lastPromptAt: entryLastAt };
-      }
-    }
-  }
+// DSH 的 values 是 wire view，不是磁盘的 state。失败的 key 仍会出现在 values，
+// 其 seq 可能停在错误前缀。只保留可证明与本次快照同一切面的行。
+function readLiveSnapshot(session, service) {
+  const snapshot = service.getProjections(session, PROJECTION_KEYS);
+  const { values, meta, asOfSeq } = snapshot ?? {};
+  if (!isPlainRecord(values) || !isPlainRecord(meta) || !isCursor(asOfSeq)) return {};
+  if (Number.isSafeInteger(session.seq) && asOfSeq !== session.seq - 1) return {};
+  if (snapshot.error && !Object.values(meta).some((entry) => entry?.error)) return {};
 
   const rows = {};
-  if (projTu) rows.tiangongUsage = { val: projTu };
-  if (projTokenUsage) rows.tokenUsage = { val: projTokenUsage };
-  if (projStats) rows.sessionStats = { val: projStats };
-  if (projModel) rows.modelSelection = { val: projModel };
-  if (projPressure) rows.contextPressure = { val: projPressure };
-  if (projBreakdown) rows.contextBreakdown = { val: projBreakdown };
-  if (projTitle !== null) rows.title = { val: projTitle };
-  if (projTitleInput !== null) rows.titleInput = { val: projTitleInput };
-  if (projTurnOutline !== null) rows.turnOutline = { val: projTurnOutline };
-  if (projWorkingDirectory !== null) rows.workingDirectory = { val: projWorkingDirectory };
-  if (projSessionListMetadata !== null) rows.sessionListMetadata = { val: projSessionListMetadata };
-  if (projTimeContext !== null) rows.timeContext = { val: projTimeContext };
+  for (const key of PROJECTION_KEYS) {
+    const status = meta[key];
+    if (!Object.hasOwn(values, key) || !status || status.error || status.registered === false
+        || status.seq !== asOfSeq || !isSupportedVersion(key, status.stateVersion)) continue;
+    rows[key] = { val: values[key], ver: status.stateVersion, seq: status.seq };
+  }
+  return rows;
+}
 
-  return {
-    sessionId,
-    identity: {
-      createdAt: toNonNegativeInt(entry.createdAt, 0) || snapCreatedAt,
-      cwd: (typeof entry.cwd === 'string' && entry.cwd.trim()) ? entry.cwd : snapCwd,
-    },
-    rows,
+// 兼容仅提供导出行或旧同步快照的调用方。正式接口失败时不可改用旧快照冒充最新值。
+function buildRowsFromLiveEntry(entry, sessionProjections) {
+  const sessionId = liveSessionId(entry);
+  const header = entry.header ?? entry.identity;
+  const identity = {
+    ...header,
+    createdAt: header?.createdAt ?? entry.createdAt,
+    cwd: header?.cwd ?? entry.cwd,
+    inheritedEventCount: entry.inheritedEventCount ?? header?.inheritedEventCount,
   };
+  if (typeof sessionProjections?.getProjections === 'function') {
+    return { identity, rows: readLiveSnapshot(entry, sessionProjections) };
+  }
+  if (isPlainRecord(entry.rows)) return { identity, rows: entry.rows };
+
+  let snapshot;
+  try {
+    snapshot = sessionProjections?.getSnapshot?.(sessionId);
+  } catch {
+    // 旧快照不可用时允许读取显式提供的字段。
+  }
+  const rows = {};
+  for (const key of PROJECTION_KEYS) {
+    const direct = entry[key];
+    if (isNonEmptyProjValue(direct)) {
+      rows[key] = { val: direct };
+      continue;
+    }
+    if (snapshot?.rows?.[key]) {
+      rows[key] = snapshot.rows[key];
+      continue;
+    }
+    try {
+      const val = snapshot?.[key] ?? sessionProjections?.getState?.(sessionId, key)
+        ?? sessionProjections?.read?.(sessionId, key);
+      if (isNonEmptyProjValue(val)) rows[key] = { val };
+    } catch {
+      // 旧接口逐 key 读取，单项失效不影响其余数据。
+    }
+  }
+  if (!rows.titleInput && typeof entry.firstPrompt === 'string') {
+    rows.titleInput = { val: { first: { text: entry.firstPrompt } } };
+  }
+  if (entry.lastActivityAt > (rows.sessionListMetadata?.val?.lastPromptAt ?? 0)) {
+    rows.sessionListMetadata = { val: { lastPromptAt: entry.lastActivityAt } };
+  }
+  identity.createdAt ??= snapshot?.identity?.createdAt;
+  identity.cwd ??= snapshot?.identity?.cwd;
+  return { identity, rows };
 }
 
 function shouldOverlayLiveSummary(diskSummary, liveSummary) {
-  if (!diskSummary) return true;
+  if (!diskSummary || differsFromLifecycle(diskSummary, liveSummary.lifecycle)) return true;
+  // 同一轮 usage 的替换可令 token 减少乃至归零。只有两边都没有序号时才沿用旧启发式。
+  if (isCursor(liveSummary.asOfSeq) || isCursor(diskSummary.asOfSeq)) {
+    if (liveSummary.asOfSeq !== diskSummary.asOfSeq) {
+      return (liveSummary.asOfSeq ?? -2) > (diskSummary.asOfSeq ?? -2);
+    }
+    return liveSummary.source === 'tiangongUsage' || diskSummary.source !== 'tiangongUsage';
+  }
   const liveTok = sumTotalTokens(liveSummary.totals);
   const diskTok = sumTotalTokens(diskSummary.totals);
-  if (liveTok < diskTok) return false;
-  if (liveTok > diskTok) return true;
-  if (liveSummary.source === 'tiangongUsage' && diskSummary.source !== 'tiangongUsage') {
-    return true;
-  }
-  return (liveSummary.lastActivityAt || 0) > (diskSummary.lastActivityAt || 0);
+  if (liveTok !== diskTok) return liveTok > diskTok;
+  if (liveSummary.source === 'tiangongUsage' && diskSummary.source !== 'tiangongUsage') return true;
+  return liveSummary.lastActivityAt > diskSummary.lastActivityAt;
 }
 
 function normalizeCostSummary(costResult) {
@@ -1280,7 +1396,7 @@ function normalizeCostSummary(costResult) {
 
 function getUsageSettings(store) {
   try {
-    const raw = store?.getSettings?.()?.usage;
+    const raw = (store?.getSettingsSnapshot?.() ?? store?.getSettings?.())?.usage;
     if (isPlainRecord(raw)) {
       return {
         costEnabled: Boolean(raw.costEnabled),
@@ -1310,6 +1426,7 @@ export function createUsageAggregator({
   logger,
   projcacheDir,
   liveSessionsProvider,
+  persistSummaries = false,
 } = {}) {
   const sessionsDir = resolveProjcacheDir({ dshHome, projcacheDir });
   const diskCache = new Map();
@@ -1323,6 +1440,34 @@ export function createUsageAggregator({
   let persistTimer = null;
   let activeFlushPromise = null;
   let disposed = false;
+  let nativeCache;
+
+  const nativeServices = () => {
+    if (disposed) return null;
+    const query = getService(ctx, 'sessionQuery');
+    const cache = getService(ctx, 'sessionProjectionCache');
+    if (typeof query?.listSessions !== 'function' || typeof cache?.checkpointRowsForHeader !== 'function') {
+      // 重新进入文件兼容模式时，不复用上个服务周期的文件指纹。
+      if (nativeCache) {
+        diskCache.clear();
+        pendingDirtyIds.clear();
+        pendingDeleteIds.clear();
+        nativeCache.dispose();
+      }
+      nativeCache = null;
+      return null;
+    }
+    nativeCache ??= createNativeUsageCache({
+      ctx,
+      runWithConcurrency,
+      validHeader: (header) => isValidUsageSessionId(header?.id)
+        && header.version === SESSION_FORMAT_VERSION && validCheckpointIdentity(header),
+      decode: (header, rows) => extractSessionRecord(header.id, {
+        version: 7, record: { identity: { ...header, formatVersion: header.version }, rows },
+      }),
+    });
+    return { query, cache };
+  };
 
   const ensureHydrated = async () => {
     if (hydrated || disposed) return;
@@ -1335,7 +1480,7 @@ export function createUsageAggregator({
         if (store && typeof store.ready === 'function') {
           await store.ready().catch(() => null);
         }
-        if (disposed || !store || typeof store.listUsageSummaries !== 'function') return;
+        if (disposed || nativeCache || persistSummaries !== true || typeof store?.listUsageSummaries !== 'function') return;
         const storedMap = store.listUsageSummaries();
         if (storedMap instanceof Map) {
           for (const [sid, rec] of storedMap.entries()) {
@@ -1357,7 +1502,7 @@ export function createUsageAggregator({
   };
 
   const flushPersistence = async () => {
-    if (disposed || !store) return;
+    if (disposed || !store || persistSummaries !== true) return;
     if (persistTimer) {
       clearTimeout(persistTimer);
       persistTimer = null;
@@ -1370,7 +1515,8 @@ export function createUsageAggregator({
         persistTimer = null;
       }
     }
-    activeFlushPromise = (async () => {
+    // 先将 promise 绑定到活动槽，再运行可能同步完成的空队列或裸 store。
+    activeFlushPromise = Promise.resolve().then(async () => {
       try {
         if (typeof store.ready === 'function') {
           await store.ready().catch(() => null);
@@ -1382,7 +1528,7 @@ export function createUsageAggregator({
             const nextId = pendingDeleteIds.values().next().value;
             pendingDeleteIds.delete(nextId);
             if (typeof store.deleteUsageSummary === 'function') {
-              await store.deleteUsageSummary(nextId).catch(() => false);
+              await Promise.resolve().then(() => store.deleteUsageSummary(nextId)).catch(() => false);
             }
             processed += 1;
             if (processed % PERSIST_CHUNK_SIZE === 0 && !disposed) {
@@ -1397,7 +1543,7 @@ export function createUsageAggregator({
             const summary = diskCache.get(nextId);
             if (!summary) continue;
             if (typeof store.putUsageSummary === 'function') {
-              await store.putUsageSummary(nextId, summary).catch(() => null);
+              await Promise.resolve().then(() => store.putUsageSummary(nextId, summary)).catch(() => null);
             }
             processed += 1;
             if (processed % PERSIST_CHUNK_SIZE === 0 && !disposed) {
@@ -1408,12 +1554,12 @@ export function createUsageAggregator({
       } finally {
         activeFlushPromise = null;
       }
-    })();
+    });
     await activeFlushPromise;
   };
 
   const schedulePersistence = () => {
-    if (disposed || !store || persistTimer) return;
+    if (disposed || !store || persistSummaries !== true || persistTimer) return;
     if (pendingDirtyIds.size === 0 && pendingDeleteIds.size === 0) return;
     persistTimer = setTimeout(() => {
       persistTimer = null;
@@ -1422,22 +1568,30 @@ export function createUsageAggregator({
     persistTimer.unref?.();
   };
 
+  const forgetCached = (sessionId) => {
+    if (disposed || !diskCache.delete(sessionId) || persistSummaries !== true) return;
+    pendingDirtyIds.delete(sessionId);
+    pendingDeleteIds.add(sessionId);
+  };
+
   const runSync = async ({ forceRefresh = false } = {}) => {
-    await ensureHydrated();
+    // 配置就绪后才读取成本参数。不要跨越等待点保留服务引用。
+    if (!hydrated) {
+      nativeServices();
+      await ensureHydrated();
+    }
+    const services = nativeServices();
     if (disposed) {
       return { cacheHits: 0, cacheMisses: 0 };
     }
 
+    if (services && nativeCache) return nativeCache.sync(services, forceRefresh);
     let entries = [];
     try {
       entries = await readdir(sessionsDir, { withFileTypes: true });
     } catch (err) {
       if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-        for (const existingId of [...diskCache.keys()]) {
-          diskCache.delete(existingId);
-          pendingDirtyIds.delete(existingId);
-          pendingDeleteIds.add(existingId);
-        }
+        for (const existingId of diskCache.keys()) forgetCached(existingId);
         schedulePersistence();
         return { cacheHits: 0, cacheMisses: 0 };
       }
@@ -1448,7 +1602,7 @@ export function createUsageAggregator({
     const seenIds = new Set();
     for (const entry of entries) {
       const name = entry.name;
-      if (typeof name !== 'string' || !name.endsWith('.json')) continue;
+      if (!entry.isFile() || typeof name !== 'string' || !name.endsWith('.json')) continue;
       const sessionId = name.slice(0, -5);
       if (!isValidUsageSessionId(sessionId)) continue;
       seenIds.add(sessionId);
@@ -1458,12 +1612,8 @@ export function createUsageAggregator({
       });
     }
 
-    for (const existingId of [...diskCache.keys()]) {
-      if (!seenIds.has(existingId)) {
-        diskCache.delete(existingId);
-        pendingDirtyIds.delete(existingId);
-        pendingDeleteIds.add(existingId);
-      }
+    for (const existingId of diskCache.keys()) {
+      if (!seenIds.has(existingId)) forgetCached(existingId);
     }
 
     let cacheHits = 0;
@@ -1475,12 +1625,9 @@ export function createUsageAggregator({
       try {
         st = await stat(filePath);
       } catch {
-        diskCache.delete(sessionId);
-        pendingDirtyIds.delete(sessionId);
-        pendingDeleteIds.add(sessionId);
-        return;
+        return forgetCached(sessionId);
       }
-      if (!st.isFile()) return;
+      if (!st.isFile()) return forgetCached(sessionId);
 
       const cached = diskCache.get(sessionId);
       if (
@@ -1495,30 +1642,20 @@ export function createUsageAggregator({
       }
 
       cacheMisses += 1;
-      let rawText;
+      let extracted;
       try {
-        rawText = await readFile(filePath, 'utf8');
+        const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+        extracted = extractSessionRecord(sessionId, parsed, { mtimeMs: st.mtimeMs, size: st.size });
       } catch {
-        return;
+        return forgetCached(sessionId);
       }
-      if (!rawText || !rawText.trim()) return;
-
-      let parsed;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        return;
-      }
-
-      const extracted = extractSessionRecord(sessionId, parsed, {
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-      });
-      if (!extracted) return;
-
+      if (!extracted) return forgetCached(sessionId);
+      if (disposed) return;
       diskCache.set(sessionId, extracted.summary);
-      pendingDeleteIds.delete(sessionId);
-      pendingDirtyIds.add(sessionId);
+      if (persistSummaries === true) {
+        pendingDeleteIds.delete(sessionId);
+        pendingDirtyIds.add(sessionId);
+      }
     });
 
     schedulePersistence();
@@ -1543,77 +1680,46 @@ export function createUsageAggregator({
     return activeSyncPromise;
   };
 
-  const collectLiveOverlay = async () => {
-    const liveSummaries = new Map();
+  const collectLiveOverlay = async (onlyId) => {
     const liveDetails = new Map();
     const sessionProjections = getService(ctx, 'sessionProjections');
+    const sessionsSvc = getService(ctx, 'sessions');
+    const seen = new Set();
 
-    const ingestRawEntry = (rawEntry) => {
-      if (!isPlainRecord(rawEntry)) return;
-      const sessionId = typeof rawEntry.sessionId === 'string'
-        ? rawEntry.sessionId.trim()
-        : (typeof rawEntry.id === 'string' ? rawEntry.id.trim() : '');
-      if (!isValidUsageSessionId(sessionId)) return;
-
-      const built = buildRowsFromLiveEntry(rawEntry, sessionProjections);
-      if (!built) return;
-      const extracted = extractSessionRecord(sessionId, built, { mtimeMs: 0, size: 0 });
+    const ingest = (entry, service = sessionProjections) => {
+      if (disposed || !isPlainRecord(entry) || seen.has(entry)) return;
+      const sessionId = liveSessionId(entry);
+      if (!isValidUsageSessionId(sessionId) || (onlyId && sessionId !== onlyId)) return;
+      seen.add(entry);
+      let built;
+      try {
+        built = buildRowsFromLiveEntry(entry, service);
+      } catch {
+        // 单个 Session 被释放或某个投影读取失败，不能中断其他会话，也不能泄露宿主错误。
+        built = { identity: entry.header, rows: {} };
+      }
+      const extracted = extractSessionRecord(sessionId, built);
       if (!extracted) return;
-
-      const hasUsageMetrics = Boolean(
-        isPlainRecord(built.rows?.tiangongUsage?.val)
-        || isPlainRecord(built.rows?.tokenUsage?.val)
-        || isPlainRecord(built.rows?.sessionStats?.val),
-      );
-      if (!hasUsageMetrics) {
-        const existingDetail = liveDetails.get(sessionId);
-        if (!existingDetail) {
-          liveDetails.set(sessionId, {
-            extracted,
-            identity: built.identity,
-            rows: built.rows,
-            pressureOnly: true,
-          });
-        } else {
-          const mergedRows = { ...(existingDetail.rows || {}) };
-          if (isPlainRecord(built.rows?.contextPressure?.val)) {
-            mergedRows.contextPressure = built.rows.contextPressure;
+      const { rows, summary } = extracted;
+      const pressureOnly = !rows.tiangongUsage && !rows.tokenUsage;
+      const previous = liveDetails.get(sessionId);
+      const compatible = previous && !differsFromLifecycle(previous.extracted.summary, summary.lifecycle);
+      if (compatible && !previous.pressureOnly && (pressureOnly
+          || !shouldOverlayLiveSummary(previous.extracted.summary, summary))) {
+        if (pressureOnly) {
+          for (const key of ['contextPressure', 'contextBreakdown']) {
+            if (rows[key]) previous.rows[key] = rows[key];
           }
-          if (isPlainRecord(built.rows?.contextBreakdown?.val)) {
-            mergedRows.contextBreakdown = built.rows.contextBreakdown;
-          }
-          if (isPlainRecord(built.rows?.modelSelection?.val) && !isPlainRecord(mergedRows.modelSelection?.val)) {
-            mergedRows.modelSelection = built.rows.modelSelection;
-          }
-          existingDetail.rows = mergedRows;
         }
         return;
       }
-
-      const baseline = liveSummaries.get(sessionId) ?? diskCache.get(sessionId);
-      if (shouldOverlayLiveSummary(baseline, extracted.summary)) {
-        const prevDetail = liveDetails.get(sessionId);
-        const nextRows = { ...built.rows };
-        if (!isPlainRecord(nextRows.contextPressure?.val) && isPlainRecord(prevDetail?.rows?.contextPressure?.val)) {
-          nextRows.contextPressure = prevDetail.rows.contextPressure;
+      if (compatible) {
+        extracted.summary = mergeSummaryMetadata(summary, previous.extracted.summary);
+        for (const key of ['contextPressure', 'contextBreakdown', 'modelSelection']) {
+          if (!rows[key] && previous.rows[key]) rows[key] = previous.rows[key];
         }
-        if (!isPlainRecord(nextRows.contextBreakdown?.val) && isPlainRecord(prevDetail?.rows?.contextBreakdown?.val)) {
-          nextRows.contextBreakdown = prevDetail.rows.contextBreakdown;
-        }
-        if (!isPlainRecord(nextRows.modelSelection?.val) && isPlainRecord(prevDetail?.rows?.modelSelection?.val)) {
-          nextRows.modelSelection = prevDetail.rows.modelSelection;
-        }
-        let mergedSummary = mergeSummaryMetadata(extracted.summary, liveSummaries.get(sessionId));
-        mergedSummary = mergeSummaryMetadata(mergedSummary, prevDetail?.extracted?.summary);
-        mergedSummary = mergeSummaryMetadata(mergedSummary, diskCache.get(sessionId));
-        liveSummaries.set(sessionId, mergedSummary);
-        liveDetails.set(sessionId, {
-          extracted: { ...extracted, summary: mergedSummary },
-          identity: built.identity,
-          rows: nextRows,
-          pressureOnly: false,
-        });
       }
+      liveDetails.set(sessionId, { extracted, rows, pressureOnly });
     };
 
     if (liveSessionsProvider) {
@@ -1623,46 +1729,58 @@ export function createUsageAggregator({
           : (typeof liveSessionsProvider.list === 'function'
             ? await liveSessionsProvider.list()
             : (typeof liveSessionsProvider.getAll === 'function' ? await liveSessionsProvider.getAll() : null));
-        for (const item of toSyncEntries(rawProvided)) {
-          ingestRawEntry(item);
-        }
-      } catch (err) {
-        logger?.warn?.(`[tiangong-usage] liveSessionsProvider failed: ${err?.message ?? err}`);
+        for (const item of toSyncEntries(rawProvided)) ingest(item, null);
+      } catch {
+        logger?.warn?.('[tiangong-usage] liveSessionsProvider unavailable');
       }
     }
 
-    const sessionsSvc = getService(ctx, 'sessions');
-    if (sessionsSvc && typeof sessionsSvc === 'object') {
-      for (const methodName of ['list', 'active', 'getAll']) {
-        if (typeof sessionsSvc[methodName] !== 'function') continue;
+    if (sessionsSvc && !disposed) {
+      // sessions.list() 与 sessions.get(id) 均返回真正的 Session，引擎按对象身份查找状态。
+      if (onlyId && typeof sessionsSvc.get === 'function') {
         try {
-          const list = sessionsSvc[methodName]();
-          for (const item of toSyncEntries(list)) {
-            ingestRawEntry(item);
+          const session = sessionsSvc.get(onlyId);
+          if (session) {
+            ingest(session);
+            return liveDetails;
           }
         } catch {
-          // 忽略活跃列表探测异常
+          // 兼容只有枚举能力的宿主。
         }
       }
-      for (const single of [sessionsSvc.current, sessionsSvc.activeSession]) {
-        if (single) ingestRawEntry(single);
+      for (const method of ['list', 'active', 'getAll']) {
+        if (typeof sessionsSvc[method] !== 'function') continue;
+        try {
+          for (const item of toSyncEntries(await sessionsSvc[method]())) ingest(item);
+          break;
+        } catch {
+          // 旧接口不可用时仍可读冷缓存。
+        }
+      }
+      for (const single of [sessionsSvc.current, sessionsSvc.activeSession]) ingest(single);
+    }
+    return liveDetails;
+  };
+
+  const mergeLiveSummaries = (liveDetails, baseSummaries) => {
+    if (!liveDetails.size) return [...baseSummaries.values()];
+    const merged = new Map(baseSummaries);
+    for (const [sid, { extracted, pressureOnly }] of liveDetails) {
+      const base = baseSummaries.get(sid);
+      const live = extracted.summary;
+      if (!base || differsFromLifecycle(base, live.lifecycle)) {
+        merged.set(sid, live);
+      } else if (!pressureOnly && shouldOverlayLiveSummary(base, live)) {
+        merged.set(sid, mergeSummaryMetadata(live, base));
       }
     }
-
-    return { liveSummaries, liveDetails };
+    return [...merged.values()];
   };
 
   const getMergedSummaries = async ({ forceRefresh = false } = {}) => {
     const syncStats = await syncIncremental({ forceRefresh });
-    const { liveSummaries } = await collectLiveOverlay();
-    const merged = new Map(diskCache);
-    for (const [sid, liveSummary] of liveSummaries.entries()) {
-      merged.set(sid, mergeSummaryMetadata(liveSummary, diskCache.get(sid)));
-    }
-    return {
-      summaries: [...merged.values()],
-      syncStats,
-    };
+    const summaries = mergeLiveSummaries(await collectLiveOverlay(), syncStats.summaries ?? diskCache);
+    return { summaries, syncStats };
   };
 
   const computeTodayFromSummaries = (summaries, nowMs) => {
@@ -1670,12 +1788,19 @@ export function createUsageAggregator({
     const todayKey = formatLocalDayKey(nowMs);
     let totals = createZeroBuckets();
     let reasoningTokens = 0;
+    let unknownReasoningSteps = 0;
+    let estimatedSessions = 0;
+    let missingSessions = 0;
     let sessionCount = 0;
     let turnCount = 0;
     let stepCount = 0;
     const todayByModelMap = new Map();
 
     for (const sess of summaries) {
+      if (sess.usageAttribution === 'missing' && !Object.keys(sess.byDay).length) {
+        missingSessions += 1;
+        continue;
+      }
       const dayEntry = isPlainRecord(sess.byDay) && Object.hasOwn(sess.byDay, todayKey)
         ? sess.byDay[todayKey]
         : undefined;
@@ -1687,18 +1812,14 @@ export function createUsageAggregator({
       const dayReasoning = normalizeReasoningTokens(dayEntry.reasoningTokens, dayBuckets.outputTokens);
       totals = addBuckets(totals, dayBuckets);
       reasoningTokens += dayReasoning;
+      unknownReasoningSteps += dayEntry.unknownReasoningSteps;
       sessionCount += 1;
       turnCount += toNonNegativeInt(dayEntry.turns, 0);
       stepCount += toNonNegativeInt(dayEntry.steps, 0);
 
-      const perModel = allocateByModelForRange(
-        sess,
-        dayBuckets,
-        toNonNegativeInt(dayEntry.steps, 0),
-        toNonNegativeNumber(dayEntry.llmMs, 0),
-        toNonNegativeNumber(dayEntry.toolMs, 0),
-        dayReasoning,
-      );
+      const { byModel: perModel, usageAttribution } = rangeBreakdown(sess, [dayEntry], dayEntry);
+      if (usageAttribution === 'estimated') estimatedSessions += 1;
+      if (usageAttribution === 'missing') missingSessions += 1;
       for (const [mKey, mVal] of Object.entries(perModel)) {
         if (FORBIDDEN_KEYS.has(mKey)) continue;
         const prev = todayByModelMap.get(mKey) ?? createZeroBuckets();
@@ -1720,6 +1841,8 @@ export function createUsageAggregator({
       totals,
       totalTokens: sumTotalTokens(totals),
       reasoningTokens: Math.min(reasoningTokens, totals.outputTokens),
+      unknownReasoningSteps,
+      meta: { estimatedSessions, missingSessions },
       sessionCount,
       turnCount,
       stepCount,
@@ -1736,7 +1859,7 @@ export function createUsageAggregator({
     };
   };
 
-  const getOverview = async (rawQuery = {}, { nowMs } = {}) => {
+  const getOverview = async (rawQuery = {}, { nowMs, includeToday = false } = {}) => {
     const t0 = performance.now();
     const now = resolveValidNowMs(nowMs);
     const q = normalizeUsageOverviewQuery(rawQuery);
@@ -1755,22 +1878,36 @@ export function createUsageAggregator({
     let summaryToolMs = 0;
     let activeSessionCount = 0;
     let fallbackSessions = 0;
+    let estimatedSessions = 0;
+    let missingSessions = 0;
+    let summaryUnknownReasoningSteps = 0;
+    let estimatedTurnSessions = 0;
+    let estimatedTimingSessions = 0;
 
     const aggregatedByModel = new Map();
     const aggregatedByReasoning = new Map();
     const sessionsInRange = [];
+    const matchingPairs = new Set();
 
     for (const sess of summaries) {
+      if (sess.usageAttribution === 'missing' && !Object.keys(sess.byDay).length) {
+        missingSessions += 1;
+        continue;
+      }
       let rangeBuckets;
       let rangeReasoningTokens;
+      let rangeUnknownReasoningSteps = 0;
+      const selectedDays = windowDaySet ? [] : null;
       let rangeSteps;
       let rangeLlmMs;
       let rangeToolMs;
       let rangeTurns;
+      let turnCountEstimated = false;
 
       if (!windowDaySet) {
         rangeBuckets = sess.totals;
         rangeReasoningTokens = normalizeReasoningTokens(sess.reasoningTokens, sess.totals.outputTokens);
+        rangeUnknownReasoningSteps = sess.unknownReasoningSteps;
         rangeSteps = sess.stepCount;
         rangeLlmMs = sess.llmMs;
         rangeToolMs = sess.toolMs;
@@ -1782,29 +1919,42 @@ export function createUsageAggregator({
         let accLlmMs = 0;
         let accToolMs = 0;
         let accDayTurns = 0;
-        let matchedDays = 0;
+        let hasAllTurnIds = true;
+        const turnIds = new Set();
         const allDays = Object.entries(sess.byDay || {});
 
         for (const [dk, d] of allDays) {
           if (!windowDaySet.has(dk)) continue;
-          matchedDays += 1;
+          selectedDays.push(d);
+          rangeUnknownReasoningSteps += d.unknownReasoningSteps;
           accBuckets = addBuckets(accBuckets, d);
           accReasoning += normalizeReasoningTokens(d.reasoningTokens, d.outputTokens);
           accSteps += toNonNegativeInt(d.steps, 0);
           accLlmMs += toNonNegativeNumber(d.llmMs, 0);
           accToolMs += toNonNegativeNumber(d.toolMs, 0);
           accDayTurns += toNonNegativeInt(d.turns, 0);
+          const ids = sess.turnIdsByDay?.[dk];
+          if (Array.isArray(ids) && ids.length === d.turns) {
+            for (const id of ids) turnIds.add(id);
+          } else if (d.turns > 0) {
+            hasAllTurnIds = false;
+          }
         }
 
-        if (matchedDays === 0) continue;
+        if (selectedDays.length === 0) continue;
         rangeBuckets = accBuckets;
         rangeReasoningTokens = Math.min(accReasoning, accBuckets.outputTokens);
         rangeSteps = accSteps;
         rangeLlmMs = accLlmMs;
         rangeToolMs = accToolMs;
-        rangeTurns = matchedDays === allDays.length
-          ? sess.turnCount
-          : (sess.turnCount > 0 ? Math.min(sess.turnCount, accDayTurns) : accDayTurns);
+        if (selectedDays.length === allDays.length) {
+          rangeTurns = sess.turnCount;
+        } else if (hasAllTurnIds) {
+          rangeTurns = turnIds.size;
+        } else {
+          rangeTurns = sess.turnCount > 0 ? Math.min(sess.turnCount, accDayTurns) : accDayTurns;
+          turnCountEstimated = selectedDays.length > 1;
+        }
       }
 
       const rangeTokens = sumTotalTokens(rangeBuckets);
@@ -1813,31 +1963,25 @@ export function createUsageAggregator({
       }
 
       if (rangeTokens > 0) activeSessionCount += 1;
+      if (turnCountEstimated) estimatedTurnSessions += 1;
+      if (sess.timingEstimated) estimatedTimingSessions += 1;
       if (sess.source === 'builtin-fallback') fallbackSessions += 1;
 
       summaryTotals = addBuckets(summaryTotals, rangeBuckets);
       summaryReasoningTokens += rangeReasoningTokens;
+      summaryUnknownReasoningSteps += rangeUnknownReasoningSteps;
       summaryTurns += rangeTurns;
       summarySteps += rangeSteps;
       summaryLlmMs += rangeLlmMs;
       summaryToolMs += rangeToolMs;
 
-      const rangeByModel = allocateByModelForRange(
-        sess,
-        rangeBuckets,
-        rangeSteps,
-        rangeLlmMs,
-        rangeToolMs,
-        rangeReasoningTokens,
-      );
-      const rangeByReasoning = allocateByReasoningForRange(
-        sess,
-        rangeBuckets,
-        rangeSteps,
-        rangeLlmMs,
-        rangeToolMs,
-        rangeReasoningTokens,
-      );
+      const { byModel: rangeByModel, byReasoning: rangeByReasoning, usageAttribution } =
+        rangeBreakdown(sess, selectedDays, {
+          ...rangeBuckets, steps: rangeSteps, llmMs: rangeLlmMs, toolMs: rangeToolMs,
+          reasoningTokens: rangeReasoningTokens, unknownReasoningSteps: rangeUnknownReasoningSteps,
+        });
+      if (usageAttribution === 'estimated') estimatedSessions += 1;
+      if (usageAttribution === 'missing') missingSessions += 1;
 
       for (const [mKey, mEntry] of Object.entries(rangeByModel)) {
         const mReasoning = normalizeReasoningTokens(mEntry.reasoningTokens, mEntry.outputTokens);
@@ -1845,6 +1989,7 @@ export function createUsageAggregator({
         if (prev) {
           prev.totals = addBuckets(prev.totals, mEntry);
           prev.reasoningTokens = Math.min(prev.reasoningTokens + mReasoning, prev.totals.outputTokens);
+          prev.unknownReasoningSteps += mEntry.unknownReasoningSteps ?? 0;
           prev.steps += toNonNegativeInt(mEntry.steps, 0);
           prev.llmMs += toNonNegativeNumber(mEntry.llmMs, 0);
           prev.toolMs += toNonNegativeNumber(mEntry.toolMs, 0);
@@ -1856,10 +2001,11 @@ export function createUsageAggregator({
             provider: mEntry.provider || '',
             totals: normalizeTokenBuckets(mEntry),
             reasoningTokens: mReasoning,
+            unknownReasoningSteps: mEntry.unknownReasoningSteps ?? 0,
             steps: toNonNegativeInt(mEntry.steps, 0),
             llmMs: toNonNegativeNumber(mEntry.llmMs, 0),
             toolMs: toNonNegativeNumber(mEntry.toolMs, 0),
-            reasoningEfforts: sanitizeByReasoningMap(mEntry.reasoningEfforts),
+            reasoningEfforts: mEntry.reasoningEfforts || {},
           });
         }
       }
@@ -1869,30 +2015,38 @@ export function createUsageAggregator({
         .map(([k]) => k);
 
       for (const [eKey, rEntry] of Object.entries(rangeByReasoning)) {
+        const matchingModels = modelNames.filter((key) => Object.hasOwn(rangeByModel[key].reasoningEfforts, eKey));
         const rTok = normalizeReasoningTokens(rEntry.reasoningTokens, rEntry.outputTokens);
         const prev = aggregatedByReasoning.get(eKey);
         if (prev) {
           prev.totals = addBuckets(prev.totals, rEntry);
           prev.reasoningTokens = Math.min(prev.reasoningTokens + rTok, prev.totals.outputTokens);
+          prev.unknownReasoningSteps += rEntry.unknownReasoningSteps ?? 0;
           prev.steps += toNonNegativeInt(rEntry.steps, 0);
           prev.llmMs += toNonNegativeNumber(rEntry.llmMs, 0);
           prev.toolMs += toNonNegativeNumber(rEntry.toolMs, 0);
-          for (const mName of modelNames) prev.models.add(mName);
+          for (const mName of matchingModels) prev.models.add(mName);
         } else {
           aggregatedByReasoning.set(eKey, {
             effort: eKey,
             totals: normalizeTokenBuckets(rEntry),
             reasoningTokens: rTok,
+            unknownReasoningSteps: rEntry.unknownReasoningSteps ?? 0,
             steps: toNonNegativeInt(rEntry.steps, 0),
             llmMs: toNonNegativeNumber(rEntry.llmMs, 0),
             toolMs: toNonNegativeNumber(rEntry.toolMs, 0),
-            models: new Set(modelNames),
+            models: new Set(matchingModels),
           });
         }
       }
 
       const effortKeys = sortEffortKeysByTokens(rangeByReasoning);
-      const primaryEffort = pickPrimaryReasoningEffort(effortKeys, sess.primaryReasoningEffort);
+      if (q.model && q.reasoningEffort && Object.hasOwn(rangeByModel, q.model)
+          && Object.hasOwn(rangeByModel[q.model].reasoningEfforts, q.reasoningEffort)) {
+        matchingPairs.add(sess.sessionId);
+      }
+      const primaryEffort = pickPrimaryReasoningEffort(effortKeys,
+        usageAttribution === 'estimated' ? sess.primaryReasoningEffort : '');
       const sessCost = estimateByModelCost(rangeByModel, usageSettings);
 
       sessionsInRange.push({
@@ -1903,6 +2057,9 @@ export function createUsageAggregator({
         lastActivityAt: sess.lastActivityAt,
         cwd: sess.cwd,
         source: sess.source,
+        usageAttribution,
+        asOfSeq: sess.asOfSeq,
+        unknownReasoningSteps: rangeUnknownReasoningSteps,
         primaryModel: modelNames[0] || 'unknown',
         models: modelNames,
         primaryReasoningEffort: primaryEffort,
@@ -1913,6 +2070,8 @@ export function createUsageAggregator({
         reasoningTokens: rangeReasoningTokens,
         cacheHitRate: computeCacheHitRate(rangeBuckets),
         turnCount: rangeTurns,
+        turnCountEstimated,
+        timingEstimated: Boolean(sess.timingEstimated),
         stepCount: rangeSteps,
         llmMs: rangeLlmMs,
         toolMs: rangeToolMs,
@@ -1941,6 +2100,7 @@ export function createUsageAggregator({
               effort,
               totalTokens: effTokens,
               reasoningTokens: normalizeReasoningTokens(effData.reasoningTokens, effData.outputTokens),
+              unknownReasoningSteps: effData.unknownReasoningSteps ?? 0,
               share: totalTokens > 0 ? effTokens / totalTokens : 0,
               steps: toNonNegativeInt(effData.steps, 0),
             };
@@ -1958,6 +2118,7 @@ export function createUsageAggregator({
           totals: entry.totals,
           totalTokens,
           reasoningTokens: entry.reasoningTokens,
+          unknownReasoningSteps: entry.unknownReasoningSteps,
           reasoningEfforts: effortBreakdown,
           share: summaryTotalTokens > 0 ? totalTokens / summaryTotalTokens : 0,
           cacheHitRate: computeCacheHitRate(entry.totals),
@@ -1978,6 +2139,7 @@ export function createUsageAggregator({
           totals: entry.totals,
           totalTokens,
           reasoningTokens: entry.reasoningTokens,
+          unknownReasoningSteps: entry.unknownReasoningSteps,
           reasoningShare: computeReasoningShare(entry.reasoningTokens, entry.totals.outputTokens),
           share: summaryTotalTokens > 0 ? totalTokens / summaryTotalTokens : 0,
           cacheHitRate: computeCacheHitRate(entry.totals),
@@ -1997,6 +2159,7 @@ export function createUsageAggregator({
 
     const qLower = q.query.toLowerCase();
     const filteredSessions = sessionsInRange.filter((item) => {
+      if (q.model && q.reasoningEffort && !matchingPairs.has(item.sessionId)) return false;
       if (q.model && !item.models.includes(q.model)) {
         return false;
       }
@@ -2059,11 +2222,14 @@ export function createUsageAggregator({
         totalTokens: summaryTotalTokens,
         promptTokens: summaryPromptTokens,
         reasoningTokens: clampedSummaryReasoning,
+        unknownReasoningSteps: summaryUnknownReasoningSteps,
         reasoningShare: computeReasoningShare(clampedSummaryReasoning, summaryTotals.outputTokens),
         sessionCount: sessionsInRange.length,
         activeSessionCount,
         totalIndexedSessions: summaries.length,
         turnCount: summaryTurns,
+        turnCountEstimated: estimatedTurnSessions > 0,
+        timingEstimated: estimatedTimingSessions > 0,
         stepCount: summarySteps,
         llmMs: summaryLlmMs,
         toolMs: summaryToolMs,
@@ -2074,6 +2240,7 @@ export function createUsageAggregator({
       heatmap,
       models,
       reasoningEfforts,
+      ...(includeToday ? { today: computeTodayFromSummaries(summaries, now) } : {}),
       sessions: {
         items: pagedItems,
         totalMatched: filteredSessions.length,
@@ -2086,24 +2253,19 @@ export function createUsageAggregator({
         elapsedMs,
         cacheHits: syncStats.cacheHits,
         cacheMisses: syncStats.cacheMisses,
+        cacheErrors: syncStats.cacheErrors ?? 0,
+        cacheSource: syncStats.summaries ? 'sessionProjectionCache' : 'files',
         fallbackSessions,
+        estimatedSessions,
+        missingSessions,
+        estimatedTurnSessions,
+        estimatedTimingSessions,
       },
     };
   };
 
-  const getToday = async ({ nowMs, _skipSync = false } = {}) => {
+  const getToday = async ({ nowMs } = {}) => {
     const now = resolveValidNowMs(nowMs);
-    if (_skipSync) {
-      if (!hydrated && store && typeof store.ready === 'function') {
-        await store.ready().catch(() => null);
-      }
-      const { liveSummaries } = await collectLiveOverlay();
-      const merged = new Map(diskCache);
-      for (const [sid, s] of liveSummaries.entries()) {
-        merged.set(sid, mergeSummaryMetadata(s, diskCache.get(sid)));
-      }
-      return computeTodayFromSummaries([...merged.values()], now);
-    }
     const { summaries } = await getMergedSummaries({ forceRefresh: false });
     return computeTodayFromSummaries(summaries, now);
   };
@@ -2116,12 +2278,16 @@ export function createUsageAggregator({
     }
     const usageSettings = getUsageSettings(store);
 
-    const { liveDetails } = await collectLiveOverlay();
-    const liveHit = liveDetails.get(sessionId);
-
     let diskHit = null;
+    const services = nativeServices();
     const targetPath = resolve(sessionsDir, `${sessionId}.json`);
-    if (dirname(targetPath) === resolve(sessionsDir)) {
+    if (services) {
+      try {
+        diskHit = await nativeCache.detail(services, sessionId);
+      } catch {
+        // 宿主检查点暂时不可用时，仍可读取当前 Session 的实时投影。
+      }
+    } else if (!disposed && dirname(targetPath) === resolve(sessionsDir)) {
       try {
         const [st, rawText] = await Promise.all([stat(targetPath), readFile(targetPath, 'utf8')]);
         if (st.isFile() && rawText && rawText.trim()) {
@@ -2134,6 +2300,10 @@ export function createUsageAggregator({
             diskHit = extracted;
             if (!disposed) {
               diskCache.set(sessionId, extracted.summary);
+              if (persistSummaries === true) {
+                pendingDeleteIds.delete(sessionId);
+                pendingDirtyIds.add(sessionId);
+              }
             }
           }
         }
@@ -2142,6 +2312,11 @@ export function createUsageAggregator({
       }
     }
 
+    if (!services && !diskHit) forgetCached(sessionId);
+    schedulePersistence();
+    const liveDetails = await collectLiveOverlay(sessionId);
+    const liveHit = liveDetails.get(sessionId);
+    if (differsFromLifecycle(diskHit?.summary, liveHit?.extracted?.summary.lifecycle)) diskHit = null;
     const useLive = Boolean(
       liveHit
       && !liveHit.pressureOnly
@@ -2199,6 +2374,8 @@ export function createUsageAggregator({
             ? Math.trunc(Number(rawPressure.contextWindow))
             : null,
           pressureTokens: toNonNegativeInt(rawPressure.pressureTokens, 0),
+          ...(Number.isFinite(rawPressure.projectedTokens)
+            ? { projectedTokens: toNonNegativeInt(rawPressure.projectedTokens) } : {}),
           sampledSurfaceTokens: toNonNegativeInt(rawPressure.sampledSurfaceTokens, 0),
         }
       : null;
@@ -2257,6 +2434,9 @@ export function createUsageAggregator({
       lastActivityAt: s.lastActivityAt,
       cwd: s.cwd,
       source: s.source,
+      usageAttribution: s.usageAttribution,
+      asOfSeq: s.asOfSeq,
+      unknownReasoningSteps: s.unknownReasoningSteps,
       totals: s.totals,
       totalTokens: sumTotalTokens(s.totals),
       promptTokens: sumPromptTokens(s.totals),
@@ -2264,6 +2444,7 @@ export function createUsageAggregator({
       reasoningShare: computeReasoningShare(detailReasoningTokens, s.totals.outputTokens),
       cacheHitRate: computeCacheHitRate(s.totals),
       turnCount: s.turnCount,
+      timingEstimated: Boolean(s.timingEstimated),
       stepCount: s.stepCount,
       llmMs: s.llmMs,
       toolMs: s.toolMs,
@@ -2294,11 +2475,10 @@ export function createUsageAggregator({
       || 'offset' in arg1
     );
     const query = hasOverviewFields ? arg1 : {};
-    const overview = await getOverview({ ...query, forceRefresh: true }, { nowMs });
-    const today = await getToday({ nowMs, _skipSync: true });
+    // 同一次刷新中的角标和面板共享一份实时快照，避免流式更新造成的短暂差异。
+    const overview = await getOverview({ ...query, forceRefresh: true }, { nowMs, includeToday: true });
     return {
       ...overview,
-      today,
       refreshed: true,
     };
   };
@@ -2312,6 +2492,9 @@ export function createUsageAggregator({
     }
     pendingDirtyIds.clear();
     pendingDeleteIds.clear();
+    diskCache.clear();
+    nativeCache?.dispose();
+    nativeCache = null;
   };
 
   return {

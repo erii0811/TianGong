@@ -488,7 +488,7 @@ export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expec
 /**
  * 删除单条原生记忆文件并在释放数据锁后原子重建 MEMORY.md 索引；严禁删除 MEMORY.md。
  */
-export function deleteRootMemory(rootDir, scope, existing, { expectedHash = '' } = {}) {
+export function deleteRootMemory(rootDir, scope, existing, { expectedHash = '', beforeDelete } = {}) {
   const normalizedScope = normalizeMemoryScope(scope);
   if (typeof rootDir !== 'string' || !rootDir.trim()) {
     throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Memory root directory is required.');
@@ -533,6 +533,7 @@ export function deleteRootMemory(rootDir, scope, existing, { expectedHash = '' }
       }
     }
 
+    beforeDelete?.();
     unlinkSync(targetPath);
     deleted = true;
   }, { timeoutMs: 3000, staleMs: 30000 });

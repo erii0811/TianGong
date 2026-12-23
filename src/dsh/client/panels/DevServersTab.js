@@ -174,6 +174,7 @@ export function normalizeDevServerEntry(raw, index = 0) {
     source,
     readOnlySource,
     status,
+    ready: status === 'running' && item.ready === true,
     pid,
     lastError,
     dependsOn,
@@ -195,9 +196,10 @@ function formatDevServerError(err, t, fallbackKey = 'devServers.errorTitle') {
   return msg || t(fallbackKey);
 }
 
-function getStatusBadgeMeta(status, t) {
+function getStatusBadgeMeta(status, t, ready) {
   if (status === 'running') {
-    return { label: t('devServers.statusRunning'), tone: 'ready' };
+    return { label: t('devServers.statusRunning') + ' · ' + t(ready ? 'devServers.confirmedReady' : 'devServers.unconfirmed'),
+      tone: ready ? 'ready' : 'warn' };
   }
   if (status === 'starting') {
     return { label: t('devServers.statusStarting'), tone: 'warn' };
@@ -1086,7 +1088,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
     const isConfirmingDelete = !isReadOnlySource && confirmDeleteId === server.id;
     const isLogsOpen = Boolean(logsById[server.id]?.open);
 
-    const statusMeta = getStatusBadgeMeta(server.status, t);
+    const statusMeta = getStatusBadgeMeta(server.status, t, server.ready);
     const commandLine = [server.command, ...server.args].filter(Boolean).join(' ');
     const displayUrl = server.detectedUrl || server.readyUrl;
 
@@ -1196,7 +1198,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
             {
               type: 'button',
               className: 'tg-dsh-button',
-              disabled: isBusyGlobally || saving,
+              disabled: isBusyGlobally || saving || isRunningOrStarting || isStopping,
               onClick: () => openEditForm(server),
             },
             t('devServers.editServer'),

@@ -27,6 +27,8 @@ import {
   formatCompactTokens,
   formatCostDisplay,
   formatDurationMs,
+  measureTurnTime,
+  measureToolTime,
   formatExactTokens,
   formatPercent,
 } from '../../usage/pricing.mjs';
@@ -155,13 +157,7 @@ export function TurnTailBar({
   if (!turnRecord || typeof turnRecord !== 'object') return null;
 
   const totalTokens = sumTotalTokens(turnRecord);
-  const llmMs = Number.isFinite(Number(turnRecord.llmMs)) && Number(turnRecord.llmMs) > 0
-    ? Number(turnRecord.llmMs)
-    : 0;
-  const toolMs = Number.isFinite(Number(turnRecord.toolMs)) && Number(turnRecord.toolMs) > 0
-    ? Number(turnRecord.toolMs)
-    : 0;
-  const durationMs = llmMs + toolMs;
+  const { ms: durationMs, key: durationKey } = measureTurnTime(turnRecord);
   if (totalTokens <= 0 && durationMs <= 0) return null;
 
   const items = [];
@@ -211,11 +207,15 @@ export function TurnTailBar({
     });
   }
 
+  const { cumulativeMs, unionMs } = measureToolTime(turnRecord);
   if (durationMs > 0) {
     items.push({
       kind: 'item',
       key: 'duration',
-      text: t('turnTail.duration', { time: formatDurationMs(durationMs) }),
+      text: t(durationKey, { time: formatDurationMs(durationMs) }),
+      title: cumulativeMs > 0 ? t(unionMs === null ? 'turnTail.toolSum' : 'turnTail.toolOverlap', {
+        sum: formatDurationMs(cumulativeMs), union: unionMs === null ? '' : formatDurationMs(unionMs),
+      }) : undefined,
     });
   }
 

@@ -104,6 +104,12 @@ function isPlainRecord(value) {
 
 function safeGetSettings(store) {
   try {
+    const snapshot = store?.getSettingsSnapshot?.();
+    if (snapshot && typeof snapshot === 'object') return snapshot;
+  } catch {
+    // 兼容旧仓库与暂不可用的快照。
+  }
+  try {
     const raw = store?.getSettings?.();
     if (raw && typeof raw === 'object') return raw;
   } catch {
@@ -113,7 +119,9 @@ function safeGetSettings(store) {
 }
 
 function stripAnsiAndBidi(raw) {
-  return stripControlAndBidi(String(raw ?? ''))
+  const stripped = stripControlAndBidi(raw);
+  if (!/[\u001b\u009b]/.test(stripped)) return stripped;
+  return stripped
     .replace(ANSI_OSC_RE, '')
     .replace(ANSI_DCS_RE, '')
     .replace(ANSI_CSI_RE, '')
@@ -130,6 +138,7 @@ function stripToolOutputPreambles(rawText) {
   const cleaned = stripAnsiAndBidi(rawText).trim();
   if (!cleaned) return '';
   const bounded = boundText(cleaned, MAX_OUTPUT_CHARS);
+  if (!/^(?:Created At:|Completed At:|Task id |The tool's output)/i.test(bounded)) return bounded;
   const headerMatch = CREATED_COMPLETED_HEADER_RE.exec(bounded);
   let body = bounded.slice(headerMatch ? headerMatch[0].length : 0).trimStart();
   body = body.replace(TASK_COMPLETION_HEADER_RE, '').trimStart();
@@ -137,8 +146,7 @@ function stripToolOutputPreambles(rawText) {
   return body;
 }
 
-function normalizeCommandOutput(rawOutput) {
-  const body = stripToolOutputPreambles(rawOutput);
+function normalizeOutputBody(body) {
   if (!body) return '';
   return body.replace(EXIT_CODE_WRAPPER_RE, '').trim();
 }
@@ -171,49 +179,21 @@ function extractToolName(exec) {
   return '';
 }
 
-function isCommandToolName(toolName) {
-  if (!toolName) return false;
-  if (NON_COMMAND_TOOL_PREFIX_RE.test(toolName)) return false;
-  return COMMAND_TOOL_NAME_RE.test(toolName) || COMMAND_TOOL_SUFFIX_RE.test(toolName);
-}
-
-function hasCommandArgField(argsObj) {
-  if (!argsObj) return false;
-  for (const key of ['CommandLine', 'commandLine', 'command', 'Command', 'cmd']) {
-    if (typeof argsObj[key] === 'string' && argsObj[key].trim()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isCommandToolExecution(exec, argsObj) {
-  const toolName = extractToolName(exec);
-  if (isCommandToolName(toolName)) return true;
-  if (toolName && NON_COMMAND_TOOL_PREFIX_RE.test(toolName)) return false;
-  if (hasCommandArgField(argsObj)) return true;
-  for (const key of ['CommandLine', 'commandLine', 'command', 'cmd']) {
-    if (typeof exec?.[key] === 'string' && exec[key].trim()) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function extractCommandString(exec, argsObj) {
+  // 只有 script 字段依赖命令工具白名单。没有任何候选命令时，无需解析工具名。
+  const main = firstCommand(argsObj?.CommandLine, argsObj?.commandLine, argsObj?.command, argsObj?.Command, argsObj?.cmd);
+  const script = argsObj?.script;
+  const fallback = main ? '' : firstCommand(exec?.CommandLine, exec?.commandLine, exec?.command, exec?.cmd);
+  if (!main && !fallback && !script) return '';
   const toolName = extractToolName(exec);
-  const candidates = [
-    argsObj?.CommandLine,
-    argsObj?.commandLine,
-    argsObj?.command,
-    argsObj?.Command,
-    argsObj?.cmd,
-    isCommandToolName(toolName) ? argsObj?.script : undefined,
-    exec?.CommandLine,
-    exec?.commandLine,
-    exec?.command,
-    exec?.cmd,
-  ];
+  if (NON_COMMAND_TOOL_PREFIX_RE.test(toolName)) return '';
+  if (main) return main;
+  if (typeof script === 'string' && script.trim()
+    && (COMMAND_TOOL_NAME_RE.test(toolName) || COMMAND_TOOL_SUFFIX_RE.test(toolName))) return script;
+  return fallback;
+}
+
+function firstCommand(...candidates) {
   for (const val of candidates) {
     if (typeof val === 'string' && val.trim()) {
       return val;
@@ -263,16 +243,29 @@ function extractCommandResultText(result) {
   if (result instanceof Error) return result.stack || result.message || '';
   if (typeof result !== 'object') return String(result);
 
+  // 常见的单文本块没有可合并的信息，避免为每个短结果建集合。
+  if (result.stderr == null && result.error == null && result.text == null && result.message == null
+      && result.output == null && result.stdout == null && result.result == null
+      && Array.isArray(result.content) && result.content.length === 1
+      && typeof result.content[0]?.text === 'string') {
+    const value = result.value;
+    if (value == null || (typeof value === 'object' && !Array.isArray(value) && !(value instanceof Error)
+        && value.stderr == null && value.message == null && value.text == null && value.content == null)) {
+      const text = result.content[0].text;
+      return text.trim() ? text : '';
+    }
+  }
   const chunks = [];
   const seen = new Set();
   // 优先 stderr/error/text，再收集 stdout，避免前置 stdout 淹没行首解析器诊断
   for (const field of ['stderr', 'error', 'text', 'message', 'output', 'content', 'stdout', 'value', 'result']) {
-    pushContentBlocks(chunks, seen, result[field]);
+    const value = result[field];
+    if (value != null) pushContentBlocks(chunks, seen, value);
   }
   return chunks.join('\n');
 }
 
-function extractExitCode(result, rawResultText) {
+function reportedExitCode(result) {
   if (result && typeof result === 'object') {
     for (const rawCode of [
       result.exitCode,
@@ -282,13 +275,18 @@ function extractExitCode(result, rawResultText) {
       result.details?.exitCode,
       result.details?.code,
       result.meta?.exitCode,
+      result.value?.kind === 'foreground' ? result.value.exitCode : undefined,
     ]) {
       if (typeof rawCode === 'number' && Number.isInteger(rawCode)) {
         return rawCode;
       }
     }
   }
-  const afterHeader = stripToolOutputPreambles(rawResultText);
+  return null;
+}
+
+function wrappedExitCode(rawResultText, preparedBody) {
+  const afterHeader = preparedBody ?? stripToolOutputPreambles(rawResultText);
   const match = EXIT_CODE_WRAPPER_RE.exec(afterHeader);
   if (match) {
     const parsed = Number(match[1]);
@@ -304,14 +302,19 @@ function extractExitCode(result, rawResultText) {
  * - `'completed'`：明确终态成功。
  */
 export function classifyCommandOutcome(exec, result, rawResultText, normalizedOutput) {
+  return classifyPreparedOutcome(exec, result, rawResultText, normalizedOutput);
+}
+
+function isPendingResult(result) {
+  if (!result || typeof result !== 'object') return false;
+  if (result.value?.kind === 'background' || (result.value?.kind === 'foreground' && result.value.aborted === true)) return true;
+  if (result.cancelled || result.canceled || result.aborted) return true;
+  return Boolean(result.status && /^(?:CANCELED|CANCELLED|ABORTED|PENDING|REQUESTED|QUEUED|RUNNING|STARTED|IN_PROGRESS|EXECUTING)$/i.test(String(result.status).trim()));
+}
+
+function classifyPreparedOutcome(exec, result, rawResultText, normalizedOutput, preparedBody, reported) {
   if (exec?.signal?.aborted) return 'non_terminal';
-  if (result && typeof result === 'object') {
-    if (result.cancelled || result.canceled || result.aborted) return 'non_terminal';
-    const status = String(result.status || '').trim().toUpperCase();
-    if (/^(?:CANCELED|CANCELLED|ABORTED|PENDING|REQUESTED|QUEUED|RUNNING|STARTED|IN_PROGRESS|EXECUTING)$/.test(status)) {
-      return 'non_terminal';
-    }
-  }
+  if (preparedBody === undefined && isPendingResult(result)) return 'non_terminal';
   if (
     STARTED_NOISE_RE.test(normalizedOutput)
     || DENIED_NOISE_RE.test(normalizedOutput)
@@ -320,7 +323,8 @@ export function classifyCommandOutcome(exec, result, rawResultText, normalizedOu
     return 'non_terminal';
   }
 
-  const exitCode = extractExitCode(result, rawResultText);
+  const code = reported === undefined ? reportedExitCode(result) : reported;
+  const exitCode = code ?? wrappedExitCode(rawResultText, preparedBody);
   if (exitCode !== null) {
     return exitCode !== 0 ? 'failed' : 'completed';
   }
@@ -491,6 +495,8 @@ function learnSyntaxPatterns(command) {
   if (typeof command !== 'string' || !command || command.length > MAX_COMMAND_CHARS || command.includes('\0')) {
     return [];
   }
+  // 下方所有语法提示都要求至少一个原始片段。普通路径、选项错误仍进入重复失败诊断。
+  if (!/&&|<<|>|\\['"]|readFileSync/.test(command)) return [];
   const found = new Set();
   let lastTool = '';
   let prevPnpmDir = '';
@@ -598,20 +604,43 @@ function matchesSyntaxDiagnostic(pattern, output) {
   return false;
 }
 
+function cleanCommandForAdvice(command) {
+  if (typeof command !== 'string') return '';
+  const cleanCmd = stripControlAndBidi(command);
+  return cleanCmd.trim() && cleanCmd.length <= MAX_COMMAND_CHARS && !cleanCmd.includes('\0') ? cleanCmd : '';
+}
+
+function detectAdvice(command, output, detect) {
+  if (typeof output !== 'string') return null;
+  try {
+    const cleanCmd = cleanCommandForAdvice(command);
+    return cleanCmd ? detect(cleanCmd, normalizeOutputBody(stripToolOutputPreambles(output))) : null;
+  } catch {
+    return null;
+  }
+}
+
+// 仅复用两个冻结表的固定脱敏文案，键值都不含命令、输出或会话数据。
+const redactedAdvice = new Map();
+function staticAdvice(table, key) {
+  if (!Object.hasOwn(table, key)) return '';
+  const raw = table[key];
+  if (!redactedAdvice.has(raw)) redactedAdvice.set(raw, redactTextForOutput(raw));
+  return redactedAdvice.get(raw);
+}
+
 /**
  * 首错校准语法纠偏：仅在命令结构与解释器/工具直接诊断同时匹配时返回建议，否则返回 `null`。
  * @param {{ command?: string, output?: string }} [input]
  * @returns {{ kind: 'syntax', detail: string, pattern: string, advice: string } | null}
  */
 export function detectCommandSyntaxAdvice({ command = '', output = '' } = {}) {
+  return detectAdvice(command, output, syntaxAdviceFor);
+}
+
+function syntaxAdviceFor(cleanCmd, normalizedOutput) {
+  if (!cleanCmd || !normalizedOutput) return null;
   try {
-    if (typeof command !== 'string' || typeof output !== 'string') return null;
-    const cleanCmd = stripControlAndBidi(command);
-    if (!cleanCmd.trim() || cleanCmd.length > MAX_COMMAND_CHARS || cleanCmd.includes('\0')) return null;
-
-    const normalizedOutput = normalizeCommandOutput(output);
-    if (!normalizedOutput) return null;
-
     const patterns = learnSyntaxPatterns(cleanCmd);
     if (patterns.length === 0) return null;
 
@@ -620,7 +649,7 @@ export function detectCommandSyntaxAdvice({ command = '', output = '' } = {}) {
     );
     if (!matchedPattern) return null;
 
-    const advice = redactTextForOutput(SYNTAX_ADVICE_TEXT[matchedPattern] || '');
+    const advice = staticAdvice(SYNTAX_ADVICE_TEXT, matchedPattern);
     if (!advice) return null;
 
     return {
@@ -640,14 +669,12 @@ export function detectCommandSyntaxAdvice({ command = '', output = '' } = {}) {
  * @returns {{ kind: 'repeated', detail: 'option' | 'package' | 'path', advice: string } | null}
  */
 export function detectRepeatedCommandAdvice({ command = '', output = '' } = {}) {
+  return detectAdvice(command, output, repeatedAdviceFor);
+}
+
+function repeatedAdviceFor(cleanCmd, normalizedOutput) {
+  if (!cleanCmd || !normalizedOutput) return null;
   try {
-    if (typeof command !== 'string' || typeof output !== 'string') return null;
-    const cleanCmd = stripControlAndBidi(command);
-    if (!cleanCmd.trim() || cleanCmd.length > MAX_COMMAND_CHARS || cleanCmd.includes('\0')) return null;
-
-    const normalizedOutput = normalizeCommandOutput(output);
-    if (!normalizedOutput) return null;
-
     if (REPEATED_TEST_COMMAND_EXCLUDE_RE.test(cleanCmd) || REPEATED_OUTPUT_EXCLUDE_RE.test(normalizedOutput)) {
       return null;
     }
@@ -664,7 +691,7 @@ export function detectRepeatedCommandAdvice({ command = '', output = '' } = {}) 
         return {
           kind: 'repeated',
           detail: 'option',
-          advice: redactTextForOutput(REPEATED_ADVICE_TEXT.option),
+          advice: staticAdvice(REPEATED_ADVICE_TEXT, 'option'),
         };
       }
     }
@@ -673,7 +700,7 @@ export function detectRepeatedCommandAdvice({ command = '', output = '' } = {}) 
       return {
         kind: 'repeated',
         detail: 'package',
-        advice: redactTextForOutput(REPEATED_ADVICE_TEXT.package),
+        advice: staticAdvice(REPEATED_ADVICE_TEXT, 'package'),
       };
     }
 
@@ -681,7 +708,7 @@ export function detectRepeatedCommandAdvice({ command = '', output = '' } = {}) 
       return {
         kind: 'repeated',
         detail: 'path',
-        advice: redactTextForOutput(REPEATED_ADVICE_TEXT.path),
+        advice: staticAdvice(REPEATED_ADVICE_TEXT, 'path'),
       };
     }
 
@@ -864,18 +891,28 @@ export function installCommandRetryHints(
 
   const peekSessionState = (source) => {
     const sessionObj = extractSessionObject(source);
+    const tracked = sessionObj && sessionObjMap.get(sessionObj);
+    if (tracked) return tracked;
     const sessionId = extractSessionId(source);
-    if (sessionObj && sessionObjMap.has(sessionObj)) {
-      return sessionObjMap.get(sessionObj);
+    return sessionId ? lruGet(sessionIdMap, sessionId)?.state ?? null : null;
+  };
+
+  // 仅内部已分类的固定提示复用冻结内容。公开的 buildCommandRetryNotice 仍逐次全量脱敏。
+  const noticeTemplates = new Map();
+  const newNotice = (hintKey, advice) => {
+    const template = noticeTemplates.get(hintKey);
+    if (template) return Object.freeze({ id: randomUUID(), ...template });
+    const first = buildCommandRetryNotice(advice);
+    if (first) {
+      const { role, content, source } = first;
+      noticeTemplates.set(hintKey, { role, content, source });
     }
-    if (sessionId && sessionIdMap.has(sessionId)) {
-      return lruGet(sessionIdMap, sessionId)?.state ?? null;
-    }
-    return null;
+    return first;
   };
 
   let offPostExecute = null;
   const clearAllCaches = () => {
+    noticeTemplates.clear();
     sessionIdMap.clear();
     sessionObjMap = new WeakMap();
   };
@@ -913,18 +950,24 @@ export function installCommandRetryHints(
 
     try {
       const argsObj = parseRawToolArguments(exec?.arguments ?? exec?.args ?? exec?.input ?? exec?.toolCall?.arguments);
-      if (!isCommandToolExecution(exec, argsObj)) {
-        return downstream;
-      }
-
       const command = extractCommandString(exec, argsObj);
-      if (!command.trim()) {
+      if (!command) {
         return downstream;
       }
 
+      if (isPendingResult(result)) return downstream;
+      const reported = reportedExitCode(result);
+      if (reported === 0) {
+        // 零退出码只有成功和非终态两种可能。若没有重复失败待清除，二者都是原样透传。
+        // ID 复用时仍走原逻辑，以免把非终态消息算作一次 LRU 访问。
+        const state = sessionObjMap.get(extractSessionObject(exec));
+        if (state ? !state.repeatTracker.size && !state.lastRepeatedDetail
+          : !sessionIdMap.has(extractSessionId(exec))) return downstream;
+      }
       const rawResultText = extractCommandResultText(result);
-      const normalizedOutput = normalizeCommandOutput(rawResultText);
-      const outcome = classifyCommandOutcome(exec, result, rawResultText, normalizedOutput);
+      const body = stripToolOutputPreambles(rawResultText);
+      const normalizedOutput = normalizeOutputBody(body);
+      const outcome = classifyPreparedOutcome(exec, result, rawResultText, normalizedOutput, body, reported);
 
       if (outcome === 'non_terminal') {
         return downstream;
@@ -944,14 +987,15 @@ export function installCommandRetryHints(
         return downstream;
       }
 
-      const syntaxAdvice = detectCommandSyntaxAdvice({ command, output: rawResultText });
+      const cleanCmd = cleanCommandForAdvice(command);
+      const syntaxAdvice = syntaxAdviceFor(cleanCmd, normalizedOutput);
       if (syntaxAdvice) {
         state.lastRepeatedDetail = '';
         const hintKey = `${syntaxAdvice.kind}:${syntaxAdvice.detail}`;
         if (state.retryHints.has(hintKey)) {
           return downstream;
         }
-        const noticeMsg = buildCommandRetryNotice(syntaxAdvice, { repeated: false });
+        const noticeMsg = newNotice(hintKey, syntaxAdvice);
         if (!noticeMsg) {
           return downstream;
         }
@@ -959,7 +1003,7 @@ export function installCommandRetryHints(
         return appendAdditionalContext(downstream, noticeMsg);
       }
 
-      const repeatedAdvice = detectRepeatedCommandAdvice({ command, output: rawResultText });
+      const repeatedAdvice = repeatedAdviceFor(cleanCmd, normalizedOutput);
       if (!repeatedAdvice) {
         state.lastRepeatedDetail = '';
         return downstream;
@@ -992,7 +1036,7 @@ export function installCommandRetryHints(
         return downstream;
       }
 
-      const noticeMsg = buildCommandRetryNotice(repeatedAdvice, { repeated: true });
+      const noticeMsg = newNotice(hintKey, repeatedAdvice);
       if (!noticeMsg) {
         return downstream;
       }

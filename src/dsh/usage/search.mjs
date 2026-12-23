@@ -153,9 +153,8 @@ export async function searchSessions(ctx, payload = {}, { signal, logger } = {})
   const safeQuery = redactTextForOutput(query).trim();
 
   const service = getService(ctx, 'sessionQuery');
-  const searchMethod = typeof service?.search === 'function'
-    ? service.search
-    : (typeof service?.searchSessions === 'function' ? service.searchSessions : null);
+  const native = typeof service?.searchSessions === 'function';
+  const searchMethod = native ? service.searchSessions : (typeof service?.search === 'function' ? service.search : null);
 
   if (!searchMethod) {
     return {
@@ -188,14 +187,15 @@ export async function searchSessions(ctx, payload = {}, { signal, logger } = {})
   let rawResult;
   try {
     rawResult = signal
-      ? await searchMethod.call(service, requestArgs, signal)
+      ? await searchMethod.call(service, requestArgs, native ? { signal } : signal)
       : await searchMethod.call(service, requestArgs);
   } catch (err) {
+    if (signal?.aborted || err?.code === 'SESSION_QUERY_ABORTED') throw createAbortError();
+    if (err?.code === 'SESSION_QUERY_SEARCH_DISABLED') {
+      return { supported: false, searched: false, query: safeQuery, items: [], nextCursor: null, reason: 'session_query_disabled' };
+    }
     if (err?.name === 'AbortError' || err?.code === USAGE_ERROR_CODES.CANCELLED) {
       throw err;
-    }
-    if (signal?.aborted) {
-      throw createAbortError();
     }
     const unavailableErr = createUnavailableError(err);
     logger?.warn?.(`[tiangong-search] sessionQuery failed: ${unavailableErr.message}`);

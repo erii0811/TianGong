@@ -5,13 +5,14 @@
  * - 命中后异步 Fail-Open 调用 memoryService.recordHits（绝不写 ~/.tiangong）
  */
 
+import { remoteWorkspace } from '../shared/workspace.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   MEMORY_LIMITS,
   REMINDER_MESSAGE_SOURCE_KIND,
-  createDefaultSettings,
 } from '../shared/constants.mjs';
+import { getMemorySettings } from './store-access.mjs';
 import { isReadOnlyQuestionPrompt } from '../guards/escape-hatch.mjs';
 import { isWriteToolName } from '../guards/session-input.mjs';
 import {
@@ -109,14 +110,10 @@ function getService(ctx, key) {
   return ctx[key];
 }
 
-function safeGetSettings(store) {
-  try {
-    const raw = store?.getSettings?.();
-    if (raw && typeof raw === 'object') return raw;
-  } catch {
-    // ignore
-  }
-  return createDefaultSettings();
+function remindersEnabled(store) {
+  if (store?.readOnly) return false;
+  const memory = getMemorySettings(store);
+  return memory.enabled !== false && memory.remindersEnabled !== false;
 }
 
 function extractPathString(val) {
@@ -181,6 +178,7 @@ function notifyWorkspaceResolved(onWorkspaceResolved, workspaceRoot) {
 
 function resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved) {
   const wdService = getService(ctx, 'workingDirectory');
+  if (remoteWorkspace(wdService, exec)) throw new Error('远程工作区不提供本地记忆。');
   const session = exec?.agent?.session ?? exec?.session;
   const sessionId = extractSessionId(exec);
 
@@ -213,6 +211,7 @@ function resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWo
     extractPathString(exec?.cwd)
     || extractPathString(exec?.workspaceRoot)
     || extractPathString(exec?.agent?.cwd)
+    || extractPathString(session?.header?.cwd)
     || ''
   );
   if (fromExec) {
@@ -768,7 +767,7 @@ export function evaluateKeywordTriggers(entries, { messages, text, excludedKeys,
   }
   if (Array.isArray(messages)) {
     for (const msg of messages) {
-      if (msg?.source?.kind !== 'user') continue;
+      if (msg?.source?.kind !== 'user' || msg.source.form === 'notice') continue;
       const msgText = extractMessageText(msg);
       if (msgText.trim()) texts.push(msgText);
     }
@@ -847,15 +846,15 @@ export function buildReminderMessage(matchedItems, { maxCharsPerBlock } = {}) {
 
 function recordNativeHitsAsync(memoryService, matched, workspaceRoot, logger) {
   if (typeof memoryService?.recordHits !== 'function') return;
-  const nativeKeys = [];
+  const expectedByKey = new Map();
   for (const item of matched) {
     const entry = item?.entry;
     if (!entry || entry.readOnly) continue;
     if (entry.source !== 'project' && entry.source !== 'global') continue;
-    if (entry.key) nativeKeys.push(entry.key);
+    if (entry.key) expectedByKey.set(entry.key, entry);
   }
-  if (nativeKeys.length === 0) return;
-  Promise.resolve(memoryService.recordHits(nativeKeys, { workspaceRoot })).catch((err) => {
+  if (!expectedByKey.size) return;
+  Promise.resolve(memoryService.recordHits([...expectedByKey.keys()], { workspaceRoot, expectedByKey })).catch((err) => {
     logger?.warn?.(`[tiangong-reminders] Failed to record memory hits: ${err?.message ?? err}`);
   });
 }
@@ -1012,7 +1011,6 @@ export function installMemoryReminders(
     readTurn: -1,
     lastTrackerInput: '',
     lastUserMsgSig: '',
-    lastPreStepTrackerTurn: -1,
     localTurn: 0,
     localWriteTurn: -1,
     latestUserInput: '',
@@ -1156,8 +1154,8 @@ export function installMemoryReminders(
       }
       syncTurnState(sessionState, exec);
 
-      const settings = safeGetSettings(store);
-      if (settings?.memory?.enabled !== false && settings?.memory?.remindersEnabled !== false) {
+      if (store?.backend === 'initializing') await store.ready();
+      if (remindersEnabled(store)) {
         const resultText = extractToolResultText(result);
         if (isMemoryGetToolName(toolName) && !isMemoryGetErrorResult(result)) {
           const obs = extractMemoryGetObservation(result, resultText);
@@ -1172,20 +1170,23 @@ export function installMemoryReminders(
           workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved);
           let activeEntries = [];
           try {
-            activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+            const fields = [];
+            if (hasErrorSignal) fields.push('errorCategories');
+            if (rawPathCandidates.length) fields.push('paths');
+            if (memoryService.hasReminderTriggers?.({ workspaceRoot, fields }) !== false) {
+              activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+            }
           } catch (err) {
             activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on tools/post-execute: ${err?.message ?? err}`);
             activeEntries = [];
           }
 
-          const latestSettings = safeGetSettings(store);
           if (
             !disposed
             && !exec?.signal?.aborted
-            && latestSettings?.memory?.enabled !== false
-            && latestSettings?.memory?.remindersEnabled !== false
             && Array.isArray(activeEntries)
             && activeEntries.length > 0
+            && remindersEnabled(store)
           ) {
             remindedVersions = sessionState.remindedVersions;
             const errorMatches = hasErrorSignal
@@ -1226,15 +1227,23 @@ export function installMemoryReminders(
     }
 
     const downstream = await runNext();
-    if (disposed || matched.length === 0 || !sessionState || !remindedVersions) {
+    if (disposed || matched.length === 0 || !sessionState || !remindedVersions || exec?.signal?.aborted || !remindersEnabled(store)) {
       return downstream;
     }
 
     try {
       // 并发场景下再次复核版本去重，避免同会话并发工具调用重复提醒同一版本记忆
-      const freshMatched = matched.filter(
-        (m) => m.entry?.key && !isEntryAlreadyReminded(m.entry, remindedVersions),
-      );
+      // 下游工具可能等待审批。仅有实际命中时才复核记忆版本、禁用和撤销。
+      if (resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot) !== workspaceRoot) return downstream;
+      const active = typeof memoryService.recheckForDelivery === 'function'
+        ? await memoryService.recheckForDelivery(matched.map(item => item.entry), { workspaceRoot })
+        : await memoryService.listActiveForDelivery({ workspaceRoot });
+      if (disposed || exec?.signal?.aborted || !remindersEnabled(store)
+        || resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot) !== workspaceRoot) return downstream;
+      const versions = new Map(active.filter(entry => !entry.disabled).map(entry => [entry.key, memoryRevisionToken(entry)]));
+      const freshMatched = matched.filter((m) => m.entry?.key
+        && versions.get(m.entry.key) === memoryRevisionToken(m.entry)
+        && !isEntryAlreadyReminded(m.entry, remindedVersions));
       if (freshMatched.length === 0) {
         return downstream;
       }
@@ -1283,7 +1292,8 @@ export function installMemoryReminders(
       const candidateMessages = decision.messages.length > 0
         ? decision.messages
         : (Array.isArray(payload?.messages) ? payload.messages : []);
-      const userMessages = candidateMessages.filter((m) => m?.source?.kind === 'user');
+      const userMessages = candidateMessages.filter((m) => m?.source?.kind === 'user'
+        && m.source.form !== 'notice' && (!m.role || m.role === 'user'));
       if (userMessages.length === 0) {
         return decision;
       }
@@ -1293,42 +1303,19 @@ export function installMemoryReminders(
       const latestUserText = extractMessageText(latestUserMsg);
       const latestUserMsgSig = `${userMessages.length}:${typeof latestUserMsg?.id === 'string' ? latestUserMsg.id : ''}:${latestUserText}`;
 
-      const trackerTurnBefore = typeof sessionInputTracker?.getCurrentTurn === 'function'
-        ? sessionInputTracker.getCurrentTurn(payload)
-        : undefined;
-      const isNewUserMsgInSession = Boolean(sessionState.lastUserMsgSig && latestUserMsgSig !== sessionState.lastUserMsgSig);
-      if (isNewUserMsgInSession) {
+      const changed = Boolean(sessionState.lastUserMsgSig && latestUserMsgSig !== sessionState.lastUserMsgSig);
+      if (changed) {
         sessionState.localTurn += 1;
       }
-      if (latestUserText) {
-        sessionState.latestUserInput = latestUserText;
-        if (typeof sessionInputTracker?.recordUserInput === 'function') {
-          let nextTurnOpt;
-          if (
-            isNewUserMsgInSession
-            && Number.isInteger(trackerTurnBefore)
-            && trackerTurnBefore === sessionState.lastPreStepTrackerTurn
-          ) {
-            nextTurnOpt = trackerTurnBefore + 1;
-          }
-          sessionInputTracker.recordUserInput(
-            payload,
-            latestUserText,
-            nextTurnOpt !== undefined ? { turn: nextTurnOpt } : undefined,
-          );
-        }
-      }
-      if (typeof sessionInputTracker?.getCurrentTurn === 'function') {
-        sessionState.lastPreStepTrackerTurn = sessionInputTracker.getCurrentTurn(payload);
-      }
+      sessionState.latestUserInput = latestUserText;
+      sessionInputTracker?.observeStepInput?.(payload, latestUserText, changed);
       syncTurnState(sessionState, payload, { latestUserMsgSig });
 
-      const settings = safeGetSettings(store);
-      if (settings?.memory?.enabled === false || settings?.memory?.remindersEnabled === false) {
-        return decision;
-      }
+      if (store?.backend === 'initializing') await store.ready();
+      if (!remindersEnabled(store)) return decision;
 
       const workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, payload, defaultWorkspaceRoot, onWorkspaceResolved);
+      if (memoryService.hasReminderTriggers?.({ workspaceRoot, fields: ['keywords'] }) === false) return decision;
       let activeEntries = [];
       try {
         activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
@@ -1337,12 +1324,10 @@ export function installMemoryReminders(
         return decision;
       }
 
-      const latestSettings = safeGetSettings(store);
       if (
         disposed
         || payload?.signal?.aborted
-        || latestSettings?.memory?.enabled === false
-        || latestSettings?.memory?.remindersEnabled === false
+        || !remindersEnabled(store)
         || !Array.isArray(activeEntries)
         || activeEntries.length === 0
       ) {
@@ -1357,6 +1342,7 @@ export function installMemoryReminders(
       if (matched.length === 0) {
         return decision;
       }
+      if (resolveWorkspaceFromSessionOrExec(ctx, payload, defaultWorkspaceRoot) !== workspaceRoot) return decision;
 
       const unseenMatched = filterUnseenInTurn(sessionState, matched);
       if (unseenMatched.length === 0) {

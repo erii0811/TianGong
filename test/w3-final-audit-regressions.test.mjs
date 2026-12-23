@@ -98,7 +98,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
       { session, sessionId: 'sess-c1', name: 'bash', arguments: { command: 'rm -rf dist' } },
       { settings: createDefaultSettings(), sessionInputTracker: tracker },
     );
-    assert.equal(blocked.kind, 'ask');
+    assert.equal(blocked.kind, 'deny');
     tracker.dispose();
   });
 
@@ -432,7 +432,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
         { session, sessionId: 'sess-img-turn', name: 'bash', arguments: { command: 'rm -rf dist' } },
         { settings: createDefaultSettings(), sessionInputTracker: tracker },
       ).kind,
-      'ask',
+      'deny',
       'Image-only turn must not inherit previous turn #allow-danger bypass',
     );
 
@@ -450,7 +450,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
     assert.equal(
       evaluatePreExecuteGuard(
         { session, sessionId: 'sess-img-turn', name: 'bash', arguments: { command: 'git commit -m "test"' } },
-        { settings: createDefaultSettings(), sessionInputTracker: tracker },
+        { settings: createDefaultSettings(), sessionInputTracker: tracker, activity: { files: 3, changedLines: 8 } },
       ).kind,
       'ask',
       'Whitespace-only turn must clear previous turn #skip-review bypass',

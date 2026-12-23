@@ -4,6 +4,7 @@
  * - 统一执行 signal?.aborted 取消检查、保留 err.code 与 err.details、全量经 redactCredentialText 脱敏
  */
 
+import { dirname } from 'node:path';
 import {
   MEMORY_RPC_METHODS,
   RPC_CHANNELS,
@@ -11,7 +12,7 @@ import {
   createDefaultSettings,
 } from '../shared/constants.mjs';
 import { resolveDshHome } from '../config/store.mjs';
-import { inspectLegacySource, readLegacyMemories } from '../memory/legacy-source.mjs';
+import { inspectLegacySource, readLegacyMemories, resolveLegacyMemoryDir } from '../memory/legacy-source.mjs';
 import { resolveGlobalMemoryDir } from '../memory/paths.mjs';
 import {
   MEMORY_ERROR_CODES,
@@ -207,14 +208,21 @@ function buildSettingsPayload({ store, settings, dshHome, workspaceRoot }) {
   }
 
   const legacyPath = String(settings?.memory?.legacyTiangongPath || '');
-  const legacyInfo = inspectLegacySource({
-    legacyPath,
-    workspaceRoot: workspaceRoot || '',
-  });
+  const mounted = settings?.memory?.mountLegacyTiangong === true;
+  // settings.get 也用于面板和角标初始化，关闭挂载时只做路径计算，不探测旧目录。
+  const defaultLegacyMemoryDir = resolveLegacyMemoryDir();
+  const legacyInfo = mounted
+    ? inspectLegacySource({ legacyPath, workspaceRoot: workspaceRoot || '' })
+    : {
+        defaultLegacyMemoryDir,
+        defaultTiangongHome: dirname(defaultLegacyMemoryDir),
+        legacyMemoryDir: resolveLegacyMemoryDir(legacyPath),
+        blockedReason: 'not_checked',
+      };
 
   let globalCount = 0;
   let projectCount = 0;
-  if (settings?.memory?.mountLegacyTiangong === true && legacyInfo.readable) {
+  if (mounted && legacyInfo.readable) {
     const legacyRecords = readLegacyMemories({
       legacyPath,
       workspaceRoot: workspaceRoot || '',
@@ -228,6 +236,7 @@ function buildSettingsPayload({ store, settings, dshHome, workspaceRoot }) {
   return {
     settings,
     defaults: createDefaultSettings(),
+    readOnly: store?.readOnly === true,
     storageBackend: typeof store?.backend === 'string' ? store.backend : 'unknown',
     paths: {
       dshHome: resolvedDshHome,
@@ -236,6 +245,7 @@ function buildSettingsPayload({ store, settings, dshHome, workspaceRoot }) {
       legacyExists: Boolean(legacyInfo.exists),
     },
     legacyStatus: {
+      checked: mounted,
       exists: Boolean(legacyInfo.exists),
       readable: Boolean(legacyInfo.readable),
       globalExists: Boolean(legacyInfo.globalExists),

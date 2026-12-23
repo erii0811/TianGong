@@ -7,12 +7,18 @@
  *   提醒/纠偏/安全围栏 + tiangongUsage 投影）。
  */
 
+import { remoteWorkspace } from '../shared/workspace.mjs';
 import { HOST_PLUGIN_NAME } from '../shared/constants.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { createTiangongStoreController, resolveDshHome } from '../config/store.mjs';
 import { createDevServerSupervisor } from '../dev-servers/supervisor.mjs';
 import { installDevServerTools } from '../dev-servers/tools.mjs';
 import { installCommandRetryHints } from '../guards/command-retry.mjs';
+import { createGuardAuditStore } from '../guards/audit-store.mjs';
+import { installProtocol, installVerification } from '../guards/verification.mjs';
+import { createEngineeringService } from '../engineering/service.mjs';
+import { createMemoryReview } from '../memory/review.mjs';
+import { installWorkbenchRpc } from '../rpc/workbench-rpc.mjs';
 import { installSafetyGuards } from '../guards/safety-guard.mjs';
 import { createSessionInputTracker } from '../guards/session-input.mjs';
 import { installMemoryPromptSection } from '../memory/injection.mjs';
@@ -117,14 +123,20 @@ function probeWorkspaceFromEntry(wdService, entry) {
 
 function probeActiveSessionWorkspace(ctx) {
   const wdService = getService(ctx, 'workingDirectory');
+  const roots = new Set();
+  let remote = false;
+  const probe = entry => {
+    if (remoteWorkspace(wdService, entry)) { remote = true; return ''; }
+    return probeWorkspaceFromEntry(wdService, entry);
+  };
   const agentsService = getService(ctx, 'agents');
   const sessionsService = getService(ctx, 'sessions');
 
   if (agentsService && typeof agentsService.list === 'function') {
     try {
       for (const item of toSyncEntries(agentsService.list())) {
-        const resolved = probeWorkspaceFromEntry(wdService, item);
-        if (resolved) return resolved;
+        const resolved = probe(item);
+        if (resolved) roots.add(resolved);
       }
     } catch {
       // ignore agent list probe error
@@ -140,19 +152,22 @@ function probeActiveSessionWorkspace(ctx) {
     for (const readList of sessionSources) {
       try {
         for (const item of toSyncEntries(readList())) {
-          const resolved = probeWorkspaceFromEntry(wdService, item);
-          if (resolved) return resolved;
+          const resolved = probe(item);
+          if (resolved) roots.add(resolved);
         }
       } catch {
         // ignore session list probe error
       }
     }
     for (const single of [sessionsService.current, sessionsService.activeSession]) {
-      const resolved = probeWorkspaceFromEntry(wdService, single);
-      if (resolved) return resolved;
+      const resolved = probe(single);
+      if (resolved) roots.add(resolved);
     }
   }
 
+  // 多个活跃工作区无法归属于同一面板，必须由请求指定。
+  if (remote) return '';
+  if (roots.size) return roots.size === 1 ? [...roots][0] : '';
   if (wdService && typeof wdService === 'object') {
     try {
       const rawDefaultDir = typeof wdService.defaultDirectory === 'function'
@@ -249,6 +264,14 @@ export function installDefaultUsageRuntime(
       logger: activeLogger,
     });
     disposers.push(() => balanceService.clearCache());
+    if (typeof ctx.on === 'function') {
+      // 只观察变更通知，不接触账号凭据。热替换服务也必须淘汰旧在途结果。
+      disposers.push(ctx.on('credentials/record-updated', balanceService.clearCache));
+      disposers.push(ctx.on('deepseek-account/signed-out', balanceService.clearCache));
+      disposers.push(ctx.on('internal/service', name => {
+        if (name === 'deepseekAccount') balanceService.clearCache();
+      }));
+    }
 
     disposers.push(
       installUsageRpc(ctx, {
@@ -289,19 +312,16 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   const logger = typeof ctx?.logger === 'function' ? ctx.logger('tiangong-host') : ctx?.logger;
   const dshHome = resolveDshHome(safeConfig);
   const explicitWorkspaceRoot = resolveDefaultWorkspaceRoot(safeConfig);
-  let lastObservedWorkspaceRoot = '';
-
+  // 仅无宿主会话服务的旧环境允许沿用唯一观测值，发现第二个根后永久停止推测。
+  const observed = new Set();
   const rememberWorkspaceRoot = (ws) => {
     const valid = extractPathCandidate(ws);
-    if (valid) {
-      lastObservedWorkspaceRoot = valid;
-    }
+    if (valid && observed.size < 2) observed.add(valid);
   };
-
-  // 动态工作区优先级：① 显式 config -> ② 最近会话观测 -> ③ 活跃 agents/sessions -> ④ workingDirectory.defaultDirectory
   const resolveActiveWorkspaceRoot = () => {
     if (explicitWorkspaceRoot) return explicitWorkspaceRoot;
-    if (lastObservedWorkspaceRoot) return lastObservedWorkspaceRoot;
+    if (getService(ctx, 'agents') || getService(ctx, 'sessions')) return probeActiveSessionWorkspace(ctx);
+    if (observed.size > 0) return observed.size === 1 ? [...observed][0] : '';
     return probeActiveSessionWorkspace(ctx);
   };
 
@@ -313,6 +333,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     logger,
   });
 
+  safeConfig.runtimeStatus?.(store);
   const memoryService = createMemoryService({
     store,
     dshHome,
@@ -321,6 +342,12 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   });
 
   const devServerSupervisor = createDevServerSupervisor({ logger });
+  let auditStore;
+  let engineering;
+  let review;
+  const closeServices = () => Promise.allSettled([engineering, review, auditStore, devServerSupervisor]
+    .map(async service => service?.dispose?.()))
+    .finally(() => store.dispose());
 
   const disposers = [];
   let disposed = false;
@@ -339,6 +366,13 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   try {
     const sessionInputTracker = createSessionInputTracker(ctx, { logger });
     disposers.push(() => sessionInputTracker.dispose());
+    const common = { store, dshHome, defaultWorkspaceRoot: resolveActiveWorkspaceRoot, logger };
+    auditStore = createGuardAuditStore(ctx, {
+      dshHome, memoryOnly: Boolean(safeConfig.memoryOnly), forceJsonFallback: Boolean(safeConfig.forceJsonFallback), logger,
+    });
+    engineering = createEngineeringService(ctx, common);
+    review = createMemoryReview({ ...common, memoryService, checkSource: engineering.checkSource });
+    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering, review, isDisposed: () => disposed }));
 
     disposers.push(
       installMemoryAndSettingsRpc(ctx, {
@@ -405,7 +439,9 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
             sessionInputTracker,
             logger,
           });
-          const cleanup = () => promptHandle?.dispose?.();
+          let stopProtocol;
+          try { stopProtocol = installProtocol(spCtx, store); } catch (err) { promptHandle?.dispose?.(); throw err; }
+          const cleanup = () => { try { stopProtocol(); } finally { promptHandle?.dispose?.(); } };
           if (spCtx && spCtx !== ctx && typeof spCtx.effect === 'function') {
             spCtx.effect(() => cleanup);
           }
@@ -439,6 +475,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         logger,
       });
       disposers.push(() => promptHandle?.dispose?.());
+      disposers.push(installProtocol(ctx, store));
     }
 
     disposers.push(
@@ -460,9 +497,12 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       }),
     );
 
+    disposers.push(installVerification(ctx, { store, auditStore, sessionInputTracker }));
     disposers.push(
       installSafetyGuards(ctx, {
         store,
+        auditStore,
+        defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
         sessionInputTracker,
         logger,
       }),
@@ -480,8 +520,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   } catch (err) {
     disposed = true;
     rollbackSyncDisposers();
-    void Promise.resolve().then(() => devServerSupervisor.dispose()).catch(() => {});
-    void Promise.resolve().then(() => store.dispose()).catch(() => {});
+    void closeServices().catch(() => {});
     throw err;
   }
 
@@ -490,10 +529,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     if (disposed) return disposePromise;
     disposed = true;
     rollbackSyncDisposers();
-    disposePromise = Promise.allSettled([
-      Promise.resolve().then(() => devServerSupervisor.dispose()),
-      Promise.resolve().then(() => store.dispose()),
-    ]).then(() => undefined);
+    disposePromise = closeServices().then(() => undefined);
     return disposePromise;
   };
 }
@@ -513,9 +549,11 @@ export function createTiangongHostPlugin(internals = {}) {
     apply(ctx, config = {}) {
       const safeConfig = config && typeof config === 'object' ? config : {};
 
+      let activeStore;
+      const runtimeConfig = { ...safeConfig, runtimeStatus: (store) => { activeStore = store; } };
       const installProbeOnce = () => {
         let disposed = false;
-        let disposeProbe = startProbeRpc(ctx, safeConfig);
+        let disposeProbe = startProbeRpc(ctx, { ...safeConfig, readBackend: () => activeStore?.backend, isReadOnly: () => activeStore?.readOnly === true });
         return () => {
           if (disposed) return;
           disposed = true;
@@ -527,12 +565,13 @@ export function createTiangongHostPlugin(internals = {}) {
 
       const installMemoryOnce = () => {
         let disposed = false;
-        let disposeMemory = startMemoryRuntime(ctx, safeConfig);
+        let disposeMemory = startMemoryRuntime(ctx, runtimeConfig);
         return () => {
           if (disposed) return undefined;
           disposed = true;
           const fn = disposeMemory;
           disposeMemory = null;
+          activeStore = undefined;
           if (typeof fn === 'function') {
             return fn();
           }

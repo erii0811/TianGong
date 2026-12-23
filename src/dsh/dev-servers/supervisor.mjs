@@ -140,6 +140,7 @@ function buildStatusEntry(dto, runtime) {
     source: dto.source || 'dsh',
     readOnlySource: Boolean(dto.readOnlySource),
     status: runtime?.status || 'stopped',
+    ready: runtime?.status === 'running' && runtime.ready === true,
     pid: runtime?.pid ?? null,
     detectedUrl: runtime?.detectedUrl ?? null,
     startedAt: runtime?.startedAt ?? null,
@@ -645,14 +646,39 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
     return rt.stopPromise;
   };
 
-  const list = async (workspaceRoot, { includeDetected = false } = {}) => {
+  // 只在显式刷新和重复启动时复核，不增加后台轮询。旧进程探针不得写回新进程。
+  const refreshReady = async (rt, signal) => {
+    if (!rt || rt.status !== 'running' || !isLiveRuntime(rt)) return false;
+    const child = rt.child;
+    const url = rt.probeUrl || (!rt.probePort && rt.detectedUrl);
+    const probe = Symbol();
+    rt.probe = probe;
+    let ready = false;
+    try {
+      if (url) ready = await probeHttpReady(url, { timeoutMs: 500, signal });
+      else if (rt.probePort) {
+        const open = await Promise.all(['127.0.0.1', '::1'].map(host =>
+          isPortOpen(rt.probePort, { host, timeoutMs: 300 })));
+        ready = open.some(Boolean);
+      }
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError') throw makeAbortError();
+    }
+    if (signal?.aborted) throw makeAbortError();
+    if (disposed || rt.child !== child || !isLiveRuntime(rt) || rt.status !== 'running') return false;
+    if (rt.probe === probe) rt.ready = ready;
+    return ready;
+  };
+
+  const list = async (workspaceRoot, { includeDetected = false, signal } = {}) => {
     const loaded = loadWorkspaceServersInternal(workspaceRoot);
     const wsKey = makeWorkspaceRuntimeKey(loaded.workspaceRoot);
 
-    const servers = loaded.entries.map((entry) => {
+    const servers = await Promise.all(loaded.entries.map(async entry => {
       const rt = runtimes.get(makeRuntimeMapKey(wsKey, entry.dto.id));
-      return buildStatusEntry(entry.dto, rt);
-    });
+      const ready = await refreshReady(rt, signal);
+      return { ...buildStatusEntry(entry.dto, rt), ready };
+    }));
 
     let detected = [];
     if (includeDetected) {
@@ -683,6 +709,11 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
       const payload = (id !== undefined && id !== null && server.id === undefined)
         ? { id, ...server }
         : server;
+      const root = resolveDevServerConfigPaths(workspaceRoot).workspaceRoot;
+      const prior = runtimes.get(makeRuntimeMapKey(makeWorkspaceRuntimeKey(root), String(payload.id ?? '').trim()));
+      if (prior && (isLiveRuntime(prior) || prior.startPromise || prior.stopPromise)) {
+        throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, '请先停止正在运行的开发服务器，再修改其配置。');
+      }
       const res = upsertServerConfig(workspaceRoot, payload);
       const wsKey = makeWorkspaceRuntimeKey(res.workspaceRoot);
       const servers = res.servers.map((dto) => buildStatusEntry(dto, runtimes.get(makeRuntimeMapKey(wsKey, dto.id))));
@@ -752,13 +783,14 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
     }
 
     if (rt.status === 'running' && isLiveRuntime(rt)) {
-      const url = entry.dto.readyUrl
+      const ready = await refreshReady(rt, signal);
+      const url = rt.probeUrl
         || rt.detectedUrl
         || (entry.dto.port ? `http://127.0.0.1:${entry.dto.port}` : null);
       return {
         alreadyRunning: true,
-        server: buildStatusEntry(entry.dto, rt),
-        ready: true,
+        server: { ...buildStatusEntry(entry.dto, rt), ready },
+        ready,
         url,
       };
     }
@@ -799,6 +831,9 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
 
     rt.startAbortController = internalAbort;
     rt.status = 'starting';
+    rt.ready = false;
+    rt.probeUrl = entry.dto.readyUrl;
+    rt.probePort = entry.dto.port;
     rt.pid = null;
     rt.exited = false;
     rt.stopping = false;
@@ -821,6 +856,21 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
       let closePromise;
 
       try {
+        // 只在本次启动前检查配置的回环端点，绝不结束已经占用该端口的进程。
+        const endpoints = new Set();
+        const hosts = new Set(['127.0.0.1', '::1']);
+        if (entry.dto.port) endpoints.add(Number(entry.dto.port));
+        if (entry.dto.readyUrl) {
+          const u = new URL(entry.dto.readyUrl);
+          if (u.hostname.startsWith('127.')) hosts.add(u.hostname);
+          endpoints.add(Number(u.port || (u.protocol === 'https:' ? 443 : 80)));
+        }
+        for (const port of endpoints) {
+          const occupied = await Promise.all([...hosts].map(host =>
+            isPortOpen(port, { host, timeoutMs: 300 })));
+          if (occupied.some(Boolean)) throw new Error('本地端口 ' + port + ' 已被占用。');
+        }
+        if (internalAbort.signal.aborted || disposed) throw makeAbortError();
         child = spawnServerProcess(entry.persisted.command, entry.persisted.args || [], {
           cwd: cwdCheck.absCwd,
           env: spawnEnv,
@@ -833,9 +883,12 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
         rt.closePromise = null;
         rt.transientEnvKeys = [];
         rt.lastError = redactTextForOutput(err?.message || String(err));
-        if (err?.code === DEV_SERVER_ERROR_CODES.VALIDATION) {
-          throw err;
+        if (internalAbort.signal.aborted || disposed) {
+          rt.status = 'stopped';
+          rt.lastError = null;
+          throw makeAbortError();
         }
+        if (err?.code === DEV_SERVER_ERROR_CODES.VALIDATION) throw err;
         throw createDevServerError(
           DEV_SERVER_ERROR_CODES.START_FAILED,
           `Failed to spawn server "${entry.dto.id}": ${rt.lastError}`,
@@ -973,24 +1026,14 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
                 readiness = { ready: true, url: rt.detectedUrl, reason: 'detected_url_ready' };
                 break;
               }
-              try {
-                const parsed = new URL(rt.detectedUrl);
-                const portNum = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
-                if (await isPortOpen(portNum, { timeoutMs: 250 })) {
-                  readiness = { ready: true, url: rt.detectedUrl, reason: 'detected_port_open' };
-                  break;
-                }
-              } catch {
-                // ignore URL parse error
-              }
             }
             await sleepAbortable(Math.min(80, Math.max(10, deadline - Date.now())), internalAbort.signal);
           }
           if (rt.child === child && !rt.exited && !spawnError && !readiness.ready && Date.now() >= deadline) {
             readiness = {
-              ready: Boolean(rt.detectedUrl),
+              ready: false,
               url: rt.detectedUrl || null,
-              reason: rt.detectedUrl ? 'detected_url' : 'running_without_probe',
+              reason: rt.detectedUrl ? 'probe_timeout' : 'running_without_probe',
             };
           }
         }
@@ -1073,6 +1116,7 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
       }
 
       rt.status = 'running';
+      rt.ready = Boolean(readiness.ready);
       if (!rt.detectedUrl && readiness.url) {
         rt.detectedUrl = readiness.url;
       }

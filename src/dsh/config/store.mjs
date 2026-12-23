@@ -9,7 +9,9 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   DEFAULT_PRICE_TABLE,
+  GUARD_LIMITS,
   MEMORY_LIMITS,
+  REPO_HYGIENE_PERSONAL_PATH_MODES,
   SIDEBAR_TRAILING_MODES,
   STORAGE_DOMAIN_NAME,
   STORAGE_DOMAIN_VERSION,
@@ -17,11 +19,7 @@ import {
   createDefaultSettings,
   createSchema,
 } from '../shared/constants.mjs';
-import {
-  atomicWriteFileSync,
-  readFileSyncWithRetry,
-  withFileLockSync,
-} from '../../upstream/atomic-fs.mjs';
+import { openStoreDomain } from './domain.mjs';
 import {
   assertNoSecretsInMemoryInput,
   findCredentialsWithBidiCuts,
@@ -41,6 +39,62 @@ function clampInt(value, fallback, min, max) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+function isNumericLikeForStrict(raw) {
+  if (typeof raw === 'number') return true;
+  if (typeof raw === 'string') return /^-?\d+$/.test(raw.trim());
+  return false;
+}
+
+function isNonEmptyNumericInput(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw);
+  if (typeof raw === 'string') return raw.trim() !== '' && Number.isFinite(Number(raw));
+  return false;
+}
+
+function normalizeGuardBoundedInt(rawInput, rawBase, defaultValue, min, max, fieldName, { strict = false } = {}) {
+  const baseVal = isNonEmptyNumericInput(rawBase)
+    ? clampInt(rawBase, defaultValue, min, max)
+    : defaultValue;
+
+  if (rawInput === undefined) return baseVal;
+
+  if (strict) {
+    const num = isNumericLikeForStrict(rawInput) ? Number(rawInput) : Number.NaN;
+    if (!Number.isInteger(num) || num < min || num > max) {
+      const err = new Error(`guards.${fieldName} must be an integer between ${min} and ${max}.`);
+      err.code = 'tiangong/invalid-argument';
+      throw err;
+    }
+    return num === 0 ? 0 : num;
+  }
+
+  if (!isNonEmptyNumericInput(rawInput)) {
+    return baseVal;
+  }
+  const clamped = clampInt(rawInput, baseVal, min, max);
+  return clamped === 0 ? 0 : clamped;
+}
+
+function normalizeGuardPersonalPathsMode(rawInput, rawBase, defaultValue, { strict = false } = {}) {
+  const baseVal = typeof rawBase === 'string' && REPO_HYGIENE_PERSONAL_PATH_MODES.includes(rawBase)
+    ? rawBase
+    : defaultValue;
+
+  if (rawInput === undefined) return baseVal;
+
+  if (typeof rawInput === 'string' && REPO_HYGIENE_PERSONAL_PATH_MODES.includes(rawInput)) {
+    return rawInput;
+  }
+
+  if (strict) {
+    const err = new Error(`Invalid guards.repoHygienePersonalPaths mode. Allowed: ${REPO_HYGIENE_PERSONAL_PATH_MODES.join(', ')}.`);
+    err.code = 'tiangong/invalid-argument';
+    throw err;
+  }
+
+  return baseVal;
 }
 
 function sanitizeStringList(list, maxItems, maxChars) {
@@ -250,6 +304,48 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
       commitReviewEnabled: typeof guardsIn.commitReviewEnabled === 'boolean'
         ? guardsIn.commitReviewEnabled
         : Boolean(baseGuards.commitReviewEnabled ?? defaults.guards.commitReviewEnabled),
+      dangerousGitMaxAskPerTurn: normalizeGuardBoundedInt(
+        guardsIn.dangerousGitMaxAskPerTurn,
+        baseGuards.dangerousGitMaxAskPerTurn,
+        defaults.guards.dangerousGitMaxAskPerTurn,
+        GUARD_LIMITS.minMaxGitAskPerTurn,
+        GUARD_LIMITS.maxMaxGitAskPerTurn,
+        'dangerousGitMaxAskPerTurn',
+        { strict },
+      ),
+      repoHygieneEnabled: typeof guardsIn.repoHygieneEnabled === 'boolean'
+        ? guardsIn.repoHygieneEnabled
+        : Boolean(baseGuards.repoHygieneEnabled ?? defaults.guards.repoHygieneEnabled),
+      repoHygienePersonalPaths: normalizeGuardPersonalPathsMode(
+        guardsIn.repoHygienePersonalPaths,
+        baseGuards.repoHygienePersonalPaths,
+        defaults.guards.repoHygienePersonalPaths,
+        { strict },
+      ),
+      commitReviewMinFiles: normalizeGuardBoundedInt(
+        guardsIn.commitReviewMinFiles,
+        baseGuards.commitReviewMinFiles,
+        defaults.guards.commitReviewMinFiles,
+        GUARD_LIMITS.minReviewFiles,
+        GUARD_LIMITS.maxReviewFiles,
+        'commitReviewMinFiles',
+        { strict },
+      ),
+      commitReviewMinLines: normalizeGuardBoundedInt(
+        guardsIn.commitReviewMinLines,
+        baseGuards.commitReviewMinLines,
+        defaults.guards.commitReviewMinLines,
+        GUARD_LIMITS.minReviewLines,
+        GUARD_LIMITS.maxReviewLines,
+        'commitReviewMinLines',
+        { strict },
+      ),
+      liveVerificationEnabled: typeof guardsIn.liveVerificationEnabled === 'boolean'
+        ? guardsIn.liveVerificationEnabled
+        : Boolean(baseGuards.liveVerificationEnabled ?? defaults.guards.liveVerificationEnabled),
+      protocolInjectEnabled: typeof guardsIn.protocolInjectEnabled === 'boolean'
+        ? guardsIn.protocolInjectEnabled
+        : Boolean(baseGuards.protocolInjectEnabled ?? defaults.guards.protocolInjectEnabled),
     },
   };
 }
@@ -345,150 +441,28 @@ export function resolveDshHome(options = {}) {
   return join(homedir(), '.dsh');
 }
 
-function resolveStorageDomainService(ctx) {
-  if (!ctx || typeof ctx !== 'object') return null;
-  if (typeof ctx.get === 'function') {
-    try {
-      return ctx.get('storageDomain') ?? null;
-    } catch {
-      return null;
+// 只检查已提交行，不复制触发器或向调用者传出表对象。共享域写入后下次查询直接可见。
+export function hasMemoryTriggers(entries, fields, appliesToKey) {
+  for (const [key, row] of entries) {
+    if (row?.disabled || !row?.triggers) continue;
+    for (const field of fields) {
+      if (row.triggers[field]?.length && appliesToKey(key)) return true;
     }
   }
-  return ctx.storageDomain ?? null;
+  return false;
 }
 
-function createJsonFallbackDomain(filePath, { memoryOnly = false } = {}) {
-  let globalValue = createDefaultSettings();
-  const tables = new Map([
-    [STORAGE_TABLES.memoryMeta, new Map()],
-    [STORAGE_TABLES.usageSummary, new Map()],
-  ]);
-  let closed = false;
-  let chain = Promise.resolve();
-
-  const loadFromDisk = () => {
-    if (memoryOnly || !filePath) return;
-    try {
-      const raw = readFileSyncWithRetry(filePath, { encoding: 'utf8' });
-      if (!raw || !raw.trim()) return;
-      const parsed = JSON.parse(raw);
-      if (!isPlainRecord(parsed)) return;
-      if (isPlainRecord(parsed.global)) {
-        const res = SETTINGS_SCHEMA.safeParse(parsed.global);
-        if (res.success) globalValue = res.data;
-      }
-      if (isPlainRecord(parsed.tables)) {
-        const metaRaw = parsed.tables[STORAGE_TABLES.memoryMeta];
-        if (isPlainRecord(metaRaw)) {
-          const metaMap = tables.get(STORAGE_TABLES.memoryMeta);
-          for (const [k, v] of Object.entries(metaRaw)) {
-            if (FORBIDDEN_KEYS.has(k)) continue;
-            const parsedRec = MEMORY_META_SCHEMA.safeParse({ ...v, key: v?.key || k });
-            if (parsedRec.success) metaMap.set(k, parsedRec.data);
-          }
-        }
-        const usageRaw = parsed.tables[STORAGE_TABLES.usageSummary];
-        if (isPlainRecord(usageRaw)) {
-          const usageMap = tables.get(STORAGE_TABLES.usageSummary);
-          for (const [k, v] of Object.entries(usageRaw)) {
-            if (FORBIDDEN_KEYS.has(k)) continue;
-            const parsedRec = USAGE_SUMMARY_SCHEMA.safeParse(v);
-            if (parsedRec.success) usageMap.set(k, parsedRec.data);
-          }
-        }
-      }
-    } catch {
-      // 损坏或暂不可读时回退默认内存态，避免阻断插件启动
-    }
-  };
-
-  const persistToDisk = () => {
-    if (memoryOnly || !filePath) return;
-    const payload = {
-      version: STORAGE_DOMAIN_VERSION,
-      global: globalValue,
-      tables: {
-        [STORAGE_TABLES.memoryMeta]: Object.fromEntries(tables.get(STORAGE_TABLES.memoryMeta).entries()),
-        [STORAGE_TABLES.usageSummary]: Object.fromEntries(tables.get(STORAGE_TABLES.usageSummary).entries()),
-      },
-    };
-    const text = `${JSON.stringify(payload, null, 2)}\n`;
-    withFileLockSync(`${filePath}.lock`, () => {
-      atomicWriteFileSync(filePath, text);
-    }, { timeoutMs: 2500, staleMs: 15000 });
-  };
-
-  loadFromDisk();
-
-  const enqueue = (fn) => {
-    if (closed) {
-      const err = new Error('TianGong store is closed');
-      err.code = 'tiangong/store-closed';
-      return Promise.reject(err);
-    }
-    const next = chain.then(fn);
-    chain = next.then(() => {}, () => {});
-    return next;
-  };
-
-  const makeTableHandle = (tableName) => {
-    const map = tables.get(tableName);
-    return {
-      get: (key) => map.get(key),
-      entries: () => [...map.entries()][Symbol.iterator](),
-      keys: () => [...map.keys()][Symbol.iterator](),
-      get size() {
-        return map.size;
-      },
-      put: (key, value) => enqueue(async () => {
-        map.set(key, value);
-        persistToDisk();
-      }),
-      delete: (key) => enqueue(async () => {
-        if (!map.has(key)) return false;
-        map.delete(key);
-        persistToDisk();
-        return true;
-      }),
-      deleteMany: (keys) => enqueue(async () => {
-        let count = 0;
-        for (const k of new Set(keys)) {
-          if (map.delete(k)) count += 1;
-        }
-        if (count > 0) persistToDisk();
-        return count;
-      }),
-    };
-  };
-
-  const tableHandles = new Map([
-    [STORAGE_TABLES.memoryMeta, makeTableHandle(STORAGE_TABLES.memoryMeta)],
-    [STORAGE_TABLES.usageSummary, makeTableHandle(STORAGE_TABLES.usageSummary)],
-  ]);
-
-  return {
-    backend: memoryOnly ? 'memory' : 'json-file',
-    global: {
-      get: () => globalValue,
-      set: (value) => enqueue(async () => {
-        globalValue = value;
-        persistToDisk();
-      }),
-    },
-    table: (name) => {
-      const h = tableHandles.get(name);
-      if (!h) throw new Error(`Unknown table: ${name}`);
-      return h;
-    },
-    async close() {
-      if (closed) return;
-      closed = true;
-      await chain;
-    },
-  };
+function freezeSnapshot(value) {
+  if (value && typeof value === 'object') {
+    for (const nested of Object.values(value)) freezeSnapshot(nested);
+    Object.freeze(value);
+  }
+  return value;
 }
 
-function wrapDomainAsStore(domain, backend) {
+const DEFAULT_SNAPSHOT = freezeSnapshot(createDefaultSettings());
+
+function wrapDomainAsStore(domain, backend, ownDomain) {
   const settingsListeners = new Set();
   let closed = false;
   let settingsChain = Promise.resolve();
@@ -516,10 +490,18 @@ function wrapDomainAsStore(domain, backend) {
     }
   };
 
-  const getSettings = () => {
+  // DSH 与 JSON 回退均仅在成功写入时替换 global 对象，其他持有者修改后按引用立即失效。
+  let previous;
+  let snapshot;
+  const getSettingsSnapshot = () => {
     const raw = domain.global.get();
-    return structuredClone(normalizeSettings(raw, createDefaultSettings(), { strict: false }));
+    if (!snapshot || previous !== raw) {
+      snapshot = freezeSnapshot(normalizeSettings(raw));
+      previous = raw;
+    }
+    return snapshot;
   };
+  const getSettings = () => structuredClone(getSettingsSnapshot());
 
   const updateSettings = (patch) => enqueueSettings(async () => {
     const current = getSettings();
@@ -542,7 +524,8 @@ function wrapDomainAsStore(domain, backend) {
   const getMemoryMeta = (key) => {
     if (typeof key !== 'string' || !key.trim()) return null;
     const raw = metaTable.get(key.trim());
-    return raw ? structuredClone(normalizeMemoryMeta(raw, key.trim())) : null;
+    // 归一化已新建对象和三组触发器数组，调用方修改不会影响表内记录。
+    return raw ? normalizeMemoryMeta(raw, key.trim()) : null;
   };
 
   const listMemoryMeta = () => {
@@ -628,7 +611,9 @@ function wrapDomainAsStore(domain, backend) {
 
   return {
     backend,
+    get readOnly() { return Boolean(domain.readOnly); },
     getSettings,
+    getSettingsSnapshot,
     updateSettings,
     resetSettings,
     onSettingsChange(listener) {
@@ -640,6 +625,9 @@ function wrapDomainAsStore(domain, backend) {
     },
     getMemoryMeta,
     listMemoryMeta,
+    hasMemoryTriggers(fields, appliesToKey) {
+      return hasMemoryTriggers(metaTable.entries(), fields, appliesToKey);
+    },
     putMemoryMeta,
     deleteMemoryMeta,
     getUsageSummary,
@@ -651,7 +639,7 @@ function wrapDomainAsStore(domain, backend) {
       closed = true;
       settingsListeners.clear();
       await Promise.all([settingsChain, metaChain]);
-      if (typeof domain.close === 'function') {
+      if (ownDomain && typeof domain.close === 'function') {
         await domain.close();
       }
     },
@@ -664,35 +652,15 @@ function wrapDomainAsStore(domain, backend) {
 export async function openTiangongStore(ctx, options = {}) {
   const safeOpts = isPlainRecord(options) ? options : {};
   const logger = safeOpts.logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-store') : ctx?.logger);
-  const storageDomain = safeOpts.forceJsonFallback ? null : resolveStorageDomainService(ctx);
-
-  if (storageDomain && typeof storageDomain.open === 'function') {
-    try {
-      const domain = await storageDomain.open(TIANGONG_STORAGE_SPEC);
-      return wrapDomainAsStore(domain, 'storageDomain');
-    } catch (err) {
-      if (err?.code === 'already-open' && typeof storageDomain.get === 'function') {
-        const existing = storageDomain.get(STORAGE_DOMAIN_NAME);
-        if (existing) {
-          return wrapDomainAsStore({
-            global: existing.global,
-            table: (name) => existing.table(name),
-            async close() {},
-          }, 'storageDomain');
-        }
-      }
-      logger?.warn?.(`[tiangong-store] storageDomain.open failed, falling back to JSON store: ${err?.message ?? err}`);
-    }
+  const { domain, backend, ownDomain } = await openStoreDomain(ctx, TIANGONG_STORAGE_SPEC, {
+    ...safeOpts, logger, dshHome: resolveDshHome(safeOpts),
+  }, 'store.json');
+  try {
+    return wrapDomainAsStore(domain, backend, ownDomain);
+  } catch (err) {
+    if (ownDomain) await domain.close();
+    throw err;
   }
-
-  const fallbackFile = safeOpts.memoryOnly
-    ? ''
-    : (typeof safeOpts.fallbackFilePath === 'string' && safeOpts.fallbackFilePath.trim()
-      ? resolve(safeOpts.fallbackFilePath.trim())
-      : join(resolveDshHome(safeOpts), 'tiangong', 'store.json'));
-
-  const fallbackDomain = createJsonFallbackDomain(fallbackFile, { memoryOnly: Boolean(safeOpts.memoryOnly) });
-  return wrapDomainAsStore(fallbackDomain, fallbackDomain.backend);
 }
 
 /**
@@ -747,11 +715,17 @@ export function createTiangongStoreController(ctx, options = {}) {
     get backend() {
       return activeStore?.backend ?? 'initializing';
     },
+    get readOnly() {
+      return activeStore?.readOnly ?? true;
+    },
     async ready() {
       return ensureStore();
     },
     getSettings() {
       return activeStore ? activeStore.getSettings() : createDefaultSettings();
+    },
+    getSettingsSnapshot() {
+      return activeStore ? activeStore.getSettingsSnapshot() : DEFAULT_SNAPSHOT;
     },
     async updateSettings(patch) {
       const store = await ensureStore();
@@ -773,6 +747,9 @@ export function createTiangongStoreController(ctx, options = {}) {
     },
     listMemoryMeta() {
       return activeStore ? activeStore.listMemoryMeta() : new Map();
+    },
+    hasMemoryTriggers(fields, appliesToKey) {
+      return activeStore?.hasMemoryTriggers(fields, appliesToKey) ?? true;
     },
     async putMemoryMeta(key, patch) {
       const store = await ensureStore();

@@ -159,6 +159,9 @@ async function verifyClientBundle(errors) {
   if (!/window\.__ModuleLoader__\.load\(\{\s*id:\s*"@erii0811\/tiangong-dsh"/u.test(code)) {
     errors.push(`lib/client.js must register ModuleLoader id "${EXPECTED_PACKAGE_NAME}"`);
   }
+  if (/\b(?:document\s*\.\s*(?:body|activeElement)|querySelector(?:All)?|closest)\b/u.test(code)) {
+    errors.push('客户端只能访问本插件的样式节点和组件引用');
+  }
   if (/\binnerHTML\b/u.test(code) || /\bdangerouslySetInnerHTML\b/u.test(code)) {
     errors.push('lib/client.js must not use innerHTML or dangerouslySetInnerHTML');
   }

@@ -9,13 +9,15 @@ import {
   MAX_BY_DAY_ENTRIES,
   MAX_BY_MODEL_ENTRIES,
   MAX_BY_REASONING_ENTRIES,
+  MAX_PENDING_CALLS,
+  MAX_TOOL_RANGES,
+  MAX_TOOL_RANGE_TURNS,
   MAX_TURNS_TRACKED,
   TIANGONG_USAGE_STATE_SCHEMA,
   TIANGONG_USAGE_VIEW_SCHEMA,
   UNSPECIFIED_REASONING_EFFORT,
   USAGE_PROJECTION_KEY,
   USAGE_PROJECTION_VERSION,
-  addBuckets,
   bucketsEqual,
   createZeroBuckets,
   formatLocalDayKey,
@@ -23,19 +25,12 @@ import {
   normalizeReasoningEffort,
   normalizeReasoningKey,
   normalizeReasoningTokens,
+  normalizeValidTimestampMs,
   replaceBuckets,
   sumTotalTokens,
 } from './types.mjs';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const MAX_PENDING_CALLS = 256;
-const FIRST_TOKEN_CHUNK_TYPES = new Set([
-  'text-delta',
-  'reasoning-delta',
-  'tool-call-delta',
-  'text',
-  'reasoning',
-]);
 
 function getOwn(obj, key) {
   return obj && Object.hasOwn(obj, key) ? obj[key] : undefined;
@@ -52,18 +47,16 @@ function toNonNegativeInt(value, fallback = 0) {
 }
 
 function toOptionalNonNegativeInt(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) {
     return null;
   }
   const num = Number(value);
-  if (!Number.isFinite(num) || num < 0 || !Number.isInteger(num)) return null;
+  if (!Number.isSafeInteger(num) || num < 0) return null;
   return num;
 }
 
 function toFiniteTimeMs(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return 0;
-  return num;
+  return normalizeValidTimestampMs(value) ?? 0;
 }
 
 function cleanModelName(value) {
@@ -122,10 +115,10 @@ function extractUsageFromEvent(event) {
 
   if (!rawUsage) return null;
   const outputTokens = toNonNegativeInt(rawUsage.outputTokens, 0);
-  const rawReasoning = rawUsage.reasoningTokens
+  const rawReasoning = toOptionalNonNegativeInt(rawUsage.reasoningTokens
     ?? rawUsage.thinkingTokens
     ?? rawUsage.completionTokensDetails?.reasoningTokens
-    ?? rawUsage.completion_tokens_details?.reasoning_tokens;
+    ?? rawUsage.completion_tokens_details?.reasoning_tokens);
   return {
     buckets: {
       uncachedInputTokens: toNonNegativeInt(rawUsage.inputTokens ?? rawUsage.uncachedInputTokens, 0),
@@ -134,66 +127,71 @@ function extractUsageFromEvent(event) {
       cacheWriteTokens: toNonNegativeInt(rawUsage.cacheWriteTokens, 0),
     },
     reasoningTokens: normalizeReasoningTokens(rawReasoning, outputTokens),
+    unknownReasoningSteps: outputTokens > 0 && rawReasoning === null ? 1 : 0,
+    hasOutput: toOptionalNonNegativeInt(rawUsage.outputTokens) !== null,
   };
 }
 
-function replaceReasoningTokens(total, previous, next) {
-  return Math.max(
-    0,
-    toNonNegativeInt(total, 0) - toNonNegativeInt(previous, 0) + toNonNegativeInt(next, 0),
-  );
+function hasFragment(value) {
+  return typeof value === 'string' && value.length > 0;
 }
 
+// DSH 的 dt 记录相邻片段的时间差。只读到首个非空片段，避免展开或拼接模型输出。
 function extractFirstTokenTime(stream) {
   if (!Array.isArray(stream)) return null;
-  for (let i = 0; i < stream.length; i += 1) {
-    const record = stream[i];
-    if (
-      record
-      && record.type === 'chunk'
-      && record.chunk
-      && FIRST_TOKEN_CHUNK_TYPES.has(record.chunk.type)
-    ) {
-      const raw = record.time ?? record.firstTime;
-      if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') continue;
-      const ts = Number(raw);
-      if (Number.isFinite(ts) && ts > 0) return ts;
+  for (const record of stream) {
+    if (!isPlainRecord(record)) continue;
+    if (record.type === 'chunk') {
+      const chunk = record.chunk;
+      const time = normalizeValidTimestampMs(record.time ?? record.firstTime);
+      if (!chunk || time === null) continue;
+      if (chunk.type === 'tool-call-delta') {
+        if (hasFragment(chunk.name) || hasFragment(chunk.argumentsDelta ?? chunk.delta)) return time;
+      } else if (['text-delta', 'reasoning-delta', 'text', 'reasoning'].includes(chunk.type)
+        && hasFragment(chunk.text ?? chunk.delta)) {
+        return time;
+      }
+      continue;
+    }
+
+    const tool = record.type === 'tool-call-chunks';
+    if (!tool && record.type !== 'text-chunks' && record.type !== 'reasoning-chunks') continue;
+    const members = tool ? record.args : record.texts;
+    if (!Array.isArray(members) || !members.length || !Array.isArray(record.dt)
+      || record.dt.length !== members.length - 1 || !Number.isSafeInteger(record.time0)) continue;
+    let time = normalizeValidTimestampMs(record.time0);
+    if (time === null) continue;
+    if (tool && hasFragment(record.name)) return time;
+    for (let i = 0; i < members.length; i += 1) {
+      if (i > 0) {
+        const gap = record.dt[i - 1];
+        if (!Number.isSafeInteger(gap)) break;
+        time += gap;
+        if (!Number.isSafeInteger(time) || normalizeValidTimestampMs(time) === null) break;
+      }
+      if (hasFragment(members[i])) return time;
     }
   }
   return null;
-}
-
-function createZeroDayEntry() {
-  return {
-    ...createZeroBuckets(),
-    reasoningTokens: 0,
-    steps: 0,
-    turns: 0,
-    llmMs: 0,
-    toolMs: 0,
-  };
 }
 
 function createZeroReasoningEntry() {
   return {
     ...createZeroBuckets(),
     reasoningTokens: 0,
+    unknownReasoningSteps: 0,
     steps: 0,
     llmMs: 0,
     toolMs: 0,
   };
 }
 
+function createZeroDayEntry() {
+  return { ...createZeroReasoningEntry(), turns: 0, byModel: {} };
+}
+
 function createZeroModelEntry(provider = '') {
-  return {
-    ...createZeroBuckets(),
-    reasoningTokens: 0,
-    steps: 0,
-    llmMs: 0,
-    toolMs: 0,
-    provider: cleanProviderName(provider),
-    reasoningEfforts: {},
-  };
+  return { ...createZeroReasoningEntry(), provider: cleanProviderName(provider), reasoningEfforts: {} };
 }
 
 function createZeroTurnEntry(
@@ -202,12 +200,9 @@ function createZeroTurnEntry(
 ) {
   return {
     turn,
-    ...createZeroBuckets(),
-    reasoningTokens: 0,
-    steps: 0,
+    ...createZeroReasoningEntry(),
+    toolUnionMs: 0,
     retries: 0,
-    llmMs: 0,
-    toolMs: 0,
     ttftMs: 0,
     ttftSteps: 0,
     decodeMs: 0,
@@ -221,35 +216,9 @@ function createZeroTurnEntry(
   };
 }
 
-function isZeroDayEntry(entry) {
-  return (
-    sumTotalTokens(entry) === 0
-    && toNonNegativeInt(entry?.reasoningTokens, 0) === 0
-    && entry.steps === 0
-    && entry.turns === 0
-    && entry.llmMs === 0
-    && entry.toolMs === 0
-  );
-}
-
-function isZeroModelEntry(entry) {
-  return (
-    sumTotalTokens(entry) === 0
-    && toNonNegativeInt(entry?.reasoningTokens, 0) === 0
-    && entry.steps === 0
-    && entry.llmMs === 0
-    && entry.toolMs === 0
-  );
-}
-
-function isZeroReasoningEntry(entry) {
-  return (
-    sumTotalTokens(entry) === 0
-    && toNonNegativeInt(entry?.reasoningTokens, 0) === 0
-    && entry.steps === 0
-    && entry.llmMs === 0
-    && entry.toolMs === 0
-  );
+function isEmptyEntry(entry) {
+  return sumTotalTokens(entry) === 0
+    && !entry.unknownReasoningSteps && !entry.steps && !entry.llmMs && !entry.toolMs && !entry.turns;
 }
 
 function trimTurnsMap(turnsMap, protectedTurnKey) {
@@ -307,66 +276,75 @@ function resolveCappedReasoningKey(byReasoning, effortKey) {
   return safeKey;
 }
 
-function deductReasoningSubMap(rawEfforts, effortKey, prevBuckets, prevReasoning) {
-  const safeMap = isPlainRecord(rawEfforts) ? { ...rawEfforts } : {};
-  if (!effortKey || !Object.hasOwn(safeMap, effortKey)) return safeMap;
-  const prevEntry = safeMap[effortKey];
-  const deducted = {
-    ...prevEntry,
-    ...replaceBuckets(prevEntry, prevBuckets, createZeroBuckets()),
-    reasoningTokens: replaceReasoningTokens(prevEntry.reasoningTokens, prevReasoning, 0),
-  };
-  if (isZeroReasoningEntry(deducted)) {
-    delete safeMap[effortKey];
-  } else {
-    safeMap[effortKey] = deducted;
+// 同一份样本同时更新全局、日、模型、档位及交叉桶。替换时先按旧归属撤销，再按新归属加入。
+function adjustMetrics(entry, sample, sign) {
+  const result = { ...entry };
+  if (sample.buckets) {
+    const buckets = sign > 0
+      ? replaceBuckets(entry, null, sample.buckets)
+      : replaceBuckets(entry, sample.buckets, createZeroBuckets());
+    Object.assign(result, buckets);
   }
-  return safeMap;
+  for (const key of ['reasoningTokens', 'unknownReasoningSteps', 'steps', 'llmMs', 'toolMs']) {
+    result[key] = Math.max(0, (entry[key] ?? 0) + sign * (sample[key] ?? 0));
+  }
+  result.reasoningTokens = Math.min(result.reasoningTokens, result.outputTokens);
+  return result;
 }
 
-function upsertReasoningSubMap(
-  rawEfforts,
-  effortKey,
-  prevBuckets,
-  prevReasoning,
-  nextBuckets,
-  nextReasoning,
-  { stepDelta = 0, llmDelta = 0, toolDelta = 0 } = {},
-) {
-  const safeMap = isPlainRecord(rawEfforts) ? { ...rawEfforts } : {};
-  const cappedKey = resolveCappedReasoningKey(safeMap, effortKey);
-  const curEntry = getOwn(safeMap, cappedKey) ?? createZeroReasoningEntry();
-  const updatedBuckets = nextBuckets
-    ? replaceBuckets(curEntry, prevBuckets, nextBuckets)
-    : {
-        uncachedInputTokens: curEntry.uncachedInputTokens,
-        outputTokens: curEntry.outputTokens,
-        cacheReadTokens: curEntry.cacheReadTokens,
-        cacheWriteTokens: curEntry.cacheWriteTokens,
-      };
-  const updatedReasoning = nextBuckets
-    ? replaceReasoningTokens(curEntry.reasoningTokens, prevReasoning, nextReasoning)
-    : toNonNegativeInt(curEntry.reasoningTokens, 0);
-  safeMap[cappedKey] = {
-    ...curEntry,
-    ...updatedBuckets,
-    reasoningTokens: Math.min(updatedReasoning, updatedBuckets.outputTokens),
-    steps: curEntry.steps + stepDelta,
-    llmMs: curEntry.llmMs + llmDelta,
-    toolMs: curEntry.toolMs + toolDelta,
+function updateMapEntry(map, key, value, sign) {
+  if (sign < 0 && isEmptyEntry(value)) delete map[key];
+  else map[key] = value;
+}
+
+function adjustEffort(map, sample, sign) {
+  const key = sample.effortKey;
+  const entry = getOwn(map, key) ?? createZeroReasoningEntry();
+  updateMapEntry(map, key, adjustMetrics(entry, sample, sign), sign);
+}
+
+function adjustModel(map, sample, sign) {
+  const key = sample.modelKey;
+  const entry = getOwn(map, key) ?? createZeroModelEntry(sample.provider);
+  const next = adjustMetrics(entry, sample, sign);
+  next.provider = entry.provider || sample.provider || '';
+  next.reasoningEfforts = { ...entry.reasoningEfforts };
+  adjustEffort(next.reasoningEfforts, sample, sign);
+  updateMapEntry(map, key, next, sign);
+}
+
+function copyBreakdowns(state) {
+  return {
+    byDay: { ...state.byDay },
+    byModel: { ...state.byModel },
+    byReasoning: { ...state.byReasoning },
   };
-  return { map: safeMap, effortKey: cappedKey };
+}
+
+function adjustBreakdowns({ byDay, byModel, byReasoning }, sample, sign) {
+  adjustModel(byModel, sample, sign);
+  adjustEffort(byReasoning, sample, sign);
+  const day = getOwn(byDay, sample.dayKey) ?? createZeroDayEntry();
+  const next = adjustMetrics(day, sample, sign);
+  next.byModel = { ...day.byModel };
+  adjustModel(next.byModel, sample, sign);
+  updateMapEntry(byDay, sample.dayKey, next, sign);
 }
 
 function mergeDayEntries(target, source) {
-  return {
-    ...addBuckets(target, source),
-    reasoningTokens: toNonNegativeInt(target.reasoningTokens, 0) + toNonNegativeInt(source.reasoningTokens, 0),
-    steps: toNonNegativeInt(target.steps, 0) + toNonNegativeInt(source.steps, 0),
-    turns: toNonNegativeInt(target.turns, 0) + toNonNegativeInt(source.turns, 0),
-    llmMs: (Number(target.llmMs) || 0) + (Number(source.llmMs) || 0),
-    toolMs: (Number(target.toolMs) || 0) + (Number(source.toolMs) || 0),
-  };
+  const next = adjustMetrics(target, { ...source, buckets: source }, 1);
+  next.turns = target.turns + source.turns;
+  next.byModel = { ...target.byModel };
+  for (const [modelKey, model] of Object.entries(source.byModel ?? {})) {
+    const current = getOwn(next.byModel, modelKey) ?? createZeroModelEntry(model.provider);
+    const merged = adjustMetrics(current, { ...model, buckets: model }, 1);
+    merged.reasoningEfforts = { ...current.reasoningEfforts };
+    for (const [effortKey, effort] of Object.entries(model.reasoningEfforts ?? {})) {
+      adjustEffort(merged.reasoningEfforts, { ...effort, effortKey, buckets: effort }, 1);
+    }
+    next.byModel[modelKey] = merged;
+  }
+  return next;
 }
 
 function trimByDayMap(byDay, protectedDayKey, lastRef) {
@@ -410,12 +388,14 @@ function resolveModelContext(state, eventData) {
   const dataModel = cleanModelName(eventData?.model);
   const dataProvider = cleanProviderName(eventData?.provider);
   const dataEffort = normalizeReasoningEffort(eventData?.reasoningEffort);
-  const currentModel = state.currentModel;
   const pendingModel = state.pendingModel;
+  const turn = toOptionalNonNegativeInt(eventData?.turn) ?? state.openStep?.turn ?? state.lastTurn;
+  // 缺少请求头的旧记录可能只在 step/start 或 attempt 提供模型。
+  const currentModel = state.currentModel ?? (pendingModel ? null : getOwn(state.turns, String(turn)));
 
   const rawModel = dataModel || currentModel?.model || pendingModel?.model || '';
   const rawProvider = dataModel
-    ? dataProvider
+    ? (dataProvider || (dataModel === currentModel?.model ? currentModel.provider : ''))
     : (dataProvider || (currentModel?.model ? currentModel.provider : pendingModel?.provider) || '');
 
   let reasoningEffort = dataEffort;
@@ -523,20 +503,17 @@ function applyModelSelection(state, event) {
 function applyRetryStarted(state, event) {
   const turn = toOptionalNonNegativeInt(event.data?.turn);
   const step = toOptionalNonNegativeInt(event.data?.step);
-  if (
-    state.last === null
-    || turn === null
-    || step === null
-    || state.last.turn !== turn
-    || state.last.step !== step
-  ) {
-    return state;
-  }
+  if (turn === null || step === null) return state;
+  const matchingSample = state.last?.turn === turn && state.last.step === step;
+  const open = state.openStep;
+  const matchingStep = open?.turn === turn && open.step === step;
+  const retryTime = normalizeValidTimestampMs(event.time);
+  if (!matchingSample && (!matchingStep || open.retryTime === retryTime)) return state;
 
   const eventTimeInt = Math.trunc(toFiniteTimeMs(event.time));
   const turnKey = String(turn);
   const { modelKey, provider, reasoningEffort } = resolveModelContext(state, event.data);
-  const dayKey = formatLocalDayKey(event.time, state.createdAt || Date.now());
+  const dayKey = formatLocalDayKey(event.time, state.createdAt || 1);
   const existingTurn = getOwn(state.turns, turnKey)
     ?? createZeroTurnEntry(turn, {
       model: modelKey,
@@ -561,7 +538,9 @@ function applyRetryStarted(state, event) {
     ...state,
     turns: nextTurns,
     turnDayCounted: nextTurnDayCounted,
-    last: null,
+    last: matchingSample ? null : state.last,
+    // 重试开启新的计费样本，但首次输出时间属于整步，跨尝试保留。
+    openStep: matchingStep ? { ...open, retryTime } : open,
     lastActivityAt: Math.max(state.lastActivityAt || 0, eventTimeInt),
   };
 }
@@ -570,10 +549,12 @@ function applyStepStart(state, event) {
   const turn = toOptionalNonNegativeInt(event.data?.turn);
   const step = toOptionalNonNegativeInt(event.data?.step);
   if (turn === null || step === null) return state;
+  if (state.openStep?.turn === turn && state.openStep.step === step) return state;
+  if (state.last?.completed && state.last.turn === turn && state.last.step === step) return state;
 
   const eventTimeMs = toFiniteTimeMs(event.time);
   const eventTimeInt = Math.trunc(eventTimeMs);
-  const dayKey = formatLocalDayKey(event.time, state.createdAt || Date.now());
+  const dayKey = formatLocalDayKey(event.time, state.createdAt || 1);
   const { modelKey, provider, reasoningEffort } = resolveModelContext(state, event.data);
   const turnKey = String(turn);
 
@@ -629,497 +610,219 @@ function applyStepStart(state, event) {
       step,
       startTime: eventTimeMs,
       firstTokenTime: null,
+      retryTime: null,
     },
+  };
+}
+
+function bucketContext(state, context, dayKey) {
+  return {
+    dayKey,
+    modelKey: resolveCappedModelKey(state.byModel, context.modelKey),
+    effortKey: resolveCappedReasoningKey(state.byReasoning, context.effortKey),
+    provider: context.provider,
   };
 }
 
 function applyAssistantEvent(state, event) {
   const isMessage = event.type === 'assistant/message';
-  const rawTurn = toOptionalNonNegativeInt(event.data?.turn);
-  const rawStep = toOptionalNonNegativeInt(event.data?.step);
-  const turn = rawTurn ?? state.openStep?.turn ?? state.lastTurn ?? null;
-  const step = rawStep ?? state.openStep?.step ?? null;
+  const turn = toOptionalNonNegativeInt(event.data?.turn) ?? state.openStep?.turn ?? state.lastTurn;
+  const step = toOptionalNonNegativeInt(event.data?.step) ?? state.openStep?.step ?? null;
+  const open = state.openStep?.turn === turn && state.openStep.step === step ? state.openStep : null;
+  const completed = Boolean(isMessage && open);
+  const eventTime = toFiniteTimeMs(event.time);
+  const eventTimeInt = Math.trunc(eventTime);
+  const first = open ? (open.firstTokenTime ?? extractFirstTokenTime(event.data?.stream)) : null;
+  const usage = extractUsageFromEvent(event);
+  const previous = state.last?.turn === turn && state.last.step === step ? state.last : null;
+  const sample = usage ?? (isMessage ? previous : null);
+  const dayKey = formatLocalDayKey(eventTime, state.createdAt || 1);
+  const context = resolveModelContext(state, event.data);
+  const target = bucketContext(state, context, dayKey);
+  const changed = sample && (!previous
+    || !bucketsEqual(previous.buckets, sample.buckets)
+    || previous.reasoningTokens !== sample.reasoningTokens
+    || previous.unknownReasoningSteps !== sample.unknownReasoningSteps
+    || previous.dayKey !== dayKey
+    || previous.modelKey !== target.modelKey
+    || previous.effortKey !== target.effortKey);
 
-  const streamFirstToken = extractFirstTokenTime(event.data?.stream);
-  const matchesOpenStep = Boolean(
-    state.openStep
-    && turn !== null
-    && step !== null
-    && state.openStep.turn === turn
-    && state.openStep.step === step,
-  );
-
-  let nextOpenStep = state.openStep;
-  let openStepChanged = false;
-  let effectiveFirstToken = matchesOpenStep ? state.openStep.firstTokenTime : null;
-
-  if (matchesOpenStep) {
-    if (effectiveFirstToken === null && streamFirstToken !== null) {
-      effectiveFirstToken = streamFirstToken;
-      if (!isMessage) {
-        nextOpenStep = { ...state.openStep, firstTokenTime: streamFirstToken };
-        openStepChanged = true;
-      }
-    }
-    if (isMessage) {
-      nextOpenStep = null;
-      openStepChanged = true;
-    }
+  const openStep = completed ? null : (open && open.firstTokenTime !== first
+    ? { ...open, firstTokenTime: first } : state.openStep);
+  if (!changed && !completed) {
+    return openStep === state.openStep ? state : { ...state, openStep };
   }
 
-  const usageExtract = extractUsageFromEvent(event);
-  const buckets = usageExtract?.buckets ?? null;
-  const reasoningTokens = usageExtract?.reasoningTokens ?? 0;
-  const stepCompleted = isMessage && matchesOpenStep;
+  const turnNum = turn ?? 0;
+  const key = String(turnNum);
+  const existing = getOwn(state.turns, key) ?? createZeroTurnEntry(turnNum, {
+    model: context.modelKey, provider: context.provider, reasoningEffort: context.reasoningEffort,
+    dayKey, startedAt: eventTimeInt, endedAt: eventTimeInt,
+  });
 
-  const previous = (
-    buckets
-    && state.last !== null
-    && turn !== null
-    && step !== null
-    && state.last.turn === turn
-    && state.last.step === step
-  ) ? state.last : null;
-
-  const prevReasoning = previous ? toNonNegativeInt(previous.reasoningTokens, 0) : 0;
-  const prevEffortKey = previous ? normalizeReasoningKey(previous.effortKey) : UNSPECIFIED_REASONING_EFFORT;
-  const usageChanged = Boolean(
-    buckets && (!previous || !bucketsEqual(previous.buckets, buckets) || prevReasoning !== reasoningTokens),
-  );
-  const dayKey = formatLocalDayKey(event.time, state.createdAt || Date.now());
-  const { modelKey, provider, reasoningEffort, effortKey } = resolveModelContext(state, event.data);
-  const needsMigration = Boolean(
-    isMessage && previous && (
-      previous.dayKey !== dayKey
-      || previous.modelKey !== modelKey
-      || prevEffortKey !== effortKey
-    ),
-  );
-
-  if (!usageChanged && !stepCompleted && !openStepChanged && !needsMigration) {
-    return state;
+  const timed = completed && open.startTime > 0 && eventTime >= open.startTime;
+  const llmMs = timed ? eventTime - open.startTime : 0;
+  const hasFirstToken = timed && first !== null && first >= open.startTime && first <= eventTime;
+  const decode = hasFirstToken && usage?.hasOutput === true;
+  const timedUsage = {
+    ...target,
+    buckets: sample?.buckets ?? null,
+    reasoningTokens: sample?.reasoningTokens ?? 0,
+    unknownReasoningSteps: sample?.unknownReasoningSteps ?? 0,
+    steps: completed || previous?.completed ? 1 : 0,
+    llmMs: completed ? llmMs : (previous?.llmMs ?? 0),
+  };
+  const breakdowns = copyBreakdowns(state);
+  let nextTurn = existing;
+  if (previous) {
+    const prior = { ...previous, steps: previous.completed ? 1 : 0 };
+    nextTurn = adjustMetrics(existing, prior, -1);
+    adjustBreakdowns(breakdowns, prior, -1);
   }
-
-  // 仅更新 openStep.firstTokenTime（attempt 阶段暂无 usage 变化）
-  if (!usageChanged && !stepCompleted && !needsMigration && openStepChanged) {
-    return {
-      ...state,
-      openStep: nextOpenStep,
-    };
-  }
-
-  const effectiveTurn = turn ?? 0;
-  const effectiveStep = step ?? 0;
-  const turnKey = String(effectiveTurn);
-  const eventTimeMs = toFiniteTimeMs(event.time);
-  const eventTimeInt = Math.trunc(eventTimeMs);
-
-  const nextByDay = { ...state.byDay };
-  const nextByModel = { ...state.byModel };
-  const nextByReasoning = { ...(state.byReasoning || {}) };
+  nextTurn = adjustMetrics(nextTurn, timedUsage, 1);
+  adjustBreakdowns(breakdowns, timedUsage, 1);
   const nextTurnDayCounted = { ...state.turnDayCounted };
-  const existingTurn = getOwn(state.turns, turnKey)
-    ?? createZeroTurnEntry(effectiveTurn, {
-      model: modelKey,
-      provider,
-      reasoningEffort,
-      dayKey,
-      startedAt: eventTimeInt,
-      endedAt: eventTimeInt,
-    });
+  ensureTurnDayCounted(breakdowns.byDay, nextTurnDayCounted, dayKey, turnNum);
 
-  let nextTurn = {
-    ...existingTurn,
-    model: modelKey !== 'unknown' || existingTurn.model === 'unknown' ? modelKey : existingTurn.model,
-    provider: provider || existingTurn.provider,
-    reasoningEffort: reasoningEffort || existingTurn.reasoningEffort || '',
-    dayKey: dayKey || existingTurn.dayKey,
-    startedAt: existingTurn.startedAt > 0 ? existingTurn.startedAt : eventTimeInt,
-    endedAt: Math.max(existingTurn.endedAt || 0, eventTimeInt),
+  const model = context.modelKey === 'unknown' ? existing.model : context.modelKey;
+  nextTurn = {
+    ...nextTurn,
+    model,
+    provider: context.provider || (model === existing.model ? existing.provider : ''),
+    reasoningEffort: context.reasoningEffort,
+    dayKey,
+    startedAt: existing.startedAt || eventTimeInt,
+    endedAt: Math.max(existing.endedAt, eventTimeInt),
+    ttftMs: existing.ttftMs + (hasFirstToken ? first - open.startTime : 0),
+    ttftSteps: existing.ttftSteps + (hasFirstToken ? 1 : 0),
+    decodeMs: existing.decodeMs + (decode ? eventTime - first : 0),
+    decodeTokens: existing.decodeTokens + (decode ? usage.buckets.outputTokens : 0)
+      + (previous?.decoded ? timedUsage.buckets.outputTokens - previous.buckets.outputTokens : 0),
   };
 
-  let nextTotals = state.totals;
-  let nextReasoningTotal = toNonNegativeInt(state.reasoningTokens, 0);
-  let nextLast = state.last;
-  let effectiveModelKey = modelKey;
-  let effectiveEffortKey = effortKey;
-
-  if (usageChanged && buckets) {
-    const prevBuckets = previous?.buckets ?? null;
-    nextTotals = replaceBuckets(state.totals, prevBuckets, buckets);
-    nextReasoningTotal = Math.min(
-      replaceReasoningTokens(nextReasoningTotal, prevReasoning, reasoningTokens),
-      nextTotals.outputTokens,
-    );
-    const updatedTurnBuckets = replaceBuckets(nextTurn, prevBuckets, buckets);
-    nextTurn = {
-      ...nextTurn,
-      ...updatedTurnBuckets,
-      reasoningTokens: Math.min(
-        replaceReasoningTokens(nextTurn.reasoningTokens, prevReasoning, reasoningTokens),
-        updatedTurnBuckets.outputTokens,
-      ),
-    };
-
-    if (previous && previous.dayKey !== dayKey) {
-      const prevDayEntry = getOwn(nextByDay, previous.dayKey) ?? createZeroDayEntry();
-      const deductedDay = {
-        ...prevDayEntry,
-        ...replaceBuckets(prevDayEntry, prevBuckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevDayEntry.reasoningTokens, prevReasoning, 0),
-      };
-      if (isZeroDayEntry(deductedDay)) {
-        delete nextByDay[previous.dayKey];
-      } else {
-        nextByDay[previous.dayKey] = deductedDay;
-      }
-      const curDayEntry = getOwn(nextByDay, dayKey) ?? createZeroDayEntry();
-      const addedDayBuckets = replaceBuckets(curDayEntry, null, buckets);
-      nextByDay[dayKey] = {
-        ...curDayEntry,
-        ...addedDayBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curDayEntry.reasoningTokens, 0, reasoningTokens),
-          addedDayBuckets.outputTokens,
-        ),
-      };
-    } else {
-      const curDayEntry = getOwn(nextByDay, dayKey) ?? createZeroDayEntry();
-      const updDayBuckets = replaceBuckets(curDayEntry, prevBuckets, buckets);
-      nextByDay[dayKey] = {
-        ...curDayEntry,
-        ...updDayBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curDayEntry.reasoningTokens, prevReasoning, reasoningTokens),
-          updDayBuckets.outputTokens,
-        ),
-      };
-    }
-
-    if (previous && prevEffortKey !== effortKey) {
-      const prevREntry = getOwn(nextByReasoning, prevEffortKey) ?? createZeroReasoningEntry();
-      const deductedR = {
-        ...prevREntry,
-        ...replaceBuckets(prevREntry, prevBuckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevREntry.reasoningTokens, prevReasoning, 0),
-      };
-      if (isZeroReasoningEntry(deductedR)) {
-        delete nextByReasoning[prevEffortKey];
-      } else {
-        nextByReasoning[prevEffortKey] = deductedR;
-      }
-      effectiveEffortKey = resolveCappedReasoningKey(nextByReasoning, effortKey);
-      const curREntry = getOwn(nextByReasoning, effectiveEffortKey) ?? createZeroReasoningEntry();
-      const addedRBuckets = replaceBuckets(curREntry, null, buckets);
-      nextByReasoning[effectiveEffortKey] = {
-        ...curREntry,
-        ...addedRBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curREntry.reasoningTokens, 0, reasoningTokens),
-          addedRBuckets.outputTokens,
-        ),
-      };
-    } else {
-      effectiveEffortKey = resolveCappedReasoningKey(nextByReasoning, effortKey);
-      const curREntry = getOwn(nextByReasoning, effectiveEffortKey) ?? createZeroReasoningEntry();
-      const updRBuckets = replaceBuckets(curREntry, prevBuckets, buckets);
-      nextByReasoning[effectiveEffortKey] = {
-        ...curREntry,
-        ...updRBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curREntry.reasoningTokens, prevReasoning, reasoningTokens),
-          updRBuckets.outputTokens,
-        ),
-      };
-    }
-
-    if (previous && previous.modelKey !== modelKey) {
-      const prevModelEntry = getOwn(nextByModel, previous.modelKey) ?? createZeroModelEntry();
-      const deductedModel = {
-        ...prevModelEntry,
-        ...replaceBuckets(prevModelEntry, prevBuckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevModelEntry.reasoningTokens, prevReasoning, 0),
-        reasoningEfforts: deductReasoningSubMap(prevModelEntry.reasoningEfforts, prevEffortKey, prevBuckets, prevReasoning),
-      };
-      if (isZeroModelEntry(deductedModel)) {
-        delete nextByModel[previous.modelKey];
-      } else {
-        nextByModel[previous.modelKey] = deductedModel;
-      }
-      effectiveModelKey = resolveCappedModelKey(nextByModel, modelKey);
-      const curModelEntry = getOwn(nextByModel, effectiveModelKey) ?? createZeroModelEntry(provider);
-      const addedModelBuckets = replaceBuckets(curModelEntry, null, buckets);
-      const subRes = upsertReasoningSubMap(
-        curModelEntry.reasoningEfforts,
-        effectiveEffortKey,
-        null,
-        0,
-        buckets,
-        reasoningTokens,
-      );
-      nextByModel[effectiveModelKey] = {
-        ...curModelEntry,
-        provider: curModelEntry.provider || provider,
-        ...addedModelBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curModelEntry.reasoningTokens, 0, reasoningTokens),
-          addedModelBuckets.outputTokens,
-        ),
-        reasoningEfforts: subRes.map,
-      };
-    } else {
-      effectiveModelKey = resolveCappedModelKey(nextByModel, modelKey);
-      const curModelEntry = getOwn(nextByModel, effectiveModelKey) ?? createZeroModelEntry(provider);
-      const updModelBuckets = replaceBuckets(curModelEntry, prevBuckets, buckets);
-      let nextSubMap = curModelEntry.reasoningEfforts;
-      if (previous && prevEffortKey !== effectiveEffortKey) {
-        nextSubMap = deductReasoningSubMap(nextSubMap, prevEffortKey, prevBuckets, prevReasoning);
-        nextSubMap = upsertReasoningSubMap(nextSubMap, effectiveEffortKey, null, 0, buckets, reasoningTokens).map;
-      } else {
-        nextSubMap = upsertReasoningSubMap(
-          nextSubMap,
-          effectiveEffortKey,
-          prevBuckets,
-          prevReasoning,
-          buckets,
-          reasoningTokens,
-        ).map;
-      }
-      nextByModel[effectiveModelKey] = {
-        ...curModelEntry,
-        provider: curModelEntry.provider || provider,
-        ...updModelBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curModelEntry.reasoningTokens, prevReasoning, reasoningTokens),
-          updModelBuckets.outputTokens,
-        ),
-        reasoningEfforts: nextSubMap,
-      };
-    }
-
-    nextLast = (turn !== null && step !== null)
-      ? {
-          turn,
-          step,
-          buckets,
-          reasoningTokens,
-          dayKey,
-          modelKey: effectiveModelKey,
-          effortKey: effectiveEffortKey,
-        }
-      : null;
-  } else if (
-    previous
-    && (stepCompleted || isMessage)
-    && (previous.dayKey !== dayKey || previous.modelKey !== modelKey || prevEffortKey !== effortKey)
-  ) {
-    // 若 usage 样本完全一致但 assistant/message 归属到了新日期、更精确的模型名或推理档位，仍保持五方恒等
-    if (previous.dayKey !== dayKey) {
-      const prevDayEntry = getOwn(nextByDay, previous.dayKey) ?? createZeroDayEntry();
-      const deductedDay = {
-        ...prevDayEntry,
-        ...replaceBuckets(prevDayEntry, previous.buckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevDayEntry.reasoningTokens, prevReasoning, 0),
-      };
-      if (isZeroDayEntry(deductedDay)) {
-        delete nextByDay[previous.dayKey];
-      } else {
-        nextByDay[previous.dayKey] = deductedDay;
-      }
-      const curDayEntry = getOwn(nextByDay, dayKey) ?? createZeroDayEntry();
-      const addedDayBuckets = replaceBuckets(curDayEntry, null, previous.buckets);
-      nextByDay[dayKey] = {
-        ...curDayEntry,
-        ...addedDayBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curDayEntry.reasoningTokens, 0, prevReasoning),
-          addedDayBuckets.outputTokens,
-        ),
-      };
-    }
-    if (prevEffortKey !== effortKey) {
-      const prevREntry = getOwn(nextByReasoning, prevEffortKey) ?? createZeroReasoningEntry();
-      const deductedR = {
-        ...prevREntry,
-        ...replaceBuckets(prevREntry, previous.buckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevREntry.reasoningTokens, prevReasoning, 0),
-      };
-      if (isZeroReasoningEntry(deductedR)) {
-        delete nextByReasoning[prevEffortKey];
-      } else {
-        nextByReasoning[prevEffortKey] = deductedR;
-      }
-      effectiveEffortKey = resolveCappedReasoningKey(nextByReasoning, effortKey);
-      const curREntry = getOwn(nextByReasoning, effectiveEffortKey) ?? createZeroReasoningEntry();
-      const addedRBuckets = replaceBuckets(curREntry, null, previous.buckets);
-      nextByReasoning[effectiveEffortKey] = {
-        ...curREntry,
-        ...addedRBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curREntry.reasoningTokens, 0, prevReasoning),
-          addedRBuckets.outputTokens,
-        ),
-      };
-    } else {
-      effectiveEffortKey = resolveCappedReasoningKey(nextByReasoning, effortKey);
-    }
-    if (previous.modelKey !== modelKey) {
-      const prevModelEntry = getOwn(nextByModel, previous.modelKey) ?? createZeroModelEntry();
-      const deductedModel = {
-        ...prevModelEntry,
-        ...replaceBuckets(prevModelEntry, previous.buckets, createZeroBuckets()),
-        reasoningTokens: replaceReasoningTokens(prevModelEntry.reasoningTokens, prevReasoning, 0),
-        reasoningEfforts: deductReasoningSubMap(prevModelEntry.reasoningEfforts, prevEffortKey, previous.buckets, prevReasoning),
-      };
-      if (isZeroModelEntry(deductedModel)) {
-        delete nextByModel[previous.modelKey];
-      } else {
-        nextByModel[previous.modelKey] = deductedModel;
-      }
-      effectiveModelKey = resolveCappedModelKey(nextByModel, modelKey);
-      const curModelEntry = getOwn(nextByModel, effectiveModelKey) ?? createZeroModelEntry(provider);
-      const addedModelBuckets = replaceBuckets(curModelEntry, null, previous.buckets);
-      const subRes = upsertReasoningSubMap(
-        curModelEntry.reasoningEfforts,
-        effectiveEffortKey,
-        null,
-        0,
-        previous.buckets,
-        prevReasoning,
-      );
-      nextByModel[effectiveModelKey] = {
-        ...curModelEntry,
-        provider: curModelEntry.provider || provider,
-        ...addedModelBuckets,
-        reasoningTokens: Math.min(
-          replaceReasoningTokens(curModelEntry.reasoningTokens, 0, prevReasoning),
-          addedModelBuckets.outputTokens,
-        ),
-        reasoningEfforts: subRes.map,
-      };
-    } else {
-      effectiveModelKey = resolveCappedModelKey(nextByModel, modelKey);
-      if (prevEffortKey !== effectiveEffortKey) {
-        const curModelEntry = getOwn(nextByModel, effectiveModelKey) ?? createZeroModelEntry(provider);
-        let nextSubMap = deductReasoningSubMap(curModelEntry.reasoningEfforts, prevEffortKey, previous.buckets, prevReasoning);
-        nextSubMap = upsertReasoningSubMap(
-          nextSubMap,
-          effectiveEffortKey,
-          null,
-          0,
-          previous.buckets,
-          prevReasoning,
-        ).map;
-        nextByModel[effectiveModelKey] = {
-          ...curModelEntry,
-          reasoningEfforts: nextSubMap,
-        };
-      }
-    }
-    nextLast = { ...previous, dayKey, modelKey: effectiveModelKey, effortKey: effectiveEffortKey };
-  } else {
-    effectiveModelKey = resolveCappedModelKey(nextByModel, modelKey);
-    effectiveEffortKey = resolveCappedReasoningKey(nextByReasoning, effortKey);
+  const turns = { ...state.turns, [key]: nextTurn };
+  const removedTurns = trimTurnsMap(turns, key);
+  let last = state.last;
+  if (sample) {
+    last = turn !== null && step !== null ? {
+      turn, step,
+      buckets: sample.buckets,
+      reasoningTokens: timedUsage.reasoningTokens,
+      unknownReasoningSteps: timedUsage.unknownReasoningSteps,
+      dayKey,
+      modelKey: target.modelKey,
+      effortKey: target.effortKey,
+      completed: timedUsage.steps > 0,
+      llmMs: timedUsage.llmMs,
+      decoded: decode || previous?.decoded === true,
+    } : null;
   }
+  ({ last } = trimByDayMap(breakdowns.byDay, dayKey, last));
 
-  ensureTurnDayCounted(nextByDay, nextTurnDayCounted, dayKey, effectiveTurn);
-
-  if (stepCompleted) {
-    const startTime = state.openStep.startTime || 0;
-    const stepLlmMs = startTime > 0 && eventTimeMs > 0 ? Math.max(0, eventTimeMs - startTime) : 0;
-    let stepTtftMs = 0;
-    let stepTtftSteps = 0;
-    let stepDecodeMs = 0;
-    let stepDecodeTokens = 0;
-
-    if (effectiveFirstToken !== null && startTime > 0) {
-      stepTtftMs = Math.min(stepLlmMs, Math.max(0, effectiveFirstToken - startTime));
-      stepTtftSteps = 1;
-      stepDecodeMs = Math.max(0, stepLlmMs - stepTtftMs);
-      const stepOutTokens = buckets
-        ? buckets.outputTokens
-        : (state.last && state.last.turn === effectiveTurn && state.last.step === effectiveStep
-          ? state.last.buckets.outputTokens
-          : 0);
-      stepDecodeTokens = stepOutTokens;
-    }
-
-    nextTurn = {
-      ...nextTurn,
-      steps: nextTurn.steps + 1,
-      llmMs: nextTurn.llmMs + stepLlmMs,
-      ttftMs: nextTurn.ttftMs + stepTtftMs,
-      ttftSteps: nextTurn.ttftSteps + stepTtftSteps,
-      decodeMs: nextTurn.decodeMs + stepDecodeMs,
-      decodeTokens: nextTurn.decodeTokens + stepDecodeTokens,
-    };
-
-    const curDayEntry = getOwn(nextByDay, dayKey) ?? createZeroDayEntry();
-    nextByDay[dayKey] = {
-      ...curDayEntry,
-      steps: curDayEntry.steps + 1,
-      llmMs: curDayEntry.llmMs + stepLlmMs,
-    };
-
-    const curREntry = getOwn(nextByReasoning, effectiveEffortKey) ?? createZeroReasoningEntry();
-    nextByReasoning[effectiveEffortKey] = {
-      ...curREntry,
-      steps: curREntry.steps + 1,
-      llmMs: curREntry.llmMs + stepLlmMs,
-    };
-
-    const curModelEntry = getOwn(nextByModel, effectiveModelKey) ?? createZeroModelEntry(provider);
-    const subStep = upsertReasoningSubMap(
-      curModelEntry.reasoningEfforts,
-      effectiveEffortKey,
-      null,
-      0,
-      null,
-      0,
-      { stepDelta: 1, llmDelta: stepLlmMs },
-    );
-    nextByModel[effectiveModelKey] = {
-      ...curModelEntry,
-      provider: curModelEntry.provider || provider,
-      steps: curModelEntry.steps + 1,
-      llmMs: curModelEntry.llmMs + stepLlmMs,
-      reasoningEfforts: subStep.map,
-    };
-  }
-
-  ({ last: nextLast } = trimByDayMap(nextByDay, dayKey, nextLast));
-  const nextTurns = { ...state.turns, [turnKey]: nextTurn };
-  const removedTurns = trimTurnsMap(nextTurns, turnKey);
-  const prunedTurnDayCounted = pruneTurnDayCounted(nextTurnDayCounted, removedTurns);
-
+  const totals = usage ? replaceBuckets(state.totals, previous?.buckets, usage.buckets) : state.totals;
   return {
     ...state,
-    totals: nextTotals,
-    reasoningTokens: nextReasoningTotal,
-    byDay: nextByDay,
-    byModel: nextByModel,
-    byReasoning: nextByReasoning,
-    turns: nextTurns,
-    lastTurn: state.lastTurn === null ? effectiveTurn : Math.max(state.lastTurn, effectiveTurn),
+    ...breakdowns,
+    totals,
+    reasoningTokens: Math.min(totals.outputTokens, Math.max(0,
+      state.reasoningTokens - (previous?.reasoningTokens ?? 0) + timedUsage.reasoningTokens)),
+    unknownReasoningSteps: Math.max(0,
+      (state.unknownReasoningSteps ?? 0) - (previous?.unknownReasoningSteps ?? 0) + timedUsage.unknownReasoningSteps),
+    turns,
+    lastTurn: state.lastTurn === null ? turnNum : Math.max(state.lastTurn, turnNum),
     lastActivityAt: Math.max(state.lastActivityAt || 0, eventTimeInt),
-    last: nextLast,
-    openStep: nextOpenStep,
-    turnDayCounted: prunedTurnDayCounted,
+    last,
+    openStep,
+    turnDayCounted: pruneTurnDayCounted(nextTurnDayCounted, removedTurns),
   };
 }
 
-function applyToolCall(state, event) {
-  const callId = event.data?.callId ?? event.data?.id ?? event.data?.toolCallId;
-  if (typeof callId !== 'string' || !callId || FORBIDDEN_KEYS.has(callId)) {
-    return state;
+function toolCallId(data) {
+  const message = data?.message;
+  const id = message?.source?.callId ?? message?.source?.toolCallId ?? message?.toolCallId
+    ?? data?.callId ?? data?.toolCallId ?? data?.id;
+  return typeof id === 'string' && id.trim() && !FORBIDDEN_KEYS.has(id) ? id : null;
+}
+
+// 仅保留尚未结束的轮次。丢失配对或时间反向时，不能再将已知部分当作整轮并集。
+function retireToolRanges(state, incomplete, through = null) {
+  let { turns, toolRanges } = state;
+  for (const key of incomplete) {
+    const row = getOwn(turns, key);
+    if (!row || row.toolUnionMs != null) {
+      if (turns === state.turns) turns = { ...turns };
+      // 截断历史可能先收到一对反向计时。保留未知标记，不增加步骤和计费。
+      turns[key] = { ...(row ?? createZeroTurnEntry(Number(key))), toolUnionMs: null };
+      if (!row) {
+        const removed = trimTurnsMap(turns, String(key));
+        const turnDayCounted = pruneTurnDayCounted(state.turnDayCounted, removed);
+        if (turnDayCounted !== state.turnDayCounted) state = { ...state, turnDayCounted };
+      }
+    }
   }
+  for (const key of Object.keys(toolRanges ?? {})) {
+    if ((through !== null && Number(key) <= through) || turns[key]?.toolUnionMs == null) {
+      if (toolRanges === state.toolRanges) toolRanges = { ...toolRanges };
+      delete toolRanges[key];
+    }
+  }
+  return turns === state.turns && toolRanges === state.toolRanges ? state : { ...state, turns, toolRanges };
+}
+
+// 结果可乱序到达。只归并本轮已配对的半开区间，绝不从累计时长推算历史并集。
+function addToolRange(state, row, start, end) {
+  const key = String(row.turn);
+  const previous = row.toolUnionMs > 0 ? getOwn(state.toolRanges, key) : undefined;
+  if (row.toolUnionMs == null || (row.toolUnionMs > 0 && !previous)) {
+    return retireToolRanges(state, [key]);
+  }
+  if (start === end) return state;
+  const ranges = previous?.slice() ?? [];
+  let first = 0;
+  while (first < ranges.length && ranges[first + 1] < start) first += 2;
+  let after = first;
+  while (after < ranges.length && ranges[after] <= end) {
+    start = Math.min(start, ranges[after]);
+    end = Math.max(end, ranges[after + 1]);
+    after += 2;
+  }
+  ranges.splice(first, after - first, start, end);
+  if (ranges.length > MAX_TOOL_RANGES * 2) return retireToolRanges(state, [key]);
+  let duration = 0;
+  for (let i = 0; i < ranges.length; i += 2) duration += ranges[i + 1] - ranges[i];
+  const toolRanges = { ...state.toolRanges, [key]: ranges };
+  const keys = Object.keys(toolRanges);
+  if (keys.length > MAX_TOOL_RANGE_TURNS) {
+    const oldest = Math.min(...keys.filter(k => k !== key).map(Number));
+    delete toolRanges[oldest];
+  }
+  // row 是 recordStepOrTool 刚创建的本轮副本，旧状态与已发出的视图均保持不变。
+  row.toolUnionMs = duration;
+  return { ...state, toolRanges };
+}
+
+function applyToolCall(state, event) {
+  const callId = toolCallId(event.data);
+  if (!callId || Object.hasOwn(state.pendingCalls, callId)) return state;
   const turn = toOptionalNonNegativeInt(event.data?.turn) ?? state.openStep?.turn ?? state.lastTurn ?? 0;
+  const step = toOptionalNonNegativeInt(event.data?.step) ?? state.openStep?.step ?? null;
   const timeMs = toFiniteTimeMs(event.time);
+  if (!timeMs) return retireToolRanges(state, [turn]);
   const timeInt = Math.trunc(timeMs);
 
+  // 工具在提交时绑定请求的模型和档位，异步返回时可能已经切换模型或跨日。
+  const current = resolveModelContext(state, event.data);
+  const activeTurn = getOwn(state.turns, String(turn));
+  const useTurn = !event.data?.model && activeTurn && activeTurn.model !== 'unknown'
+    && (step === null || (state.last?.turn === turn && state.last.step === step));
   const nextPendingCalls = {
     ...state.pendingCalls,
-    [callId]: { turn, time: timeMs },
+    [callId]: {
+      turn, step, time: timeMs,
+      model: useTurn ? activeTurn.model : current.modelKey,
+      provider: useTurn ? activeTurn.provider : current.provider,
+      reasoningEffort: useTurn ? activeTurn.reasoningEffort : current.reasoningEffort,
+    },
   };
   const pendingKeys = Object.keys(nextPendingCalls);
   if (pendingKeys.length > MAX_PENDING_CALLS) {
@@ -1130,9 +833,12 @@ function applyToolCall(state, event) {
       return (ta - tb) || a.localeCompare(b);
     });
     const excess = pendingKeys.length - MAX_PENDING_CALLS;
+    const incomplete = new Set();
     for (let i = 0; i < excess && i < evictable.length; i += 1) {
+      incomplete.add(nextPendingCalls[evictable[i]].turn);
       delete nextPendingCalls[evictable[i]];
     }
+    state = retireToolRanges(state, incomplete);
   }
 
   return {
@@ -1142,166 +848,128 @@ function applyToolCall(state, event) {
   };
 }
 
-function applyToolResult(state, event) {
-  const callId = event.data?.callId ?? event.data?.id ?? event.data?.toolCallId;
-  if (
-    typeof callId !== 'string'
-    || !callId
-    || FORBIDDEN_KEYS.has(callId)
-    || !Object.hasOwn(state.pendingCalls, callId)
-  ) {
-    return state;
-  }
-
-  const start = state.pendingCalls[callId];
-  const nextPendingCalls = { ...state.pendingCalls };
-  delete nextPendingCalls[callId];
-
-  const eventTimeMs = toFiniteTimeMs(event.time);
-  const eventTimeInt = Math.trunc(eventTimeMs);
-  const startTimeMs = Number(start?.time) || 0;
-  const deltaToolMs = startTimeMs > 0 && eventTimeMs > 0 ? Math.max(0, eventTimeMs - startTimeMs) : 0;
-  const turn = toOptionalNonNegativeInt(event.data?.turn) ?? toNonNegativeInt(start?.turn, 0);
-  const turnKey = String(turn);
-  const dayKey = formatLocalDayKey(event.time, state.createdAt || Date.now());
-
-  const existingTurn = getOwn(state.turns, turnKey);
-  const fallbackModel = resolveModelContext(state, event.data);
-  const turnModel = existingTurn?.model && existingTurn.model !== 'unknown'
-    ? existingTurn.model
-    : fallbackModel.modelKey;
-  const turnProvider = existingTurn?.provider || fallbackModel.provider;
-  const turnEffort = existingTurn?.reasoningEffort || fallbackModel.reasoningEffort || '';
-  const turnEffortKey = turnEffort || UNSPECIFIED_REASONING_EFFORT;
-
-  const baseTurn = existingTurn ?? createZeroTurnEntry(turn, {
-    model: turnModel,
-    provider: turnProvider,
-    reasoningEffort: turnEffort,
-    dayKey,
-    startedAt: Math.trunc(startTimeMs) || eventTimeInt,
-    endedAt: eventTimeInt,
+function recordStepOrTool(state, turn, time, context, metrics) {
+  const key = String(turn);
+  const dayKey = formatLocalDayKey(time, state.createdAt || 1);
+  const end = Math.trunc(time);
+  const prior = getOwn(state.turns, key) ?? createZeroTurnEntry(turn, {
+    model: context.modelKey, provider: context.provider, reasoningEffort: context.reasoningEffort,
+    dayKey, startedAt: Math.trunc(context.startTime) || end,
   });
-
-  const nextTurns = {
-    ...state.turns,
-    [turnKey]: {
-      ...baseTurn,
-      toolMs: baseTurn.toolMs + deltaToolMs,
-      endedAt: Math.max(baseTurn.endedAt || 0, eventTimeInt),
-    },
-  };
-  const removedTurns = trimTurnsMap(nextTurns, turnKey);
-
-  const nextByDay = { ...state.byDay };
-  const nextTurnDayCounted = { ...state.turnDayCounted };
-  ensureTurnDayCounted(nextByDay, nextTurnDayCounted, dayKey, turn);
-  const curDayEntry = getOwn(nextByDay, dayKey) ?? createZeroDayEntry();
-  nextByDay[dayKey] = {
-    ...curDayEntry,
-    toolMs: curDayEntry.toolMs + deltaToolMs,
-  };
-  const { last: nextLast } = trimByDayMap(nextByDay, dayKey, state.last);
-  const prunedTurnDayCounted = pruneTurnDayCounted(nextTurnDayCounted, removedTurns);
-
-  const prevByReasoning = state.byReasoning || {};
-  const cappedToolEffort = resolveCappedReasoningKey(prevByReasoning, turnEffortKey);
-  const curREntry = getOwn(prevByReasoning, cappedToolEffort) ?? createZeroReasoningEntry();
-  const nextByReasoning = {
-    ...prevByReasoning,
-    [cappedToolEffort]: {
-      ...curREntry,
-      toolMs: curREntry.toolMs + deltaToolMs,
-    },
-  };
-
-  const cappedToolModel = resolveCappedModelKey(state.byModel, turnModel);
-  const curModelEntry = getOwn(state.byModel, cappedToolModel) ?? createZeroModelEntry(turnProvider);
-  const subTool = upsertReasoningSubMap(
-    curModelEntry.reasoningEfforts,
-    cappedToolEffort,
-    null,
-    0,
-    null,
-    0,
-    { toolDelta: deltaToolMs },
-  );
-  const nextByModel = {
-    ...state.byModel,
-    [cappedToolModel]: {
-      ...curModelEntry,
-      provider: curModelEntry.provider || turnProvider,
-      toolMs: curModelEntry.toolMs + deltaToolMs,
-      reasoningEfforts: subTool.map,
-    },
-  };
-
-  return {
+  const next = adjustMetrics(prior, metrics, 1);
+  if (metrics.steps) {
+    next.model = context.modelKey;
+    next.provider = context.provider;
+    next.reasoningEffort = context.reasoningEffort;
+  } else if (context.startTime > 0) {
+    next.startedAt = Math.min(next.startedAt || end, Math.trunc(context.startTime));
+  }
+  next.endedAt = Math.max(next.endedAt, end);
+  const turns = { ...state.turns, [key]: next };
+  const removedTurns = trimTurnsMap(turns, key);
+  const breakdowns = copyBreakdowns(state);
+  adjustBreakdowns(breakdowns, { ...bucketContext(state, context, dayKey), ...metrics }, 1);
+  const turnDayCounted = { ...state.turnDayCounted };
+  ensureTurnDayCounted(breakdowns.byDay, turnDayCounted, dayKey, turn);
+  const { last } = trimByDayMap(breakdowns.byDay, dayKey, state.last);
+  const updated = {
     ...state,
-    byDay: nextByDay,
-    byModel: nextByModel,
-    byReasoning: nextByReasoning,
-    turns: nextTurns,
-    last: nextLast,
-    pendingCalls: nextPendingCalls,
-    turnDayCounted: prunedTurnDayCounted,
-    lastActivityAt: Math.max(state.lastActivityAt || 0, eventTimeInt),
+    ...breakdowns,
+    turns,
+    last,
+    turnDayCounted: pruneTurnDayCounted(turnDayCounted, removedTurns),
+    lastActivityAt: Math.max(state.lastActivityAt, end),
   };
+  return metrics.toolMs == null ? updated : addToolRange(updated, next, context.startTime, time);
+}
+
+function applyToolResult(state, event) {
+  const callId = toolCallId(event.data);
+  const start = callId && getOwn(state.pendingCalls, callId);
+  if (!start) return state;
+  const turn = toOptionalNonNegativeInt(event.data?.turn);
+  const step = toOptionalNonNegativeInt(event.data?.step);
+  if ((turn !== null && turn !== start.turn)
+    || (step !== null && start.step != null && step !== start.step)) return state;
+
+  const pendingCalls = { ...state.pendingCalls };
+  delete pendingCalls[callId];
+  const end = toFiniteTimeMs(event.time);
+  if (!start.time || end < start.time) return retireToolRanges({ ...state, pendingCalls }, [start.turn]);
+  const context = {
+    modelKey: start.model,
+    provider: start.provider,
+    reasoningEffort: start.reasoningEffort,
+    effortKey: normalizeReasoningKey(start.reasoningEffort),
+    startTime: start.time,
+  };
+  return recordStepOrTool({ ...state, pendingCalls }, start.turn, end, context, { toolMs: end - start.time });
 }
 
 function applyTurnOrStepEnd(state, event) {
   const turn = toOptionalNonNegativeInt(event.data?.turn) ?? state.openStep?.turn ?? state.lastTurn;
   const step = toOptionalNonNegativeInt(event.data?.step);
-  const eventTimeInt = Math.trunc(toFiniteTimeMs(event.time));
+  const time = toFiniteTimeMs(event.time);
+  const eventTimeInt = Math.trunc(time);
+  const endTurn = event.type === 'turn/end';
+  const closes = state.openStep && state.openStep.turn === turn
+    && (endTurn || step === null || state.openStep.step === step);
 
-  const shouldCloseOpenStep = Boolean(
-    event.type === 'step/end'
-    && state.openStep
-    && (turn === null || state.openStep.turn === turn)
-    && (step === null || state.openStep.step === step),
-  );
+  // 已组装消息的步骤已计入，取消/失败的未组装步骤只按 step/end 记一次，不推算耗时。
+  let next = state;
+  if (closes && !endTurn) {
+    next = recordStepOrTool(state, turn, time, resolveModelContext(state, event.data), { steps: 1 });
+  }
 
-  const turnKey = turn !== null ? String(turn) : '';
-  const existingTurn = turnKey ? (getOwn(state.turns, turnKey) ?? null) : null;
-  const turnChanged = Boolean(existingTurn && eventTimeInt > (existingTurn.endedAt || 0));
-  const activityChanged = eventTimeInt > (state.lastActivityAt || 0);
-
-  let nextPendingCalls = state.pendingCalls;
-  let pendingChanged = false;
-  if (event.type === 'turn/end' && turn !== null && isPlainRecord(state.pendingCalls)) {
-    for (const [callId, rec] of Object.entries(state.pendingCalls)) {
-      if (FORBIDDEN_KEYS.has(callId)) continue;
-      if (toNonNegativeInt(rec?.turn, 0) <= turn) {
-        if (!pendingChanged) {
-          nextPendingCalls = { ...state.pendingCalls };
-          pendingChanged = true;
-        }
-        delete nextPendingCalls[callId];
-      }
+  let pendingCalls = state.pendingCalls;
+  const incomplete = new Set();
+  for (const [id, call] of Object.entries(state.pendingCalls)) {
+    if (endTurn ? turn !== null && call.turn <= turn : call.turn === turn && call.step === step) {
+      if (pendingCalls === state.pendingCalls) pendingCalls = { ...state.pendingCalls };
+      incomplete.add(call.turn);
+      delete pendingCalls[id];
     }
   }
-
-  if (!shouldCloseOpenStep && !turnChanged && !activityChanged && !pendingChanged) {
-    return state;
+  if (incomplete.size || endTurn) next = retireToolRanges(next, incomplete, endTurn ? turn : null);
+  let turns = next.turns;
+  const existing = getOwn(turns, String(turn));
+  if (existing && eventTimeInt > existing.endedAt) {
+    turns = { ...turns, [turn]: { ...existing, endedAt: eventTimeInt } };
   }
-
-  const nextTurns = turnChanged
-    ? {
-        ...state.turns,
-        [turnKey]: {
-          ...existingTurn,
-          endedAt: eventTimeInt,
-        },
-      }
-    : state.turns;
-
+  if (!closes && next === state && turns === state.turns && pendingCalls === state.pendingCalls
+    && eventTimeInt <= state.lastActivityAt) return state;
   return {
-    ...state,
-    turns: nextTurns,
-    pendingCalls: nextPendingCalls,
-    openStep: shouldCloseOpenStep ? null : state.openStep,
-    lastActivityAt: Math.max(state.lastActivityAt || 0, eventTimeInt),
+    ...next,
+    turns,
+    pendingCalls,
+    openStep: closes ? null : state.openStep,
+    lastActivityAt: Math.max(state.lastActivityAt, eventTimeInt),
   };
+}
+
+function applyUsageEvent(state, event) {
+  switch (event.type) {
+    case 'request/header':
+      return applyRequestHeader(state, event);
+    case 'model/selection':
+      return applyModelSelection(state, event);
+    case 'step/start':
+      return applyStepStart(state, event);
+    case 'assistant/attempt':
+    case 'assistant/message':
+      return applyAssistantEvent(state, event);
+    case 'llm/retry-started':
+      return applyRetryStarted(state, event);
+    case 'tool/call':
+      return applyToolCall(state, event);
+    case 'tool/result':
+      return applyToolResult(state, event);
+    case 'step/end':
+    case 'turn/end':
+      return applyTurnOrStepEnd(state, event);
+    default:
+      return state;
+  }
 }
 
 function buildModelSelectionViewFromState(currentModel, pendingModel) {
@@ -1338,20 +1006,23 @@ export function createTiangongUsageProjectionDefinition() {
     stateVersion: USAGE_PROJECTION_VERSION,
     stateSchema: TIANGONG_USAGE_STATE_SCHEMA,
     init(header, _inheritedEventCount) {
-      const createdAt = toNonNegativeInt(header?.createdAt, 0);
+      const createdAt = Math.trunc(toFiniteTimeMs(header?.createdAt));
       return {
         createdAt,
         totals: createZeroBuckets(),
         reasoningTokens: 0,
+        unknownReasoningSteps: 0,
         byDay: {},
         byModel: {},
         byReasoning: {},
         turns: {},
         lastTurn: null,
         lastActivityAt: createdAt,
+        lastAppliedSeq: null,
         last: null,
         openStep: null,
         pendingCalls: {},
+        toolRanges: {},
         currentModel: null,
         pendingModel: null,
         turnDayCounted: {},
@@ -1361,28 +1032,11 @@ export function createTiangongUsageProjectionDefinition() {
       if (!state || typeof state !== 'object' || !event || typeof event !== 'object') {
         return state;
       }
-      switch (event.type) {
-        case 'request/header':
-          return applyRequestHeader(state, event);
-        case 'model/selection':
-          return applyModelSelection(state, event);
-        case 'step/start':
-          return applyStepStart(state, event);
-        case 'assistant/attempt':
-        case 'assistant/message':
-          return applyAssistantEvent(state, event);
-        case 'llm/retry-started':
-          return applyRetryStarted(state, event);
-        case 'tool/call':
-          return applyToolCall(state, event);
-        case 'tool/result':
-          return applyToolResult(state, event);
-        case 'step/end':
-        case 'turn/end':
-          return applyTurnOrStepEnd(state, event);
-        default:
-          return state;
-      }
+      const hasSequence = Number.isSafeInteger(event.seq) && event.seq >= 0;
+      if (hasSequence && state.lastAppliedSeq != null && event.seq <= state.lastAppliedSeq) return state;
+      const next = applyUsageEvent(state, event);
+      // 同步重放时按宿主单调 seq 去重，无关事件仍返回原引用，不触发 Wire 刷新。
+      return hasSequence && next !== state ? { ...next, lastAppliedSeq: event.seq } : next;
     },
     wire: {
       viewSchema: TIANGONG_USAGE_VIEW_SCHEMA,
@@ -1392,6 +1046,7 @@ export function createTiangongUsageProjectionDefinition() {
           return {
             totals: createZeroBuckets(),
             reasoningTokens: 0,
+            unknownReasoningSteps: 0,
             byDay: {},
             byModel: {},
             byReasoning: {},
@@ -1405,6 +1060,7 @@ export function createTiangongUsageProjectionDefinition() {
         if (byState) return byState;
 
         const stateReasoningTokens = toNonNegativeInt(state.reasoningTokens, 0);
+        const unknownReasoningSteps = toNonNegativeInt(state.unknownReasoningSteps);
         const stateByReasoning = state.byReasoning || {};
 
         if (state.turns && typeof state.turns === 'object') {
@@ -1413,6 +1069,7 @@ export function createTiangongUsageProjectionDefinition() {
             cached
             && cached.view.totals === state.totals
             && cached.view.reasoningTokens === stateReasoningTokens
+            && cached.view.unknownReasoningSteps === unknownReasoningSteps
             && cached.view.byDay === state.byDay
             && cached.view.byModel === state.byModel
             && cached.view.byReasoning === stateByReasoning
@@ -1430,6 +1087,7 @@ export function createTiangongUsageProjectionDefinition() {
         const viewObj = {
           totals: state.totals,
           reasoningTokens: stateReasoningTokens,
+          unknownReasoningSteps,
           byDay: state.byDay,
           byModel: state.byModel,
           byReasoning: stateByReasoning,

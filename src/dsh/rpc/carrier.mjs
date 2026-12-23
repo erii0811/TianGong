@@ -86,11 +86,10 @@ function makeRpcResponse(rpcId, result) {
  * @param {object} ctx - DSH Host Cordis Context（需具备 connection.fetch.register）
  * @param {string} channel - 通道名，如 '/probe'、'/memory'
  * @param {(method: string, payload: unknown, signal?: AbortSignal) => Promise<object>} handler
- * @param {{ loopbackOnly?: boolean, logger?: object }} [options]
+ * @param {{ logger?: object }} [options]
  */
 export function registerTiangongRpc(ctx, channel, handler, options = {}) {
   const endpoint = buildRpcEndpoint(channel);
-  const loopbackOnly = options.loopbackOnly !== false;
   const logger = options.logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-rpc') : ctx?.logger);
 
   if (typeof ctx?.connection?.fetch?.register !== 'function') {
@@ -105,7 +104,7 @@ export function registerTiangongRpc(ctx, channel, handler, options = {}) {
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      if (loopbackOnly && !isLoopbackRequest(request)) {
+      if (!isLoopbackRequest(request)) {
         return new Response('forbidden', { status: 403 });
       }
       if (request.method !== 'POST') {

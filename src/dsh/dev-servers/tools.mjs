@@ -6,6 +6,7 @@
  *   临时 env 仅内存传递且 presentCall 严禁回显明文值（仅展示键名）、输出与报错全量脱敏、卸载时幂等逆序注销。
  */
 
+import { remoteWorkspace } from '../shared/workspace.mjs';
 import { DEV_SERVER_TOOL_NAMES } from '../shared/constants.mjs';
 import {
   redactObjectForOutput,
@@ -43,6 +44,7 @@ const DEV_SERVER_STATUS_SCHEMA = Object.freeze({
     'source',
     'readOnlySource',
     'status',
+    'ready',
     'pid',
     'detectedUrl',
     'startedAt',
@@ -62,6 +64,7 @@ const DEV_SERVER_STATUS_SCHEMA = Object.freeze({
     source: { type: 'string' },
     readOnlySource: { type: 'boolean' },
     status: { type: 'string' },
+    ready: { type: 'boolean' },
     pid: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
     detectedUrl: { oneOf: [{ type: 'string' }, { type: 'null' }] },
     startedAt: { oneOf: [{ type: 'string' }, { type: 'null' }] },
@@ -220,6 +223,9 @@ function resolveEffectiveWorkspace(ctx, args, exec, defaultWorkspaceRoot, onWork
     fromArgs = args.workspaceRoot.trim();
   }
 
+  if (remoteWorkspace(getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory'), exec)) {
+    throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, '远程工作区不能操作本地文件。');
+  }
   const fromExec = resolveWorkspaceFromExec(ctx, exec, fallbackCtx);
   if (fromExec && typeof onWorkspaceResolved === 'function') {
     try {
@@ -357,6 +363,7 @@ function toServerStatusDto(raw) {
     source: redactTextForOutput(String(safe.source || 'dsh')),
     readOnlySource: Boolean(safe.readOnlySource),
     status: redactTextForOutput(String(safe.status || 'stopped')),
+    ready: safe.status === 'running' && safe.ready === true,
     pid: toNullableInt(safe.pid),
     detectedUrl: toNullableRedactedString(safe.detectedUrl),
     startedAt: toNullableRedactedString(safe.startedAt),
@@ -419,6 +426,7 @@ function assertNonNegativeIntIfDefined(raw, fieldName) {
 function formatServerSummaryLine(srv) {
   const parts = [`${srv.id} [${srv.status}]`, `source=${srv.source}`];
   if (srv.readOnlySource) parts.push('read-only');
+  if (srv.status === 'running') parts.push(srv.ready ? 'ready=yes' : 'ready=no');
   if (srv.port !== null) parts.push(`port=${srv.port}`);
   if (srv.pid !== null) parts.push(`pid=${srv.pid}`);
   const url = srv.detectedUrl || srv.readyUrl;

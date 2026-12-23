@@ -11,6 +11,8 @@ import {
 } from '../shared/constants.mjs';
 
 export { USAGE_PROJECTION_KEY, USAGE_PROJECTION_VERSION };
+export const MAX_TOOL_RANGES = 64;
+export const MAX_TOOL_RANGE_TURNS = 16;
 
 /** `/api/tiangong-dsh/usage` RPC 方法契约常量 */
 export const USAGE_RPC_METHODS = Object.freeze({
@@ -33,7 +35,7 @@ export const USAGE_SORT_KEYS = Object.freeze(['tokens', 'cost', 'recent', 'turns
 
 /** 跨会话聚合摘要与热力图固定参数 */
 export const HEATMAP_DAYS = 90;
-export const USAGE_SUMMARY_SCHEMA_VERSION = 2;
+export const USAGE_SUMMARY_SCHEMA_VERSION = 3;
 export const MAX_FIRST_PROMPT_CHARS = 240;
 export const MAX_TITLE_CHARS = 180;
 export const MAX_RANKING_LIMIT = 200;
@@ -42,6 +44,7 @@ export const MAX_TURNS_TRACKED = 2000;
 export const MAX_BY_DAY_ENTRIES = 730;
 export const MAX_BY_MODEL_ENTRIES = 128;
 export const MAX_BY_REASONING_ENTRIES = 64;
+export const MAX_PENDING_CALLS = 256;
 export const UNSPECIFIED_REASONING_EFFORT = 'unspecified';
 
 export const USAGE_ERROR_CODES = Object.freeze({
@@ -328,6 +331,15 @@ function validateBuckets(raw) {
   return { ok: true, value: out };
 }
 
+// 保留已知的推理 Token 小计。缺失的 usage 明细单独计数，显式 0 是有效样本。
+function reasoningFields(raw, outputTokens) {
+  return {
+    reasoningTokens: normalizeReasoningTokens(raw.reasoningTokens, outputTokens),
+    unknownReasoningSteps: toNonNegativeInt(raw.unknownReasoningSteps,
+      raw.reasoningTokens == null && outputTokens > 0 ? 1 : 0),
+  };
+}
+
 function validateTurnRecord(raw) {
   if (!isPlainRecord(raw)) return { ok: false, error: 'turn entry must be an object' };
   if (typeof raw.turn !== 'number' || !Number.isInteger(raw.turn) || raw.turn < 0) {
@@ -347,7 +359,6 @@ function validateTurnRecord(raw) {
   const model = rawModel && !FORBIDDEN_KEYS.has(rawModel) ? rawModel : 'unknown';
   const provider = typeof raw.provider === 'string' ? raw.provider.trim().slice(0, 64) : '';
   const reasoningEffort = normalizeReasoningEffort(raw.reasoningEffort);
-  const reasoningTokens = normalizeReasoningTokens(raw.reasoningTokens, b.value.outputTokens);
   const dayKey = typeof raw.dayKey === 'string' && DAY_KEY_RE.test(raw.dayKey) ? raw.dayKey : '';
   const startedAt = toNonNegativeInt(raw.startedAt, 0);
   const endedAt = toNonNegativeInt(raw.endedAt, 0);
@@ -357,11 +368,12 @@ function validateTurnRecord(raw) {
     value: {
       turn: raw.turn,
       ...b.value,
-      reasoningTokens,
+      ...reasoningFields(raw, b.value.outputTokens),
       steps,
       retries,
       llmMs,
       toolMs,
+      toolUnionMs: Number.isFinite(raw.toolUnionMs) && raw.toolUnionMs >= 0 && raw.toolUnionMs <= toolMs ? raw.toolUnionMs : null,
       ttftMs,
       ttftSteps,
       decodeMs,
@@ -389,9 +401,13 @@ function validateDayMap(raw) {
     }
     const b = validateBuckets(entry);
     if (!b.ok) return b;
+    // v1/v2 旧快照没有交叉桶。保留缺失标记，避免聚合层将其误认作精确空桶。
+    const models = entry.byModel === undefined ? null : validateModelMap(entry.byModel);
+    if (models && !models.ok) return models;
     out[dayKey] = {
       ...b.value,
-      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
+      ...reasoningFields(entry, b.value.outputTokens),
+      ...(models ? { byModel: models.value } : {}),
       steps: toNonNegativeInt(entry.steps, 0),
       turns: toNonNegativeInt(entry.turns, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
@@ -418,7 +434,7 @@ function validateReasoningMap(raw, label = 'byReasoning') {
     if (!b.ok) return b;
     out[cleanKey] = {
       ...b.value,
-      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
+      ...reasoningFields(entry, b.value.outputTokens),
       steps: toNonNegativeInt(entry.steps, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
       toolMs: toNonNegativeNumber(entry.toolMs, 0),
@@ -445,7 +461,7 @@ function validateModelMap(raw) {
     if (!efforts.ok) return efforts;
     out[modelKey] = {
       ...b.value,
-      reasoningTokens: normalizeReasoningTokens(entry.reasoningTokens, b.value.outputTokens),
+      ...reasoningFields(entry, b.value.outputTokens),
       steps: toNonNegativeInt(entry.steps, 0),
       llmMs: toNonNegativeNumber(entry.llmMs, 0),
       toolMs: toNonNegativeNumber(entry.toolMs, 0),
@@ -517,7 +533,7 @@ export const TIANGONG_USAGE_VIEW_SCHEMA = createSchema((input) => {
     ok: true,
     value: {
       totals: totals.value,
-      reasoningTokens: normalizeReasoningTokens(input.reasoningTokens, totals.value.outputTokens),
+      ...reasoningFields(input, totals.value.outputTokens),
       byDay: byDay.value,
       byModel: byModel.value,
       byReasoning: byReasoning.value,
@@ -540,6 +556,9 @@ export const TIANGONG_USAGE_STATE_SCHEMA = createSchema((input) => {
   const baseView = TIANGONG_USAGE_VIEW_SCHEMA.safeParse(input);
   if (!baseView.success) {
     return { ok: false, error: baseView.error?.message || 'invalid tiangongUsage base fields' };
+  }
+  if (input.lastAppliedSeq != null && (!Number.isSafeInteger(input.lastAppliedSeq) || input.lastAppliedSeq < 0)) {
+    return { ok: false, error: 'state.lastAppliedSeq must be null or a non-negative sequence number' };
   }
 
   let last = null;
@@ -567,7 +586,10 @@ export const TIANGONG_USAGE_STATE_SCHEMA = createSchema((input) => {
       turn: input.last.turn,
       step: input.last.step,
       buckets: b.value,
-      reasoningTokens: normalizeReasoningTokens(input.last.reasoningTokens, b.value.outputTokens),
+      ...reasoningFields(input.last, b.value.outputTokens),
+      completed: input.last.completed === true,
+      llmMs: toNonNegativeNumber(input.last.llmMs),
+      decoded: input.last.decoded === true,
       dayKey: input.last.dayKey,
       modelKey: lastModelKey,
       effortKey: lastEffortKey,
@@ -580,21 +602,47 @@ export const TIANGONG_USAGE_STATE_SCHEMA = createSchema((input) => {
     openStep = {
       turn: toNonNegativeInt(input.openStep.turn, 0),
       step: toNonNegativeInt(input.openStep.step, 0),
-      startTime: toNonNegativeNumber(input.openStep.startTime, 0),
-      firstTokenTime: input.openStep.firstTokenTime === null || input.openStep.firstTokenTime === undefined
-        ? null
-        : toNonNegativeNumber(input.openStep.firstTokenTime, 0),
+      startTime: normalizeValidTimestampMs(input.openStep.startTime) ?? 0,
+      firstTokenTime: normalizeValidTimestampMs(input.openStep.firstTokenTime),
+      retryTime: normalizeValidTimestampMs(input.openStep.retryTime),
     };
+  }
+
+  // 区间只用于恢复增量折叠。无可靠区间的旧检查点仍保留累计时长。
+  const toolRanges = {};
+  if (isPlainRecord(input.toolRanges) && Object.keys(input.toolRanges).length <= MAX_TOOL_RANGE_TURNS) {
+    for (const [key, times] of Object.entries(input.toolRanges)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(key) || !Number.isSafeInteger(Number(key))) continue;
+      const duration = baseView.data.turns[key]?.toolUnionMs;
+      if (!(duration > 0) || !Array.isArray(times) || !times.length
+          || times.length % 2 || times.length > MAX_TOOL_RANGES * 2) continue;
+      let sum = 0;
+      for (let i = 0; i < times.length; i++) {
+        if (!(times[i] > (times[i - 1] ?? 0)) || normalizeValidTimestampMs(times[i]) !== times[i]) {
+          sum = -1;
+          break;
+        }
+        if (i % 2) sum += times[i] - times[i - 1];
+      }
+      if (sum === duration) toolRanges[key] = times.slice();
+    }
   }
 
   const pendingCalls = {};
   if (isPlainRecord(input.pendingCalls)) {
+    if (Object.keys(input.pendingCalls).length > MAX_PENDING_CALLS) {
+      return { ok: false, error: 'too many pending tool calls' };
+    }
     for (const [callId, rec] of Object.entries(input.pendingCalls)) {
       if (FORBIDDEN_KEYS.has(callId) || !callId) continue;
       if (isPlainRecord(rec)) {
         pendingCalls[callId] = {
           turn: toNonNegativeInt(rec.turn, 0),
-          time: toNonNegativeNumber(rec.time, 0),
+          step: rec.step == null ? null : toNonNegativeInt(rec.step),
+          time: normalizeValidTimestampMs(rec.time) ?? 0,
+          model: normalizeModelKey(rec.model, rec.provider),
+          provider: typeof rec.provider === 'string' ? rec.provider.trim().slice(0, 64) : '',
+          reasoningEffort: normalizeReasoningEffort(rec.reasoningEffort),
         };
       }
     }
@@ -618,9 +666,11 @@ export const TIANGONG_USAGE_STATE_SCHEMA = createSchema((input) => {
     value: {
       ...baseView.data,
       createdAt: toNonNegativeInt(input.createdAt, 0),
+      lastAppliedSeq: input.lastAppliedSeq ?? null,
       last,
       openStep,
       pendingCalls,
+      toolRanges,
       currentModel: currentModel.value,
       pendingModel: pendingModel.value,
       turnDayCounted,
@@ -700,6 +750,7 @@ export function buildEmptyTodayResponse({
     totals: createZeroBuckets(),
     totalTokens: 0,
     reasoningTokens: 0,
+    unknownReasoningSteps: 0,
     sessionCount: 0,
     turnCount: 0,
     stepCount: 0,
@@ -738,6 +789,7 @@ export function buildEmptyOverviewResponse({
     cacheWriteTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
+    unknownReasoningSteps: 0,
     sessionCount: 0,
     level: 0,
   }));
@@ -755,6 +807,7 @@ export function buildEmptyOverviewResponse({
       totalTokens: 0,
       promptTokens: 0,
       reasoningTokens: 0,
+      unknownReasoningSteps: 0,
       reasoningShare: null,
       sessionCount: 0,
       activeSessionCount: 0,

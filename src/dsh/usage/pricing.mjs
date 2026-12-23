@@ -332,3 +332,22 @@ export function formatPercent(ratio) {
   if (pct === 100) return '100%';
   return `${pct.toFixed(pct >= 10 ? 1 : 2)}%`;
 }
+
+/** 起止时间有据可查时才展示经过时间。分项之和可能含并行区间。 */
+export function measureTurnTime(turn) {
+  const { startedAt, endedAt } = turn ?? {};
+  if (Number.isFinite(startedAt) && startedAt > 0 && Number.isFinite(endedAt) && endedAt > startedAt) {
+    return { ms: endedAt - startedAt, key: 'turnTail.duration' };
+  }
+  const positive = value => Number.isFinite(value) && value > 0 ? value : 0;
+  return { ms: positive(turn?.llmMs) + positive(turn?.toolMs), key: 'turnTail.cumulative' };
+}
+
+/** 工具按配对累计，时间并集只取投影明确记录的值。旧轮次的并集未知。 */
+export function measureToolTime(turn) {
+  const cumulativeMs = Number.isFinite(turn?.toolMs) && turn.toolMs >= 0 ? turn.toolMs : null;
+  const union = turn?.toolUnionMs;
+  const unionMs = cumulativeMs !== null && Number.isFinite(union) && union >= 0 && union <= cumulativeMs
+    ? union : null;
+  return { cumulativeMs, unionMs };
+}

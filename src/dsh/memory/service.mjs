@@ -2,13 +2,16 @@
  * 天工 DSH 记忆统一服务层
  * - 聚合原生项目记忆（<workspace>/.tiangong-dsh/memory）、原生全局记忆（<dshHome>/tiangong/memory）
  *   以及开启挂载后的只读 ~/.tiangong/memory 外部源
- * - 合入 store.listMemoryMeta() 扩展元数据（pinned / disabled / triggers / hitCount / lastHitMs）
+ * - 按记忆键合入扩展元数据（pinned / disabled / triggers / hitCount / lastHitMs）
  * - 强制写入凭据拒绝、读出统一脱敏、只读外部源拦截与同作用域标题查重
  */
 
+import { lstatSync } from 'node:fs';
 import { MEMORY_LIMITS, createDefaultSettings } from '../shared/constants.mjs';
+import { hasMemoryTriggers } from '../config/store.mjs';
 import { compareMemoryDeliveryPriority } from '../../upstream/evolution-contract.mjs';
 import { extractRelevanceTerms, scoreTaskRelevance } from '../../upstream/memory-delivery-format.mjs';
+import { MEMORY_INDEX_FILENAME, readMemoryFile } from '../../upstream/memory-files.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { normalizeWorkspaceRoot } from '../../upstream/workspace-key.mjs';
 import { readLegacyMemories, resolveLegacyMemoryDir } from './legacy-source.mjs';
@@ -18,7 +21,8 @@ import {
   listRootMemories,
   updateRootMemory,
 } from './markdown-repo.mjs';
-import { resolveGlobalMemoryDir, resolveMemoryMetaKey, resolveProjectMemoryDir } from './paths.mjs';
+import { assertSafeMemoryPath, resolveGlobalMemoryDir, resolveMemoryMetaKey, resolveProjectMemoryDir } from './paths.mjs';
+import { createMetaReader, getMemorySettings } from './store-access.mjs';
 import {
   MEMORY_ERROR_CODES,
   buildMemorySnippet,
@@ -48,14 +52,14 @@ function createInMemoryStoreFallback() {
   const settings = createDefaultSettings();
   return {
     async ready() {},
-    getSettings() {
-      return structuredClone(settings);
+    getSettingsSnapshot() {
+      return settings;
     },
     getMemoryMeta(key) {
       return metaMap.get(key) ?? null;
     },
-    listMemoryMeta() {
-      return new Map(metaMap);
+    hasMemoryTriggers(fields, appliesToKey) {
+      return hasMemoryTriggers(metaMap, fields, appliesToKey);
     },
     async putMemoryMeta(key, patch) {
       const prev = metaMap.get(key) ?? {
@@ -202,7 +206,10 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
   let writeChain = Promise.resolve();
 
   const enqueueMutation = (fn) => {
-    const next = writeChain.then(fn);
+    const next = writeChain.then(() => {
+      if (activeStore?.readOnly) throw createMemoryError(MEMORY_ERROR_CODES.READ_ONLY, '存储只读，记忆未修改。');
+      return fn();
+    });
     writeChain = next.then(() => {}, () => {});
     return next;
   };
@@ -211,26 +218,6 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
     if (typeof activeStore?.ready === 'function') {
       await activeStore.ready();
     }
-  };
-
-  const getSafeSettings = () => {
-    try {
-      const settings = activeStore?.getSettings?.();
-      if (settings && typeof settings === 'object') return settings;
-    } catch {
-      // ignore
-    }
-    return createDefaultSettings();
-  };
-
-  const getMetaMap = () => {
-    try {
-      const map = activeStore?.listMemoryMeta?.();
-      if (map instanceof Map) return map;
-    } catch {
-      // ignore
-    }
-    return new Map();
   };
 
   const readDefaultWorkspaceRoot = () => {
@@ -245,13 +232,13 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
     return typeof rawDefault === 'string' ? stripControlAndBidi(rawDefault).trim() : '';
   };
 
-  const resolveEffectiveWorkspace = (workspaceRoot) => {
+  const normalizeWorkspace = (workspaceRoot) => {
     const raw = typeof workspaceRoot === 'string' && workspaceRoot.trim()
       ? stripControlAndBidi(workspaceRoot).trim()
       : readDefaultWorkspaceRoot();
 
     if (!raw) {
-      return { raw: '', normalized: '', projectDir: '' };
+      return { raw: '', normalized: '' };
     }
     if (raw.includes('\0') || unsafeMemoryPath(raw)) {
       throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Workspace root contains unsafe characters.');
@@ -264,6 +251,12 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       normalized = raw;
     }
 
+    return { raw, normalized };
+  };
+
+  const resolveEffectiveWorkspace = (workspaceRoot) => {
+    const { raw, normalized } = normalizeWorkspace(workspaceRoot);
+    if (!raw) return { raw, normalized, projectDir: '' };
     let projectDir = '';
     try {
       projectDir = resolveProjectMemoryDir(raw, { create: false, requireExists: false });
@@ -274,11 +267,10 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
     return { raw, normalized, projectDir };
   };
 
-  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false } = {}) => {
-    const settings = getSafeSettings();
+  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false, memory = getMemorySettings(activeStore) } = {}) => {
     const wsInfo = resolveEffectiveWorkspace(workspaceRoot);
-    const legacyMounted = Boolean(settings?.memory?.mountLegacyTiangong);
-    const legacyPathSetting = String(settings?.memory?.legacyTiangongPath || '');
+    const legacyMounted = Boolean(memory.mountLegacyTiangong);
+    const legacyPathSetting = String(memory.legacyTiangongPath || '');
     const legacyPath = resolveLegacyMemoryDir(legacyPathSetting);
 
     const globalDir = resolveGlobalMemoryDir({ dshHome, create: false });
@@ -302,12 +294,10 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
     const orderedRaw = [...nativeProject, ...nativeGlobal, ...legacyProject, ...legacyGlobal];
     const rawByKey = new Map(orderedRaw.map((rec) => [rec.key, rec]));
     const assignedIds = assignDeterministicIds(orderedRaw);
-    const metaMap = getMetaMap();
-    const metaWorkspace = wsInfo.normalized || wsInfo.raw || '';
+    const readMeta = createMetaReader(activeStore, wsInfo.normalized || wsInfo.raw);
 
     const items = orderedRaw.map((rec) => {
-      const metaKey = !rec.readOnly ? resolveMemoryMetaKey(rec.key, metaWorkspace) : '';
-      const meta = metaKey ? metaMap.get(metaKey) : null;
+      const meta = readMeta(rec);
       return redactMemoryRecord({
         ...rec,
         id: assignedIds.get(rec.key),
@@ -341,11 +331,47 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       items,
       rawByKey,
       stats,
-      settings,
       wsInfo,
       globalDir,
       legacyMounted,
       legacyPath,
+    };
+  };
+
+  // 仅复查已命中的原生键。重新解析根和元数据，校验原始字节，不复用上次扫描的文件路径。
+  // 在下游等待和命中写队列中分别调用，以免把旧提醒计到刚刚更改的规则上。
+  const deliveryReader = (workspaceRoot) => {
+    const ws = resolveEffectiveWorkspace(workspaceRoot);
+    const metaWorkspace = ws.normalized || ws.raw;
+    const readMeta = createMetaReader(activeStore, metaWorkspace);
+    let globalDir;
+    return (key, expected) => {
+      if (typeof key !== 'string' || stripControlAndBidi(key) !== key) return null;
+      const match = /^(project|global):([^\\/:]+\.md)$/i.exec(key);
+      if (!match || match[2].startsWith('.') || match[2].toUpperCase() === MEMORY_INDEX_FILENAME.toUpperCase()) return null;
+      const [, scope, fileName] = match;
+      if (scope !== 'project' && scope !== 'global') return null;
+      try {
+        const dir = scope === 'project' ? ws.projectDir : (globalDir ??= resolveGlobalMemoryDir({ dshHome }));
+        if (!dir) return null;
+        const path = assertSafeMemoryPath(dir, fileName, { allowMissing: false });
+        if (expected && (expected.readOnly || expected.source !== scope || expected.filePath !== path)) return null;
+        const before = lstatSync(path, { bigint: true });
+        const file = readMemoryFile(path);
+        if (!file || file.encodingBlocked || (expected && file.contentHash !== expected.contentHash)) return null;
+        const after = lstatSync(path, { bigint: true });
+        if (!after.isFile() || after.nlink !== 1n || after.dev !== before.dev || after.ino !== before.ino
+          || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || after.size !== before.size) return null;
+        const meta = readMeta({ key });
+        if (meta?.disabled) return null;
+        if (expected) {
+          const current = redactMemoryRecord({ ...expected, triggers: meta?.triggers });
+          if (JSON.stringify(current.triggers) !== JSON.stringify(expected.triggers)) return null;
+        }
+        return { meta, metaWorkspace };
+      } catch {
+        return null;
+      }
     };
   };
 
@@ -406,16 +432,45 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       };
     },
 
+    // 外部只读源没有可交付触发器。仅在表中出现对应类别的项目规则后才解析工作区。
+    hasReminderTriggers({ workspaceRoot, fields }) {
+      if (activeStore.backend === 'initializing') return true;
+      if (activeStore.readOnly) return false;
+      if (typeof activeStore.hasMemoryTriggers !== 'function') return true;
+      let projectPrefix;
+      try {
+        return activeStore.hasMemoryTriggers(fields, (key) => {
+          if (key.startsWith('global:')) return true;
+          if (!key.startsWith('project:')) return false;
+          // 与 loadAggregated 的 worktree 折叠顺序一致。无法确定作用域时交给完整扫描。
+          if (!workspaceRoot) return true;
+          projectPrefix ??= resolveMemoryMetaKey('project:', normalizeWorkspace(workspaceRoot).normalized);
+          return !projectPrefix || key.startsWith(projectPrefix);
+        });
+      } catch {
+        // 元数据预筛不可用时沿用完整交付与脱敏路径。
+        return true;
+      }
+    },
+
     async listActiveForDelivery({ workspaceRoot } = {}) {
       await ensureReady();
-      const loaded = loadAggregated(workspaceRoot);
-      if (loaded.settings?.memory?.enabled === false) {
-        return [];
-      }
+      if (activeStore?.readOnly) return [];
+      const memory = getMemorySettings(activeStore);
+      if (memory.enabled === false) return [];
+      const loaded = loadAggregated(workspaceRoot, { memory });
       return loaded.items
         .filter((item) => !item.disabled)
         .sort(compareMemoryDeliveryPriority)
         .map((item) => redactMemoryRecord(item));
+    },
+
+    async recheckForDelivery(entries, { workspaceRoot } = {}) {
+      await ensureReady();
+      const memory = getMemorySettings(activeStore);
+      if (activeStore.readOnly || memory.enabled === false || memory.remindersEnabled === false) return [];
+      const check = deliveryReader(workspaceRoot);
+      return entries.filter(entry => entry && check(entry.key, entry));
     },
 
     async get({ id, key, ids, workspaceRoot } = {}) {
@@ -704,7 +759,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       });
     },
 
-    async forget({ id, key, workspaceRoot, reason = '' } = {}) {
+    async forget({ id, key, workspaceRoot, reason = '' } = {}, { expectedHash, verifyDeletion } = {}) {
       await ensureReady();
       const cleanKey = typeof key === 'string' && key.trim() ? stripControlAndBidi(key).trim() : '';
       const numId = parsePositiveId(id);
@@ -740,7 +795,11 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
           : resolveGlobalMemoryDir({ dshHome, create: false });
         const rawRecord = loaded.rawByKey.get(target.key) ?? target;
 
-        deleteRootMemory(rootDir, target.scope, rawRecord);
+        // 评审撤销和普通修改共用队列，在持有文件锁时再核对身份与当前元数据。
+        const result = deleteRootMemory(rootDir, target.scope, rawRecord, {
+          expectedHash, beforeDelete: () => verifyDeletion?.(target),
+        });
+        if (expectedHash && !result.deleted) throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, '记忆已变化。');
         const forgetMetaKey = resolveMemoryMetaKey(target.key, effectiveWs);
         if (forgetMetaKey) {
           await activeStore.deleteMemoryMeta(forgetMetaKey);
@@ -832,7 +891,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       });
     },
 
-    async recordHits(keys, { nowMs = Date.now(), workspaceRoot } = {}) {
+    async recordHits(keys, { nowMs = Date.now(), workspaceRoot, expectedByKey } = {}) {
       await ensureReady();
       if (!Array.isArray(keys) || keys.length === 0) {
         return { updatedKeys: [], count: 0 };
@@ -847,7 +906,8 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
 
         for (const rawKey of keys) {
           if (typeof rawKey !== 'string') continue;
-          const clean = stripControlAndBidi(rawKey).trim();
+          if (rawKey !== stripControlAndBidi(rawKey)) continue;
+          const clean = rawKey.trim();
           if (!clean || seen.has(clean)) continue;
           // 绝不处理只读外部源，仅对原生 project:/global: 键累加命中
           if (!clean.startsWith('project:') && !clean.startsWith('global:')) continue;
@@ -859,24 +919,21 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
           return { updatedKeys: [], count: 0 };
         }
 
-        const effectiveWs = (typeof workspaceRoot === 'string' ? stripControlAndBidi(workspaceRoot).trim() : '')
-          || readDefaultWorkspaceRoot();
-        const loaded = loadAggregated(effectiveWs);
-        const nativeKeySet = new Set(
-          loaded.items.filter((item) => !item.readOnly).map((item) => item.key),
-        );
-        const metaWorkspace = loaded.wsInfo.normalized || loaded.wsInfo.raw || effectiveWs;
+        const check = deliveryReader(workspaceRoot);
         const updatedKeys = [];
 
         for (const key of uniqueKeys) {
-          if (!nativeKeySet.has(key)) {
-            continue;
+          if (expectedByKey) {
+            const memory = getMemorySettings(activeStore);
+            if (memory.enabled === false || memory.remindersEnabled === false || !expectedByKey.has(key)) continue;
           }
-          const metaKey = resolveMemoryMetaKey(key, metaWorkspace);
+          const item = check(key, expectedByKey?.get(key));
+          if (!item) continue;
+          const metaKey = resolveMemoryMetaKey(key, item.metaWorkspace);
           if (!metaKey) {
             continue;
           }
-          const existingMeta = activeStore.getMemoryMeta?.(metaKey);
+          const existingMeta = item.meta;
           const prevCount = Number.isFinite(Number(existingMeta?.hitCount)) ? Math.trunc(Number(existingMeta.hitCount)) : 0;
           try {
             await activeStore.putMemoryMeta(metaKey, {

@@ -157,7 +157,7 @@ export function normalizeBalanceWallets(raw) {
 
 function readAlertThreshold(store) {
   try {
-    const raw = store?.getSettings?.()?.usage?.balanceAlertThreshold;
+    const raw = (store?.getSettingsSnapshot?.() ?? store?.getSettings?.())?.usage?.balanceAlertThreshold;
     const parsed = parseFiniteNumber(raw);
     return parsed !== null && parsed > 0 ? parsed : 0;
   } catch {
@@ -318,6 +318,20 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
     inFlight = null;
   };
 
+  // Cordis 可以在每次取服务时生成不同的代理，不能用代理地址充当账号标识。
+  // 稳定引用的替换同步失效，原生账号切换由 Host 订阅的生命周期事件失效。
+  let provider;
+  let stable = true;
+  const account = () => {
+    const next = getService(ctx, 'deepseekAccount');
+    if (!next || !provider || (stable && next !== provider)) {
+      if (provider !== next) clearCache();
+      provider = next;
+      stable = !next || next === getService(ctx, 'deepseekAccount');
+    }
+    return next;
+  };
+
   const awaitWithAbort = (promise, signal) => {
     if (!signal) return promise;
     if (signal.aborted) return Promise.reject(createAbortError());
@@ -346,12 +360,13 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
       throw createAbortError();
     }
 
+    const service = account();
     const forceRefresh = Boolean(opts.forceRefresh);
     const now = parseFiniteNumber(opts.nowMs) ?? Date.now();
     const threshold = readAlertThreshold(store);
     const locale = typeof opts.locale === 'string' && opts.locale.trim() ? opts.locale.trim() : 'zh-CN';
 
-    if (!forceRefresh && cache && (now - cache.fetchedAt) < effectiveTtlMs) {
+    if (!forceRefresh && cache && now >= cache.fetchedAt && now - cache.fetchedAt < effectiveTtlMs) {
       return {
         ok: true,
         available: true,
@@ -362,8 +377,15 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
       };
     }
 
+    const epoch = cacheEpoch;
+    const current = () => {
+      account();
+      return epoch === cacheEpoch;
+    };
+    const obsolete = () => ({ ok: false, available: false, wallets: [], reason: 'account_changed', fetchedAt: now, threshold });
     if (!forceRefresh && inFlight && inFlight.epoch === cacheEpoch && inFlight.locale === locale) {
       const shared = await awaitWithAbort(inFlight.promise, signal);
+      if (shared?.ok && !current()) return obsolete();
       return {
         ...shared,
         wallets: Array.isArray(shared.wallets) ? shared.wallets.map((w) => ({ ...w })) : [],
@@ -383,7 +405,6 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
       }
     };
 
-    const service = getService(ctx, 'deepseekAccount');
     if (!service || typeof service.getBalance !== 'function') {
       clearCacheIfLatest();
       return {
@@ -419,6 +440,7 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
         };
       }
 
+      if (!current()) return obsolete();
       if (!rawDetail) {
         clearCacheIfLatest();
         return {
@@ -501,6 +523,7 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
     }).catch(() => {});
 
     const settled = await awaitWithAbort(fetchPromise, signal);
+    if (settled?.ok && !current()) return obsolete();
     return {
       ...settled,
       wallets: Array.isArray(settled.wallets) ? settled.wallets.map((w) => ({ ...w })) : [],
@@ -511,6 +534,7 @@ export function createBalanceService(ctx, { store, ttlMs = DEFAULT_BALANCE_TTL_M
   return {
     getBalance,
     clearCache,
+    generation() { account(); return cacheEpoch; },
   };
 }
 
@@ -698,6 +722,7 @@ export function installBalanceBudgetReminder(
         return decision;
       }
 
+      const generation = activeBalanceService.generation?.();
       const res = await activeBalanceService.getBalance({ signal: payload?.signal });
       if (
         disposed
@@ -711,7 +736,12 @@ export function installBalanceBudgetReminder(
         return decision;
       }
 
+      if (generation !== activeBalanceService.generation?.()) return decision;
       const sessionState = getSessionState(payload);
+      if (sessionState.generation !== generation) {
+        sessionState.remindedCurrencies.clear();
+        sessionState.generation = generation;
+      }
       const evaluation = evaluateBalanceThreshold(res.wallets, threshold, sessionState.remindedCurrencies);
 
       for (const currency of evaluation.rearmed) {

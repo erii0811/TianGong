@@ -1,0 +1,291 @@
+// 只供隔离实机测试的附加 Cordis 插件。不打包，无路由，只接受固定的本地测试夹具。
+import { lstatSync, watch, realpathSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+
+export const name = 'tg-validation';
+export const inject = ['agents', 'tools', 'agentPresets', 'systemPrompt'];
+
+const route = { provider: 'tg-test', model: 'offline' };
+const modelInfo = { provider: route.provider, id: route.model, name: 'Offline fixture', inputModalities: ['text'] };
+function assertOffline({ provider, model }) {
+  if (provider !== route.provider || model !== route.model) throw Error('offline-only');
+}
+
+// 只提供可重放的文本响应，不读取请求内容，也不连接模型服务。
+let waiting = false;
+let comparing = false;
+const offlineAdapter = {
+  providerInfo: id => ({ id, name: id }),
+  providerRetryPolicy: () => undefined,
+  imageRequestPricing: () => undefined,
+  async listModels() { return [modelInfo]; },
+  async resolveModel(provider, model, signal) {
+    signal?.throwIfAborted();
+    assertOffline({ provider, model });
+    return {
+      ...modelInfo, context: { contextWindow: 131072 },
+      reasoning: { efforts: ['low', 'medium', 'high'].map(id => ({ id, name: id })), defaultEffort: 'medium' },
+    };
+  },
+  async prepareCall(provider, model, signal) {
+    return { model: await this.resolveModel(provider, model, signal), stream: options => this.stream(options) };
+  },
+  async *stream(options) {
+    assertOffline(options);
+    if (!comparing && process.env.TG_VALIDATION_PAUSE === '1' && !waiting) {
+      waiting = true;
+      const marker = join(process.env.HOME, process.env.TG_VALIDATION_RUN + '.waiting');
+      writeFileSync(marker, '', { flag: 'wx' });
+      const cancel = AbortSignal.any([options.signal, AbortSignal.timeout(15000)].filter(Boolean));
+      if (!cancel.aborted) await new Promise(done => cancel.addEventListener('abort',done,{once:true}));
+      cancel.throwIfAborted();
+    }
+    const hasResult = options.messages?.some(m => m.role === 'tool' || m.content?.some?.(b => b.type === 'tool-result'));
+    if (!hasResult) {
+      const id = 'tg-read-' + randomUUID();
+      const args = JSON.stringify({ file_path: 'fixture.js' });
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'tool-call-delta', index: 0, id, name: 'read', argumentsDelta: args };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'read', arguments: args } };
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
+    const tool = options.messages.filter(m => m.role === 'tool' || m.content?.some?.(b => b.type === 'tool-result')).at(-1);
+    const text = !tool?.isError && !tool?.error && !tool?.content?.some?.(b => b.isError || b.type === 'error')
+      && JSON.stringify(tool).includes('tg-read-') && JSON.stringify(tool).includes('export const sample = 1;') ? 'TG_OFFLINE_OK' : 'TG_READ_MISSING';
+    for (const chunk of [
+      { type: 'block-start', index: 0, blockType: 'text' },
+      { type: 'text-delta', index: 0, text },
+      { type: 'block-end', index: 0, block: { type: 'text', text } },
+      { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ]) {
+      options.signal?.throwIfAborted();
+      yield chunk;
+    }
+  },
+};
+
+export function readObservation() {
+  const tools = [];
+  let requests = 0, tokens = 0, result = '', callId, read = false, completed = false, results = 0;
+  const observe = ({type, data}) => {
+    if (type === 'tool/call') {
+      tools.push(data.name);
+      if (data.name === 'read' && data.arguments === JSON.stringify({ file_path: 'fixture.js' })) callId = data.callId;
+    } else if (type === 'tool/result' && callId && data.message?.source?.callId === callId) {
+      results++;
+      read = !data.error && !data.message.isError && JSON.stringify(data.message.content).includes('export const sample = 1;');
+    } else if (type === 'assistant/message') {
+      requests++;
+      tokens += data.usage?.totalTokens ?? ((data.usage?.inputTokens ?? 0) + (data.usage?.outputTokens ?? 0));
+      result = data.message.content.some(b => b.type === 'text' && b.text === 'TG_OFFLINE_OK')
+        ? 'TG_OFFLINE_OK' : 'TG_READ_MISSING';
+    } else if (type === 'turn/end') completed = data.reason.kind === 'completed';
+  };
+  const summary = () => ({tools, requests, tokens, result,
+    success: completed && results === 1 && read && tools.length === 1 && requests === 2 && tokens === 30 && result === 'TG_OFFLINE_OK' });
+  return {observe,summary};
+}
+
+// A 与 B 都从已就绪的本机主会话开始计时。B 计入建单、启动及指派，完成标记与清理另计。
+// 只记录当前目标会话已提交的回执和离线用量，不把模型输出当作工具成功的证据。
+async function compareRead(ctx, agent, asTeam, shutdown) {
+  assertOffline(agent.model.current());
+  const teams = ctx.get('agentTeams');
+  const sub = ctx.get('subagents');
+  if (teams.isEnabled(agent) !== asTeam) throw Error('comparison-mode');
+  const target = asTeam ? randomUUID() : agent.id;
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(6000)]);
+  const prompt = [{ type: 'text', text: '只读 fixture.js，核对导出值并报告结果。' }];
+  const record = readObservation();
+  const off = ctx.on('session/event', (session, event) => {
+    if (session.id === target) record.observe(event);
+  });
+  let task, activation, disposal;
+  const stop = () => {
+    if (!asTeam) agent.cancel({ kind: 'hook', reason: 'validation-stop' });
+    else if (activation) disposal ??= activation.dispose().then(() => true, () => false);
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    const start = performance.now();
+    if (!asTeam) {
+      agent.followup({ id: randomUUID(), role: 'user', content: prompt,
+        source: { kind: 'tg-validation', form: 'notice', summary: '离线单会话对照' } });
+      await agent.whenIdle();
+    } else {
+      task = await teams.createTask(agent, { subject: '核对工程入口', description: prompt[0].text, writeScopes: ['fixture.js'] }, signal);
+      activation = await sub.startActivation({ provider: 'spawn', parent: agent, childId: target, label: task.subject,
+        prompt, delivery: 'caller', signal, maxDepth: sub.resolveMaxDepth(), agentOptions: { ...route, reasoningEffort: 'low' } });
+      if (activation.childId !== target) throw Error('comparison-child');
+      task = await teams.updateTask(agent, { taskId: task.id, expectedRevision: task.revision, action: 'reassign', owner: target }, signal);
+      if (task.ownerId !== target || task.status !== 'in_progress') throw Error('comparison-owner');
+      const response = await activation.result;
+      if (response.stopReason !== 'completed' || !response.output.some(b => b.type === 'text' && b.text === record.summary().result)) throw Error('comparison-output');
+    }
+    const elapsedMs = performance.now() - start;
+    signal.throwIfAborted();
+    const { success } = record.summary();
+    if (task && success) {
+      task = await teams.updateTask(agent, { taskId: task.id, expectedRevision: task.revision, action: 'complete' }, signal);
+      if (task.status !== 'completed') throw Error('comparison-complete');
+    }
+    return { elapsedMs, ...record.summary() };
+  } finally {
+    signal.removeEventListener('abort', stop);
+    off();
+    try {
+      if (activation) {
+        stop();
+        if (!await disposal) throw Error('comparison-dispose');
+      }
+    } finally {
+      if (task) await teams.updateTask(agent, { taskId: task.id, expectedRevision: task.revision, action: 'delete' }, AbortSignal.timeout(2000));
+    }
+  }
+}
+
+export function apply(ctx) {
+  const lab = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+  const home = join(lab, 'validation');
+  const work = join(home, 'workspace');
+  function checkFiles() {
+    for (const name of ['fixture.js', 'fixture.test.mjs']) {
+      const file = join(work, name);
+      const info = lstatSync(file);
+      if (!info.isFile() || info.nlink !== 1 || realpathSync(file) !== file || info.size > 1024) throw Error('fixture');
+    }
+    if (readFileSync(join(work, 'fixture.js'), 'utf8').replaceAll('\r\n','\n') !== 'export const sample = 1;\n') throw Error('fixture');
+  }
+  const key = process.env.TG_VALIDATION_RUN;
+  if (!/^[\da-f-]{36}$/.test(key) || process.env.HOME !== home || process.env.USERPROFILE !== home
+    || process.env.DSH_HOME !== join(home, '.dsh') || realpathSync(work) !== work
+    || existsSync(join(lab, 'plugin', '.git'))) throw Error('非隔离目录');
+  const team = process.env.TG_VALIDATION_TEAM === '1';
+  let unregister;
+  if (team) ctx.on('llm/stream', (options, next) => {
+    if (!unregister) throw Error('offline-unavailable');
+    assertOffline(options);
+    return next();
+  });
+  ctx.effect(() => {
+    let task, parent, offRead;
+    const observations = new Map();
+    const shutdown = new AbortController();
+    const observe = async () => {
+      let handle, phase = 'fixture';
+      const data = { created: false };
+      try {
+        checkFiles();
+        if (readFileSync(join(work, 'fixture.test.mjs'), 'utf8') !== "import {test} from 'node:test';import assert from 'node:assert/strict';import {sample} from './fixture.js';test('fixture',()=>assert.equal(sample,1));\n") {
+          throw Error('fixture');
+        }
+        if (team) {
+          phase = 'adapter';
+          unregister = ctx.get('llm').registerAdapter([route.provider], offlineAdapter);
+        }
+        phase = 'parent';
+        handle = await ctx.agents.create({ sessionId: 'session-tgcheck-' + (team ? key : randomUUID()), meta: { cwd: work, agentPreset: 'standard' },
+          ...(team ? { agentOptions: route } : {}),
+          setup: async target => { await ctx.agentPresets.mount(target, 'standard'); } });
+        data.created = true;
+        const agent = handle.agent;
+        phase = 'prompt';
+        const prompt = await ctx.systemPrompt.assemble({ scope: agent, modelSelection: team ? route : { model: 'offline-fixture' }, session: agent.session });
+        data.protocol = JSON.stringify(prompt).includes('【天工工程约定】');
+        // 只触发策略决策，终点固定返回 allow，不调用任何文件读取工具。
+        phase = 'guard';
+        const decision = await agent.ctx.waterfall('tools/pre-execute',
+          { agent, name: 'read', arguments: { file_path: '.env' }, signal: AbortSignal.timeout(5000), callId: randomUUID() },
+          async () => ({ kind: 'allow' }));
+        data.decision = decision.kind;
+        phase = 'execution';
+        const batch = await ctx.tools.execute({ agent: handle.agent, signal: AbortSignal.timeout(12000),
+          calls: [{ type: 'toolCall', id: randomUUID(), name: 'pwsh',
+            arguments: JSON.stringify({ description: '运行隔离样例测试', command: 'node --test --test-isolation=none fixture.test.mjs', workdir: work }) }] });
+        const { result } = batch.results[0];
+        data.success = result.isError === false;
+        data.code = result.error?.info?.code;
+        data.exit = result.value?.exitCode;
+        data.foreground = result.value?.kind === 'foreground';
+        data.summary = /(?:ℹ|#) pass 1/.test(result.value?.stdout?.text ?? '');
+        if (team) {
+          phase = 'team';
+          assertOffline(agent.model.current());
+          const teams = ctx.get('agentTeams');
+          const spawn = ctx.get('subagents').getProvider('spawn');
+          await teams.setEnabled(agent, true, AbortSignal.timeout(5000));
+          data.team = { enabled: teams.isEnabled(agent),
+            spawn: spawn?.continuable === true && spawn.inheritsParentContext === false,
+            model: route.provider + '/' + route.model };
+          parent = handle;
+          if (process.env.TG_VALIDATION_COMPARE === '1') {
+            comparing = true;
+            try {
+              phase = 'single';
+              const solo = await ctx.agents.create({ sessionId: 'session-tgsolo-' + key, signal: shutdown.signal,
+                meta: { cwd: work, agentPreset: 'standard' }, agentOptions: { ...route, reasoningEffort: 'low' },
+                setup: async target => { await ctx.agentPresets.mount(target, 'standard'); } });
+              try {
+                data.comparison = { single: await compareRead(ctx, solo.agent, false, shutdown.signal) };
+              } finally { await solo.dispose(); }
+              phase = 'native-team';
+              data.comparison.team = await compareRead(ctx, agent, true, shutdown.signal);
+            } finally { comparing = false; }
+            // C 组同样核对 DSH 原生日志里的读操作及完成事件。只在独立夹具内持有计数。
+            offRead = ctx.on('session/event', (session, event) => {
+              if (session.id === agent.id || !/^[a-f0-9-]{36}$/.test(session.id)) return;
+              if (!observations.has(session.id)) observations.set(session.id,readObservation());
+              const record = observations.get(session.id);
+              record.observe(event);
+              if (event.type === 'turn/end' && record.summary().success) {
+                writeFileSync(join(home, key + '.' + session.id + '.read'), JSON.stringify(record.summary()), {flag:'wx'});
+              }
+            });
+          }
+        }
+      } catch (e) { data.error = team ? phase : e.name; }
+      finally {
+        if (!parent) {
+          try { await handle?.dispose(); }
+          catch { data.error ??= 'cleanup'; }
+        }
+        writeFileSync(join(home, key + '.result'), JSON.stringify(data), { flag: 'wx' });
+      }
+    };
+    async function verifyAgain() {
+      const done = { passed: false };
+      try {
+        checkFiles();
+        if (readFileSync(join(work, 'fixture.test.mjs'), 'utf8') !== "import {test} from 'node:test';import assert from 'node:assert/strict';import {sample} from './fixture.js';test('fixture',()=>assert.equal(sample,1));\n") throw Error('fixture');
+        const batch = await ctx.tools.execute({ agent: parent.agent, signal: AbortSignal.timeout(12000),
+          calls: [{ type: 'toolCall', id: randomUUID(), name: 'pwsh',
+            arguments: JSON.stringify({ description: '派单后复核', command: 'node --test --test-isolation=none fixture.test.mjs', workdir: work }) }] });
+        const { result } = batch.results[0];
+        done.passed = !result.isError && result.value?.exitCode === 0 && result.value?.kind === 'foreground'
+          && /(?:ℹ|#) pass 1/.test(result.value.stdout.text);
+      } finally { writeFileSync(join(home, key + '.retested'), JSON.stringify(done), { flag: 'wx' }); }
+    }
+    let retest;
+    const observer = watch(home, (_event, file) => {
+      if (team && file === key + '.retest' && parent && !retest) retest = verifyAgain();
+      if (file === key + '.request' && !task) task = observe();
+    });
+    return async () => {
+      observer.close();
+      shutdown.abort();
+      try { await task; await retest; }
+      finally {
+        offRead?.();
+        try { await parent?.dispose(); }
+        finally { unregister?.(); unregister = undefined; }
+      }
+    };
+  });
+}

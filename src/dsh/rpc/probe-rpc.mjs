@@ -10,6 +10,7 @@ import {
   PLUGIN_VERSION,
   RPC_CHANNELS,
   UPSTREAM_MODULES_COUNT,
+  USAGE_PROJECTION_VERSION,
 } from '../shared/constants.mjs';
 import { redactTextForOutput } from '../memory/types.mjs';
 import { registerTiangongRpc } from './carrier.mjs';
@@ -98,6 +99,9 @@ export function createProbeHandler(ctx, options = {}) {
           pluginId: safeOptions.pluginId ?? PLUGIN_ID,
           nodeVersion: process.versions.node,
           dshServices: collectDshServices(ctx),
+          projectionVersion: USAGE_PROJECTION_VERSION,
+          readOnly: safeOptions.isReadOnly?.() ?? false,
+          storageBackend: safeOptions.readBackend?.() ?? 'unavailable',
           upstreamModulesCount: UPSTREAM_MODULES_COUNT,
           ready: true,
           timestamp: new Date().toISOString(),

@@ -19,6 +19,8 @@ export const RPC_CHANNELS = Object.freeze({
   settings: '/settings',
   usage: '/usage',
   devServers: '/dev-servers',
+  guards: '/guards',
+  engineering: '/engineering',
 });
 
 /** M1 RPC 方法契约常量 */
@@ -47,6 +49,14 @@ export const DEV_SERVER_RPC_METHODS = Object.freeze({
   start: 'devServers.start',
   stop: 'devServers.stop',
   logs: 'devServers.logs',
+});
+
+/** M5 守卫审计与静默 RPC 方法契约常量 */
+export const GUARD_RPC_METHODS = Object.freeze({
+  auditList: 'guards.auditList',
+  auditClear: 'guards.auditClear',
+  silenceStatus: 'guards.silenceStatus',
+  silenceSet: 'guards.silenceSet',
 });
 
 /** M4 开发服务器工具名称（注册至 DSH ctx.tools） */
@@ -83,15 +93,57 @@ export const SLOTS = Object.freeze({
 export const STORAGE_DOMAIN_NAME = 'tiangong_dsh';
 export const STORAGE_DOMAIN_VERSION = 1;
 export const STORAGE_TABLES = Object.freeze({
-  memoryMeta: 'memoryMeta',
-  usageSummary: 'usageSummary',
+  memoryMeta: 'memory_meta',
+  usageSummary: 'usage_summary',
 });
 
 export const USAGE_PROJECTION_KEY = 'tiangongUsage';
-export const USAGE_PROJECTION_VERSION = 2;
+export const USAGE_PROJECTION_VERSION = 3;
 export const MEMORY_PROMPT_SECTION_NAME = 'tiangong:memory-index';
 export const MEMORY_PROMPT_SECTION_ORDER = 1200;
+export const PROTOCOL_PROMPT_SECTION_NAME = 'tiangong:protocol';
+export const PROTOCOL_PROMPT_SECTION_ORDER = 1150;
 export const REMINDER_MESSAGE_SOURCE_KIND = 'plugin:tiangong-dsh';
+
+/** M5 守卫独立存储域、限制与枚举契约常量 */
+export const GUARD_STORAGE_DOMAIN_NAME = 'tiangong_dsh_guards';
+export const GUARD_STORAGE_DOMAIN_VERSION = 1;
+export const GUARD_STORAGE_TABLES = Object.freeze({
+  auditEntries: 'audit_entries',
+});
+
+export const GUARD_LIMITS = Object.freeze({
+  maxAuditEntries: 200,
+  defaultSilenceMs: 3600_000,
+  maxSilenceMs: 86_400_000,
+  maxTargetChars: 160,
+  maxReasonChars: 400,
+  defaultMaxGitAskPerTurn: 1,
+  minMaxGitAskPerTurn: 0,
+  maxMaxGitAskPerTurn: 3,
+  defaultMinReviewFiles: 3,
+  minReviewFiles: 1,
+  maxReviewFiles: 20,
+  defaultMinReviewLines: 60,
+  minReviewLines: 10,
+  maxReviewLines: 2000,
+});
+
+export const REPO_HYGIENE_PERSONAL_PATH_MODES = Object.freeze(['remote_only', 'always', 'warn_only']);
+export const GUARD_AUDIT_ACTIONS = Object.freeze(['deny', 'ask', 'allow', 'remind', 'silent_skip']);
+export const GUARD_AUDIT_HOOKS = Object.freeze(['pre-execute', 'post-execute', 'pre-step', 'turn-end']);
+export const NON_SILENCEABLE_GUARD_RULES = Object.freeze([
+  'safety_fence_fs',
+  'safety_fence_secret',
+  'safety_fence_sql',
+  'safety_fence_git',
+]);
+export const GUARD_ESCAPE_MARKERS = Object.freeze({
+  allowDanger: '#allow-danger',
+  skipReview: '#skip-review',
+  skipHygiene: '#skip-hygiene',
+  skipVerify: '#skip-verify',
+});
 
 /** 记忆目录约定（项目级与全局级双根） */
 export const PROJECT_MEMORY_REL_DIR = '.tiangong-dsh/memory';
@@ -179,6 +231,13 @@ export function createDefaultSettings() {
       commandRetryEnabled: true,
       dangerousCommandEnabled: true,
       commitReviewEnabled: true,
+      dangerousGitMaxAskPerTurn: GUARD_LIMITS.defaultMaxGitAskPerTurn,
+      repoHygieneEnabled: true,
+      repoHygienePersonalPaths: 'remote_only',
+      commitReviewMinFiles: GUARD_LIMITS.defaultMinReviewFiles,
+      commitReviewMinLines: GUARD_LIMITS.defaultMinReviewLines,
+      liveVerificationEnabled: true,
+      protocolInjectEnabled: true,
     },
   };
 }

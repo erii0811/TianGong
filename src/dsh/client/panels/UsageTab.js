@@ -256,6 +256,7 @@ function normalizeBalancePayload(raw) {
 }
 
 export function UsageTab({
+  ctx,
   connection,
   settings,
   t: rawT,
@@ -316,7 +317,12 @@ export function UsageTab({
     settingsThresholdOverrideRef.current = true;
   }
 
-  const usageSettingsKey = JSON.stringify(settings?.usage || null);
+  const usageConfig = settings?.usage;
+  const lastUsage = React.useRef(null);
+  if (!lastUsage.current || lastUsage.current.value !== usageConfig) {
+    lastUsage.current = { value: usageConfig, key: JSON.stringify(usageConfig ?? null) };
+  }
+  const usageSettingsKey = lastUsage.current.key;
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -334,6 +340,19 @@ export function UsageTab({
       balanceLoadingTimerRef.current = null;
     };
   }, []);
+
+  React.useEffect(() => {
+    if (typeof ctx?.on !== 'function') return undefined;
+    const off = ctx.on('account-ui/change', (_, reset) => {
+      if (!reset || !mountedRef.current) return;
+      balanceSeqRef.current++;
+      balanceAbortRef.current?.abort();
+      setBalanceState({ available: false, wallets: [], fetchedAt: 0, hasLoaded: false });
+      balanceForceRefreshRef.current = true;
+      setBalanceReloadToken(token => token + 1);
+    });
+    return typeof off === 'function' ? off : undefined;
+  }, [ctx]);
 
   React.useEffect(() => {
     balanceSeqRef.current += 1;
@@ -575,7 +594,7 @@ export function UsageTab({
   const totalTokens = Number(summary.totalTokens ?? sumTotalTokens(totals));
   const promptTokens = Number(summary.promptTokens ?? sumPromptTokens(totals));
   const summaryReasoningTokens = normalizeReasoningTokens(summary.reasoningTokens, totals.outputTokens);
-  const summaryReasoningShare = summary.reasoningShare !== undefined
+  const summaryReasoningShare = summary.unknownReasoningSteps > 0 ? null : summary.reasoningShare !== undefined
     ? summary.reasoningShare
     : computeReasoningShare(summaryReasoningTokens, totals.outputTokens);
   const cacheHitRate = summary.cacheHitRate !== undefined ? summary.cacheHitRate : null;
@@ -1497,6 +1516,11 @@ export function UsageTab({
               { className: 'tg-dsh-usageMetaChip' },
               t('usage.meta.elapsed', { ms: Math.max(0, Math.round(Number(data.meta.elapsedMs || 0))) }),
             ),
+            ...[['estimated', data.meta.estimatedSessions], ['missing', data.meta.missingSessions],
+              ['timing', data.meta.estimatedTimingSessions], ['turns', data.meta.estimatedTurnSessions],
+              ['cacheErrors', data.meta.cacheErrors], ['unknownReasoning', summary.unknownReasoningSteps]].filter(([, count]) => count > 0)
+              .map(([key, count]) => h('span', { key, className: 'tg-dsh-usageMetaChip' },
+                t('usage.meta.' + key, { count: formatExactTokens(count) }))),
             Number(data.meta.fallbackSessions || 0) > 0
               ? h(
                   'span',

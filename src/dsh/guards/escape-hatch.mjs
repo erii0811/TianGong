@@ -6,6 +6,10 @@
  * - 提供只读提问判定（`isReadOnlyQuestionPrompt`）与项目约定冷索引查找意图判定（`asksForProjectConventions`）。
  */
 
+import { GUARD_ESCAPE_MARKERS } from '../shared/constants.mjs';
+
+export const ESCAPE_MARKERS = GUARD_ESCAPE_MARKERS;
+
 const QUOTED_LINE_RE = /(^|\r?\n)[ \t]*>[^\r\n]*/g;
 const QUOTED_MARKER_RE = /"[^"\r\n]{0,160}#[a-z0-9_-]+[^"\r\n]{0,160}"|'[^'\r\n]{0,160}#[a-z0-9_-]+[^'\r\n]{0,160}'|“[^”\r\n]{0,160}#[a-z0-9_-]+[^”\r\n]{0,160}”|‘[^’\r\n]{0,160}#[a-z0-9_-]+[^’\r\n]{0,160}’|「[^」\r\n]{0,160}#[a-z0-9_-]+[^」\r\n]{0,160}」/gi;
 
@@ -132,20 +136,46 @@ function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const markerRegex = new Map(Object.values(ESCAPE_MARKERS).map(key => [key, buildEscapeMarkerRegex(key)]));
+
+function buildEscapeMarkerRegex(cleanMarker) {
+  return new RegExp(
+    `(?:^|[\\s，。！？、；：:,.!?(（\\[])${escapeRegExp(cleanMarker)}(?=$|[\\s，。！？、；：:,.!?)）\\]])`,
+    'i',
+  );
+}
+
 /**
- * 判断用户当前真实发言（不含代码块、行内代码、引用行与引号示例）是否显式包含指定放行标记。
+ * 判断用户当前真实发言正文（不含代码块、行内代码、引用行与引号示例）是否显式包含指定放行标记。
  * @param {string} userText
  * @param {string} marker 例如 '#allow-danger' 或 '#skip-review'
  * @returns {boolean}
  */
 export function hasActiveEscapeMarker(userText, marker) {
-  if (typeof userText !== 'string' || !userText.trim()) return false;
+  if (typeof userText !== 'string' || !userText.includes('#')) return false;
   const cleanMarker = typeof marker === 'string' ? marker.trim() : '';
   if (!cleanMarker || !cleanMarker.startsWith('#')) return false;
   const activeProse = stripQuotedAndCodeSegments(userText);
   if (!activeProse.trim()) return false;
-  const pattern = new RegExp(`(?:^|[\\s，。！？、；：:,.!?(（\\[])${escapeRegExp(cleanMarker)}(?=$|[\\s，。！？、；：:,.!?)）\\]])`, 'i');
-  return pattern.test(activeProse);
+  return (markerRegex.get(cleanMarker) ?? buildEscapeMarkerRegex(cleanMarker)).test(activeProse);
+}
+
+/**
+ * 返回用户本轮真实发言正文（剥离代码块、行内代码、引用行与引号示例后）中激活的放行标记列表。
+ * @param {string} userText
+ * @returns {string[]}
+ */
+export function getActiveEscapeMarkers(userText) {
+  if (typeof userText !== 'string' || !userText.includes('#')) return [];
+  const activeProse = stripQuotedAndCodeSegments(userText);
+  if (!activeProse.trim()) return [];
+  const active = [];
+  for (const marker of Object.values(ESCAPE_MARKERS)) {
+    if (markerRegex.get(marker).test(activeProse)) {
+      active.push(marker);
+    }
+  }
+  return active;
 }
 
 /**
