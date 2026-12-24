@@ -793,7 +793,7 @@ describe('M0 Client Lifecycle, Slots, Settings & i18n', () => {
 
     cleanup();
     cleanup();
-    assert.equal(fiberDisposeCount, 2, 'Fiber.dispose() must be called once per inject fiber (layout + sidebarRightTabs)');
+    assert.equal(fiberDisposeCount, 3, 'Fiber.dispose() must be called once per inject fiber (workspaces + layout + sidebarRightTabs)');
     assert.equal(fallbackCtx.registeredSlots.size, 0);
     assert.equal(mockDom.document.getElementById(TIANGONG_STYLE_ID), null);
   });

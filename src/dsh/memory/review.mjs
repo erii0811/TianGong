@@ -1,6 +1,7 @@
 /**
  * 本地记忆复核。健康扫描只提供证据，任何正文操作都须由用户对具体提案明确裁决。
  */
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -130,20 +131,24 @@ function present({ transition, fileIdentity: identity, ...proposal }) {
   return { ...proposal, id: proposalId(proposal), interrupted: Boolean(transition) };
 }
 
-export function createMemoryReview({ memoryService, store, dshHome, defaultWorkspaceRoot, checkSource } = {}) {
+export function createMemoryReview({ ctx, memoryService, store, dshHome, defaultWorkspaceRoot, checkSource } = {}) {
   let disposed = false;
   let queue = Promise.resolve();
 
   function context(payload, write, signal) {
     if (disposed || signal?.aborted) throw createMemoryError(ERR.CANCELLED, '记忆复核已关闭。');
-    const raw = typeof defaultWorkspaceRoot === 'function' ? defaultWorkspaceRoot() : defaultWorkspaceRoot;
+    const selected = boundWorkspace(ctx, payload);
+    const raw = selected ?? (typeof defaultWorkspaceRoot === 'function' ? defaultWorkspaceRoot() : defaultWorkspaceRoot);
     const workspaceRoot = rootOf(raw);
-    if ((write && !payload?.workspaceRoot) || (payload?.workspaceRoot && rootOf(payload.workspaceRoot) !== workspaceRoot)) {
+    if ((!selected && (write || payload.workspaceRoot !== undefined) && !payload.workspaceRoot)
+      || (payload.workspaceRoot && rootOf(payload.workspaceRoot) !== workspaceRoot)) {
       throw conflict();
     }
     const readOnly = !workspaceRoot || Boolean(store?.readOnly) || getMemorySettings(store).enabled === false;
     if (write && readOnly) throw createMemoryError(ERR.READ_ONLY, '工作区不可用或记忆处于只读状态。');
-    return { workspaceRoot, readOnly };
+    // 台账按主仓归档，写入队列仍须校验用户选择的原始工作树。
+    const binding = selected ? { workspaceRoot: selected, workspaceId: payload.workspaceId } : { workspaceRoot };
+    return { workspaceRoot, readOnly, binding };
   }
 
   function run(payload, write, signal, fn) {
@@ -192,7 +197,7 @@ export function createMemoryReview({ memoryService, store, dshHome, defaultWorks
         if (typeof checkSource !== 'function' || draft.kind !== 'experience' || draft.scope !== 'project') throw invalid();
         // 在提案队列内核验任务与回执，不能借用同一次运行中其他任务的验收。
         // 记忆可以折叠工作树，工程回执始终绑定原物理根。
-        try { checkSource(payload.workspaceRoot, payload.taskId, draft.source); }
+        try { checkSource(payload.workspaceRoot, payload.taskId, draft.source, payload.workspaceId); }
         catch { throw conflict(); }
         draft.source = cleanField(payload.taskId + ' · ' + draft.source, MEMORY_LIMITS.maxDescriptionChars);
       }
@@ -209,22 +214,22 @@ export function createMemoryReview({ memoryService, store, dshHome, defaultWorks
     });
   }
 
-  async function apply(workspaceRoot, row, undo, current) {
+  async function apply(binding, row, undo, current) {
     if (row.kind === 'correction') {
       const { item } = await memoryService.update({
-        key: row.key, workspaceRoot, expectedHash: current.contentHash,
+        ...binding, key: row.key, expectedHash: current.contentHash,
         patch: { body: undo ? row.previousBody : row.body },
       });
       return item;
     }
     if (!undo) {
       const { item } = await memoryService.save({
-        workspaceRoot, title: row.title, scope: row.scope, memoryType: 'lesson', body: row.body,
+        ...binding, title: row.title, scope: row.scope, memoryType: 'lesson', body: row.body,
         why: row.reason, description: row.source, overwriteDuplicate: false,
       });
       return item;
     }
-    await memoryService.forget({ workspaceRoot, key: row.key }, {
+    await memoryService.forget({ ...binding, key: row.key }, {
       expectedHash: row.appliedHash,
       verifyDeletion(item) {
         if (row.fileIdentity !== fileIdentity(item) || item.pinned || item.disabled
@@ -238,7 +243,7 @@ export function createMemoryReview({ memoryService, store, dshHome, defaultWorks
     const { id, action, confirmed } = payload;
     if (!['approve', 'reject', 'undo'].includes(action) || confirmed !== true
       || typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw invalid();
-    return run(payload, true, signal, ({ workspaceRoot }, ledger) => ledger.transact(async (rows, commit) => {
+    return run(payload, true, signal, ({ workspaceRoot, binding }, ledger) => ledger.transact(async (rows, commit) => {
       context(payload, true, signal);
       const row = rows.find(item => proposalId(item) === id);
       if (!row) throw createMemoryError(ERR.NOT_FOUND, '提案不存在。');
@@ -258,9 +263,9 @@ export function createMemoryReview({ memoryService, store, dshHome, defaultWorks
         commit();
         let result;
         try {
-          result = await apply(workspaceRoot, row, undo, current);
+          result = await apply(binding, row, undo, current);
         } catch (err) {
-          if ([ERR.DUPLICATE, ERR.CONFLICT, ERR.VALIDATION, ERR.SECRET_DETECTED].includes(err?.code)) {
+          if ([ERR.DUPLICATE, ERR.CONFLICT, ERR.VALIDATION, ERR.SECRET_DETECTED, ERR.WORKSPACE_REQUIRED].includes(err?.code)) {
             row.transition = '';
             commit();
           }

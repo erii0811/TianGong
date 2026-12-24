@@ -5,6 +5,7 @@
  * - 遵循 UI Craft：180ms 防闪烁延迟、AbortController + requestSeq 防竞态、宽容表单、绝不预禁提交按钮。
  */
 
+import { projectOptions, workspaceTarget } from '../workspaces.js';
 import * as React from 'react';
 import {
   MEMORY_LIMITS,
@@ -173,7 +174,7 @@ function formatMemoryError(err, t, { allowOverwrite = true } = {}) {
     return t('memory.error.readonly');
   }
   if (code === 'tiangong/workspace-required') {
-    return t('memory.error.workspaceRequired');
+    return t(details.reason === 'unavailable' ? 'workspace.unavailable' : 'memory.error.workspaceRequired');
   }
   if (code === 'tiangong/conflict') {
     return t('memory.error.conflict');
@@ -242,9 +243,10 @@ function collectTriggerChips(item, t) {
   return chips;
 }
 
-export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, onStatsLoaded }) {
+export function MemoryTab({ workspace, connection, t: rawT, settings, onMemoriesMutated, onStatsLoaded }) {
   const t = typeof rawT === 'function' ? rawT : defaultTranslate;
 
+  const workspaceId = workspaceTarget(workspace).workspaceId;
   const [searchInput, setSearchInput] = React.useState('');
   const [appliedQuery, setAppliedQuery] = React.useState('');
   const [scopeFilter, setScopeFilter] = React.useState('all');
@@ -257,7 +259,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     stats: null,
     legacyMounted: false,
     legacyPath: '',
-    workspaceRoot: '',
+    target: {},
     hasLoaded: false,
   });
   const [loading, setLoading] = React.useState(false);
@@ -341,7 +343,9 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
       setShowLoading(true);
     }
 
+    const target = workspaceTarget(workspace);
     const payload = {
+      ...target,
       scope: scopeFilter,
       source: sourceFilter,
       type: typeFilter === 'all' ? '' : typeFilter,
@@ -372,7 +376,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
           stats,
           legacyMounted: Boolean(data?.legacyMounted ?? stats?.legacyMounted),
           legacyPath: typeof data?.legacyPath === 'string' ? data.legacyPath : '',
-          workspaceRoot: typeof data?.workspaceRoot === 'string' ? data.workspaceRoot : '',
+          target: workspace ? target : { workspaceRoot: data?.workspaceRoot || '' },
           hasLoaded: true,
         });
         if (data?.stats && typeof data.stats === 'object' && typeof onStatsLoaded === 'function') {
@@ -411,6 +415,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     })();
   }, [
     connection,
+    workspaceId,
     scopeFilter,
     typeFilter,
     sourceFilter,
@@ -449,12 +454,17 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     setSourceFilter('all');
   };
 
+  React.useEffect(() => {
+    setConfirmDeleteKey('');
+    setExpandedKeys(new Set());
+  }, [workspaceId]);
+
   const openCreateForm = () => {
     setFormError('');
     setDuplicateInfo(null);
     setActionError('');
     setStatusMessage('');
-    setEditor({ workspaceRoot: listState.workspaceRoot, ...createEmptyFormDraft(
+    setEditor({ target: workspace ? workspaceTarget(workspace) : listState.target, ...createEmptyFormDraft(
       scopeFilter === 'global' ? 'global' : 'project',
       typeFilter !== 'all' ? typeFilter : 'lesson',
     ) });
@@ -467,7 +477,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     setActionError('');
     setStatusMessage('');
     setConfirmDeleteKey('');
-    setEditor({ workspaceRoot: listState.workspaceRoot, ...createEditFormDraft(item) });
+    setEditor({ target: listState.target, ...createEditFormDraft(item) });
   };
 
   const closeEditor = () => {
@@ -483,6 +493,16 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     }
     setEditor((prev) => (prev ? { ...prev, [field]: value } : prev));
   };
+
+  function chooseDestination(value) {
+    setFormError('');
+    setDuplicateInfo(null);
+    const project = workspace.items.find(item => item.workspaceId === value);
+    setEditor(prev => ({
+      ...prev, scope: value === 'global' ? 'global' : 'project',
+      target: project ? { workspaceId: project.workspaceId, workspaceRoot: project.path } : { workspaceId: null },
+    }));
+  }
 
   const showFormError = (message) => {
     if (message && message === formError) {
@@ -545,6 +565,14 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
       return;
     }
 
+    const target = editor.scope === 'global' ? { workspaceId: null } : editor.target;
+    if (editor.scope === 'project' && (!target.workspaceRoot || (workspace && !workspace.items.some(
+      item => item.workspaceId === target.workspaceId && item.path === target.workspaceRoot,
+    )))) {
+      showFormError(t(target.workspaceRoot ? 'workspace.unavailable' : 'memory.error.workspaceRequired'));
+      setDuplicateInfo(null);
+      return;
+    }
     const triggers = {
       errorCategories: parseTriggerInput(editor.errorCategoriesText, { lower: true }),
       paths: parseTriggerInput(editor.pathsText, { lower: false }),
@@ -558,7 +586,8 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     try {
       if (editor.mode === 'edit') {
         const updatePayload = {
-          workspaceRoot: editor.workspaceRoot,          id: editor.targetId,
+          ...target,
+          id: editor.targetId,
           key: editor.targetKey,
           expectedHash: editor.expectedHash || '',
           patch: {
@@ -585,7 +614,8 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         setStatusMessage(t('memory.status.updated'));
       } else {
         const savePayload = {
-          workspaceRoot: editor.workspaceRoot,          scope: editor.scope,
+          ...target,
+          scope: editor.scope,
           memoryType: editor.memoryType,
           title,
           body,
@@ -607,6 +637,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         if (!mountedRef.current) return;
         setEditor(null);
         setStatusMessage(t('memory.status.saved'));
+        if (target.workspaceId) workspace?.select(target.workspaceId);
       }
       triggerReload();
     } catch (err) {
@@ -646,7 +677,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.pin,
-        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key, pinned: !item.pinned },
+        { ...listState.target, id: item.id, key: item.key, pinned: !item.pinned },
       );
       unwrapRpcResult(raw, 'Failed to update pin state');
       markMutation();
@@ -674,7 +705,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.setDisabled,
-        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key, disabled: !item.disabled },
+        { ...listState.target, id: item.id, key: item.key, disabled: !item.disabled },
       );
       unwrapRpcResult(raw, 'Failed to update disabled state');
       markMutation();
@@ -702,7 +733,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
         connection,
         RPC_CHANNELS.memory,
         MEMORY_RPC_METHODS.forget,
-        { workspaceRoot: listState.workspaceRoot, id: item.id, key: item.key },
+        { ...listState.target, id: item.id, key: item.key },
       );
       unwrapRpcResult(raw, 'Failed to delete memory');
       markMutation();
@@ -720,8 +751,10 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     }
   };
 
-  const items = listState.items;
-  const stats = listState.stats ?? deriveStatsFromItems(items);
+  // 切换期间旧请求即使刚刚完成，也不能让旧项目的操作出现在新列表中。
+  const sameProject = listState.target.workspaceId === workspaceId;
+  const items = sameProject ? listState.items : [];
+  const stats = (sameProject && listState.stats) || deriveStatsFromItems(items);
   const hasActiveFilters = Boolean(
     searchInput.trim()
     || appliedQuery.trim()
@@ -742,6 +775,9 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
   const renderEditorForm = () => {
     if (!editor) return null;
     const isEdit = editor.mode === 'edit';
+    const selected = editor.scope === 'global' ? 'global' : editor.target.workspaceId || '';
+    const missing = workspace && selected && selected !== 'global'
+      && !workspace.items.some(item => item.workspaceId === selected && item.path === editor.target.workspaceRoot);
     const headingText = isEdit
       ? t('memory.form.editTitle', { id: editor.targetId ?? '—' })
       : t('memory.form.createTitle');
@@ -787,13 +823,21 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
             'select',
             {
               className: 'tg-dsh-select',
-              value: editor.scope,
+              value: workspace ? selected : editor.scope,
               disabled: isEdit || saving,
-              onChange: (event) => updateEditorField('scope', event.target.value),
+              'aria-label': t('memory.form.scope'),
+              onChange: (event) => workspace ? chooseDestination(event.target.value)
+                : updateEditorField('scope', event.target.value),
             },
-            MEMORY_SCOPES.map((scopeVal) =>
+            workspace ? [
+              h('option', { key: 'none', value: '', disabled: true }, t('workspace.chooseDestination')),
+              h('option', { key: 'global', value: 'global' }, t('memory.scope.global')),
+              missing ? h('option', { key: selected, value: selected, disabled: true }, t('workspace.unavailable')) : null,
+              ...projectOptions(workspace.items),
+            ] : MEMORY_SCOPES.map((scopeVal) =>
               h('option', { key: scopeVal, value: scopeVal }, t(`memory.scope.${scopeVal}`))),
           ),
+          missing ? h('span', { className: 'tg-dsh-fieldHint' }, editor.target.workspaceRoot) : null,
           isEdit
             ? h('span', { className: 'tg-dsh-fieldHint' }, t('memory.form.scopeLockedHint'))
             : null,
@@ -962,6 +1006,9 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
       h(
         'div',
         { className: 'tg-dsh-formActions' },
+        h('span', { className: 'tg-dsh-fieldHint tg-dsh-destination' },
+          t('memory.form.scope') + ' · ' + (editor.scope === 'global' ? t('memory.scope.global')
+            : editor.target.workspaceRoot || t('workspace.chooseDestination'))),
         h(
           'button',
           {
@@ -992,7 +1039,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
     const itemKey = String(item?.key || `${item?.scope || 'project'}:${item?.id ?? item?.title ?? ''}`);
     const isReadOnly = isReadOnlyMemory(item);
     const isExpanded = expandedKeys.has(itemKey);
-    const isConfirmingDelete = !isReadOnly && confirmDeleteKey === JSON.stringify([listState.workspaceRoot, itemKey]);
+    const isConfirmingDelete = !isReadOnly && confirmDeleteKey === JSON.stringify([listState.target, itemKey]);
     const isRowMutating = mutatingKey === itemKey;
     const isAnyMutating = Boolean(mutatingKey);
     const triggerChips = collectTriggerChips(item, t);
@@ -1143,7 +1190,7 @@ export function MemoryTab({ connection, t: rawT, settings, onMemoriesMutated, on
                         className: 'tg-dsh-button tg-dsh-buttonDanger',
                         disabled: isAnyMutating,
                         'aria-busy': isRowMutating ? 'true' : undefined,
-                        onClick: () => setConfirmDeleteKey(JSON.stringify([listState.workspaceRoot, itemKey])),
+                        onClick: () => setConfirmDeleteKey(JSON.stringify([listState.target, itemKey])),
                       },
                       t('memory.actions.delete'),
                     ),

@@ -5,7 +5,7 @@
 - 参考实现：<https://github.com/jlxzl/TianGong> `v0.29.0`（`upstream/main@a0df6c9`，Antigravity 2.0 插件，GPL-3.0）
 - fork：`erii0811/TianGong`，分支 `dsh`（origin = fork，upstream = jlxzl/TianGong）
 - 许可证：GPL-3.0-only（继承上游，已确认接受）
-- 当前版本：`0.2.0-alpha.0`
+- 当前版本：`0.2.0-alpha.1`
 - 状态：**M0 / M1 / M2 / M2.5 / M3 / M4 已全部落地；M5 详细实施计划已冻结（见 [docs/PLAN-m5.md](PLAN-m5.md)）**
 
 ## 0. 前提与边界

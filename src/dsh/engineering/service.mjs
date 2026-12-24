@@ -7,6 +7,7 @@ import { resources } from './resources.mjs';
 import { resolveDshHome } from '../config/store.mjs';
 import { evaluate, plan } from './blueprint.mjs';
 import { reject, workspaceLedger } from './ledger.mjs';
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { installEvidence, observe, resolveWorkspace } from './observers.mjs';
 
 function transientLedger() {
@@ -41,7 +42,7 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
     if (disposed || signal?.aborted) reject('cancelled');
     await store?.ready?.();
     if (disposed || signal?.aborted) reject('cancelled');
-    const root = resolveWorkspace(ctx, defaultWorkspaceRoot, payload.workspaceRoot);
+    const root = boundWorkspace(ctx, payload) ?? resolveWorkspace(ctx, defaultWorkspaceRoot, payload.workspaceRoot);
     if (!root) {
       if (method !== 'overview') reject('workspace-required');
       return { workspaceRoot: '', revision: 0, title: '', tasks: [], teams: [], jobs: [], receipts: [], readOnly: true };
@@ -102,8 +103,9 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
   }
 
   return {
-    checkSource(requested, taskId, receiptId) {
-      const root = resolveWorkspace(ctx, defaultWorkspaceRoot, requested);
+    checkSource(requested, taskId, receiptId, workspaceId) {
+      const root = boundWorkspace(ctx, { workspaceId, workspaceRoot: requested })
+        ?? resolveWorkspace(ctx, defaultWorkspaceRoot, requested);
       if (!root || !taskId || !receiptId || !writable()) reject('evidence-required');
       const current = evaluate(root, ledgerFor(root).read());
       if (!current.tasks.some(item => item.status === 'verified' && item.id === taskId && item.receiptId === receiptId)) {

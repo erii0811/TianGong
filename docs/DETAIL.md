@@ -6,9 +6,10 @@
 
 ## 中文简介
 
-### 当前版本能力（`0.2.0-alpha.0`）
+### 当前版本能力（`0.2.0-alpha.1`）
 
 1. **双根目录 Markdown 记忆与智能召回（10 个工具之 5 个记忆工具）**
+   - 新建记忆时可选择全局或任一可见的 DSH 工作区，包括没有活跃会话的项目。切换列表保留草稿的目标。项目移除或目录失效时，保存会停止并提示重新选择。
    - **双根落盘**：项目级 `<workspace>/.tiangong-dsh/memory/*.md` 与全局级 `~/.dsh/tiangong/memory/*.md`，各自维护 `MEMORY.md` 索引；暴露 5 个工具：`memory_save`、`memory_update`、`memory_forget`、`memory_get`、`memory_search`。
    - **稳定召回与反重复**：首轮经 `systemPrompt.section`（`tiangong:memory-index`）按任务相关度与优先级注入索引（单会话冻结以保护 KV Cache），无项目索引且询问项目约定时提供冷索引边界提示；对话中按报错类别、路径 glob 与关键词按需提醒（支持按记忆版本去重及同轮 `memory_get` 全文抑重）。
    - **只读挂载隔离**：可选只读挂载外部 `~/.tiangong/memory`（默认关闭），仅支持浏览与检索，**严禁**向 `~/.tiangong` 写入、修改或删除任何文件。
@@ -37,9 +38,10 @@
 
 **TianGong (`@erii0811/tiangong-dsh`)** is a native DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`) plugin combining dual-root Markdown memory recall, context/usage analytics, cross-session search, balance alerts, runtime safety guards, and workspace dev server management.
 
-### Release Highlights (`0.2.0-alpha.0`)
+### Release Highlights (`0.2.0-alpha.1`)
 
 1. **Dual-Root Markdown Memory & Triggered Recall (5 `memory_*` Tools)**
+   - Save a memory globally or choose any visible DSH workspace, including one with no active sessions. Switching the list keeps the draft destination fixed. If the workspace disappears or its directory becomes unavailable, saving stops until you select a valid destination.
    - Persists human-readable Markdown memories with `MEMORY.md` indexes in `<workspace>/.tiangong-dsh/memory/` and `~/.dsh/tiangong/memory/`, exposing `memory_save`, `memory_update`, `memory_forget`, `memory_get`, and `memory_search`.
    - Injects a session-frozen first-turn memory index via `systemPrompt.section` (`tiangong:memory-index`, ranked by task relevance and priority to protect KV Cache), adds a cold-index convention lookup notice when appropriate, and triggers contextual reminders (error category, path glob, keyword) with revision-aware deduplication and same-turn `memory_get` suppression.
    - Supports an opt-in **strictly read-only** mount of legacy `~/.tiangong/memory` (off by default; zero writes or deletes ever touch `~/.tiangong`).

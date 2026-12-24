@@ -8,6 +8,7 @@
  * - 窄侧栏（!wide）下统一返回 `null`。
  */
 
+import { workspaceTarget } from '../workspaces.js';
 import * as React from 'react';
 import {
   DEFAULT_PRICE_TABLE,
@@ -114,6 +115,7 @@ function createRpcResourceController({
   method,
   defaultErrorCode,
   fallbackErrorMessage,
+  payload = () => ({}),
 }) {
   let state = {
     status: 'idle',
@@ -136,7 +138,7 @@ function createRpcResourceController({
     notify();
   };
 
-  const refresh = async () => {
+  const refresh = async (clearPrevious = false) => {
     if (disposed) return null;
     requestSeq += 1;
     const seq = requestSeq;
@@ -147,7 +149,7 @@ function createRpcResourceController({
 
     setState({
       status: 'loading',
-      data: state.data,
+      data: clearPrevious ? null : state.data,
       error: null,
     });
 
@@ -156,7 +158,7 @@ function createRpcResourceController({
         connection,
         channel,
         method,
-        {},
+        payload(),
         controller?.signal,
       );
       if (disposed || seq !== requestSeq) return null;
@@ -236,13 +238,22 @@ function createRpcResourceController({
 /**
  * 创建面向 `useSyncExternalStore` 的记忆统计外部存储控制器（调用 `memory.stats`）。
  */
-export function createMemoryStatsController(connection) {
+export function createMemoryStatsController(connection, selection) {
   const core = createRpcResourceController({
     connection,
     channel: RPC_CHANNELS.memory,
     method: MEMORY_RPC_METHODS.stats,
+    payload: () => workspaceTarget(selection?.getSnapshot()),
     defaultErrorCode: 'tiangong/memory-stats-failed',
     fallbackErrorMessage: 'Failed to load memory stats',
+  });
+  const selectedId = () => workspaceTarget(selection?.getSnapshot()).workspaceId;
+  let current = selectedId();
+  const unsubscribe = selection?.subscribe(() => {
+    const next = selectedId();
+    if (current === next) return;
+    current = next;
+    if (core.getSnapshot().status !== 'idle') void core.refresh(true);
   });
   return {
     subscribe: core.subscribe,
@@ -250,7 +261,7 @@ export function createMemoryStatsController(connection) {
     ensureLoaded: core.ensureLoaded,
     refresh: core.refresh,
     syncStats: core.syncData,
-    dispose: core.dispose,
+    dispose() { unsubscribe?.(); core.dispose(); },
   };
 }
 

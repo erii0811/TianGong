@@ -19,6 +19,7 @@ import { callTiangongRpc } from '../rpc/carrier.mjs';
 import { createTranslator, registerTiangongLocale } from './i18n.js';
 import { installTiangongStyles } from './styles.js';
 import { installTiangongPluginPage, TiangongSidebarIcon } from './slots/PluginPage.js';
+import { createWorkspaceSelection, WorkspacePicker, workspaceTarget } from './workspaces.js';
 import { MemoryTab } from './panels/MemoryTab.js';
 import { WorkbenchTab } from './panels/WorkbenchTab.js';
 import { UsageTab } from './panels/UsageTab.js';
@@ -557,12 +558,15 @@ function TiangongMainView({
   connection,
   probeController,
   settingsController,
+  selection,
   memoryStatsController,
   todayUsageController,
   onOpenSession,
   t,
 }) {
+  const workspace = React.useSyncExternalStore(selection.subscribe, selection.getSnapshot, selection.getSnapshot);
   const [activeTab, setActiveTab] = React.useState('usage');
+  const projectTab = ['review', 'engineering', 'devServers'].includes(activeTab);
   const [openFailed, setOpenFailed] = React.useState(false);
   const open = id => {
     setOpenFailed(false);
@@ -638,8 +642,13 @@ function TiangongMainView({
         )),
     ),
     h('div', { role: 'alert', hidden: !openFailed, className: openFailed ? 'tg-dsh-errorBox' : undefined }, openFailed ? t('usage.openFailed') : ''),
-    ['review', 'engineering', 'guards'].includes(activeTab)
-      ? h(WorkbenchTab, { key: activeTab, connection, t, kind: activeTab,
+    projectTab || activeTab === 'memory' ? h(WorkspacePicker, { selection: workspace, memory: activeTab === 'memory', t }) : null,
+    projectTab && workspace && !workspace.current
+      ? h('div', { className: 'tg-dsh-card', role: 'tabpanel', id: 'tg-dsh-tabpanel-' + activeTab },
+          t(workspace.pending ? 'work.loading' : 'workspace.required'))
+      : ['review', 'engineering', 'guards'].includes(activeTab)
+      ? h(WorkbenchTab, { key: activeTab + (workspace?.current?.workspaceId ?? ''), connection, t, kind: activeTab,
+          target: projectTab ? workspaceTarget(workspace) : {},
           onMemoriesMutated: () => { void memoryStatsController.refresh(); } })
       : activeTab === 'usage'
       ? h(UsageTab, {
@@ -652,6 +661,7 @@ function TiangongMainView({
         })
       : activeTab === 'memory'
         ? h(MemoryTab, {
+            workspace,
             connection,
             t,
             settings: settingsState?.data,
@@ -666,6 +676,8 @@ function TiangongMainView({
               t,
             })
           : h(DevServersTab, {
+              key: workspace?.current?.workspaceId,
+              ...workspaceTarget(workspace),
               connection,
               t,
             }),
@@ -743,6 +755,7 @@ function TiangongMainRoot({
   connection,
   probeController,
   settingsController,
+  selection,
   memoryStatsController,
   todayUsageController,
   onOpenSession,
@@ -762,6 +775,7 @@ function TiangongMainRoot({
       connection,
       probeController,
       settingsController,
+      selection,
       memoryStatsController,
       todayUsageController,
       onOpenSession,
@@ -830,7 +844,16 @@ export function apply(ctx) {
       const settingsController = createSettingsController(connection);
       disposers.push(() => settingsController.dispose());
 
-      const memoryStatsController = createMemoryStatsController(connection);
+      const selection = createWorkspaceSelection();
+      disposers.push(() => selection.dispose());
+      // 工作区控制器可晚于插件启动，也可能在重连期间被替换。
+      if (typeof ctx.inject === 'function') {
+        disposers.push(ctx.inject(['workspaces'], owner =>
+          selection.bind((owner.workspaces ?? getService(owner, 'workspaces'))?.list)));
+      } else {
+        disposers.push(selection.bind(getService(ctx, 'workspaces')?.list));
+      }
+      const memoryStatsController = createMemoryStatsController(connection, selection);
       disposers.push(() => memoryStatsController.dispose());
 
       const todayUsageController = createTodayUsageController(connection);
@@ -863,6 +886,7 @@ export function apply(ctx) {
         connection,
         probeController,
         settingsController,
+        selection,
         memoryStatsController,
         todayUsageController,
         onOpenSession: handleOpenSession,

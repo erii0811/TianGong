@@ -4,6 +4,7 @@
  * - 统一执行 signal?.aborted 取消检查、保留 err.code 与 err.details、全量经 redactCredentialText 脱敏
  */
 
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { dirname } from 'node:path';
 import {
   MEMORY_RPC_METHODS,
@@ -70,7 +71,7 @@ function resolvePayloadWorkspace(payload, defaultWorkspaceRoot) {
   const fromPayload = typeof payload?.workspaceRoot === 'string'
     ? stripControlAndBidi(payload.workspaceRoot).trim()
     : '';
-  if (fromPayload) return fromPayload;
+  if (payload.workspaceRoot !== undefined) return fromPayload;
   let rawDefault = '';
   try {
     rawDefault = typeof defaultWorkspaceRoot === 'function'
@@ -87,7 +88,7 @@ function resolvePayloadWorkspace(payload, defaultWorkspaceRoot) {
 /**
  * 创建 `/api/tiangong-dsh/memory` RPC 分发处理器。
  */
-export function createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot = '' } = {}) {
+export function createMemoryRpcHandler({ ctx, memoryService, defaultWorkspaceRoot = '' } = {}) {
   return async function handleMemoryRpc(method, payload, signal) {
     if (signal?.aborted) {
       return makeCancelledErrorResponse();
@@ -99,7 +100,9 @@ export function createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot = '
       }
 
       const p = normalizePayloadObject(payload);
-      const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+      const workspaceRoot = boundWorkspace(ctx, p, {
+        allowGlobal: true, allowSession: method === MEMORY_RPC_METHODS.list,
+      }) ?? resolvePayloadWorkspace(p, defaultWorkspaceRoot);
 
       switch (method) {
         case MEMORY_RPC_METHODS.list: {
@@ -138,6 +141,7 @@ export function createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot = '
         }
         case MEMORY_RPC_METHODS.forget: {
           const value = await memoryService.forget({
+            workspaceId: p.workspaceId,
             id: p.id,
             key: p.key,
             reason: p.reason,
@@ -158,6 +162,7 @@ export function createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot = '
         }
         case MEMORY_RPC_METHODS.pin: {
           const value = await memoryService.pin({
+            workspaceId: p.workspaceId,
             id: p.id,
             key: p.key,
             pinned: p.pinned,
@@ -167,6 +172,7 @@ export function createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot = '
         }
         case MEMORY_RPC_METHODS.setDisabled: {
           const value = await memoryService.setDisabled({
+            workspaceId: p.workspaceId,
             id: p.id,
             key: p.key,
             disabled: p.disabled,
@@ -337,7 +343,7 @@ export function installMemoryAndSettingsRpc(
   { store, memoryService, dshHome, defaultWorkspaceRoot = '', options = {} } = {},
 ) {
   const safeOptions = options && typeof options === 'object' ? options : {};
-  const memoryHandler = createMemoryRpcHandler({ memoryService, defaultWorkspaceRoot });
+  const memoryHandler = createMemoryRpcHandler({ ctx, memoryService, defaultWorkspaceRoot });
   const settingsHandler = createSettingsRpcHandler({ store, dshHome, defaultWorkspaceRoot });
 
   const disposers = [];

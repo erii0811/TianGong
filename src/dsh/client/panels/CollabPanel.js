@@ -36,14 +36,14 @@ export function CollabPanel({ connection, t, data, refresh }) {
   const [writing, setWriting] = React.useState(false);
   const [version, reload] = React.useState(0);
   const write = React.useRef(null);
-  const { workspaceRoot, revision, tasks } = data;
+  const { workspaceId, workspaceRoot, revision, tasks } = data;
   const available = Boolean(workspaceRoot && tasks.length);
   const c = (key, vars) => t('coop.' + key, vars);
   const errorText = err => {
     const code = String(err?.code || '').split('/').at(-1);
     return errors.includes(code) ? c('error.' + code) : c('error.failed');
   };
-  const query = { workspaceRoot, ...choice };
+  const query = { workspaceId, workspaceRoot, ...choice };
   const taskState = JSON.stringify(tasks.map(item => [item.id, item.status, item.receiptId]));
 
   React.useEffect(() => {
@@ -124,7 +124,7 @@ export function CollabPanel({ connection, t, data, refresh }) {
       hint(pending.description),
       row(button(t('work.confirm') + ' · ' + label, confirm, locked || disabled, 'Danger'),
         button(t('work.cancel'), () => setPending(null), writing)));
-    const body = { workspaceRoot, revision, epoch: view.epoch, action: name === 'batch' ? 'dispatch' : name, ...params };
+    const body = { workspaceId, workspaceRoot, revision, epoch: view.epoch, action: name === 'batch' ? 'dispatch' : name, ...params };
     return button(label, () => setPending({ key, label, body, description }), locked || !!pending || disabled, tone);
   }
   function select(label, value, items, change, disabled = false) {

@@ -5,6 +5,7 @@
  * - 命中后异步 Fail-Open 调用 memoryService.recordHits（绝不写 ~/.tiangong）
  */
 
+import { sessionWorkspaceById } from '../host/workspaces.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -180,30 +181,23 @@ function resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWo
   const wdService = getService(ctx, 'workingDirectory');
   if (remoteWorkspace(wdService, exec)) throw new Error('远程工作区不提供本地记忆。');
   const session = exec?.agent?.session ?? exec?.session;
-  const sessionId = extractSessionId(exec);
-
-  if (wdService && typeof wdService.get === 'function') {
-    if (session !== undefined && session !== null) {
-      try {
-        const direct = extractPathString(wdService.get(session));
-        if (direct) {
-          notifyWorkspaceResolved(onWorkspaceResolved, direct);
-          return direct;
-        }
-      } catch {
-        // ignore
-      }
+  if (!session || typeof session === 'string') {
+    const root = sessionWorkspaceById(ctx, extractSessionId(exec));
+    if (root) {
+      notifyWorkspaceResolved(onWorkspaceResolved, root);
+      return root;
     }
-    if (sessionId) {
-      try {
-        const byId = extractPathString(wdService.get(sessionId));
-        if (byId) {
-          notifyWorkspaceResolved(onWorkspaceResolved, byId);
-          return byId;
-        }
-      } catch {
-        // ignore
+  }
+
+  if (session && typeof session === 'object' && typeof wdService?.get === 'function') {
+    try {
+      const direct = extractPathString(wdService.get(session));
+      if (direct) {
+        notifyWorkspaceResolved(onWorkspaceResolved, direct);
+        return direct;
       }
+    } catch {
+      // ignore
     }
   }
 

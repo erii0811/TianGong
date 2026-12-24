@@ -282,7 +282,7 @@ function createDefaultLogState(open = false) {
 /**
  * 开发服务器管理主页签组件。
  */
-export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
+export function DevServersTab({ connection, workspaceId, workspaceRoot, cwd, t: rawT }) {
   const t = typeof rawT === 'function' ? rawT : defaultTranslate;
 
   const effectiveWorkspaceRoot = typeof workspaceRoot === 'string' && workspaceRoot.trim()
@@ -322,9 +322,11 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
   const logAbortMapRef = React.useRef({});
   const logTimerMapRef = React.useRef({});
 
-  const workspaceScopePayload = () => (
-    effectiveWorkspaceRoot ? { workspaceRoot: effectiveWorkspaceRoot } : {}
-  );
+  const workspaceScopePayload = (listing = false) => {
+    if (workspaceId) return { workspaceId, workspaceRoot: effectiveWorkspaceRoot };
+    if (effectiveWorkspaceRoot) return { workspaceRoot: effectiveWorkspaceRoot };
+    return listing ? {} : { workspaceRoot: listState.workspaceRoot };
+  };
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -378,7 +380,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
 
     const payload = {
       includeDetected: true,
-      ...workspaceScopePayload(),
+      ...workspaceScopePayload(true),
     };
 
     void (async () => {
@@ -436,7 +438,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
       safeClearTimeout(loadingTimerRef.current);
       loadingTimerRef.current = null;
     };
-  }, [connection, reloadToken, effectiveWorkspaceRoot]);
+  }, [connection, reloadToken, effectiveWorkspaceRoot, workspaceId]);
 
   const triggerReload = () => {
     setReloadToken((n) => n + 1);
@@ -597,7 +599,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
     setFormError('');
     setActionError('');
     setConfirmDeleteId('');
-    setEditor(createEmptyEditorDraft());
+    setEditor({ ...createEmptyEditorDraft(), target: workspaceScopePayload() });
   };
 
   const openEditForm = (server) => {
@@ -605,7 +607,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
     setFormError('');
     setActionError('');
     setConfirmDeleteId('');
-    setEditor(createEditEditorDraft(server));
+    setEditor({ ...createEditEditorDraft(server), target: workspaceScopePayload() });
   };
 
   const closeEditor = () => {
@@ -670,7 +672,7 @@ export function DevServersTab({ connection, workspaceRoot, cwd, t: rawT }) {
         {
           action: 'upsert',
           server: serverSpec,
-          ...workspaceScopePayload(),
+          ...editor.target,
         },
       );
       unwrapRpcResult(raw, 'Failed to save dev server');

@@ -8,7 +8,7 @@ export const PLUGIN_ID = 'tiangong';
 export const HOST_PLUGIN_NAME = 'tiangong-dsh-host';
 export const CLIENT_PLUGIN_NAME = 'tiangong-dsh-client';
 export const LOCALE_NAMESPACE = 'tiangong';
-export const PLUGIN_VERSION = '0.2.0-alpha.0';
+export const PLUGIN_VERSION = '0.2.0-alpha.1';
 export const UPSTREAM_MODULES_COUNT = 14;
 
 /** Host <-> Client RPC 载体路由前缀（对应 /api/tiangong-dsh/<channel>） */

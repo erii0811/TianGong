@@ -5,6 +5,7 @@
  *   外源只读 `~/.tiangong` 徽章以及四态完备（180ms 防闪烁 + AbortController + requestSeq + 零匹配一键清空 + 错误重试）。
  */
 
+import { useSessionWorkspace } from '../workspaces.js';
 import * as React from 'react';
 import {
   LOCALE_NAMESPACE,
@@ -132,9 +133,8 @@ export function SessionMemorySection({
   connection,
   presentation,
   dismissOverlay: _dismissOverlay,
-  workspaceRoot,
-  cwd,
   t: rawT,
+  ...context
 }) {
   const t = typeof rawT === 'function' ? rawT : defaultTranslate;
 
@@ -154,9 +154,8 @@ export function SessionMemorySection({
   const abortRef = React.useRef(null);
   const loadingTimerRef = React.useRef(null);
 
-  const effectiveWorkspaceRoot = typeof workspaceRoot === 'string' && workspaceRoot.trim()
-    ? workspaceRoot.trim()
-    : (typeof cwd === 'string' && cwd.trim() ? cwd.trim() : '');
+  const target = useSessionWorkspace(context);
+  const identity = JSON.stringify(target);
   const densityMode = presentation === 'overlay' ? 'overlay' : 'docked';
 
   React.useEffect(() => {
@@ -197,7 +196,7 @@ export function SessionMemorySection({
     const payload = {
       scope: 'all',
       includeDisabled: false,
-      ...(effectiveWorkspaceRoot ? { workspaceRoot: effectiveWorkspaceRoot } : {}),
+      ...target,
     };
 
     void (async () => {
@@ -216,6 +215,7 @@ export function SessionMemorySection({
           : (Array.isArray(data) ? data : []);
         const activeItems = rawItems.filter((item) => item && !item.disabled);
         setListState({
+          identity,
           items: activeItems,
           hasLoaded: true,
         });
@@ -246,7 +246,7 @@ export function SessionMemorySection({
         }
       }
     })();
-  }, [connection, reloadToken, effectiveWorkspaceRoot]);
+  }, [connection, reloadToken, identity]);
 
   const triggerRefresh = () => {
     setReloadToken((n) => n + 1);
@@ -261,7 +261,7 @@ export function SessionMemorySection({
     });
   };
 
-  const activeItems = listState.items;
+  const activeItems = listState.identity === identity ? listState.items : [];
   const filteredItems = filterInput.trim()
     ? activeItems.filter((item) => matchesFilterQuery(item, filterInput))
     : activeItems;

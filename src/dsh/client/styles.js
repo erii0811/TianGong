@@ -850,6 +850,24 @@ export const TIANGONG_STYLES_CSS = String.raw`
   min-width: 0;
 }
 
+.tg-dsh-destination {
+  margin-inline-end: auto;
+  max-width: 100%;
+}
+
+.tg-dsh-workspacePicker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tg-dsh-workspacePicker .tg-dsh-select {
+  flex: 1 1 240px;
+  text-overflow: ellipsis;
+}
+
 .tg-dsh-select {
   min-width: 0;
   max-width: 100%;

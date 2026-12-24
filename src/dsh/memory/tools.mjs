@@ -5,6 +5,7 @@
  *   错误时 throw 经 createMemoryError 脱敏的 Error、输出文本经 redactCredentialText 脱敏
  */
 
+import { sessionWorkspaceById } from '../host/workspaces.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
 import {
   MEMORY_LIMITS,
@@ -140,29 +141,22 @@ function extractPathString(val) {
 function resolveWorkspaceFromExec(ctx, exec, fallbackCtx) {
   const wdService = getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory');
   const session = exec?.agent?.session ?? exec?.session;
-  if (wdService && typeof wdService.get === 'function' && session !== undefined && session !== null) {
+  if (!session || typeof session === 'string') {
+    const root = sessionWorkspaceById(ctx, session || exec?.sessionId || exec?.agent?.sessionId, fallbackCtx);
+    if (root) return root;
+  } else if (typeof wdService?.get === 'function') {
     try {
       const direct = extractPathString(wdService.get(session));
       if (direct) return direct;
     } catch {
       // ignore and fall back
     }
-    const sessionId = typeof session?.id === 'string'
-      ? session.id
-      : (typeof session?.sessionId === 'string' ? session.sessionId : '');
-    if (sessionId) {
-      try {
-        const byId = extractPathString(wdService.get(sessionId));
-        if (byId) return byId;
-      } catch {
-        // ignore and fall back
-      }
-    }
   }
   return (
     extractPathString(exec?.cwd)
     || extractPathString(exec?.workspaceRoot)
     || extractPathString(exec?.agent?.cwd)
+    || extractPathString(session?.header?.cwd)
     || ''
   );
 }
@@ -191,6 +185,9 @@ function resolveEffectiveWorkspace(ctx, args, exec, defaultWorkspaceRoot, onWork
     } catch {
       // ignore observer error
     }
+  }
+  if (args?.workspaceRoot !== undefined && !fromArgs) {
+    throw createMemoryError(MEMORY_ERROR_CODES.WORKSPACE_REQUIRED, '工作区路径不能为空。');
   }
   if (fromArgs) return fromArgs;
   if (fromExec) return fromExec;

@@ -1,34 +1,16 @@
-import { remoteWorkspace } from '../shared/workspace.mjs';
+import { physicalRoot, workspaceOf } from '../host/workspaces.mjs';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve } from 'node:path';
-import { lstatSync } from 'node:fs';
-import { safeRealpath } from '../memory/paths.mjs';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
 import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { digest, reject } from './ledger.mjs';
 import { snapshot, testCommand } from './blueprint.mjs';
 
+export { workspaceOf };
+
 function service(ctx, key) {
   try { return typeof ctx.get === 'function' ? ctx.get(key) : ctx[key]; }
   catch { return undefined; }
-}
-
-function physicalRoot(raw) {
-  try {
-    if (typeof raw !== 'string' || !isAbsolute(raw) || stripControlAndBidi(raw) !== raw
-      || raw.split(/[\\/]/).includes('..') || findCredentialsWithBidiCuts(raw).length) return '';
-    if (!lstatSync(raw).isDirectory()) return '';
-    const root = safeRealpath(raw);
-    if (root.split(/[\\/]/).some((s) => /^\.tiangong$/i.test(s)) || findCredentialsWithBidiCuts(root).length) return '';
-    return root;
-  } catch { return ''; }
-}
-
-export function workspaceOf(ctx, session) {
-  if (!session?.id) return '';
-  const wd = service(ctx, 'workingDirectory');
-  if (remoteWorkspace(wd, session)) return '';
-  return physicalRoot(wd?.get ? wd.get(session) : session.header?.cwd);
 }
 
 function localAgents(ctx) {
@@ -41,7 +23,7 @@ function localAgents(ctx) {
 // 不以 RPC 传入路径授权文件读取。只有明确的宿主默认根或原生本机会话可选。
 export function resolveWorkspace(ctx, fallback, requested) {
   const root = physicalRoot(typeof fallback === 'function' ? fallback() : fallback);
-  if (!requested) return root;
+  if (requested === undefined) return root;
   if (root && requested === root) return root;
   if (typeof requested !== 'string' || !isAbsolute(requested)) reject('workspace-required');
   const authorized = [root];

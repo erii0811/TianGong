@@ -6,6 +6,7 @@
  *   临时 env 仅内存传递且 presentCall 严禁回显明文值（仅展示键名）、输出与报错全量脱敏、卸载时幂等逆序注销。
  */
 
+import { sessionWorkspaceById } from '../host/workspaces.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
 import { DEV_SERVER_TOOL_NAMES } from '../shared/constants.mjs';
 import {
@@ -151,29 +152,22 @@ function extractPathString(val) {
 function resolveWorkspaceFromExec(ctx, exec, fallbackCtx) {
   const wdService = getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory');
   const session = exec?.agent?.session ?? exec?.session;
-  if (wdService && typeof wdService.get === 'function' && session !== undefined && session !== null) {
+  if (!session || typeof session === 'string') {
+    const root = sessionWorkspaceById(ctx, session || exec?.sessionId || exec?.agent?.sessionId, fallbackCtx);
+    if (root) return root;
+  } else if (typeof wdService?.get === 'function') {
     try {
       const direct = extractPathString(wdService.get(session));
       if (direct) return direct;
     } catch {
       // ignore and fall back
     }
-    const sessionId = typeof session?.id === 'string'
-      ? session.id
-      : (typeof session?.sessionId === 'string' ? session.sessionId : '');
-    if (sessionId) {
-      try {
-        const byId = extractPathString(wdService.get(sessionId));
-        if (byId) return byId;
-      } catch {
-        // ignore and fall back
-      }
-    }
   }
   return (
     extractPathString(exec?.cwd)
     || extractPathString(exec?.workspaceRoot)
     || extractPathString(exec?.agent?.cwd)
+    || extractPathString(session?.header?.cwd)
     || ''
   );
 }
@@ -215,12 +209,13 @@ function readDefaultWorkspaceRoot(defaultWorkspaceRoot) {
 
 function resolveEffectiveWorkspace(ctx, args, exec, defaultWorkspaceRoot, onWorkspaceResolved, fallbackCtx) {
   let fromArgs = '';
-  if (args?.workspaceRoot !== undefined && args?.workspaceRoot !== null) {
+  if (args?.workspaceRoot !== undefined) {
     if (typeof args.workspaceRoot !== 'string') {
       throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, 'workspaceRoot must be a string.');
     }
     // 保留控制符/Bidi 给下游路径与凭据校验拦截，防止剥离后隐蔽绕过
     fromArgs = args.workspaceRoot.trim();
+    if (!fromArgs) throw createDevServerError(DEV_SERVER_ERROR_CODES.WORKSPACE_REQUIRED, '工作区路径不能为空。');
   }
 
   if (remoteWorkspace(getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory'), exec)) {
@@ -237,7 +232,7 @@ function resolveEffectiveWorkspace(ctx, args, exec, defaultWorkspaceRoot, onWork
   if (fromArgs) return fromArgs;
   if (fromExec) return fromExec;
   const fromDefault = readDefaultWorkspaceRoot(defaultWorkspaceRoot);
-  if (fromDefault) return fromDefault;
+  if (fromDefault || typeof defaultWorkspaceRoot === 'function') return fromDefault;
   return resolveWorkingDirectoryDefault(ctx, fallbackCtx);
 }
 

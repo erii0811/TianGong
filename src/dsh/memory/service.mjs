@@ -6,6 +6,7 @@
  * - 强制写入凭据拒绝、读出统一脱敏、只读外部源拦截与同作用域标题查重
  */
 
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { lstatSync } from 'node:fs';
 import { MEMORY_LIMITS, createDefaultSettings } from '../shared/constants.mjs';
 import { hasMemoryTriggers } from '../config/store.mjs';
@@ -201,7 +202,7 @@ function assignDeterministicIds(orderedRecords) {
 /**
  * 创建天工 DSH 记忆服务实例。
  */
-export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '', logger } = {}) {
+export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot = '', logger } = {}) {
   const activeStore = store || createInMemoryStoreFallback();
   let writeChain = Promise.resolve();
 
@@ -232,10 +233,14 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
     return typeof rawDefault === 'string' ? stripControlAndBidi(rawDefault).trim() : '';
   };
 
+  // 只有省略工作区才能使用旧版默认值。空字符串代表无项目，排队后也不能重新推断。
+  const explicitRoot = root => root === undefined ? readDefaultWorkspaceRoot()
+    : typeof root === 'string' ? stripControlAndBidi(root).trim() : '';
+  const mutationRoot = (workspaceRoot, workspaceId) =>
+    boundWorkspace(ctx, { workspaceId, workspaceRoot }, { allowGlobal: true }) ?? explicitRoot(workspaceRoot);
+
   const normalizeWorkspace = (workspaceRoot) => {
-    const raw = typeof workspaceRoot === 'string' && workspaceRoot.trim()
-      ? stripControlAndBidi(workspaceRoot).trim()
-      : readDefaultWorkspaceRoot();
+    const raw = explicitRoot(workspaceRoot);
 
     if (!raw) {
       return { raw: '', normalized: '' };
@@ -576,7 +581,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       const input = validateSaveInput(rawInput);
 
       return enqueueMutation(async () => {
-        const effectiveWs = input.workspaceRoot || readDefaultWorkspaceRoot();
+        const effectiveWs = mutationRoot(rawInput.workspaceRoot, rawInput.workspaceId);
         const rootDir = input.scope === 'project'
           ? resolveProjectMemoryDir(effectiveWs, { create: true })
           : resolveGlobalMemoryDir({ dshHome, create: true });
@@ -673,10 +678,10 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
 
     async update(rawInput) {
       await ensureReady();
-      const { id, key, patch, expectedHash, workspaceRoot } = validateUpdateInput(rawInput);
+      const { id, key, patch, expectedHash } = validateUpdateInput(rawInput);
 
       return enqueueMutation(async () => {
-        const effectiveWs = workspaceRoot || readDefaultWorkspaceRoot();
+        const effectiveWs = mutationRoot(rawInput.workspaceRoot, rawInput.workspaceId);
         const loaded = loadAggregated(effectiveWs);
         const target = resolveSingleItem(loaded.items, { id, key });
 
@@ -759,7 +764,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       });
     },
 
-    async forget({ id, key, workspaceRoot, reason = '' } = {}, { expectedHash, verifyDeletion } = {}) {
+    async forget({ id, key, workspaceId, workspaceRoot, reason = '' } = {}, { expectedHash, verifyDeletion } = {}) {
       await ensureReady();
       const cleanKey = typeof key === 'string' && key.trim() ? stripControlAndBidi(key).trim() : '';
       const numId = parsePositiveId(id);
@@ -774,8 +779,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       }
 
       return enqueueMutation(async () => {
-        const effectiveWs = (typeof workspaceRoot === 'string' ? stripControlAndBidi(workspaceRoot).trim() : '')
-          || readDefaultWorkspaceRoot();
+        const effectiveWs = mutationRoot(workspaceRoot, workspaceId);
         const loaded = loadAggregated(effectiveWs);
         const target = resolveSingleItem(loaded.items, { id: numId, key: cleanKey });
 
@@ -813,7 +817,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       });
     },
 
-    async pin({ id, key, pinned = true, workspaceRoot } = {}) {
+    async pin({ id, key, pinned = true, workspaceId, workspaceRoot } = {}) {
       await ensureReady();
       const cleanKey = typeof key === 'string' && key.trim() ? stripControlAndBidi(key).trim() : '';
       const numId = parsePositiveId(id);
@@ -822,8 +826,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       }
 
       return enqueueMutation(async () => {
-        const effectiveWs = (typeof workspaceRoot === 'string' ? stripControlAndBidi(workspaceRoot).trim() : '')
-          || readDefaultWorkspaceRoot();
+        const effectiveWs = mutationRoot(workspaceRoot, workspaceId);
         const loaded = loadAggregated(effectiveWs);
         const target = resolveSingleItem(loaded.items, { id: numId, key: cleanKey });
 
@@ -852,7 +855,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       });
     },
 
-    async setDisabled({ id, key, disabled = true, workspaceRoot } = {}) {
+    async setDisabled({ id, key, disabled = true, workspaceId, workspaceRoot } = {}) {
       await ensureReady();
       const cleanKey = typeof key === 'string' && key.trim() ? stripControlAndBidi(key).trim() : '';
       const numId = parsePositiveId(id);
@@ -861,8 +864,7 @@ export function createMemoryService({ store, dshHome, defaultWorkspaceRoot = '',
       }
 
       return enqueueMutation(async () => {
-        const effectiveWs = (typeof workspaceRoot === 'string' ? stripControlAndBidi(workspaceRoot).trim() : '')
-          || readDefaultWorkspaceRoot();
+        const effectiveWs = mutationRoot(workspaceRoot, workspaceId);
         const loaded = loadAggregated(effectiveWs);
         const target = resolveSingleItem(loaded.items, { id: numId, key: cleanKey });
 

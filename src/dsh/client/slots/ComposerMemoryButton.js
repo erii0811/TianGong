@@ -5,6 +5,7 @@
  * - 支持 Esc 关闭、点外部关闭、关闭后焦点归还触发按钮；内置 180ms 防闪烁、AbortController 与 requestSeq。
  */
 
+import { useSessionWorkspace } from '../workspaces.js';
 import * as React from 'react';
 import {
   LOCALE_NAMESPACE,
@@ -146,7 +147,7 @@ function placeOverlayPanel(anchorRect, viewport) {
 /**
  * 对话输入框右侧天工记忆速览按钮与非阻塞浮层组件。
  */
-export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }) {
+export function ComposerMemoryButton({ connection, t: rawT, ...context }) {
   const t = typeof rawT === 'function' ? rawT : defaultTranslate;
 
   const [open, setOpen] = React.useState(false);
@@ -169,9 +170,8 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
   const abortRef = React.useRef(null);
   const loadingTimerRef = React.useRef(null);
 
-  const effectiveWorkspaceRoot = typeof workspaceRoot === 'string' && workspaceRoot.trim()
-    ? workspaceRoot.trim()
-    : (typeof cwd === 'string' && cwd.trim() ? cwd.trim() : '');
+  const target = useSessionWorkspace(context);
+  const identity = JSON.stringify(target);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -304,7 +304,7 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
     const payload = {
       scope: 'all',
       includeDisabled: false,
-      ...(effectiveWorkspaceRoot ? { workspaceRoot: effectiveWorkspaceRoot } : {}),
+      ...target,
     };
 
     void (async () => {
@@ -323,6 +323,7 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
           : (Array.isArray(data) ? data : []);
         const activeItems = rawItems.filter((item) => item && !item.disabled);
         setListState({
+          identity,
           items: activeItems,
           hasLoaded: true,
         });
@@ -359,9 +360,9 @@ export function ComposerMemoryButton({ connection, workspaceRoot, cwd, t: rawT }
       safeClearTimeout(loadingTimerRef.current);
       loadingTimerRef.current = null;
     };
-  }, [open, connection, reloadToken, effectiveWorkspaceRoot]);
+  }, [open, connection, reloadToken, identity]);
 
-  const activeItems = listState.items;
+  const activeItems = listState.identity === identity ? listState.items : [];
   const filteredItems = filterInput.trim()
     ? activeItems.filter((item) => matchesFilterQuery(item, filterInput))
     : activeItems;

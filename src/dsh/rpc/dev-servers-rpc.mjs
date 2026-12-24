@@ -19,6 +19,7 @@ import {
   DEV_SERVER_ERROR_CODES,
   createDevServerError,
 } from '../dev-servers/config.mjs';
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { registerTiangongRpc } from './carrier.mjs';
 
 const UNKNOWN_METHOD_CODE = 'tiangong/unknown-method';
@@ -67,14 +68,17 @@ function normalizePayloadObject(payload) {
   return payload;
 }
 
-function resolvePayloadWorkspace(payload, defaultWorkspaceRoot) {
-  if (payload?.workspaceRoot !== undefined && payload?.workspaceRoot !== null) {
+function resolvePayloadWorkspace(ctx, payload, defaultWorkspaceRoot) {
+  const bound = boundWorkspace(ctx, payload);
+  if (bound) return bound;
+  if (payload.workspaceRoot !== undefined) {
     if (typeof payload.workspaceRoot !== 'string') {
       throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, 'workspaceRoot must be a string.');
     }
     // 保留控制符/Bidi 给下游路径与凭据校验拦截，防止剥离后隐蔽绕过
     const trimmed = payload.workspaceRoot.trim();
     if (trimmed) return trimmed;
+    throw createDevServerError(DEV_SERVER_ERROR_CODES.WORKSPACE_REQUIRED, '请选择工作区。');
   }
   let rawDefault = '';
   try {
@@ -132,6 +136,7 @@ function sanitizeRpcResponseValue(value) {
  * 创建 `/api/tiangong-dsh/dev-servers` RPC 分发处理器。
  */
 export function createDevServersRpcHandler({
+  ctx,
   supervisor,
   defaultWorkspaceRoot = '',
   logger,
@@ -155,7 +160,7 @@ export function createDevServersRpcHandler({
       switch (method) {
         case DEV_SERVER_RPC_METHODS.list: {
           const svc = requireSupervisor('list');
-          const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+          const workspaceRoot = resolvePayloadWorkspace(ctx, p, defaultWorkspaceRoot);
           value = await svc.list(workspaceRoot, {
             includeDetected: Boolean(p.includeDetected),
           });
@@ -170,7 +175,7 @@ export function createDevServersRpcHandler({
             throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, 'id must be a string.');
           }
           const action = typeof p.action === 'string' ? p.action.trim().toLowerCase() : 'upsert';
-          const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+          const workspaceRoot = resolvePayloadWorkspace(ctx, p, defaultWorkspaceRoot);
           value = await svc.configure(workspaceRoot, {
             action,
             id: p.id,
@@ -181,7 +186,7 @@ export function createDevServersRpcHandler({
         case DEV_SERVER_RPC_METHODS.start: {
           const svc = requireSupervisor('start');
           const timeoutMs = assertPositiveNumberIfDefined(p.timeoutMs, 'timeoutMs');
-          const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+          const workspaceRoot = resolvePayloadWorkspace(ctx, p, defaultWorkspaceRoot);
           value = await svc.start(workspaceRoot, p.id, {
             env: p.env,
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -192,7 +197,7 @@ export function createDevServersRpcHandler({
         case DEV_SERVER_RPC_METHODS.stop: {
           const svc = requireSupervisor('stop');
           const timeoutMs = assertPositiveNumberIfDefined(p.timeoutMs, 'timeoutMs');
-          const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+          const workspaceRoot = resolvePayloadWorkspace(ctx, p, defaultWorkspaceRoot);
           value = await svc.stop(
             workspaceRoot,
             p.id,
@@ -206,7 +211,7 @@ export function createDevServersRpcHandler({
           if (p.query !== undefined && p.query !== null && typeof p.query !== 'string') {
             throw createDevServerError(DEV_SERVER_ERROR_CODES.VALIDATION, 'query must be a string.');
           }
-          const workspaceRoot = resolvePayloadWorkspace(p, defaultWorkspaceRoot);
+          const workspaceRoot = resolvePayloadWorkspace(ctx, p, defaultWorkspaceRoot);
           value = await svc.logs(workspaceRoot, p.id, {
             ...(tail !== undefined ? { tail } : {}),
             ...(p.query !== undefined && p.query !== null ? { query: p.query } : {}),
@@ -255,6 +260,7 @@ export function installDevServersRpc(
     ? { ...safeOptions, logger }
     : safeOptions;
   const handler = createDevServersRpcHandler({
+    ctx,
     supervisor,
     defaultWorkspaceRoot,
     logger,

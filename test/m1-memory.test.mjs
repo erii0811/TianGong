@@ -625,7 +625,7 @@ function loadClientBundleInVm({ mockReact, mockDocument }) {
   return { exportsObj };
 }
 
-function createMockClientContext({ rpcHandler } = {}) {
+function createMockClientContext({ rpcHandler, workspaces } = {}) {
   const registeredSlots = new Map();
   const effectCleanups = [];
   const fiberDisposals = [];
@@ -697,6 +697,7 @@ function createMockClientContext({ rpcHandler } = {}) {
 
   const serviceMap = new Map([
     ['slots', slots],
+    ['workspaces', workspaces],
     ['connection', connection],
     ['locale', locale],
     ['layout', layout],
@@ -771,6 +772,94 @@ function createMockClientContext({ rpcHandler } = {}) {
 
   return ctx;
 }
+
+it('项目下拉包含无会话工作区，草稿和会话速览分别绑定原始目标，移除项目不自动改投', async () => {
+  const { React, mount, findAll, collectText } = createMockReactHarness();
+  const { exportsObj } = loadClientBundleInVm({ mockReact: React, mockDocument: createMockDocument().document });
+  const listeners = new Set();
+  const items = ['A', 'B', 'C'].map(id => ({
+    workspaceId: id, title: '同名', path: '/work/' + id, sessionIds: id === 'C' ? [] : [id],
+  }));
+  let snapshot = { phase: 'ready', items };
+  const ctx = createMockClientContext({
+    workspaces: { list: {
+      getSnapshot: () => snapshot,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    } },
+    async rpcHandler(_, _channel, { method, payload }) {
+      if (method === 'memory.list') return { ok: true, value: { items: [], stats: {}, workspaceRoot: payload.workspaceRoot } };
+      if (method === 'settings.get') return { ok: true, value: { settings: createDefaultSettings() } };
+      return { ok: true, value: {} };
+    },
+  });
+  const requests = name => ctx.rpcCalls.filter(r => r.payload.method === name).map(r => r.payload.payload);
+  // 实机上 workspaces 可能晚于主面板注入，订阅不能只在插件启动时读一次。
+  let startWorkspaces;
+  const inject = ctx.inject.bind(ctx);
+  ctx.inject = (deps, cb) => {
+    if (!deps.includes('workspaces')) return inject(deps, cb);
+    let cleanup;
+    startWorkspaces = () => { cleanup = cb(ctx); };
+    return () => cleanup?.();
+  };
+  exportsObj.apply(ctx);
+  const main = mount(() => ctx.registeredSlots.get('main')[0].meta.inject().renderPanel());
+  const one = predicate => main.findAll(predicate)[0];
+  const change = (node, value) => node.props.onChange({ target: { value } });
+  const form = () => one(n => n.type === 'form');
+  const destination = () => findAll(n => n.type === 'select', form())[0];
+  const pick = () => one(n => n.props.id === 'tg-dsh-workspace');
+  const submit = () => form().props.onSubmit({ preventDefault() {} });
+  one(n => n.props.id === 'tg-dsh-tab-memory').props.onClick();
+  await flushMicrotasks();
+  assert.equal(pick().props.disabled, true);
+  assert.equal(requests('memory.list').at(-1).workspaceId, null);
+  startWorkspaces();
+  await flushMicrotasks();
+  assert.equal(requests('memory.list').at(-1).workspaceId, null);
+  assert.equal(pick().props.value, '');
+  one(n => n.type === 'button' && collectText(n) === zhDict['memory.actions.create']).props.onClick();
+  assert.deepEqual(findAll(n => n.type === 'option', destination()).map(n => n.props.value), ['', 'global', 'A', 'B', 'C']);
+  change(findAll(n => n.type === 'input' && n.props.type === 'text', form())[0], '草稿');
+  change(findAll(n => n.type === 'textarea', form())[0], '项目内容');
+  submit();
+  assert.equal(requests('memory.save').length, 0);
+  change(destination(), 'C');
+  change(pick(), 'B');
+  await flushMicrotasks();
+  assert.equal(destination().props.value, 'C');
+  assert.equal(requests('memory.list').at(-1).workspaceId, 'B');
+  snapshot = { phase: 'ready', items: [items[1]] };
+  for (const listener of listeners) listener();
+  submit();
+  assert.equal(requests('memory.save').length, 0);
+  assert.equal(findAll(n => n.type === 'textarea', form())[0].props.value, '项目内容');
+  change(destination(), 'B');
+  submit();
+  await flushMicrotasks();
+  assert.equal(requests('memory.save').at(-1).workspaceId, 'B');
+  assert.equal(requests('memory.save').at(-1).workspaceRoot, '/work/B');
+  assert.equal(form(), undefined);
+  for (const name of ['conversation.input.right', 'conversation.session.panel.section']) {
+    const Component = ctx.registeredSlots.get(name)[0].component;
+    let host = null;
+    const view = mount(() => React.createElement(Component, {
+      sessionId: 'A', useProjection: key => key === 'workingDirectory' ? '/work/A' : host,
+    }));
+    if (name === 'conversation.input.right') view.findAll(n => n.type === 'button')[0].props.onClick();
+    await flushMicrotasks();
+    assert.equal(requests('memory.list').at(-1).sessionId, 'A');
+    assert.equal(requests('memory.list').at(-1).workspaceRoot, '/work/A');
+    host = { id: 'remote', cwd: '/work/B' };
+    view.rerender();
+    await flushMicrotasks();
+    assert.equal(requests('memory.list').at(-1).workspaceId, null);
+    view.unmount();
+  }
+  main.unmount();
+  ctx.dispose();
+  assert.equal(listeners.size, 0);
+});
 
 async function flushMicrotasks(turns = 16) {
   for (let i = 0; i < turns; i += 1) {
@@ -2002,6 +2091,7 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
               value: {
                 items: structuredClone(memories),
                 stats: computeStats(),
+                workspaceRoot: '/tmp/example',
                 legacyMounted: Boolean(currentSettings.memory.mountLegacyTiangong),
               },
             };
@@ -2403,6 +2493,7 @@ describe('M1 Client Integration (src/dsh/client/index.js + MemoryTab + SettingsS
               value: {
                 items: structuredClone(visibleMemories()),
                 stats: computeStats(),
+                workspaceRoot: '/tmp/example',
                 legacyMounted: Boolean(currentSettings.memory.mountLegacyTiangong),
               },
             };

@@ -37,7 +37,7 @@ function Confirm({ label, confirm, t, disabled }) {
     : button(label, () => set(true), disabled);
 }
 
-function useResource(connection, channel, method, t, onMemoriesMutated) {
+function useResource(connection, channel, method, t, onMemoriesMutated, target) {
   const [data, setData] = React.useState(null);
   const [message, setMessage] = React.useState('');
   const [busy, setBusy] = React.useState(false);
@@ -50,7 +50,7 @@ function useResource(connection, channel, method, t, onMemoriesMutated) {
     const controller = new AbortController();
     request.current = controller;
     const invoke = async (name, body) => unwrapRpcResult(
-      await callTiangongRpc(connection, channel, name, body, controller.signal),
+      await callTiangongRpc(connection, channel, name, { ...body, ...target }, controller.signal),
     );
     setBusy(true);
     setMessage('');
@@ -64,7 +64,7 @@ function useResource(connection, channel, method, t, onMemoriesMutated) {
       if (controller.signal.aborted) return false;
       const result = await invoke(method, {});
       if (controller.signal.aborted) return false;
-      setData(result);
+      setData({ ...result, ...target });
       if (committed) setMessage(t('work.saved'));
       return true;
     } catch (err) {
@@ -87,7 +87,7 @@ function useResource(connection, channel, method, t, onMemoriesMutated) {
       request.current = null;
       writing.current = false;
     };
-  }, [connection, method]);
+  }, [connection, method, target.workspaceId]);
   return { data, message, busy, run, locked: busy || data?.readOnly === true, t };
 }
 
@@ -187,7 +187,7 @@ function ResourcePanel({ connection, t, data }) {
     setStatus('loading');
     try {
       const result = unwrapRpcResult(await callTiangongRpc(connection, RPC_CHANNELS.engineering,
-        'engineering.resources', { workspaceRoot: data.workspaceRoot, graph }, next.signal));
+        'engineering.resources', { workspaceId: data.workspaceId, workspaceRoot: data.workspaceRoot, graph }, next.signal));
       if (next.signal.aborted) return;
       setSample(result);
       setLimit(20);
@@ -300,9 +300,9 @@ const panels = {
   review: [MemoryReview, RPC_CHANNELS.engineering, 'review.overview'],
   engineering: [Engineering, RPC_CHANNELS.engineering, 'engineering.overview'],
 };
-export function WorkbenchTab({ connection, t, kind, onMemoriesMutated }) {
+export function WorkbenchTab({ connection, t, kind, onMemoriesMutated, target = {} }) {
   const [Panel, channel, method] = panels[kind];
-  const state = useResource(connection, channel, method, t, onMemoriesMutated);
+  const state = useResource(connection, channel, method, t, onMemoriesMutated, target);
   return h('div', { className: 'tg-dsh-workStack', role: 'tabpanel', id: 'tg-dsh-tabpanel-' + kind,
     'aria-labelledby': 'tg-dsh-tab-' + kind, 'aria-busy': state.busy },
   row(state.data?.workspaceRoot ? hint(state.data.workspaceRoot) : null,

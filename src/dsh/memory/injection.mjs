@@ -5,6 +5,7 @@
  * - 单会话首轮冻结（WeakMap<session> + 有界 LRU Map<sessionId>），保护 Prompt 前缀 KV Cache 零失效
  */
 
+import { sessionWorkspaceById } from '../host/workspaces.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
 import {
   MEMORY_LIMITS,
@@ -77,6 +78,16 @@ function notifyWorkspaceResolved(onWorkspaceResolved, workspaceRoot) {
 }
 
 function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspaceResolved, fallbackCtx) {
+  const session = extractSessionObject(context);
+  if (!session) {
+    try {
+      const root = sessionWorkspaceById(ctx, extractSessionId(context), fallbackCtx);
+      if (root) {
+        notifyWorkspaceResolved(onWorkspaceResolved, root);
+        return root;
+      }
+    } catch { return ''; }
+  }
   const direct = (
     extractPathString(context?.workspaceRoot)
     || extractPathString(context?.cwd)
@@ -88,23 +99,10 @@ function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspa
   }
 
   const wdService = getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory');
-  const session = extractSessionObject(context);
   if (wdService && typeof wdService.get === 'function') {
     if (session !== undefined && session !== null) {
       try {
         const val = extractPathString(wdService.get(session));
-        if (val) {
-          notifyWorkspaceResolved(onWorkspaceResolved, val);
-          return val;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    const sid = extractSessionId(context);
-    if (sid) {
-      try {
-        const val = extractPathString(wdService.get(sid));
         if (val) {
           notifyWorkspaceResolved(onWorkspaceResolved, val);
           return val;

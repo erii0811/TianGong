@@ -101,22 +101,12 @@ function probeWorkspaceFromEntry(wdService, entry) {
         // ignore and continue probing
       }
     }
-    const sid = typeof entry?.sessionId === 'string'
-      ? entry.sessionId
-      : (typeof entry?.id === 'string' ? entry.id : '');
-    if (sid) {
-      try {
-        const byId = extractPathCandidate(wdService.get(sid));
-        if (byId) return byId;
-      } catch {
-        // ignore and continue probing
-      }
-    }
   }
   return (
     extractPathCandidate(entry?.cwd)
     || extractPathCandidate(entry?.workspaceRoot)
     || extractPathCandidate(entry?.workingDirectory)
+    || extractPathCandidate((entry?.session ?? entry)?.header?.cwd)
     || ''
   );
 }
@@ -335,6 +325,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
 
   safeConfig.runtimeStatus?.(store);
   const memoryService = createMemoryService({
+    ctx,
     store,
     dshHome,
     defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
@@ -371,7 +362,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       dshHome, memoryOnly: Boolean(safeConfig.memoryOnly), forceJsonFallback: Boolean(safeConfig.forceJsonFallback), logger,
     });
     engineering = createEngineeringService(ctx, common);
-    review = createMemoryReview({ ...common, memoryService, checkSource: engineering.checkSource });
+    review = createMemoryReview({ ctx, ...common, memoryService, checkSource: engineering.checkSource });
     disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering, review, isDisposed: () => disposed }));
 
     disposers.push(
