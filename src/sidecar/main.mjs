@@ -6,17 +6,97 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_VERSION, SIDECAR_ID, getPluginDataDir } from '../core/plugin-meta.mjs';
 import { getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { activation, clientWorkspaces, workspacePaths } from '../core/activation.mjs';
+import {
+  compareVersions,
+  readUpdateState,
+  reconcileReleaseNotesState,
+  startBackgroundUpdater,
+} from '../core/updater.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 import { createDragonPanelRpc } from './dragon-panel-rpc.mjs';
 
 const FALLBACK_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : PLUGIN_VERSION;
+const SELF_FILE_PATH = fileURLToPath(import.meta.url);
+
+function normalizeComparePath(p) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  const resolved = resolve(p);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+    canonical = resolved;
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+const isDirectEntry = Boolean(
+  process.argv[1]
+  && normalizeComparePath(SELF_FILE_PATH)
+  && normalizeComparePath(SELF_FILE_PATH) === normalizeComparePath(process.argv[1])
+);
+
+export function isManagedSidecarEntry(
+  entryPath = process.argv[1],
+  selfPath = SELF_FILE_PATH,
+) {
+  const entryNorm = normalizeComparePath(entryPath);
+  const selfNorm = normalizeComparePath(selfPath);
+  if (!entryNorm || !selfNorm) return false;
+  if (entryNorm === selfNorm) return true;
+  const selfDir = dirname(resolve(selfPath));
+  const candidateRoots = [
+    resolve(selfDir, '..'),
+    resolve(selfDir, '..', '..'),
+  ];
+  for (const root of candidateRoots) {
+    if (normalizeComparePath(join(root, 'sidecars', 'dragon-bridge', 'main.mjs')) === entryNorm) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function updateStateFingerprint(state) {
+  if (!state || typeof state !== 'object') return '';
+  const pending = state.pendingReleaseNotes && typeof state.pendingReleaseNotes === 'object'
+    ? {
+        fromVersion: state.pendingReleaseNotes.fromVersion || '',
+        toVersion: state.pendingReleaseNotes.toVersion || '',
+        updatedAt: Number(state.pendingReleaseNotes.updatedAt) || 0,
+        source: state.pendingReleaseNotes.source || '',
+        releaseUrl: state.pendingReleaseNotes.releaseUrl || '',
+        notes: state.pendingReleaseNotes.notes || '',
+        sidecarNotice: state.pendingReleaseNotes.sidecarNotice || '',
+        needsManualRefresh: Boolean(state.pendingReleaseNotes.needsManualRefresh),
+      }
+    : null;
+  return JSON.stringify({
+    status: state.status || 'idle',
+    currentVersion: state.currentVersion || '',
+    latestVersion: state.latestVersion || '',
+    releaseUrl: state.releaseUrl || '',
+    notes: state.notes || '',
+    publishedAt: state.publishedAt || '',
+    canInstall: Boolean(state.canInstall),
+    lastCheckedAt: Number(state.lastCheckedAt) || 0,
+    lastUpdatedAt: Number(state.lastUpdatedAt) || 0,
+    restarted: Boolean(state.restarted),
+    needsManualRefresh: Boolean(state.needsManualRefresh),
+    sidecarNotice: state.sidecarNotice || '',
+    lastSeenReleaseNotesVersion: state.lastSeenReleaseNotesVersion || '',
+    pendingReleaseNotes: pending,
+    incompatibleVersion: state.incompatibleVersion || '',
+    error: state.error || '',
+  });
+}
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -62,12 +142,87 @@ export async function startSidecar(options = {}) {
   let controlServer = null;
   let settingsWatcher = null;
   let settingsDebounceTimer = null;
+  let updateStateDebounceTimer = null;
+  let backgroundUpdater = null;
   let onSignalHandler = null;
   let runtimeFilePath = '';
   let shuttingDown = false;
+  let shutdownPromise = null;
+  let selfRestartRequested = false;
+  let selfRestartPromise = null;
   let activationTimer = null;
   let attached = false;
   let draining = false;
+  let lastUpdateStateFingerprint = '';
+
+  const exitOnSelfRestart = options.exitOnSelfRestart ?? isManagedSidecarEntry();
+
+  try {
+    const initialUpdateState = reconcileReleaseNotesState({
+      dataDir,
+      pluginRoot,
+      currentVersion: version,
+    });
+    lastUpdateStateFingerprint = updateStateFingerprint(initialUpdateState);
+  } catch { /* Fail-Open */ }
+
+  function handleUpdateStateWritten(updateState) {
+    if (shuttingDown || !updateState || typeof updateState !== 'object') return;
+    const fp = updateStateFingerprint(updateState);
+    if (!fp || fp === lastUpdateStateFingerprint) return;
+    lastUpdateStateFingerprint = fp;
+    // 即将自重启或跨进程已升级至更高版本的 completed 终态不提前广播，避免旧 UI 抢弹更新说明
+    if (
+      updateState.status === 'completed'
+      && !updateState.needsManualRefresh
+      && Boolean(updateState.pendingReleaseNotes)
+      && (
+        !updateState.restarted
+        || selfRestartRequested
+        || Boolean(selfRestartPromise)
+        || (compareVersions(updateState.pendingReleaseNotes.toVersion, version) ?? 0) > 0
+      )
+    ) {
+      return;
+    }
+    bridge?.broadcast('update_state_changed', { updateState });
+  }
+
+  function triggerSelfRestart(info = {}) {
+    if (selfRestartPromise) return selfRestartPromise;
+    selfRestartPromise = (async () => {
+      await shutdown();
+      if (typeof options.onSelfRestart === 'function') {
+        try {
+          await options.onSelfRestart(info);
+        } catch { /* Fail-Open */ }
+      }
+      if (exitOnSelfRestart) {
+        const exitTimer = setTimeout(() => {
+          process.exit(0);
+        }, 25);
+        exitTimer.unref?.();
+      }
+      return { restarted: true };
+    })();
+    return selfRestartPromise;
+  }
+
+  const requestSelfRestart = async (...args) => {
+    selfRestartRequested = true;
+    try {
+      const res = await (options.onRequestSelfRestart || triggerSelfRestart)(...args);
+      if (!selfRestartPromise && res?.restarted === false) {
+        selfRestartRequested = false;
+      }
+      return res;
+    } catch (err) {
+      if (!selfRestartPromise) {
+        selfRestartRequested = false;
+      }
+      throw err;
+    }
+  };
 
   function currentMode() {
     try {
@@ -101,39 +256,57 @@ export async function startSidecar(options = {}) {
     onSettingsChanged: (saved) => {
       bridge?.broadcast('settings_updated', { settings: saved });
     },
+    onUpdateStateWritten: handleUpdateStateWritten,
+    onRequestSelfRestart: requestSelfRestart,
+    fetchImpl: options.updaterFetchImpl || options.fetchImpl,
+    isBusyFn: options.updaterIsBusyFn,
+    updaterDeps: options.updaterDeps,
     runDoctorAsync: options.runDoctorAsync,
     scanLimits: options.scanLimits,
   });
 
-  async function shutdown() {
-    if (shuttingDown) return;
+  function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    clearInterval(activationTimer);
-    if (settingsDebounceTimer) {
-      clearTimeout(settingsDebounceTimer);
-      settingsDebounceTimer = null;
-    }
-    if (onSignalHandler) {
-      process.removeListener('SIGINT', onSignalHandler);
-      process.removeListener('SIGTERM', onSignalHandler);
-      onSignalHandler = null;
-    }
-    try {
-      settingsWatcher?.close();
-    } catch { /* ignore */ }
-    settingsWatcher = null;
-    try {
-      await bridge?.stop();
-    } catch { /* ignore */ }
-    try {
-      await controlServer?.stop();
-    } catch { /* ignore */ }
-    if (runtimeFilePath) {
+    shutdownPromise = (async () => {
+      clearInterval(activationTimer);
+      if (backgroundUpdater) {
+        try {
+          backgroundUpdater.stop();
+        } catch { /* ignore */ }
+        backgroundUpdater = null;
+      }
+      if (settingsDebounceTimer) {
+        clearTimeout(settingsDebounceTimer);
+        settingsDebounceTimer = null;
+      }
+      if (updateStateDebounceTimer) {
+        clearTimeout(updateStateDebounceTimer);
+        updateStateDebounceTimer = null;
+      }
+      if (onSignalHandler) {
+        process.removeListener('SIGINT', onSignalHandler);
+        process.removeListener('SIGTERM', onSignalHandler);
+        onSignalHandler = null;
+      }
       try {
-        unlinkSync(runtimeFilePath);
+        settingsWatcher?.close();
       } catch { /* ignore */ }
-      runtimeFilePath = '';
-    }
+      settingsWatcher = null;
+      try {
+        await bridge?.stop();
+      } catch { /* ignore */ }
+      try {
+        await controlServer?.stop();
+      } catch { /* ignore */ }
+      if (runtimeFilePath) {
+        try {
+          unlinkSync(runtimeFilePath);
+        } catch { /* ignore */ }
+        runtimeFilePath = '';
+      }
+    })();
+    return shutdownPromise;
   }
 
   function guardedRpc(method, params) {
@@ -185,19 +358,53 @@ export async function startSidecar(options = {}) {
     activationTimer.unref();
   }
 
+  if (options.enableAutoUpdate ?? (options.enableCdp !== false)) {
+    backgroundUpdater = startBackgroundUpdater({
+      dataDir,
+      pluginRoot,
+      currentVersion: version,
+      shouldPollFn: () => !shuttingDown && currentMode().active,
+      isBusyFn: options.updaterIsBusyFn,
+      fetchImpl: options.updaterFetchImpl || options.fetchImpl,
+      onRequestSelfRestart: requestSelfRestart,
+      onStateWritten: handleUpdateStateWritten,
+      ...(options.updaterStartupDelayMs !== undefined ? { startupDelayMs: options.updaterStartupDelayMs } : {}),
+      ...(options.updaterPollIntervalMs !== undefined ? { pollIntervalMs: options.updaterPollIntervalMs } : {}),
+    });
+  }
+
   if (options.watchSettings !== false) {
     try {
       getSettingsPath(dataDir);
       settingsWatcher = watch(dataDir, { persistent: false }, (_eventType, filename) => {
-        if (!filename || String(filename) !== 'settings.json') return;
-        if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer);
-        settingsDebounceTimer = setTimeout(() => {
-          settingsDebounceTimer = null;
-          if (shuttingDown) return;
-          const latest = loadSettings({ dataDir });
-          bridge?.broadcast('settings_updated', { settings: latest });
-        }, 120);
+        const name = filename ? String(filename) : '';
+        if (!name) return;
+        if (name === 'settings.json') {
+          if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer);
+          settingsDebounceTimer = setTimeout(() => {
+            settingsDebounceTimer = null;
+            if (shuttingDown) return;
+            const latest = loadSettings({ dataDir });
+            bridge?.broadcast('settings_updated', { settings: latest });
+          }, 120);
+          settingsDebounceTimer.unref?.();
+          return;
+        }
+        if (name === 'update-state.json') {
+          if (updateStateDebounceTimer) clearTimeout(updateStateDebounceTimer);
+          updateStateDebounceTimer = setTimeout(() => {
+            updateStateDebounceTimer = null;
+            if (shuttingDown) return;
+            const diskState = readUpdateState({ dataDir });
+            const latest = (diskState.status === 'completed' && diskState.currentVersion)
+              ? diskState
+              : readUpdateState({ dataDir, currentVersion: version });
+            handleUpdateStateWritten(latest);
+          }, 120);
+          updateStateDebounceTimer.unref?.();
+        }
       });
+      settingsWatcher?.on?.('error', () => {});
     } catch { /* Fail-Open */ }
   }
 
@@ -221,14 +428,10 @@ export async function startSidecar(options = {}) {
     currentMode,
     reconcile,
     bridge,
+    updater: backgroundUpdater,
     shutdown,
   };
 }
-
-const isDirectEntry = Boolean(
-  process.argv[1]
-  && resolve(fileURLToPath(import.meta.url)).toLowerCase() === resolve(process.argv[1]).toLowerCase()
-);
 
 if (isDirectEntry) {
   startSidecar().catch((err) => {

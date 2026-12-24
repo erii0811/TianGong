@@ -34,6 +34,9 @@ if ((isQuick || isRelated) && explicitFiles.length === 0) {
     'cat-ride-dragon-core.test.mjs',
     'cat-ride-dragon-m3.test.mjs',
     'cat-ride-dragon-panel.test.mjs',
+    'updater.test.mjs',
+    'updater-ui.test.mjs',
+    'updater-integration.test.mjs',
   ]);
   const filtered = testFiles.filter((f) => quickNames.has(f.split(/[\\/]/).pop()));
   if (filtered.length > 0) testFiles = filtered;

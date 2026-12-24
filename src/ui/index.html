@@ -13,7 +13,11 @@
         <div class="dr-brand-text">
           <div class="dr-title-row">
             <h1 class="dr-title">龙骑士</h1>
-            <span id="dr-version-pill" class="dr-pill dr-pill-muted">v0.4.1</span>
+            <button id="dr-version-pill" type="button" class="dr-pill dr-pill-muted dr-version-btn" aria-label="查看龙骑士更新日志（当前 v0.4.1）">
+              <span id="dr-version-dot" class="dr-dot dr-version-dot" aria-hidden="true" hidden></span>
+              <span id="dr-version-text">v0.4.1</span>
+              <span id="dr-version-hint" class="dr-version-hint" hidden></span>
+            </button>
             <span id="dr-status-pill" class="dr-pill dr-pill-ok"><span class="dr-dot" aria-hidden="true"></span><span id="dr-status-label">就绪</span></span>
           </div>
           <p class="dr-subtitle">跨模型双核协同与独立盲审控制台 · 与天工零冲突独立运行</p>
@@ -57,6 +61,21 @@
       <button id="dr-tab-runs" type="button" role="tab" class="dr-tab" data-dr-tab="runs" aria-controls="dr-pane-runs" aria-selected="false">运行记录与诊断</button>
       <button id="dr-tab-settings" type="button" role="tab" class="dr-tab" data-dr-tab="settings" aria-controls="dr-pane-settings" aria-selected="false">策略与工作区</button>
     </nav>
+
+    <div id="dr-update-banner" class="dr-update-banner" role="region" aria-label="版本更新提示" hidden>
+      <div class="dr-update-banner-main">
+        <span id="dr-banner-badge" class="dr-pill dr-pill-accent"><span class="dr-dot" aria-hidden="true"></span><span>发现新版本</span></span>
+        <div class="dr-update-banner-copy">
+          <strong id="dr-banner-title" class="dr-update-banner-title"></strong>
+          <span id="dr-banner-desc" class="dr-update-banner-desc"></span>
+        </div>
+      </div>
+      <div class="dr-update-banner-actions">
+        <button id="dr-banner-install" type="button" class="dr-btn dr-btn-primary" hidden>立即更新</button>
+        <button id="dr-banner-notes" type="button" class="dr-btn dr-btn-secondary">查看说明</button>
+        <button id="dr-banner-dismiss" type="button" class="dr-btn dr-btn-ghost" aria-label="收起更新提示">收起</button>
+      </div>
+    </div>
 
     <div id="dr-toast" class="dr-toast" role="status" aria-live="polite" hidden></div>
 
@@ -393,6 +412,71 @@
             <div class="dr-field dr-mt-12">
               <label class="dr-label" for="dr-opt-deny-globs">额外禁读文件规则（每行一条 Glob，最多 64 条）</label>
               <textarea id="dr-opt-deny-globs" rows="3" class="dr-textarea dr-mono" placeholder="例如：secrets/**&#10;**/*.pem"></textarea>
+            </div>
+          </div>
+
+          <div id="dr-update-section" class="dr-section">
+            <div class="dr-section-head">
+              <div>
+                <h2 class="dr-section-title">检查更新与热更新</h2>
+                <p class="dr-section-desc">核对龙骑士独立发行仓的新版本、执行校验热更新并查阅发版说明。</p>
+              </div>
+              <div class="dr-inline-controls">
+                <button id="dr-btn-check-update" type="button" class="dr-btn dr-btn-secondary">检查更新</button>
+                <button id="dr-btn-apply-update" type="button" class="dr-btn dr-btn-primary" hidden>立即安装</button>
+                <button id="dr-btn-release-notes" type="button" class="dr-btn dr-btn-secondary">查看更新日志</button>
+              </div>
+            </div>
+
+            <div class="dr-update-meta-grid">
+              <div class="dr-kv-item">
+                <span class="dr-kv-label">当前版本</span>
+                <span id="dr-upd-current-version" class="dr-kv-value dr-mono">v0.4.1</span>
+              </div>
+              <div class="dr-kv-item">
+                <span class="dr-kv-label">更新状态</span>
+                <div class="dr-upd-status-wrap">
+                  <span id="dr-upd-status-pill" class="dr-pill dr-pill-muted"><span class="dr-dot" aria-hidden="true"></span><span id="dr-upd-status-label">未检查</span></span>
+                </div>
+              </div>
+              <div class="dr-kv-item">
+                <span class="dr-kv-label">远端最新版本</span>
+                <span id="dr-upd-latest-version" class="dr-kv-value dr-mono">-</span>
+              </div>
+              <div class="dr-kv-item">
+                <span class="dr-kv-label">上次检查时间</span>
+                <span id="dr-upd-last-checked" class="dr-kv-value dr-mono">尚未检查</span>
+              </div>
+            </div>
+
+            <div id="dr-upd-loading" class="dr-state-box dr-mt-12" role="status" hidden>
+              <span class="dr-spinner" aria-hidden="true"></span>
+              <span id="dr-upd-loading-text">正在检查更新...</span>
+            </div>
+
+            <div id="dr-upd-message" class="dr-upd-message dr-mt-12" role="status" hidden></div>
+
+            <div class="dr-toggle-grid dr-mt-12">
+              <label class="dr-check">
+                <input type="checkbox" id="dr-upd-auto-check">
+                <span><strong>启动时自动检查更新</strong><small>控制台启动后按检查周期在后台低频核对新版本</small></span>
+              </label>
+              <label class="dr-check">
+                <input type="checkbox" id="dr-upd-auto-install">
+                <span><strong>空闲时静默热更新</strong><small>仅在无运行中任务且近期无活跃回合时安装</small></span>
+              </label>
+            </div>
+
+            <div class="dr-field-grid">
+              <div class="dr-field">
+                <label class="dr-label" for="dr-upd-interval">自动检查周期（小时，1–168）</label>
+                <input id="dr-upd-interval" type="number" min="1" max="168" class="dr-input dr-mono">
+              </div>
+              <div class="dr-field">
+                <label class="dr-label" for="dr-upd-repo">发行仓库（owner/repo）</label>
+                <input id="dr-upd-repo" type="text" class="dr-input dr-mono" placeholder="erii0811/TianGong" spellcheck="false" aria-describedby="dr-upd-repo-hint">
+                <small id="dr-upd-repo-hint" class="dr-field-hint">默认 erii0811/TianGong；严禁指向原版上游仓 jlxzl/TianGong。</small>
+              </div>
             </div>
           </div>
         </form>

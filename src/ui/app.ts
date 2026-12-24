@@ -1,12 +1,41 @@
 /**
  * 龙骑士（Dragon Rider）独立控制面板前端主控逻辑
- * - 零 innerHTML / outerHTML / insertAdjacentHTML，全部 DOM 经编译期 AST + createElement/textContent 安全构建
+ * - 零危险 HTML 注入，全部 DOM 经编译期 AST + createElement/textContent 安全构建
  * - 零 emoji，四态完备（Normal / 180ms 防闪烁 Loading / Empty / Error + Retry），递增序号防异步竞态
  */
 
 import { renderModelRouting, type HostModel } from './swarm-routing';
+import {
+  createReleaseNotesModal,
+  isEditableFocused,
+  type PendingReleaseNotes,
+  type ReleaseNotesEntry,
+  type ReleaseNotesPayload
+} from './release-notes-modal';
 
 export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.4.1';
+const DEFAULT_UPDATE_REPOSITORY = 'erii0811/TianGong';
+
+export interface UpdateState {
+  forkOrigin?: string;
+  status: string;
+  currentVersion?: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  notes?: string;
+  publishedAt?: string | number;
+  canInstall?: boolean;
+  lastCheckedAt?: number | string | null;
+  lastUpdatedAt?: number | string | null;
+  restarted?: boolean;
+  needsManualRefresh?: boolean;
+  sidecarNotice?: string;
+  lastSeenReleaseNotesVersion?: string;
+  pendingReleaseNotes?: PendingReleaseNotes | null;
+  incompatibleVersion?: string;
+  error?: string;
+  at?: number | string | null;
+}
 
 export interface AstNode {
   tag?: string;
@@ -120,6 +149,150 @@ function translateLoginStatus(status: string): string {
   return '状态未知';
 }
 
+function formatDateOnly(raw: unknown): string {
+  const full = formatTs(raw);
+  return full === '-' ? '' : full.slice(0, 10);
+}
+
+const ACTIVE_UPDATE_STATUSES = new Set(['checking', 'downloading', 'verifying', 'installing']);
+const INSTALL_ACTIVE_STATUSES = new Set(['downloading', 'verifying', 'installing']);
+const APPLY_TERMINAL_FAILURE_STATUSES = new Set([
+  'failed',
+  'rolled-back',
+  'unsupported-release',
+  'fork-source-blocked',
+  'invalid-config',
+  'rate-limited',
+]);
+
+function updateStatusMeta(status: string): { label: string; cls: string } {
+  switch (status) {
+    case 'idle': return { label: '未检查', cls: 'dr-pill-muted' };
+    case 'checking': return { label: '检查中', cls: 'dr-pill-accent' };
+    case 'downloading': return { label: '下载中', cls: 'dr-pill-accent' };
+    case 'verifying': return { label: '校验中', cls: 'dr-pill-accent' };
+    case 'installing': return { label: '安装中', cls: 'dr-pill-accent' };
+    case 'available': return { label: '发现新版本', cls: 'dr-pill-accent' };
+    case 'current': return { label: '已是最新', cls: 'dr-pill-ok' };
+    case 'no-release': return { label: '暂无发布', cls: 'dr-pill-muted' };
+    case 'unsupported-release': return { label: '版本不兼容', cls: 'dr-pill-warn' };
+    case 'rate-limited': return { label: '请求受限', cls: 'dr-pill-warn' };
+    case 'fork-source-blocked': return { label: '上游仓已拦截', cls: 'dr-pill-danger' };
+    case 'invalid-config': return { label: '配置无效', cls: 'dr-pill-danger' };
+    case 'completed': return { label: '更新已完成', cls: 'dr-pill-ok' };
+    case 'rolled-back': return { label: '已安全回滚', cls: 'dr-pill-warn' };
+    case 'failed': return { label: '更新失败', cls: 'dr-pill-danger' };
+    default: return { label: status || '未知状态', cls: 'dr-pill-muted' };
+  }
+}
+
+function buildUpdateMessage(
+  state: UpdateState | null,
+  currentVer: string,
+  willSelfRestart: boolean,
+  runningVer: string
+): { text: string; tone: 'neutral' | 'ok' | 'accent' | 'warn' | 'danger' } | null {
+  if (!state) return null;
+  const status = String(state.status || 'idle');
+  const latest = String(state.latestVersion || '').trim();
+  const extraNotices: string[] = [];
+  if (state.sidecarNotice) extraNotices.push(state.sidecarNotice);
+  if (state.needsManualRefresh) {
+    extraNotices.push('请刷新面板或重启 Antigravity 客户端以确保新版完全生效。');
+  }
+
+  if (willSelfRestart) {
+    return {
+      text: ['正在重启新版龙骑士控制台...', ...extraNotices].join(' '),
+      tone: 'ok',
+    };
+  }
+
+  switch (status) {
+    case 'checking':
+      return { text: '正在连接发行仓库检查新版本...', tone: 'accent' };
+    case 'downloading':
+      return { text: latest ? `正在下载 v${latest} 发行包...` : '正在下载新版本发行包...', tone: 'accent' };
+    case 'verifying':
+      return { text: '正在校验发行包完整性与协议白名单...', tone: 'accent' };
+    case 'installing':
+      return { text: '正在原子写入新版插件文件，请勿关闭窗口...', tone: 'accent' };
+    case 'available':
+      if (state.error) {
+        return {
+          text: `发现新版本 v${latest}（暂未完成安装：${state.error}）。`,
+          tone: 'warn',
+        };
+      }
+      if (state.canInstall) {
+        return {
+          text: `发现新版本 v${latest}，可直接点击「安装 v${latest}」进行热更新。`,
+          tone: 'accent',
+        };
+      }
+      return {
+        text: `发现新版本 v${latest}，但当前发布不含可自动安装包，请前往发布页手动更新。`,
+        tone: 'warn',
+      };
+    case 'completed': {
+      const targetVer = latest || String(state.currentVersion || '').trim() || currentVer;
+      const parts: string[] = [];
+      if (willSelfRestart || (state.restarted && Boolean(targetVer) && runningVer !== targetVer)) {
+        parts.push('正在重启新版龙骑士控制台...');
+      } else {
+        parts.push(`已完成热更新（v${targetVer}）。`);
+      }
+      parts.push(...extraNotices);
+      return { text: parts.join(' '), tone: 'ok' };
+    }
+    case 'fork-source-blocked':
+      return {
+        text: state.error || '已拦截原版上游仓（jlxzl/TianGong）：龙骑士严禁从原版上游仓库拉取更新，请将发行仓库改回 erii0811/TianGong。',
+        tone: 'danger',
+      };
+    case 'invalid-config':
+      return {
+        text: state.error || '发行仓库配置无效，请使用合法的 owner/repo 格式（默认 erii0811/TianGong）。',
+        tone: 'danger',
+      };
+    case 'rate-limited':
+      return {
+        text: state.error || 'GitHub API 请求达到频率上限，已暂缓检查，请稍后重试。',
+        tone: 'warn',
+      };
+    case 'unsupported-release': {
+      const badVer = String(state.incompatibleVersion || latest || '').trim();
+      return {
+        text: state.error || `远端版本${badVer ? ` v${badVer}` : ''} 与当前龙骑士分叉协议不兼容，已自动跳过以防误装。`,
+        tone: 'warn',
+      };
+    }
+    case 'rolled-back':
+      return {
+        text: state.error ? `更新安装异常并已自动回滚：${state.error}` : '更新安装过程中发生异常，已自动回滚至更新前版本。',
+        tone: 'warn',
+      };
+    case 'failed':
+      return {
+        text: state.error ? `检查或安装更新失败：${state.error}` : '检查或安装更新失败，请稍后重试。',
+        tone: 'danger',
+      };
+    case 'no-release':
+      return { text: '目标发行仓库当前暂无已发布的正式版本。', tone: 'neutral' };
+    case 'current': {
+      if (extraNotices.length > 0) {
+        return { text: `当前已是最新版本（v${state.currentVersion || currentVer}）。${extraNotices.join(' ')}`, tone: 'warn' };
+      }
+      return { text: `当前已是最新版本（v${state.currentVersion || currentVer}）。`, tone: 'ok' };
+    }
+    default:
+      if (extraNotices.length > 0) {
+        return { text: extraNotices.join(' '), tone: 'warn' };
+      }
+      return null;
+  }
+}
+
 export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions): () => void {
   const shadow = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
   clearElement(shadow);
@@ -153,9 +326,21 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   let stateSeq = 0;
   let doctorSeq = 0;
   let runsSeq = 0;
+  let updateReqSeq = 0;
+  let updateStateSeq = 0;
+  let updateAckSeq = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let doctorDelayTimer: ReturnType<typeof setTimeout> | null = null;
   let runsDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let updateDelayTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let runningPluginVersion = String(options.version || APP_VERSION);
+  let currentPluginVersion = String(options.version || APP_VERSION);
+  let cachedUpdateState: UpdateState | null = null;
+  let updateBusyMode: null | 'checking' | 'installing' = null;
+  let dismissedBannerVersion = '';
+  let willSelfRestartPending = false;
+  let autoPromptedReleaseVersion = '';
 
   let cachedRuns: any[] = [];
   let modelCatalog: HostModel[] = [];
@@ -165,6 +350,45 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   let cachedCoexistence: any = null;
   let cachedRunsMeta = { complete: true, truncated: false, totalAll: 0 };
   let latestDiagJson = '';
+
+  const releaseNotesModal = createReleaseNotesModal({
+    mountRoot: shadow,
+    fetchReleaseNotes: (limit = 12) =>
+      options.callHost('panel.getReleaseNotes', { limit }) as Promise<ReleaseNotesPayload>,
+    onAcknowledge: async (version: string) => {
+      if (unmounted || !version) return;
+      const ackSeq = ++updateAckSeq;
+      const baseUpdateSeq = updateStateSeq;
+      try {
+        const res = await options.callHost('panel.ackUpdateNotes', { version });
+        if (unmounted || ackSeq !== updateAckSeq) return;
+        if (updateStateSeq === baseUpdateSeq && updateBusyMode === null) {
+          updateStateSeq += 1;
+          if (res?.updateState) {
+            applyUpdateState(res.updateState, { allowAutoModal: false });
+          } else if (cachedUpdateState) {
+            applyUpdateState(
+              { ...cachedUpdateState, pendingReleaseNotes: null, lastSeenReleaseNotesVersion: version },
+              { allowAutoModal: false }
+            );
+          }
+        } else if (
+          cachedUpdateState &&
+          cachedUpdateState.pendingReleaseNotes?.toVersion === version &&
+          res?.updateState?.pendingReleaseNotes?.toVersion !== version
+        ) {
+          cachedUpdateState = {
+            ...cachedUpdateState,
+            pendingReleaseNotes: null,
+            lastSeenReleaseNotesVersion: res?.updateState?.lastSeenReleaseNotesVersion || version,
+          };
+          renderUpdateState(cachedUpdateState);
+        }
+      } catch {
+        // Fail-Open：网络/桥接异常时不阻断关闭
+      }
+    },
+  });
 
   function showToast(message: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
     const el = $('dr-toast');
@@ -192,13 +416,217 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     });
   }
 
+  function renderVersionPill(state: UpdateState | null): void {
+    const ver = state?.currentVersion || currentPluginVersion;
+    const latest = String(state?.latestVersion || '').trim();
+    const isAvailable = state?.status === 'available' && Boolean(latest);
+    const hasPendingNotes = Boolean(state?.pendingReleaseNotes?.toVersion);
+
+    const versionPill = $<HTMLButtonElement>('dr-version-pill');
+    const versionText = $('dr-version-text');
+    const versionDot = $('dr-version-dot');
+    const versionHint = $('dr-version-hint');
+    if (!versionPill) return;
+
+    if (isAvailable) {
+      versionPill.className = 'dr-pill dr-pill-accent dr-version-btn';
+      versionPill.setAttribute('aria-label', `查看龙骑士更新日志（当前 v${ver}，可更新至 v${latest}）`);
+      if (versionText) versionText.textContent = `v${ver}`;
+      else versionPill.textContent = `v${ver} · 可更新 v${latest}`;
+      if (versionDot) versionDot.hidden = false;
+      if (versionHint) {
+        versionHint.textContent = `可更新 v${latest}`;
+        versionHint.hidden = false;
+      }
+      return;
+    }
+
+    if (hasPendingNotes) {
+      versionPill.className = 'dr-pill dr-pill-ok dr-version-btn';
+      versionPill.setAttribute('aria-label', `查看龙骑士更新日志（当前 v${ver}，有未读更新说明）`);
+      if (versionText) versionText.textContent = `v${ver}`;
+      else versionPill.textContent = `v${ver} · 新说明`;
+      if (versionDot) versionDot.hidden = false;
+      if (versionHint) {
+        versionHint.textContent = '新说明';
+        versionHint.hidden = false;
+      }
+      return;
+    }
+
+    versionPill.className = 'dr-pill dr-pill-muted dr-version-btn';
+    versionPill.setAttribute('aria-label', `查看龙骑士更新日志（当前 v${ver}）`);
+    if (versionText) versionText.textContent = `v${ver}`;
+    else versionPill.textContent = `v${ver}`;
+    if (versionDot) versionDot.hidden = true;
+    if (versionHint) {
+      versionHint.textContent = '';
+      versionHint.hidden = true;
+    }
+  }
+
+  function syncUpdateButtons(): void {
+    const state = cachedUpdateState;
+    const status = String(state?.status || 'idle');
+    const latest = String(state?.latestVersion || '').trim();
+    const isAvailable = status === 'available' && Boolean(latest);
+    const canInstallNow = isAvailable && Boolean(state?.canInstall);
+    const isHostActive = ACTIVE_UPDATE_STATUSES.has(status);
+    const busy = updateBusyMode !== null || isHostActive;
+    const isChecking = updateBusyMode === 'checking' || status === 'checking';
+    const isInstalling =
+      updateBusyMode === 'installing' ||
+      status === 'downloading' ||
+      status === 'verifying' ||
+      status === 'installing';
+
+    const checkBtn = $<HTMLButtonElement>('dr-btn-check-update');
+    if (checkBtn) {
+      checkBtn.disabled = busy;
+      if (busy) checkBtn.setAttribute('aria-busy', 'true');
+      else checkBtn.removeAttribute('aria-busy');
+      checkBtn.textContent = isChecking ? '检查中...' : '检查更新';
+    }
+
+    const applyBtn = $<HTMLButtonElement>('dr-btn-apply-update');
+    if (applyBtn) {
+      applyBtn.hidden = !(canInstallNow || isInstalling);
+      applyBtn.disabled = busy;
+      if (busy) applyBtn.setAttribute('aria-busy', 'true');
+      else applyBtn.removeAttribute('aria-busy');
+      applyBtn.textContent = isInstalling ? '正在安装...' : (latest ? `安装 v${latest}` : '立即安装');
+    }
+
+    const bannerInstallBtn = $<HTMLButtonElement>('dr-banner-install');
+    if (bannerInstallBtn) {
+      bannerInstallBtn.hidden = !(canInstallNow || isInstalling);
+      bannerInstallBtn.disabled = busy;
+      if (busy) bannerInstallBtn.setAttribute('aria-busy', 'true');
+      else bannerInstallBtn.removeAttribute('aria-busy');
+      bannerInstallBtn.textContent = isInstalling ? '正在安装...' : '立即更新';
+    }
+  }
+
+  function renderUpdateState(state: UpdateState | null): void {
+    const ver = state?.currentVersion || currentPluginVersion;
+    const status = String(state?.status || 'idle');
+    const latest = String(state?.latestVersion || '').trim();
+    const isAvailable = status === 'available' && Boolean(latest);
+
+    renderVersionPill(state);
+
+    // Compact L4 update banner
+    const banner = $('dr-update-banner');
+    if (banner) {
+      const shouldShowBanner = isAvailable && dismissedBannerVersion !== latest;
+      banner.hidden = !shouldShowBanner;
+      if (shouldShowBanner) {
+        const titleEl = $('dr-banner-title');
+        const descEl = $('dr-banner-desc');
+        if (titleEl) titleEl.textContent = `龙骑士 v${latest} 可用（当前 v${ver}）`;
+        if (descEl) {
+          descEl.textContent = state?.canInstall
+            ? '发行包已校验就绪，可直接热更新，或点击查看本次更新说明。'
+            : '该版本暂不支持自动安装，请先查看更新说明并按指引手动升级。';
+        }
+      }
+    }
+
+    // Settings update section telemetry
+    const curVerEl = $('dr-upd-current-version');
+    if (curVerEl) curVerEl.textContent = `v${ver}`;
+
+    const meta = updateStatusMeta(status);
+    const statusPill = $('dr-upd-status-pill');
+    const statusLabel = $('dr-upd-status-label');
+    if (statusPill) statusPill.className = `dr-pill ${meta.cls}`;
+    if (statusLabel) statusLabel.textContent = meta.label;
+
+    const latestEl = $('dr-upd-latest-version');
+    if (latestEl) latestEl.textContent = latest ? `v${latest}` : '-';
+
+    const lastCheckedEl = $('dr-upd-last-checked');
+    if (lastCheckedEl) {
+      lastCheckedEl.textContent = state?.lastCheckedAt ? formatTs(state.lastCheckedAt) : '尚未检查';
+    }
+
+    const msgEl = $('dr-upd-message');
+    if (msgEl) {
+      const msg = buildUpdateMessage(state, ver, willSelfRestartPending, runningPluginVersion);
+      if (msg) {
+        msgEl.textContent = msg.text;
+        msgEl.setAttribute('data-tone', msg.tone);
+        msgEl.setAttribute('role', msg.tone === 'danger' ? 'alert' : 'status');
+        msgEl.hidden = false;
+      } else {
+        msgEl.textContent = '';
+        msgEl.removeAttribute('data-tone');
+        msgEl.hidden = true;
+      }
+    }
+
+    syncUpdateButtons();
+  }
+
+  function maybeAutoOpenWhatsNew(state: UpdateState | null): void {
+    if (willSelfRestartPending || updateBusyMode === 'installing') return;
+    const pending = state?.pendingReleaseNotes;
+    if (!pending || !pending.toVersion) return;
+    if (autoPromptedReleaseVersion === pending.toVersion) return;
+    if (releaseNotesModal.isOpen()) return;
+    const docRef = typeof document !== 'undefined' ? document : null;
+    if (isEditableFocused(shadow, docRef)) return;
+    autoPromptedReleaseVersion = pending.toVersion;
+    void releaseNotesModal.open({
+      mode: 'whats-new',
+      pending,
+    });
+  }
+
+  function applyUpdateState(
+    nextState: UpdateState | null,
+    opts: { allowAutoModal?: boolean; willSelfRestart?: boolean } = {}
+  ): void {
+    cachedUpdateState = nextState;
+    if (nextState?.currentVersion) {
+      currentPluginVersion = String(nextState.currentVersion);
+    }
+    if (opts.willSelfRestart !== undefined) {
+      willSelfRestartPending = opts.willSelfRestart;
+    } else if (
+      nextState?.status !== 'completed' ||
+      (nextState.restarted === false && nextState.needsManualRefresh === true)
+    ) {
+      willSelfRestartPending = false;
+    }
+    renderUpdateState(cachedUpdateState);
+    if (opts.allowAutoModal) {
+      maybeAutoOpenWhatsNew(cachedUpdateState);
+    }
+  }
+
+  function buildAvailablePreviewEntry(state: UpdateState | null): ReleaseNotesEntry | null {
+    const latest = String(state?.latestVersion || '').trim();
+    if (!state || state.status !== 'available' || !latest) return null;
+    if (!state.notes && !state.releaseUrl) return null;
+    return {
+      version: latest,
+      date: formatDateOnly(state.publishedAt),
+      body: state.notes || '',
+      releaseUrl: state.releaseUrl || '',
+      isPreview: true,
+    };
+  }
+
   function renderTelemetry(stateData: any, runsData?: any): void {
     const crd = stateData?.settings?.modules?.catRideDragon || {};
     const enabled = Boolean(stateData?.settings?.enabled);
-    const versionPill = $('dr-version-pill');
-    if (versionPill) {
-      versionPill.textContent = `v${stateData?.plugin?.version || options.version || APP_VERSION}`;
+    if (stateData?.plugin?.version) {
+      const pluginVer = String(stateData.plugin.version);
+      runningPluginVersion = pluginVer;
+      currentPluginVersion = pluginVer;
     }
+    renderVersionPill(cachedUpdateState);
     const statusPill = $('dr-status-pill');
     const statusLabel = $('dr-status-label');
     if (statusPill && statusLabel) {
@@ -343,6 +771,11 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     setChecked('dr-opt-hygiene', crd.runHygieneAudit !== false);
     setChecked('dr-opt-auto-delete', Boolean(crd.autoDeleteThreadOnClose));
     setValue('dr-opt-deny-globs', Array.isArray(crd.extraDenyReadGlobs) ? crd.extraDenyReadGlobs.join('\n') : '');
+    const au = settings?.autoUpdate || {};
+    setChecked('dr-upd-auto-check', au.autoCheckOnStart !== false);
+    setChecked('dr-upd-auto-install', Boolean(au.autoInstallOnIdle));
+    setValue('dr-upd-interval', au.checkIntervalHours ?? 6);
+    setValue('dr-upd-repo', au.repository || DEFAULT_UPDATE_REPOSITORY);
     readRoutingChanges = renderModelRouting(shadow, settings?.modules?.quotaGuard?.modelRouting, modelCatalog);
   }
 
@@ -495,6 +928,7 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   async function refreshStateAndRuns(): Promise<void> {
     const seq = ++stateSeq;
     const rSeq = ++runsSeq;
+    const baseUpdateSeq = updateStateSeq;
     const runsLoading = $('dr-runs-loading');
     const runsErr = $('dr-runs-error');
 
@@ -521,6 +955,27 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
         totalAll: Number(runsDetail?.totalAll || cachedRuns.length),
       };
       renderTelemetry(stateData, runsSummary);
+      if (updateStateSeq === baseUpdateSeq && updateBusyMode === null) {
+        if (stateData?.updateState) {
+          const nextUpdate = stateData.updateState;
+          const pendingToVer = String(nextUpdate?.pendingReleaseNotes?.toVersion || '').trim();
+          const isRestartFallback =
+            nextUpdate.status === 'completed' &&
+            nextUpdate.restarted === false &&
+            nextUpdate.needsManualRefresh === true;
+          const suppressAutoModal =
+            (!isRestartFallback && willSelfRestartPending) ||
+            (nextUpdate.status === 'completed' &&
+              (nextUpdate.needsManualRefresh === false ||
+                (nextUpdate.restarted === true && nextUpdate.needsManualRefresh !== true)) &&
+              Boolean(pendingToVer) &&
+              Boolean(runningPluginVersion) &&
+              runningPluginVersion !== pendingToVer);
+          applyUpdateState(nextUpdate, { allowAutoModal: !suppressAutoModal });
+        } else {
+          renderUpdateState(cachedUpdateState);
+        }
+      }
       modelCatalog = Array.isArray(stateData?.modelCatalog) ? stateData.modelCatalog : [];
       fillSettingsForm(stateData?.settings);
       renderTrustedList(stateData?.trustedWorkspaces || [], stateData?.doctorWorkspaces || []);
@@ -620,9 +1075,20 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
       .filter(Boolean);
 
     const modelRouting = readRoutingChanges?.();
+    const rawIntervalStr = readVal('dr-upd-interval');
+    const parsedInterval = rawIntervalStr ? Number(rawIntervalStr) : NaN;
+    const checkIntervalHours = Number.isFinite(parsedInterval)
+      ? Math.max(1, Math.min(168, Math.floor(parsedInterval)))
+      : 6;
     const payload = {
       enabled: readChecked('dr-opt-global-enabled'),
       geminiModel: readVal('dr-opt-gemini-model') || 'gemini-3-pro',
+      autoUpdate: {
+        autoCheckOnStart: readChecked('dr-upd-auto-check'),
+        autoInstallOnIdle: readChecked('dr-upd-auto-install'),
+        checkIntervalHours,
+        repository: readVal('dr-upd-repo') || DEFAULT_UPDATE_REPOSITORY,
+      },
       modules: {
         ...(modelRouting ? { quotaGuard: { modelRouting } } : {}),
         catRideDragon: {
@@ -727,6 +1193,208 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     }
   }
 
+  async function handleCheckUpdate(): Promise<void> {
+    if (updateBusyMode !== null || ACTIVE_UPDATE_STATUSES.has(String(cachedUpdateState?.status || ''))) return;
+    const seq = ++updateReqSeq;
+    const baseUpdateSeq = updateStateSeq;
+    updateBusyMode = 'checking';
+    syncUpdateButtons();
+
+    const loadingEl = $('dr-upd-loading');
+    const loadingText = $('dr-upd-loading-text');
+    if (updateDelayTimer) clearTimeout(updateDelayTimer);
+    updateDelayTimer = setTimeout(() => {
+      if (!unmounted && seq === updateReqSeq && loadingEl) {
+        if (loadingText) loadingText.textContent = '正在连接发行仓库检查更新...';
+        loadingEl.hidden = false;
+      }
+    }, 180);
+
+    try {
+      const res = await options.callHost('panel.checkUpdate', { force: true }, 30000);
+      if (unmounted || seq !== updateReqSeq) return;
+      if (updateDelayTimer) {
+        clearTimeout(updateDelayTimer);
+        updateDelayTimer = null;
+      }
+      if (loadingEl) loadingEl.hidden = true;
+      updateBusyMode = null;
+
+      const latestStatus = String(cachedUpdateState?.status || '');
+      const supersededByCompleted = updateStateSeq > baseUpdateSeq && latestStatus === 'completed';
+      const supersededByInstallActive = updateStateSeq > baseUpdateSeq && INSTALL_ACTIVE_STATUSES.has(latestStatus);
+      if (!supersededByCompleted && !supersededByInstallActive) {
+        if (res?.updateState) {
+          dismissedBannerVersion = '';
+          updateStateSeq += 1;
+          applyUpdateState(res.updateState, { allowAutoModal: false });
+          const st = res.updateState.status;
+          if (st === 'available' && res.updateState.latestVersion) {
+            showToast(`发现新版本 v${res.updateState.latestVersion}。`, 'ok');
+          } else if (st === 'current') {
+            showToast(`当前已是最新版本（v${res.updateState.currentVersion || currentPluginVersion}）。`, 'ok');
+          } else if (st === 'fork-source-blocked' || st === 'invalid-config' || st === 'failed') {
+            showToast(res.updateState.error || '更新检查受阻，请查看下方状态说明。', 'error');
+          } else if (st === 'rate-limited' || st === 'unsupported-release') {
+            showToast(res.updateState.error || '更新检查暂不可用，请查看下方说明。', 'neutral');
+          } else if (!ACTIVE_UPDATE_STATUSES.has(st)) {
+            showToast('更新检查已完成。');
+          }
+        }
+      }
+    } catch (err: any) {
+      if (unmounted || seq !== updateReqSeq) return;
+      if (updateDelayTimer) {
+        clearTimeout(updateDelayTimer);
+        updateDelayTimer = null;
+      }
+      if (loadingEl) loadingEl.hidden = true;
+      updateBusyMode = null;
+      const errMsg = err?.message || '无法连接龙骑士更新服务';
+      const latestStatus = String(cachedUpdateState?.status || '');
+      const supersededByCompleted = updateStateSeq > baseUpdateSeq && latestStatus === 'completed';
+      const supersededByInstallActive = updateStateSeq > baseUpdateSeq && INSTALL_ACTIVE_STATUSES.has(latestStatus);
+      if (!supersededByCompleted && !supersededByInstallActive) {
+        updateStateSeq += 1;
+        applyUpdateState(
+          {
+            ...(cachedUpdateState || { currentVersion: currentPluginVersion }),
+            status: 'failed',
+            error: errMsg,
+          },
+          { allowAutoModal: false }
+        );
+      }
+      if (!supersededByCompleted) {
+        showToast(`检查更新失败：${errMsg}`, 'error');
+      }
+    } finally {
+      if (!unmounted && seq === updateReqSeq) {
+        if (updateDelayTimer) {
+          clearTimeout(updateDelayTimer);
+          updateDelayTimer = null;
+        }
+        if (loadingEl) loadingEl.hidden = true;
+        updateBusyMode = null;
+        syncUpdateButtons();
+      }
+    }
+  }
+
+  async function handleApplyUpdate(): Promise<void> {
+    if (updateBusyMode !== null || ACTIVE_UPDATE_STATUSES.has(String(cachedUpdateState?.status || ''))) return;
+    const seq = ++updateReqSeq;
+    const baseUpdateSeq = updateStateSeq;
+    updateBusyMode = 'installing';
+    syncUpdateButtons();
+
+    const loadingEl = $('dr-upd-loading');
+    const loadingText = $('dr-upd-loading-text');
+    if (updateDelayTimer) clearTimeout(updateDelayTimer);
+    updateDelayTimer = setTimeout(() => {
+      if (!unmounted && seq === updateReqSeq && loadingEl) {
+        if (loadingText) loadingText.textContent = '正在下载、校验并原子安装新版本...';
+        loadingEl.hidden = false;
+      }
+    }, 180);
+
+    try {
+      const res = await options.callHost('panel.applyUpdate', { force: false }, 60000);
+      if (unmounted || seq !== updateReqSeq) return;
+      if (updateDelayTimer) {
+        clearTimeout(updateDelayTimer);
+        updateDelayTimer = null;
+      }
+      if (loadingEl) loadingEl.hidden = true;
+      updateBusyMode = null;
+
+      const restarting = Boolean(res?.willSelfRestart);
+      const resStatus = String(res?.updateState?.status || '');
+      const latestStatus = String(cachedUpdateState?.status || '');
+      const supersededByCompleted = updateStateSeq > baseUpdateSeq && latestStatus === 'completed';
+      const supersededByInstallActive = updateStateSeq > baseUpdateSeq && INSTALL_ACTIVE_STATUSES.has(latestStatus);
+      const isOwnCompletedRes = restarting || Boolean(res?.ok && res?.applied);
+      const isSyncedCompletedRes = !supersededByCompleted && resStatus === 'completed';
+      const isTerminalFailureRes = APPLY_TERMINAL_FAILURE_STATUSES.has(resStatus);
+      const shouldSkipStateApply =
+        !isOwnCompletedRes &&
+        !isSyncedCompletedRes &&
+        (supersededByCompleted || (supersededByInstallActive && !isTerminalFailureRes));
+
+      if (res?.updateState) {
+        if (!shouldSkipStateApply) {
+          updateStateSeq += 1;
+          const mergedState =
+            !res?.ok && res?.error && !res.updateState.error && resStatus !== 'completed'
+              ? { ...res.updateState, error: res.error }
+              : res.updateState;
+          applyUpdateState(
+            mergedState,
+            isOwnCompletedRes
+              ? {
+                  allowAutoModal: Boolean(res?.ok && res?.applied && !restarting),
+                  willSelfRestart: restarting,
+                }
+              : { allowAutoModal: false }
+          );
+        }
+      } else if (restarting) {
+        updateStateSeq += 1;
+        willSelfRestartPending = true;
+        renderUpdateState(cachedUpdateState);
+      }
+
+      const effectiveCompleted = supersededByCompleted || String(cachedUpdateState?.status || '') === 'completed';
+      if (restarting) {
+        showToast('更新安装完成，正在重启新版龙骑士控制台...', 'ok');
+      } else if (res?.ok && res?.applied) {
+        showToast('更新已安装完成。', 'ok');
+      } else if (!effectiveCompleted) {
+        if (res?.ok) {
+          showToast(res?.error || '当前无需执行更新。', 'neutral');
+        } else {
+          showToast(res?.error || res?.updateState?.error || '安装更新未完成，请查看状态说明。', 'error');
+        }
+      }
+    } catch (err: any) {
+      if (unmounted || seq !== updateReqSeq) return;
+      if (updateDelayTimer) {
+        clearTimeout(updateDelayTimer);
+        updateDelayTimer = null;
+      }
+      if (loadingEl) loadingEl.hidden = true;
+      updateBusyMode = null;
+      const errMsg = err?.message || '安装更新失败';
+      const latestStatus = String(cachedUpdateState?.status || '');
+      const supersededByCompleted = updateStateSeq > baseUpdateSeq && latestStatus === 'completed';
+      const supersededByActive = updateStateSeq > baseUpdateSeq && ACTIVE_UPDATE_STATUSES.has(latestStatus);
+      if (!supersededByCompleted && !supersededByActive) {
+        updateStateSeq += 1;
+        applyUpdateState(
+          {
+            ...(cachedUpdateState || { currentVersion: currentPluginVersion }),
+            status: 'failed',
+            error: errMsg,
+          },
+          { allowAutoModal: false }
+        );
+      }
+      if (!supersededByCompleted) {
+        showToast(`安装更新失败：${errMsg}`, 'error');
+      }
+    } finally {
+      if (!unmounted && seq === updateReqSeq) {
+        if (updateDelayTimer) {
+          clearTimeout(updateDelayTimer);
+          updateDelayTimer = null;
+        }
+        if (loadingEl) loadingEl.hidden = true;
+        updateBusyMode = null;
+        syncUpdateButtons();
+      }
+    }
+  }
+
   // Event bindings
   const tabButtons = Array.from(shadow.querySelectorAll<HTMLButtonElement>('[data-dr-tab]'));
   tabButtons.forEach((btn, idx) => {
@@ -798,6 +1466,82 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   $('dr-settings-form')?.addEventListener('submit', (ev) => { handleSaveSettings(ev); });
   $('dr-btn-trust-add')?.addEventListener('click', () => { addWorkspaceTrust(); });
 
+  $('dr-version-pill')?.addEventListener('click', () => {
+    const triggerEl = $<HTMLButtonElement>('dr-version-pill');
+    const pending = cachedUpdateState?.pendingReleaseNotes || null;
+    if (pending?.toVersion) {
+      autoPromptedReleaseVersion = pending.toVersion;
+      void releaseNotesModal.open({
+        mode: 'whats-new',
+        pending,
+        triggerEl,
+      });
+      return;
+    }
+    const previewEntry = buildAvailablePreviewEntry(cachedUpdateState);
+    void releaseNotesModal.open({
+      mode: 'history',
+      initialVersion: previewEntry?.version,
+      previewEntry,
+      triggerEl,
+    });
+  });
+
+  $('dr-banner-install')?.addEventListener('click', () => { void handleApplyUpdate(); });
+  $('dr-banner-notes')?.addEventListener('click', () => {
+    const triggerEl = $<HTMLButtonElement>('dr-banner-notes');
+    const previewEntry = buildAvailablePreviewEntry(cachedUpdateState);
+    void releaseNotesModal.open({
+      mode: 'history',
+      initialVersion: cachedUpdateState?.latestVersion || previewEntry?.version,
+      previewEntry,
+      triggerEl,
+    });
+  });
+  $('dr-banner-dismiss')?.addEventListener('click', () => {
+    dismissedBannerVersion = String(cachedUpdateState?.latestVersion || '').trim();
+    const banner = $('dr-update-banner');
+    if (!banner) return;
+    const activeEl =
+      (shadow as any)?.activeElement ||
+      (typeof document !== 'undefined' ? document.activeElement : null);
+    const focusInBanner = Boolean(
+      activeEl &&
+      (activeEl === banner ||
+        activeEl === $('dr-banner-dismiss') ||
+        activeEl === $('dr-banner-install') ||
+        activeEl === $('dr-banner-notes') ||
+        (typeof (banner as any).contains === 'function' && (banner as any).contains(activeEl)))
+    );
+    banner.hidden = true;
+    if (focusInBanner) {
+      const versionPill = $<HTMLElement>('dr-version-pill');
+      if (
+        versionPill &&
+        (versionPill as any).isConnected !== false &&
+        typeof versionPill.focus === 'function'
+      ) {
+        try {
+          versionPill.focus();
+        } catch {
+          // 忽略模拟环境聚焦异常
+        }
+      }
+    }
+  });
+
+  $('dr-btn-check-update')?.addEventListener('click', () => { void handleCheckUpdate(); });
+  $('dr-btn-apply-update')?.addEventListener('click', () => { void handleApplyUpdate(); });
+  $('dr-btn-release-notes')?.addEventListener('click', () => {
+    const triggerEl = $<HTMLButtonElement>('dr-btn-release-notes');
+    const previewEntry = buildAvailablePreviewEntry(cachedUpdateState);
+    void releaseNotesModal.open({
+      mode: 'history',
+      previewEntry,
+      triggerEl,
+    });
+  });
+
   const offSettings = typeof options.onEvent === 'function'
     ? options.onEvent('settings_updated', (payload) => {
         if (unmounted || !payload?.settings) return;
@@ -806,7 +1550,28 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
       })
     : null;
 
+  const offUpdateState = typeof options.onEvent === 'function'
+    ? options.onEvent('update_state_changed', (payload) => {
+        if (unmounted) return;
+        const nextState = payload?.updateState || (payload && typeof payload.status === 'string' ? payload : null);
+        if (!nextState) return;
+        updateStateSeq += 1;
+        const isRestartFallback =
+          nextState.status === 'completed' &&
+          nextState.restarted === false &&
+          nextState.needsManualRefresh === true;
+        const suppressAutoModal =
+          updateBusyMode === 'installing' ||
+          (!isRestartFallback &&
+            (willSelfRestartPending ||
+              (nextState.status === 'completed' &&
+                (nextState.restarted === true || nextState.needsManualRefresh === false))));
+        applyUpdateState(nextState, { allowAutoModal: !suppressAutoModal });
+      })
+    : null;
+
   setTab(activeTab);
+  renderUpdateState(cachedUpdateState);
   refreshStateAndRuns();
 
   return () => {
@@ -814,6 +1579,9 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     if (toastTimer) clearTimeout(toastTimer);
     if (doctorDelayTimer) clearTimeout(doctorDelayTimer);
     if (runsDelayTimer) clearTimeout(runsDelayTimer);
+    if (updateDelayTimer) clearTimeout(updateDelayTimer);
     if (typeof offSettings === 'function') offSettings();
+    if (typeof offUpdateState === 'function') offUpdateState();
+    releaseNotesModal.unmount();
   };
 }

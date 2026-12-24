@@ -10,7 +10,12 @@ import {
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { getPluginDataDir, PLUGIN_ID } from './plugin-meta.mjs';
+import {
+  getPluginDataDir,
+  PLUGIN_ID,
+  PLUGIN_REPOSITORY
+} from './plugin-meta.mjs';
+import { isBlockedUpstreamRepo } from './release-package.mjs';
 import { DEFAULT_ROUTING, sanitizeRouting } from './swarm-routing.mjs';
 import { parseLosslessJson } from './checked-json.mjs';
 
@@ -41,11 +46,19 @@ export const DEFAULT_CAT_RIDE_DRAGON = Object.freeze({
   syncBlueprint: false,
 });
 
+export const DEFAULT_AUTO_UPDATE = Object.freeze({
+  autoCheckOnStart: true,
+  autoInstallOnIdle: false,
+  checkIntervalHours: 6,
+  repository: PLUGIN_REPOSITORY,
+});
+
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: 1,
   pluginId: PLUGIN_ID,
   enabled: true,
   geminiModel: 'gemini-3-pro',
+  autoUpdate: DEFAULT_AUTO_UPDATE,
   dailyReview: Object.freeze({
     minSubstantiveFiles: 3,
     minChangedLines: 60,
@@ -108,6 +121,81 @@ function sanitizeSafeString(raw, fallback, maxLen = 256) {
   if (DRAGON_CONTROL_CHAR_RE.test(trimmed)) return fallback;
   if (trimmed.length > maxLen) return trimmed.slice(0, maxLen);
   return trimmed;
+}
+
+const AUTO_UPDATE_REPO_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
+
+function sanitizeAutoUpdateRepository(raw) {
+  if (typeof raw !== 'string') return PLUGIN_REPOSITORY;
+  if (DRAGON_CONTROL_CHAR_RE.test(raw)) return PLUGIN_REPOSITORY;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return PLUGIN_REPOSITORY;
+  if (/\s/.test(trimmed) || /[?#\\@%]/.test(trimmed)) return PLUGIN_REPOSITORY;
+
+  let candidate = trimmed.replace(/^git\+(?=https?:\/\/)/i, '');
+
+  if (candidate.includes('://')) {
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return PLUGIN_REPOSITORY;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return PLUGIN_REPOSITORY;
+    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) {
+      return PLUGIN_REPOSITORY;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'github.com' && host !== 'www.github.com') return PLUGIN_REPOSITORY;
+    const rawPath = candidate.replace(/^https?:\/\/[^/]+/i, '');
+    if (
+      !rawPath.startsWith('/') ||
+      rawPath.includes('//') ||
+      rawPath.split('/').some((seg) => seg === '.' || seg === '..')
+    ) {
+      return PLUGIN_REPOSITORY;
+    }
+    candidate = rawPath.replace(/^\/+/, '');
+  }
+
+  const slug = candidate
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+
+  if (!slug || slug.length > 128 || !AUTO_UPDATE_REPO_SLUG_RE.test(slug)) return PLUGIN_REPOSITORY;
+  const [owner, repo] = slug.split('/');
+  if (
+    owner === '.' ||
+    owner === '..' ||
+    repo === '.' ||
+    repo === '..' ||
+    /\.git$/i.test(repo)
+  ) {
+    return PLUGIN_REPOSITORY;
+  }
+  return slug;
+}
+
+function sanitizeAutoUpdate(raw) {
+  const au = isPlainObject(raw) ? raw : {};
+  const repository = sanitizeAutoUpdateRepository(au.repository);
+  const autoCheckOnStart = typeof au.autoCheckOnStart === 'boolean'
+    ? au.autoCheckOnStart
+    : DEFAULT_AUTO_UPDATE.autoCheckOnStart;
+  const rawInterval = au.checkIntervalHours;
+  const checkIntervalHours = (typeof rawInterval === 'number' || (typeof rawInterval === 'string' && rawInterval.trim() !== ''))
+    ? clampInt(rawInterval, 1, 168, DEFAULT_AUTO_UPDATE.checkIntervalHours)
+    : DEFAULT_AUTO_UPDATE.checkIntervalHours;
+  const rawAutoInstall = typeof au.autoInstallOnIdle === 'boolean'
+    ? au.autoInstallOnIdle
+    : DEFAULT_AUTO_UPDATE.autoInstallOnIdle;
+  const autoInstallOnIdle = isBlockedUpstreamRepo(repository) ? false : rawAutoInstall;
+  return {
+    autoCheckOnStart,
+    autoInstallOnIdle,
+    checkIntervalHours,
+    repository,
+  };
 }
 
 function sanitizeDenyGlobs(raw) {
@@ -191,6 +279,7 @@ export function sanitizeSettings(rawInput) {
     pluginId: PLUGIN_ID,
     enabled: merged.enabled !== false,
     geminiModel,
+    autoUpdate: sanitizeAutoUpdate(merged.autoUpdate),
     dailyReview: {
       minSubstantiveFiles: clampInt(dailyReviewIn.minSubstantiveFiles, 1, 50, DEFAULT_SETTINGS.dailyReview.minSubstantiveFiles),
       minChangedLines: clampInt(dailyReviewIn.minChangedLines, 1, 5000, DEFAULT_SETTINGS.dailyReview.minChangedLines),

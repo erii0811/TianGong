@@ -12,8 +12,17 @@ import { readEventWindow, swarmFields } from '../core/events.mjs';
 import { cachedCatalog, refreshCatalog } from '../core/host-catalog.mjs';
 import { isValidModel, DEFAULT_ROUTING } from '../core/swarm-routing.mjs';
 import { PLUGIN_META, PLUGIN_VERSION, getPluginDataDir, requirePlainPath, safeSignalIdentifier } from '../core/plugin-meta.mjs';
+import { isBlockedUpstreamRepo } from '../core/release-package.mjs';
 import { resolveEffectivePolicy } from '../core/project-policy.mjs';
 import { cloneDefaults, loadSettings, saveSettings } from '../core/settings.mjs';
+import {
+  acknowledgeReleaseNotes,
+  parseRepositorySlug,
+  readRecentReleaseNotes,
+  readUpdateState,
+  runUpdateCheck,
+  runUpdateInstall,
+} from '../core/updater.mjs';
 import { workspaceHash } from '../core/workspace-key.mjs';
 import { setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
 import { readTrustStore, setTrustEntry } from '../../packages/cat-ride-dragon/src/store.mjs';
@@ -80,10 +89,49 @@ export function createDragonPanelRpc({
   knownWorkspaces = [],
   getCatalog = refreshCatalog,
   getMode,
+  updaterDeps = null,
+  fetchImpl = null,
+  isBusyFn = null,
+  onRequestSelfRestart = null,
+  onUpdateStateWritten = null,
 } = {}) {
   const resolvedDataDir = getPluginDataDir(dataDir);
   const getSettings = () => loadSettings({ dataDir: resolvedDataDir });
+  const updater = {
+    readUpdateState: updaterDeps?.readUpdateState || readUpdateState,
+    runUpdateCheck: updaterDeps?.runUpdateCheck || runUpdateCheck,
+    runUpdateInstall: updaterDeps?.runUpdateInstall || runUpdateInstall,
+    readRecentReleaseNotes: updaterDeps?.readRecentReleaseNotes || readRecentReleaseNotes,
+    acknowledgeReleaseNotes: updaterDeps?.acknowledgeReleaseNotes || acknowledgeReleaseNotes,
+    parseRepositorySlug: updaterDeps?.parseRepositorySlug || parseRepositorySlug,
+  };
+  const effectiveFetchImpl = fetchImpl || updaterDeps?.fetchImpl || undefined;
+  const effectiveIsBusyFn = isBusyFn || updaterDeps?.isBusyFn || undefined;
+  const effectiveOnRequestSelfRestart = onRequestSelfRestart || updaterDeps?.onRequestSelfRestart || undefined;
+  const effectiveOnUpdateStateWritten = onUpdateStateWritten || updaterDeps?.onUpdateStateWritten || updaterDeps?.onStateWritten || null;
   let choices = [];
+  function checkAutoUpdate(patch) {
+    if (!Object.hasOwn(patch, 'autoUpdate') || patch.autoUpdate === undefined) return;
+    const au = patch.autoUpdate;
+    if (!isPlainObject(au)) {
+      throw createInvalidParamsError('自动更新配置必须是对象。');
+    }
+    if (Object.hasOwn(au, 'repository') && au.repository !== undefined) {
+      if (typeof au.repository !== 'string' || !au.repository.trim()) {
+        throw createInvalidParamsError('发行仓库标识不能为空。');
+      }
+      if (isBlockedUpstreamRepo(au.repository)) {
+        throw createInvalidParamsError('禁止将上游原版天工仓库配置为龙骑士更新源。');
+      }
+      const parsed = updater.parseRepositorySlug(au.repository);
+      if (!parsed) {
+        throw createInvalidParamsError('发行仓库标识格式无效，请使用合法的 owner/repo 格式。');
+      }
+      if (isBlockedUpstreamRepo(parsed.slug)) {
+        throw createInvalidParamsError('禁止将上游原版天工仓库配置为龙骑士更新源。');
+      }
+    }
+  }
   function checkRouting(patch) {
     const current = getSettings().modules.quotaGuard.modelRouting;
     if (Object.hasOwn(patch, 'modelRouting') && Object.hasOwn(patch.modules?.quotaGuard || {}, 'modelRouting')) {
@@ -146,6 +194,22 @@ export function createDragonPanelRpc({
     }
   }
 
+  function notifyUpdateStateChanged(state) {
+    if (typeof effectiveOnUpdateStateWritten === 'function' && state) {
+      try {
+        effectiveOnUpdateStateWritten(state);
+      } catch { /* Fail-Open */ }
+    }
+  }
+
+  function readPreservedUpdateState() {
+    const diskState = updater.readUpdateState({ dataDir: resolvedDataDir });
+    if (diskState?.status === 'completed' && diskState.currentVersion) {
+      return diskState;
+    }
+    return updater.readUpdateState({ dataDir: resolvedDataDir, currentVersion: version });
+  }
+
   async function dispatch(method, params = {}) {
     if (dragonCoreRpc.handles(method)) {
       return dragonCoreRpc.dispatch(method, params);
@@ -158,6 +222,7 @@ export function createDragonPanelRpc({
       const runsSummary = await dragonCoreRpc.diagnostics();
       const bridge = typeof getBridgeStatus === 'function' ? getBridgeStatus() : {};
       const coexistence = { ...detectCoexistingCdpManagers(), mode: getMode?.() };
+      const updateState = readPreservedUpdateState();
       return {
         ok: true,
         plugin: {
@@ -165,6 +230,7 @@ export function createDragonPanelRpc({
           version,
         },
         settings,
+        updateState,
         modelCatalog: choices,
         trustedWorkspaces: trusted,
         doctorWorkspaces: listDoctorWorkspaces(),
@@ -192,6 +258,7 @@ export function createDragonPanelRpc({
       } else {
         patch = params;
       }
+      checkAutoUpdate(patch);
       checkRouting(patch);
       const saved = saveSettings(patch, { dataDir: resolvedDataDir });
       notifySettingsChanged(saved);
@@ -208,10 +275,90 @@ export function createDragonPanelRpc({
       if (!isPlainObject(params) || params.confirmOverwrite !== true || !isPlainObject(params.settings)) {
         throw createInvalidParamsError('导入配置需要 confirmOverwrite=true 及合法的非数组 settings 对象。');
       }
+      checkAutoUpdate(params.settings);
       checkRouting(params.settings);
       const saved = saveSettings(params.settings, { dataDir: resolvedDataDir, replace: true });
       notifySettingsChanged(saved);
       return { ok: true, settings: saved };
+    }
+
+    if (method === 'panel.checkUpdate') {
+      if (!isPlainObject(params)) {
+        throw createInvalidParamsError('checkUpdate 参数必须是对象。');
+      }
+      const updateState = await updater.runUpdateCheck({
+        dataDir: resolvedDataDir,
+        pluginRoot,
+        settings: getSettings(),
+        currentVersion: version,
+        force: Boolean(params.force),
+        ...(effectiveFetchImpl ? { fetchImpl: effectiveFetchImpl } : {}),
+        onStateWritten: notifyUpdateStateChanged,
+      });
+      return { ok: true, updateState };
+    }
+
+    if (method === 'panel.applyUpdate') {
+      if (!isPlainObject(params)) {
+        throw createInvalidParamsError('applyUpdate 参数必须是对象。');
+      }
+      const res = await updater.runUpdateInstall({
+        dataDir: resolvedDataDir,
+        pluginRoot,
+        settings: getSettings(),
+        currentVersion: version,
+        triggerSource: 'manual',
+        force: Boolean(params.force),
+        ...(effectiveFetchImpl ? { fetchImpl: effectiveFetchImpl } : {}),
+        ...(effectiveIsBusyFn ? { isBusyFn: effectiveIsBusyFn } : {}),
+        ...(effectiveOnRequestSelfRestart ? { onRequestSelfRestart: effectiveOnRequestSelfRestart } : {}),
+        deferRestartMs: typeof updaterDeps?.deferRestartMs === 'number' ? updaterDeps.deferRestartMs : 350,
+        onStateWritten: (st) => {
+          if (st?.status === 'completed' && !st.needsManualRefresh) return;
+          notifyUpdateStateChanged(st);
+        },
+      });
+      return {
+        ok: Boolean(res?.ok),
+        applied: Boolean(res?.applied),
+        willSelfRestart: Boolean(res?.willSelfRestart),
+        updateState: res?.updateState,
+        ...(res?.error ? { error: res.error } : {}),
+      };
+    }
+
+    if (method === 'panel.getReleaseNotes') {
+      if (!isPlainObject(params)) {
+        throw createInvalidParamsError('getReleaseNotes 参数必须是对象。');
+      }
+      const notes = updater.readRecentReleaseNotes({
+        dataDir: resolvedDataDir,
+        pluginRoot,
+        currentVersion: version,
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      });
+      return {
+        ok: true,
+        currentVersion: notes.currentVersion,
+        pendingReleaseNotes: notes.pendingReleaseNotes,
+        entries: notes.entries,
+        highlightVersions: notes.highlightVersions,
+        releaseUrl: notes.releaseUrl,
+      };
+    }
+
+    if (method === 'panel.ackUpdateNotes') {
+      if (!isPlainObject(params) || (params.version !== undefined && typeof params.version !== 'string')) {
+        throw createInvalidParamsError('ackUpdateNotes 参数无效，version 须为字符串。');
+      }
+      const prev = readPreservedUpdateState();
+      const updateState = updater.acknowledgeReleaseNotes({
+        dataDir: resolvedDataDir,
+        version: typeof params.version === 'string' ? params.version : '',
+        currentVersion: (prev?.status === 'completed' && prev.currentVersion) ? prev.currentVersion : version,
+        onStateWritten: notifyUpdateStateChanged,
+      });
+      return { ok: true, updateState };
     }
 
     if (method === 'policy.getEffective') {
@@ -316,6 +463,18 @@ export function createDragonPanelRpc({
       const settings = getSettings();
       const runsSummary = await dragonCoreRpc.diagnostics();
       const crdSummary = summarizeCatRideDragonForDiagnostics(settings);
+      const updateState = readPreservedUpdateState();
+      const autoUpdateSummary = {
+        currentVersion: safeSignalIdentifier(updateState?.currentVersion || version, 64),
+        latestVersion: safeSignalIdentifier(updateState?.latestVersion || '', 64),
+        status: safeSignalIdentifier(updateState?.status || 'idle', 32) || 'idle',
+        lastCheckedAt: Number(updateState?.lastCheckedAt) || 0,
+        lastUpdatedAt: Number(updateState?.lastUpdatedAt) || 0,
+        canInstall: Boolean(updateState?.canInstall),
+        autoCheckOnStart: settings?.autoUpdate?.autoCheckOnStart !== false,
+        autoInstallOnIdle: Boolean(settings?.autoUpdate?.autoInstallOnIdle),
+        checkIntervalHours: Number(settings?.autoUpdate?.checkIntervalHours) || 6,
+      };
       const recentEvents = (readEventWindow({ dataDir: resolvedDataDir })?.events || [])
         .slice(-20)
         .map((ev) => ({
@@ -347,6 +506,7 @@ export function createDragonPanelRpc({
             catRideDragon: crdSummary,
           },
         },
+        autoUpdate: autoUpdateSummary,
         modules: {
           catRideDragon: {
             runs: runsSummary,

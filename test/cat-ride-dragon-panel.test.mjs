@@ -1,13 +1,32 @@
 import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import test from 'node:test';
-import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { panelFixture, withPanelSidecar } from './helpers/m2-panel.mjs';
 import { createCatRideDragonRpc } from '../src/sidecar/cat-ride-dragon-rpc.mjs';
 import { countsForRuns, createDragonRunReader } from '../src/sidecar/cat-ride-dragon-runs.mjs';
-import { saveSettings } from '../src/core/settings.mjs';
+import { createControlServer } from '../src/sidecar/control-server.mjs';
+import { createDragonPanelRpc } from '../src/sidecar/dragon-panel-rpc.mjs';
+import { isManagedSidecarEntry, startSidecar } from '../src/sidecar/main.mjs';
+import { runCatDragonCli } from '../src/cli/catdragon-cli.mjs';
+import { isPidAlive } from '../src/core/atomic-fs.mjs';
+import { PLUGIN_DISPLAY_NAME, PLUGIN_REPOSITORY, SIDECAR_ID } from '../src/core/plugin-meta.mjs';
+import {
+  DEPLOY_FILES,
+  FORK_ORIGIN,
+  FORK_SCHEMA_VERSION,
+  PACKAGE_ID,
+  releaseBundleFilename,
+  releaseChecksumFilename,
+  sha256Hex,
+} from '../src/core/release-package.mjs';
+import { loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { checkDispatchReadiness } from '../packages/cat-ride-dragon/src/doctor.mjs';
 import { getLockPath } from '../packages/cat-ride-dragon/src/lock.mjs';
@@ -419,4 +438,1080 @@ test('M3 Doctor never assumes the first workspace or publishes a stale selection
   assert.equal((await probe(selected)).dispatchReady, null);
   assert.equal((await probe(selected)).workspaceKey, '');
   assert.equal(calls.at(-1), '');
+});
+
+function createUpdaterSandbox(t, prefix = 'dr-r3-updater-') {
+  const baseRoot = (() => {
+    try {
+      return realpathSync.native(tmpdir());
+    } catch {
+      return tmpdir();
+    }
+  })();
+  const base = mkdtempSync(join(baseRoot, prefix));
+  const cleanups = [];
+  t.after(async () => {
+    for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+      try {
+        await cleanups[i]();
+      } catch { /* ignore */ }
+    }
+    rmSync(base, { recursive: true, force: true, maxRetries: 4 });
+    assert.ok(!existsSync(base), 'R3 temp sandbox must be removed after resource teardown');
+  });
+  return {
+    base,
+    defer(fn) {
+      cleanups.push(fn);
+    },
+  };
+}
+
+async function waitForCondition(predicate, timeoutMs = 2500, intervalMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(await predicate());
+}
+
+function seedInstalledPlugin(pluginRoot, version = '0.4.1') {
+  mkdirSync(pluginRoot, { recursive: true });
+  writeFileSync(
+    join(pluginRoot, 'plugin.json'),
+    `${JSON.stringify({
+      name: PACKAGE_ID,
+      displayName: PLUGIN_DISPLAY_NAME,
+      version,
+      repository: `https://github.com/${PLUGIN_REPOSITORY}`,
+      homepage: `https://github.com/${PLUGIN_REPOSITORY}`,
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  writeFileSync(
+    join(pluginRoot, 'CHANGELOG.md'),
+    `# 更新日志\n\n## v${version}（2026-12-20）\n\n当前版本摘要。\n\n### 修复\n- 既有基线版本\n`,
+    'utf8',
+  );
+}
+
+function createSyntheticReleaseFixture(targetVersion = '0.5.0', {
+  repository = PLUGIN_REPOSITORY,
+  notes = `### 新增\n- 龙骑士 v${targetVersion} 离线热更新验收包`,
+} = {}) {
+  const manifest = {
+    name: PACKAGE_ID,
+    displayName: PLUGIN_DISPLAY_NAME,
+    version: targetVersion,
+    repository: `https://github.com/${repository}`,
+    homepage: `https://github.com/${repository}`,
+  };
+  const files = {};
+  for (const rel of DEPLOY_FILES) {
+    let buf;
+    if (rel === 'plugin.json') {
+      buf = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    } else if (rel === 'hooks.json') {
+      buf = Buffer.from('{"hooks":{}}\n', 'utf8');
+    } else if (rel === 'sidecars/dragon-bridge/sidecar.json') {
+      buf = Buffer.from(`{"id":"${SIDECAR_ID}","version":"${targetVersion}"}\n`, 'utf8');
+    } else if (rel === 'CHANGELOG.md') {
+      buf = Buffer.from(
+        `# 更新日志\n\n## v${targetVersion}（2026-12-23）\n\n龙骑士 v${targetVersion} 更新摘要。\n\n${notes}\n\n## v0.4.1（2026-12-20）\n\n既有基线版本。\n`,
+        'utf8',
+      );
+    } else {
+      buf = Buffer.from(`// dragon-rider ${rel} v${targetVersion}\n`, 'utf8');
+    }
+    files[rel] = {
+      encoding: 'base64',
+      size: buf.length,
+      sha256: sha256Hex(buf),
+      content: buf.toString('base64'),
+    };
+  }
+  const bundle = {
+    schemaVersion: 1,
+    id: PACKAGE_ID,
+    displayName: PLUGIN_DISPLAY_NAME,
+    forkOrigin: FORK_ORIGIN,
+    forkSchemaVersion: FORK_SCHEMA_VERSION,
+    repository,
+    version: targetVersion,
+    createdAt: '2026-12-23T00:00:00.000Z',
+    files,
+  };
+  const gzBytes = gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'));
+  const shaHex = sha256Hex(gzBytes);
+  const bundleName = releaseBundleFilename(targetVersion);
+  const checksumName = releaseChecksumFilename(targetVersion);
+  const checksumText = `${shaHex}  ${bundleName}\n`;
+  return { bundle, gzBytes, shaHex, bundleName, checksumName, checksumText, notes };
+}
+
+function makeMockHttpResponse({ status = 200, body = '', headers = {}, url = '' } = {}) {
+  const buf = Buffer.isBuffer(body)
+    ? body
+    : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    url,
+    headers: {
+      get: (name) => headerMap.get(String(name).toLowerCase()) ?? null,
+    },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+    async text() {
+      return buf.toString('utf8');
+    },
+    async json() {
+      return JSON.parse(buf.toString('utf8'));
+    },
+  };
+}
+
+function createOfflineReleaseFetch(release, {
+  repository = PLUGIN_REPOSITORY,
+  targetVersion = '0.5.0',
+  calls = [],
+  allowLoopback = false,
+  apiStatus = 200,
+} = {}) {
+  const apiUrl = `https://api.github.com/repos/${repository}/releases/latest`;
+  const tag = `v${targetVersion}`;
+  const downloadBase = `https://github.com/${repository}/releases/download/${tag}/`;
+  const bundleUrl = downloadBase + release.bundleName;
+  const checksumUrl = downloadBase + release.checksumName;
+
+  return async (rawUrl, init = {}) => {
+    const url = String(rawUrl);
+    calls.push({ url, method: init?.method || 'GET' });
+    if (allowLoopback && /^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
+      return globalThis.fetch(url, init);
+    }
+    if (url === apiUrl) {
+      if (apiStatus !== 200) {
+        return makeMockHttpResponse({ status: apiStatus, body: { message: 'rate limit' }, url });
+      }
+      return makeMockHttpResponse({
+        status: 200,
+        url,
+        headers: { 'content-type': 'application/json' },
+        body: {
+          tag_name: tag,
+          draft: false,
+          prerelease: false,
+          published_at: '2026-12-23T01:00:00Z',
+          body: release.notes,
+          assets: [
+            { name: release.bundleName, state: 'uploaded', browser_download_url: bundleUrl },
+            { name: release.checksumName, state: 'uploaded', browser_download_url: checksumUrl },
+          ],
+        },
+      });
+    }
+    if (url === `https://github.com/${repository}/releases/latest`) {
+      return makeMockHttpResponse({ status: 500, body: 'unavailable', url });
+    }
+    if (url === checksumUrl) {
+      return makeMockHttpResponse({ status: 200, body: release.checksumText, url });
+    }
+    if (url === bundleUrl) {
+      return makeMockHttpResponse({ status: 200, body: release.gzBytes, url });
+    }
+    throw new Error(`Unexpected offline fetch URL: ${url}`);
+  };
+}
+
+test('R3 panel_update_rpcs: getState, saveSettings upstream guard, update RPCs, suppressed pre-restart broadcast & diagnostics', async t => {
+  const { base, defer } = createUpdaterSandbox(t, 'dr-r3-rpc-');
+  const dataDir = join(base, 'data');
+  const pluginRoot = join(base, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  seedInstalledPlugin(pluginRoot, '0.4.1');
+
+  const release = createSyntheticReleaseFixture('0.5.0');
+  const fetchCalls = [];
+  const fetchImpl = createOfflineReleaseFetch(release, { calls: fetchCalls, targetVersion: '0.5.0' });
+  const writtenStates = [];
+  const restartEvents = [];
+
+  const panelRpc = createDragonPanelRpc({
+    dataDir,
+    pluginRoot,
+    version: '0.4.1',
+    fetchImpl,
+    isBusyFn: async () => false,
+    onUpdateStateWritten: (st) => {
+      writtenStates.push({ ...st });
+    },
+    onRequestSelfRestart: async (info) => {
+      restartEvents.push({
+        at: Date.now(),
+        lockExists: existsSync(join(dataDir, 'update.lock')),
+        fromVersion: info.fromVersion,
+        toVersion: info.toVersion,
+      });
+      return { restarted: true };
+    },
+  });
+
+  // 1. panel.getState exposes updateState
+  const stateRes = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(stateRes.ok, true);
+  assert.equal(stateRes.updateState.forkOrigin, FORK_ORIGIN);
+  assert.equal(stateRes.updateState.currentVersion, '0.4.1');
+  assert.equal(stateRes.updateState.status, 'idle');
+
+  // 2. panel.saveSettings validates autoUpdate & blocks jlxzl/TianGong variants
+  for (const invalidAutoUpdate of [null, [], 'bad', 123]) {
+    await assert.rejects(
+      panelRpc.dispatch('panel.saveSettings', { autoUpdate: invalidAutoUpdate }),
+      { code: 'INVALID_PARAMS' },
+    );
+  }
+  for (const badRepo of [
+    '',
+    '   ',
+    'invalid-slug',
+    'owner/repo?token=1',
+    'jlxzl/TianGong',
+    'JLXZL/tiangong',
+    'https://github.com/jlxzl/TianGong',
+    'https://github.com/jlxzl/TianGong.git',
+    'git+https://www.github.com/jlxzl/TianGong/',
+  ]) {
+    await assert.rejects(
+      panelRpc.dispatch('panel.saveSettings', { patch: { autoUpdate: { repository: badRepo } } }),
+      { code: 'INVALID_PARAMS' },
+    );
+  }
+  assert.equal(loadSettings({ dataDir }).autoUpdate.repository, PLUGIN_REPOSITORY);
+  for (const upstreamVariant of [
+    'https://api.github.com/repos/jlxzl/TianGong',
+    'github:jlxzl/TianGong',
+    'git@github.com:jlxzl/TianGong.git',
+  ]) {
+    await assert.rejects(
+      panelRpc.dispatch('panel.saveSettings', { patch: { autoUpdate: { repository: upstreamVariant } } }),
+      (err) => err?.code === 'INVALID_PARAMS' && /禁止将上游原版天工仓库/.test(String(err?.message || '')),
+    );
+  }
+  await assert.rejects(
+    panelRpc.dispatch('panel.importSettings', {
+      confirmOverwrite: true,
+      settings: { autoUpdate: { repository: 'jlxzl/TianGong' } },
+    }),
+    { code: 'INVALID_PARAMS' },
+  );
+  assert.equal(loadSettings({ dataDir }).autoUpdate.repository, PLUGIN_REPOSITORY);
+
+  const saved = await panelRpc.dispatch('panel.saveSettings', {
+    settings: {
+      autoUpdate: {
+        autoCheckOnStart: true,
+        autoInstallOnIdle: true,
+        checkIntervalHours: 12,
+        repository: 'erii0811/TianGong',
+      },
+    },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.settings.autoUpdate.autoInstallOnIdle, true);
+  assert.equal(saved.settings.autoUpdate.checkIntervalHours, 12);
+  assert.equal(saved.settings.autoUpdate.repository, 'erii0811/TianGong');
+
+  // 3. panel.checkUpdate fetches and broadcasts updateState
+  writtenStates.length = 0;
+  const checkRes = await panelRpc.dispatch('panel.checkUpdate', { force: true });
+  assert.equal(checkRes.ok, true);
+  assert.equal(checkRes.updateState.status, 'available');
+  assert.equal(checkRes.updateState.latestVersion, '0.5.0');
+  assert.equal(checkRes.updateState.canInstall, true);
+  assert.ok(writtenStates.some((s) => s.status === 'available' && s.latestVersion === '0.5.0'));
+
+  // 4. panel.applyUpdate defers self-restart (350ms) and suppresses pre-restart completed broadcast
+  writtenStates.length = 0;
+  const applyStartedAt = Date.now();
+  const applyRes = await panelRpc.dispatch('panel.applyUpdate', { force: false });
+  assert.equal(applyRes.ok, true);
+  assert.equal(applyRes.applied, true);
+  assert.equal(applyRes.willSelfRestart, true);
+  assert.equal(applyRes.updateState.status, 'completed');
+  assert.equal(applyRes.updateState.currentVersion, '0.5.0');
+  assert.equal(applyRes.updateState.needsManualRefresh, false);
+  assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.5.0');
+  assert.equal(restartEvents.length, 0, 'self-restart must be deferred by deferRestartMs');
+  assert.ok(writtenStates.some((s) => s.status === 'installing'));
+  assert.ok(!writtenStates.some((s) => s.status === 'completed'), 'pre-restart completed must not broadcast');
+
+  const restarted = await waitForCondition(() => restartEvents.length === 1, 2000);
+  assert.equal(restarted, true, 'deferred onRequestSelfRestart should fire');
+  assert.ok(restartEvents[0].at - applyStartedAt >= 250, 'deferRestartMs should delay self-restart');
+  assert.equal(restartEvents[0].lockExists, false, 'update.lock must be released before self-restart');
+  assert.equal(restartEvents[0].fromVersion, '0.4.1');
+  assert.equal(restartEvents[0].toVersion, '0.5.0');
+  assert.ok(!writtenStates.some((s) => s.status === 'completed'), 'completed with needsManualRefresh=false stays suppressed');
+
+  // 5. panel.getReleaseNotes returns structured release notes & pending highlight
+  const notesRes = await panelRpc.dispatch('panel.getReleaseNotes', { limit: 5 });
+  assert.equal(notesRes.ok, true);
+  assert.equal(notesRes.currentVersion, '0.4.1');
+  assert.equal(notesRes.pendingReleaseNotes?.toVersion, '0.5.0');
+  assert.ok(notesRes.entries.some((e) => e.version === '0.5.0'));
+  assert.ok(notesRes.highlightVersions.includes('0.5.0'));
+  assert.match(notesRes.releaseUrl, /^https:\/\/github\.com\/erii0811\/TianGong\//);
+
+  // 6. panel.ackUpdateNotes clears pendingReleaseNotes and broadcasts update_state_changed
+  writtenStates.length = 0;
+  const ackRes = await panelRpc.dispatch('panel.ackUpdateNotes', { version: '0.5.0' });
+  assert.equal(ackRes.ok, true);
+  assert.equal(ackRes.updateState.lastSeenReleaseNotesVersion, '0.5.0');
+  assert.equal(ackRes.updateState.pendingReleaseNotes, null);
+  assert.equal(writtenStates.length, 1);
+  assert.equal(writtenStates[0].pendingReleaseNotes, null);
+
+  // 7. panel.exportDiagnostics includes strict redacted autoUpdate summary
+  const diagRes = await panelRpc.dispatch('panel.exportDiagnostics', {});
+  assert.equal(diagRes.ok, true);
+  assert.deepEqual(Object.keys(diagRes.diagnostics.autoUpdate).sort(), [
+    'autoCheckOnStart',
+    'autoInstallOnIdle',
+    'canInstall',
+    'checkIntervalHours',
+    'currentVersion',
+    'lastCheckedAt',
+    'lastUpdatedAt',
+    'latestVersion',
+    'status',
+  ]);
+  assert.equal(diagRes.diagnostics.autoUpdate.autoInstallOnIdle, true);
+  assert.equal(diagRes.diagnostics.autoUpdate.checkIntervalHours, 12);
+  const diagText = readFileSync(diagRes.filePath, 'utf8');
+  assert.ok(!diagText.includes(pluginRoot));
+  assert.ok(!diagText.includes(dataDir));
+  assert.ok(!diagText.includes('erii0811/TianGong'));
+
+  // 8. startSidecar broadcasts update_state_changed to CDP bridge & deduplicates via fingerprint
+  const broadcasts = [];
+  const configDir = join(base, 'config');
+  const workspace = join(base, 'ws');
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  const sidecarDataDir = join(base, 'sidecar-data');
+  const sidecarPluginRoot = join(base, 'sidecar-plugin');
+  mkdirSync(sidecarDataDir, { recursive: true });
+  seedInstalledPlugin(sidecarPluginRoot, '0.4.1');
+  const sidecar = await startSidecar({
+    dataDir: sidecarDataDir,
+    pluginRoot: sidecarPluginRoot,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: true,
+    enableCdp: true,
+    enableAutoUpdate: false,
+    activationPollMs: 60_000,
+    updaterFetchImpl: fetchImpl,
+    bridgeFactory: () => ({
+      start() {},
+      stop() {},
+      getStatus: () => ({ connected: true, attachedTargets: 1, cdpPort: null }),
+      broadcast(event, payload) {
+        broadcasts.push({ event, payload });
+      },
+    }),
+  });
+  defer(() => sidecar.shutdown());
+
+  const rpcCheck = await sidecar.rpc.dispatch('panel.checkUpdate', { force: true });
+  assert.equal(rpcCheck.ok, true);
+  assert.equal(rpcCheck.updateState.status, 'available');
+  const updateEvents = broadcasts.filter((b) => b.event === 'update_state_changed');
+  assert.equal(updateEvents.length, 1);
+  assert.equal(updateEvents[0].payload.updateState.status, 'available');
+
+  // Wait past watcher 120ms debounce: identical state on disk must be deduplicated
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(broadcasts.filter((b) => b.event === 'update_state_changed').length, 1);
+
+  // 9. Regression (S3 #1): failed self-restart fallback (needsManualRefresh=true) under watchSettings=true
+  //    must broadcast completed ONCE and never regress currentVersion from 0.5.0 back to 0.4.1
+  const failRestartBroadcasts = [];
+  const failDataDir = join(base, 'sidecar-fail-restart-data');
+  const failPluginRoot = join(base, 'sidecar-fail-restart-plugin');
+  mkdirSync(failDataDir, { recursive: true });
+  seedInstalledPlugin(failPluginRoot, '0.4.1');
+  let failRestartCalled = false;
+  const sidecarFailRestart = await startSidecar({
+    dataDir: failDataDir,
+    pluginRoot: failPluginRoot,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: true,
+    enableCdp: true,
+    enableAutoUpdate: false,
+    activationPollMs: 60_000,
+    updaterFetchImpl: fetchImpl,
+    updaterIsBusyFn: async () => false,
+    onRequestSelfRestart: async () => {
+      failRestartCalled = true;
+      return { restarted: false };
+    },
+    bridgeFactory: () => ({
+      start() {},
+      stop() {},
+      getStatus: () => ({ connected: true, attachedTargets: 1, cdpPort: null }),
+      broadcast(event, payload) {
+        failRestartBroadcasts.push({ event, payload });
+      },
+    }),
+  });
+  defer(() => sidecarFailRestart.shutdown());
+
+  const failApplyRes = await sidecarFailRestart.rpc.dispatch('panel.applyUpdate', { force: false });
+  assert.equal(failApplyRes.ok, true);
+  assert.equal(failApplyRes.applied, true);
+  const failFallbackDone = await waitForCondition(
+    () => failRestartCalled && failRestartBroadcasts.some((b) => b.event === 'update_state_changed' && b.payload?.updateState?.status === 'completed'),
+    2500,
+  );
+  assert.equal(failFallbackDone, true, 'fallback needsManualRefresh=true must broadcast completed');
+  // Wait past 120ms watch(dataDir) debounce to confirm zero duplicate/regressed broadcast
+  await new Promise((r) => setTimeout(r, 260));
+  const failCompletedEvents = failRestartBroadcasts.filter(
+    (b) => b.event === 'update_state_changed' && b.payload?.updateState?.status === 'completed',
+  );
+  assert.equal(failCompletedEvents.length, 1, 'watch(dataDir) must deduplicate completed state without duplicate broadcast');
+  assert.equal(failCompletedEvents[0].payload.updateState.currentVersion, '0.5.0', 'currentVersion must not regress to 0.4.1');
+  assert.equal(failCompletedEvents[0].payload.updateState.needsManualRefresh, true);
+
+  // Regression (S3 #82): under needsManualRefresh=true, getState/exportDiagnostics/ackUpdateNotes
+  // must preserve completed disk currentVersion ('0.5.0') in RPC responses and on disk
+  const failStateRes = await sidecarFailRestart.rpc.dispatch('panel.getState', {});
+  assert.equal(failStateRes.updateState.status, 'completed');
+  assert.equal(failStateRes.updateState.currentVersion, '0.5.0');
+  assert.equal(failStateRes.updateState.needsManualRefresh, true);
+
+  const failDiagRes = await sidecarFailRestart.rpc.dispatch('panel.exportDiagnostics', {});
+  assert.equal(failDiagRes.diagnostics.autoUpdate.status, 'completed');
+  assert.equal(failDiagRes.diagnostics.autoUpdate.currentVersion, '0.5.0');
+
+  const failAckRes = await sidecarFailRestart.rpc.dispatch('panel.ackUpdateNotes', { version: '0.5.0' });
+  assert.equal(failAckRes.ok, true);
+  assert.equal(failAckRes.updateState.currentVersion, '0.5.0');
+  assert.equal(failAckRes.updateState.pendingReleaseNotes, null);
+  const failDiskState = JSON.parse(readFileSync(join(failDataDir, 'update-state.json'), 'utf8'));
+  assert.equal(failDiskState.currentVersion, '0.5.0', 'disk update-state.json must keep 0.5.0 after ackUpdateNotes');
+  assert.equal(failDiskState.pendingReleaseNotes, null);
+  const latestFailBroadcast = failRestartBroadcasts.filter((b) => b.event === 'update_state_changed').at(-1);
+  assert.equal(latestFailBroadcast?.payload?.updateState?.currentVersion, '0.5.0');
+
+  // 10. Regression (S3 #2): custom onRequestSelfRestart returning { restarted: true } under watchSettings=true
+  //     must never bypass suppression to broadcast completed to the old bridge across the 120ms watcher window
+  const customRestartBroadcasts = [];
+  const customDataDir = join(base, 'sidecar-custom-restart-data');
+  const customPluginRoot = join(base, 'sidecar-custom-restart-plugin');
+  mkdirSync(customDataDir, { recursive: true });
+  seedInstalledPlugin(customPluginRoot, '0.4.1');
+  let customRestartCalled = false;
+  const sidecarCustomRestart = await startSidecar({
+    dataDir: customDataDir,
+    pluginRoot: customPluginRoot,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: true,
+    enableCdp: true,
+    enableAutoUpdate: false,
+    activationPollMs: 60_000,
+    updaterFetchImpl: fetchImpl,
+    updaterIsBusyFn: async () => false,
+    onRequestSelfRestart: async () => {
+      customRestartCalled = true;
+      return { restarted: true };
+    },
+    bridgeFactory: () => ({
+      start() {},
+      stop() {},
+      getStatus: () => ({ connected: true, attachedTargets: 1, cdpPort: null }),
+      broadcast(event, payload) {
+        customRestartBroadcasts.push({ event, payload });
+      },
+    }),
+  });
+  defer(() => sidecarCustomRestart.shutdown());
+
+  const customApplyRes = await sidecarCustomRestart.rpc.dispatch('panel.applyUpdate', { force: false });
+  assert.equal(customApplyRes.ok, true);
+  assert.equal(customApplyRes.applied, true);
+  assert.equal(customApplyRes.willSelfRestart, true);
+  const customRestartDone = await waitForCondition(() => customRestartCalled, 2500);
+  assert.equal(customRestartDone, true);
+  await new Promise((r) => setTimeout(r, 260));
+  const customCompletedEvents = customRestartBroadcasts.filter(
+    (b) => b.event === 'update_state_changed' && b.payload?.updateState?.status === 'completed',
+  );
+  assert.equal(customCompletedEvents.length, 0, 'custom onRequestSelfRestart must not bypass completed broadcast suppression');
+});
+
+test('R3 passive_poller_gated: TianGong active keeps background updater silent, switching active enables polling and shutdown cleans up', async t => {
+  const { base, defer } = createUpdaterSandbox(t, 'dr-r3-poller-');
+  const configDir = join(base, 'config');
+  const dataDir = join(base, 'data');
+  const pluginRoot = join(base, 'plugin');
+  const workspace = join(base, 'ws');
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  seedInstalledPlugin(pluginRoot, '0.4.1');
+
+  // Install TianGong and keep it enabled (dragon-rider must stay passive)
+  const tgDir = join(configDir, 'plugins', 'tiangong');
+  mkdirSync(tgDir, { recursive: true });
+  writeFileSync(join(tgDir, 'plugin.json'), JSON.stringify({ name: 'tiangong' }));
+  const configFile = join(configDir, 'config.json');
+  const setTianGongEnabled = (enabled) => {
+    writeFileSync(configFile, JSON.stringify({ plugins: { tiangong: { enabled } } }));
+  };
+  setTianGongEnabled(true);
+
+  saveSettings({
+    enabled: true,
+    autoUpdate: {
+      autoCheckOnStart: true,
+      autoInstallOnIdle: false,
+      checkIntervalHours: 1,
+      repository: PLUGIN_REPOSITORY,
+    },
+  }, { dataDir });
+
+  const release = createSyntheticReleaseFixture('0.5.0');
+  const fetchCalls = [];
+  const fetchImpl = createOfflineReleaseFetch(release, { calls: fetchCalls, targetVersion: '0.5.0' });
+  const broadcasts = [];
+
+  const sidecar = await startSidecar({
+    dataDir,
+    pluginRoot,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: true,
+    enableCdp: true,
+    enableAutoUpdate: true,
+    activationPollMs: 60_000,
+    updaterStartupDelayMs: 25,
+    updaterPollIntervalMs: 40,
+    updaterFetchImpl: fetchImpl,
+    bridgeFactory: () => ({
+      start() {},
+      stop() {},
+      getStatus: () => ({ connected: false, attachedTargets: 0, cdpPort: null }),
+      broadcast(event, payload) {
+        broadcasts.push({ event, payload });
+      },
+    }),
+  });
+  defer(() => sidecar.shutdown());
+
+  // While TianGong is enabled: passive mode, 0 network requests, RPC returns 409
+  assert.equal(sidecar.currentMode().active, false);
+  assert.equal(sidecar.currentMode().reason, 'tiangong_enabled');
+  await new Promise((r) => setTimeout(r, 160));
+  assert.equal(fetchCalls.length, 0, 'passive mode must make zero updater network requests');
+
+  const passiveHttp = await fetch(`http://127.0.0.1:${sidecar.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${sidecar.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'panel.checkUpdate', params: { force: true } }),
+  });
+  assert.equal(passiveHttp.status, 409);
+
+  // Switch TianGong to disabled -> dragon-rider becomes active and poller triggers check
+  setTianGongEnabled(false);
+  assert.equal(sidecar.currentMode().active, true);
+  const polled = await waitForCondition(() => fetchCalls.length >= 1, 2000);
+  assert.equal(polled, true, 'background updater should poll once dragon-rider becomes active');
+  const broadcasted = await waitForCondition(
+    () => broadcasts.some((b) => b.event === 'update_state_changed' && b.payload?.updateState?.status === 'available'),
+    2000,
+  );
+  assert.equal(broadcasted, true);
+
+  // Shutdown stops poller cleanly and removes runtime file without exiting process
+  const runtimeFile = sidecar.runtimeFilePath;
+  assert.equal(existsSync(runtimeFile), true);
+  await sidecar.shutdown();
+  assert.equal(existsSync(runtimeFile), false);
+  const callsAtShutdown = fetchCalls.length;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(fetchCalls.length, callsAtShutdown, 'poller must not fire after shutdown');
+
+  // Verify self-restart in active sidecar runs shutdown() cleanly without calling process.exit in tests
+  const dataDir2 = join(base, 'data-restart');
+  const pluginRoot2 = join(base, 'plugin-restart');
+  mkdirSync(dataDir2, { recursive: true });
+  seedInstalledPlugin(pluginRoot2, '0.4.1');
+  let selfRestartObserved = false;
+  const sidecar2 = await startSidecar({
+    dataDir: dataDir2,
+    pluginRoot: pluginRoot2,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: false,
+    enableCdp: false,
+    enableAutoUpdate: false,
+    updaterFetchImpl: fetchImpl,
+    updaterIsBusyFn: async () => false,
+    onSelfRestart: () => {
+      selfRestartObserved = true;
+    },
+  });
+  defer(() => sidecar2.shutdown());
+  const rt2 = sidecar2.runtimeFilePath;
+  const applied = await sidecar2.rpc.dispatch('panel.applyUpdate', { force: false });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.applied, true);
+  assert.equal(applied.willSelfRestart, true);
+  const didRestart = await waitForCondition(() => selfRestartObserved && !existsSync(rt2), 2000);
+  assert.equal(didRestart, true, 'triggerSelfRestart should invoke shutdown cleanly without exiting test process');
+
+  // Regression (S3 #3): concurrent shutdown() calls share single-flight promise and wait for bridge.stop() + runtime unlink
+  const dataDir3 = join(base, 'data-shutdown-race');
+  const pluginRoot3 = join(base, 'plugin-shutdown-race');
+  mkdirSync(dataDir3, { recursive: true });
+  seedInstalledPlugin(pluginRoot3, '0.4.1');
+  let allowImmediateStop = false;
+  let releaseBridgeStop = null;
+  let bridgeStopCalls = 0;
+  let bridgeStopFinished = false;
+  const sidecar3 = await startSidecar({
+    dataDir: dataDir3,
+    pluginRoot: pluginRoot3,
+    configDir,
+    workspaceRoots: [workspace],
+    version: '0.4.1',
+    registerSignals: false,
+    watchSettings: false,
+    enableCdp: true,
+    enableAutoUpdate: false,
+    activationPollMs: 60_000,
+    bridgeFactory: () => ({
+      start() {},
+      getStatus: () => ({ connected: true, attachedTargets: 1, cdpPort: null }),
+      broadcast() {},
+      stop() {
+        bridgeStopCalls += 1;
+        if (allowImmediateStop) {
+          bridgeStopFinished = true;
+          return Promise.resolve();
+        }
+        return new Promise((resolveStop) => {
+          releaseBridgeStop = () => {
+            bridgeStopFinished = true;
+            resolveStop();
+          };
+        });
+      },
+    }),
+  });
+  defer(() => {
+    allowImmediateStop = true;
+    releaseBridgeStop?.();
+    return sidecar3.shutdown();
+  });
+  const rt3 = sidecar3.runtimeFilePath;
+  assert.equal(existsSync(rt3), true);
+
+  let firstResolved = false;
+  let secondResolved = false;
+  const p1 = sidecar3.shutdown().then(() => { firstResolved = true; });
+  const p2 = sidecar3.shutdown().then(() => { secondResolved = true; });
+
+  const stopEntered = await waitForCondition(() => typeof releaseBridgeStop === 'function', 1000);
+  assert.equal(stopEntered, true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(firstResolved, false, 'first shutdown() must wait for pending bridge.stop()');
+  assert.equal(secondResolved, false, 'concurrent shutdown() must wait on shared single-flight promise');
+  assert.equal(bridgeStopCalls, 1, 'bridge.stop() must only be invoked once');
+  assert.equal(existsSync(rt3), true, 'runtime file should remain until bridge/controlServer cleanup completes');
+
+  releaseBridgeStop();
+  await Promise.all([p1, p2]);
+  assert.equal(bridgeStopFinished, true);
+  assert.equal(firstResolved, true);
+  assert.equal(secondResolved, true);
+  assert.equal(existsSync(rt3), false, 'runtime file must be unlinked before concurrent shutdown() resolves');
+
+  // Regression (S3 #279): isManagedSidecarEntry matches direct dist/src entries and same-root wrapper only
+  const fakeRootA = join(base, 'managed-root-a');
+  const fakeRootB = join(base, 'managed-root-b');
+  const distSelfA = join(fakeRootA, 'dist', 'sidecar.mjs');
+  const srcSelfA = join(fakeRootA, 'src', 'sidecar', 'main.mjs');
+  const wrapperA = join(fakeRootA, 'sidecars', 'dragon-bridge', 'main.mjs');
+  const wrapperB = join(fakeRootB, 'sidecars', 'dragon-bridge', 'main.mjs');
+  assert.equal(isManagedSidecarEntry(distSelfA, distSelfA), true);
+  assert.equal(isManagedSidecarEntry(wrapperA, distSelfA), true);
+  assert.equal(isManagedSidecarEntry(wrapperA, srcSelfA), true);
+  assert.equal(isManagedSidecarEntry(wrapperB, distSelfA), false);
+  assert.equal(isManagedSidecarEntry(wrapperB, srcSelfA), false);
+  assert.equal(isManagedSidecarEntry(fileURLToPath(import.meta.url), srcSelfA), false);
+  assert.equal(isManagedSidecarEntry('', distSelfA), false);
+
+  // Real child-process regression: wrapper entry (<tmpRoot>/sidecars/dragon-bridge/main.mjs) importing
+  // built <tmpRoot>/dist/sidecar.mjs must default exitOnSelfRestart=true, exit(0) despite a lingering
+  // ref handle, persist restarted=true & needsManualRefresh=false, and clear runtime/*.json
+  const builtSidecarPath = fileURLToPath(new URL('../dist/sidecar.mjs', import.meta.url));
+  assert.equal(existsSync(builtSidecarPath), true, 'dist/sidecar.mjs must exist before running wrapped child test');
+  const wrappedRoot = join(base, 'wrapped-plugin');
+  const wrappedDataDir = join(base, 'wrapped-data');
+  const wrappedFixturePath = join(base, 'wrapped-release.json');
+  mkdirSync(join(wrappedRoot, 'dist'), { recursive: true });
+  mkdirSync(join(wrappedRoot, 'sidecars', 'dragon-bridge'), { recursive: true });
+  mkdirSync(wrappedDataDir, { recursive: true });
+  seedInstalledPlugin(wrappedRoot, '0.4.1');
+  copyFileSync(builtSidecarPath, join(wrappedRoot, 'dist', 'sidecar.mjs'));
+  writeFileSync(
+    wrappedFixturePath,
+    JSON.stringify({
+      repository: PLUGIN_REPOSITORY,
+      targetVersion: '0.5.0',
+      bundleName: release.bundleName,
+      checksumName: release.checksumName,
+      checksumText: release.checksumText,
+      notes: release.notes,
+      gzBase64: release.gzBytes.toString('base64'),
+    }),
+    'utf8',
+  );
+  const wrapperEntryPath = join(wrappedRoot, 'sidecars', 'dragon-bridge', 'main.mjs');
+  writeFileSync(
+    wrapperEntryPath,
+    [
+      "import { readFileSync } from 'node:fs';",
+      "import { isManagedSidecarEntry, startSidecar } from '../../dist/sidecar.mjs';",
+      '',
+      'const lingeringRefHandle = setInterval(() => {}, 60_000);',
+      'const fixture = JSON.parse(readFileSync(process.env.DR_TEST_FIXTURE, "utf8"));',
+      'const gzBytes = Buffer.from(fixture.gzBase64, "base64");',
+      'const tag = `v${fixture.targetVersion}`;',
+      'const apiUrl = `https://api.github.com/repos/${fixture.repository}/releases/latest`;',
+      'const downloadBase = `https://github.com/${fixture.repository}/releases/download/${tag}/`;',
+      'const bundleUrl = downloadBase + fixture.bundleName;',
+      'const checksumUrl = downloadBase + fixture.checksumName;',
+      'function mkResp(status, body, url, headers = {}) {',
+      '  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : JSON.stringify(body), "utf8");',
+      '  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));',
+      '  return {',
+      '    status, ok: status >= 200 && status < 300, url,',
+      '    headers: { get: (n) => map.get(String(n).toLowerCase()) ?? null },',
+      '    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },',
+      '    async text() { return buf.toString("utf8"); },',
+      '    async json() { return JSON.parse(buf.toString("utf8")); },',
+      '  };',
+      '}',
+      'const updaterFetchImpl = async (rawUrl) => {',
+      '  const url = String(rawUrl);',
+      '  if (url === apiUrl) {',
+      '    return mkResp(200, {',
+      '      tag_name: tag, draft: false, prerelease: false, published_at: "2026-12-23T01:00:00Z", body: fixture.notes,',
+      '      assets: [',
+      '        { name: fixture.bundleName, state: "uploaded", browser_download_url: bundleUrl },',
+      '        { name: fixture.checksumName, state: "uploaded", browser_download_url: checksumUrl },',
+      '      ],',
+      '    }, url, { "content-type": "application/json" });',
+      '  }',
+      '  if (url === checksumUrl) return mkResp(200, fixture.checksumText, url);',
+      '  if (url === bundleUrl) return mkResp(200, gzBytes, url);',
+      '  throw new Error(`Unexpected child offline fetch: ${url}`);',
+      '};',
+      'const handle = await startSidecar({',
+      '  dataDir: process.env.DR_TEST_DATA_DIR,',
+      '  pluginRoot: process.env.DR_TEST_PLUGIN_ROOT,',
+      '  configDir: process.env.DR_TEST_CONFIG_DIR,',
+      '  workspaceRoots: [process.env.DR_TEST_WORKSPACE],',
+      '  version: "0.4.1",',
+      '  registerSignals: false,',
+      '  watchSettings: false,',
+      '  enableCdp: false,',
+      '  enableAutoUpdate: false,',
+      '  updaterFetchImpl,',
+      '  updaterIsBusyFn: async () => false,',
+      '});',
+      'process.stdout.write(`READY ${JSON.stringify({ port: handle.port, token: handle.token, managed: isManagedSidecarEntry(), hasRef: Boolean(lingeringRefHandle) })}\\n`);',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const child = spawn(process.execPath, [wrapperEntryPath], {
+    env: {
+      ...process.env,
+      NODE_NO_WARNINGS: '1',
+      DR_TEST_DATA_DIR: wrappedDataDir,
+      DR_TEST_PLUGIN_ROOT: wrappedRoot,
+      DR_TEST_CONFIG_DIR: configDir,
+      DR_TEST_WORKSPACE: workspace,
+      DR_TEST_FIXTURE: wrappedFixturePath,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let childStdout = '';
+  let childStderr = '';
+  let childClosed = false;
+  let resolveChildClose = null;
+  const childClosePromise = new Promise((resolveClose) => {
+    resolveChildClose = resolveClose;
+  });
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { childStdout += chunk; });
+  child.stderr.on('data', (chunk) => { childStderr += chunk; });
+  child.once('close', (code, signal) => {
+    childClosed = true;
+    resolveChildClose({ code, signal });
+  });
+  defer(async () => {
+    if (!childClosed) {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.race([childClosePromise, new Promise((r) => setTimeout(r, 1500))]);
+    }
+  });
+
+  const gotReady = await waitForCondition(
+    () => /^READY \{.*\}\r?\n/m.test(childStdout) || childClosed,
+    5000,
+  );
+  assert.equal(gotReady, true, `wrapped sidecar child did not become ready: ${childStderr}`);
+  const readyMatch = childStdout.match(/^READY (\{.*\})\r?\n/m);
+  assert.ok(readyMatch, `missing READY banner from wrapped sidecar child: stdout=${childStdout} stderr=${childStderr}`);
+  const readyInfo = JSON.parse(readyMatch[1]);
+  assert.equal(readyInfo.managed, true, 'wrapper entry must resolve isManagedSidecarEntry() === true');
+  assert.equal(readyInfo.hasRef, true);
+  assert.equal(
+    readdirSync(join(wrappedDataDir, 'runtime')).filter((n) => n.endsWith('.json')).length,
+    1,
+    'wrapper import must not double-start sidecar',
+  );
+
+  const wrappedApplyResp = await fetch(`http://127.0.0.1:${readyInfo.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${readyInfo.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'panel.applyUpdate', params: { force: false } }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(wrappedApplyResp.status, 200);
+  const wrappedApplyJson = await wrappedApplyResp.json();
+  assert.equal(wrappedApplyJson.ok, true);
+  assert.equal(wrappedApplyJson.result.applied, true);
+  assert.equal(wrappedApplyJson.result.willSelfRestart, true);
+
+  let exitTimeout = null;
+  let exitResult;
+  try {
+    exitResult = await Promise.race([
+      childClosePromise,
+      new Promise((_, reject) => {
+        exitTimeout = setTimeout(
+          () => reject(new Error(`wrapped sidecar did not self-exit within 5s (stderr=${childStderr})`)),
+          5000,
+        );
+      }),
+    ]);
+  } finally {
+    if (exitTimeout) clearTimeout(exitTimeout);
+  }
+  assert.equal(exitResult.code, 0, `wrapped sidecar must exit with code 0 (stderr=${childStderr})`);
+  assert.equal(exitResult.signal, null);
+
+  const wrappedState = JSON.parse(readFileSync(join(wrappedDataDir, 'update-state.json'), 'utf8'));
+  assert.equal(wrappedState.status, 'completed');
+  assert.equal(wrappedState.currentVersion, '0.5.0');
+  assert.equal(wrappedState.restarted, true);
+  assert.equal(wrappedState.needsManualRefresh, false);
+  assert.equal(JSON.parse(readFileSync(join(wrappedRoot, 'plugin.json'), 'utf8')).version, '0.5.0');
+  assert.deepEqual(
+    readdirSync(join(wrappedDataDir, 'runtime')).filter((n) => n.endsWith('.json')),
+    [],
+    'runtime/*.json must be cleared before wrapped sidecar exits',
+  );
+});
+
+test('R3 cli_update_commands: catdragon update status/check/install/notes offline flow, upstream block and graceful sidecar stop', async t => {
+  const { base, defer } = createUpdaterSandbox(t, 'dr-r3-cli-');
+  const dataDir = join(base, 'data');
+  const pluginRoot = join(base, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  seedInstalledPlugin(pluginRoot, '0.4.1');
+
+  const release = createSyntheticReleaseFixture('0.5.0');
+  const fetchCalls = [];
+  const fetchImpl = createOfflineReleaseFetch(release, {
+    calls: fetchCalls,
+    targetVersion: '0.5.0',
+    allowLoopback: true,
+  });
+
+  const invokeCli = async (args, extraOpts = {}) => {
+    let out = '';
+    const code = await runCatDragonCli(args, {
+      dataDir,
+      pluginRoot,
+      fetchImpl,
+      isBusyFn: async () => false,
+      stdout: (chunk) => { out += chunk; },
+      ...extraOpts,
+    });
+    return { code, raw: out, json: args.includes('--json') ? JSON.parse(out) : null };
+  };
+
+  // 1. Works in passive/disabled mode as a maintenance command
+  saveSettings({ enabled: false }, { dataDir });
+  const passiveStatus = await invokeCli(['update', '--json']);
+  assert.equal(passiveStatus.code, 0);
+  assert.equal(passiveStatus.json.ok, true);
+  assert.equal(passiveStatus.json.action, 'status');
+  assert.equal(passiveStatus.json.currentVersion, '0.4.1');
+  assert.equal(passiveStatus.json.updateState.status, 'idle');
+
+  saveSettings({ enabled: true }, { dataDir });
+
+  // Plain text status formatting
+  const textStatus = await invokeCli(['update', 'status']);
+  assert.equal(textStatus.code, 0);
+  assert.match(textStatus.raw, /\[catdragon update status\] ok=true exit=0/);
+
+  // 2. Upstream repo block & invalid config return exit code 2 with zero fetch
+  const blockedCheck = await invokeCli(['update', 'check', '--repo', 'jlxzl/TianGong', '--json']);
+  assert.equal(blockedCheck.code, 2);
+  assert.equal(blockedCheck.json.ok, false);
+  assert.equal(blockedCheck.json.status, 'fork-source-blocked');
+  assert.equal(fetchCalls.length, 0);
+
+  const invalidRepoCheck = await invokeCli(['update', 'check', '--repo', 'bad-slug', '--json']);
+  assert.equal(invalidRepoCheck.code, 2);
+  assert.equal(invalidRepoCheck.json.ok, false);
+  assert.equal(invalidRepoCheck.json.status, 'invalid-config');
+
+  const unknownAction = await invokeCli(['update', 'bogus', '--json']);
+  assert.equal(unknownAction.code, 2);
+  assert.equal(unknownAction.json.ok, false);
+
+  // 3. Online check against offline mock returns available (exit 0)
+  const okCheck = await invokeCli(['update', 'check', '--force', '--json']);
+  assert.equal(okCheck.code, 0);
+  assert.equal(okCheck.json.ok, true);
+  assert.equal(okCheck.json.status, 'available');
+  assert.equal(okCheck.json.latestVersion, '0.5.0');
+  assert.equal(okCheck.json.canInstall, true);
+
+  // Rate-limited check returns exit code 1
+  const rateLimitedFetch = createOfflineReleaseFetch(release, { apiStatus: 403, targetVersion: '0.5.0' });
+  const rateLimited = await invokeCli(['update', 'check', '--force', '--json'], { fetchImpl: rateLimitedFetch });
+  assert.equal(rateLimited.code, 1);
+  assert.equal(rateLimited.json.ok, false);
+  assert.equal(rateLimited.json.status, 'rate-limited');
+
+  // 4. update notes reads local CHANGELOG
+  const initialNotes = await invokeCli(['update', 'notes', '--limit', '5', '--json']);
+  assert.equal(initialNotes.code, 0);
+  assert.equal(initialNotes.json.ok, true);
+  assert.equal(initialNotes.json.currentVersion, '0.4.1');
+  assert.ok(initialNotes.json.entries.some((e) => e.version === '0.4.1'));
+
+  // 5. update install blocks upstream repo with exit code 2
+  const blockedInstall = await invokeCli(['update', 'install', '--repo', 'jlxzl/TianGong', '--json']);
+  assert.equal(blockedInstall.code, 2);
+  assert.equal(blockedInstall.json.ok, false);
+  assert.equal(blockedInstall.json.applied, false);
+  assert.equal(blockedInstall.json.status, 'fork-source-blocked');
+
+  // 6. Real hot-update install to temp pluginRoot + graceful stop of local loopback Sidecar after lock release
+  let sidecarStopReceived = false;
+  let lockExistsDuringStop = true;
+  const fakeToken = randomBytes(24).toString('hex');
+  const controlServer = createControlServer({
+    token: fakeToken,
+    version: '0.4.1',
+    onStopRequest: () => {
+      sidecarStopReceived = true;
+      lockExistsDuringStop = existsSync(join(dataDir, 'update.lock'));
+      return controlServer.stop();
+    },
+  });
+  const serverInfo = await controlServer.start(0);
+  defer(() => controlServer.stop().catch(() => {}));
+
+  let otherAlivePid = process.ppid;
+  if (!Number.isInteger(otherAlivePid) || otherAlivePid <= 0 || otherAlivePid === process.pid || !isPidAlive(otherAlivePid)) {
+    const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+    otherAlivePid = sleeper.pid;
+    defer(() => {
+      try { sleeper.kill(); } catch { /* ignore */ }
+    });
+  }
+
+  const runtimeDir = join(dataDir, 'runtime');
+  mkdirSync(runtimeDir, { recursive: true });
+  writeFileSync(
+    join(runtimeDir, `${otherAlivePid}-oldsidecar.json`),
+    `${JSON.stringify({
+      id: SIDECAR_ID,
+      version: '0.4.1',
+      pid: otherAlivePid,
+      host: '127.0.0.1',
+      port: serverInfo.port,
+      token: fakeToken,
+      startedAt: Date.now(),
+    }, null, 2)}\n`,
+    'utf8',
+  );
+
+  const installed = await invokeCli([
+    'update', 'install',
+    '--plugin-root', pluginRoot,
+    '--data-dir', dataDir,
+    '--json',
+  ]);
+  assert.equal(installed.code, 0);
+  assert.equal(installed.json.ok, true);
+  assert.equal(installed.json.applied, true);
+  assert.equal(installed.json.status, 'completed');
+  assert.equal(installed.json.currentVersion, '0.5.0');
+  assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.5.0');
+  assert.equal(existsSync(join(dataDir, 'update.lock')), false);
+  const stopped = await waitForCondition(() => sidecarStopReceived, 2000);
+  assert.equal(stopped, true, 'CLI update install should gracefully stop running dragon-rider-bridge sidecar');
+  assert.equal(lockExistsDuringStop, false, 'update.lock must be released before stopping sidecar');
+
+  // Verify notes after update reflects v0.5.0
+  const postNotes = await invokeCli(['update', 'notes', '--limit', '5', '--json']);
+  assert.equal(postNotes.code, 0);
+  assert.equal(postNotes.json.currentVersion, '0.5.0');
+  assert.equal(postNotes.json.pendingReleaseNotes?.toVersion, '0.5.0');
+  assert.ok(postNotes.json.entries.some((e) => e.version === '0.5.0'));
+
+  // 7. Active update.lock conflict returns exit code 4 (NEEDS_HUMAN)
+  const lockPath = join(dataDir, 'update.lock');
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'lock-test', at: Date.now() }), 'utf8');
+  try {
+    const lockedRes = await invokeCli(['update', 'install', '--json']);
+    assert.equal(lockedRes.code, 4);
+    assert.equal(lockedRes.json.ok, false);
+    assert.equal(lockedRes.json.applied, false);
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
 });

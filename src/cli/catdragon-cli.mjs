@@ -5,7 +5,7 @@
  */
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   EXIT_CODES,
@@ -34,8 +34,23 @@ import {
 } from '../modules/cat-ride-dragon/bridge.mjs';
 import { runReviewCli } from './dragon-review-cli.mjs';
 import { activation, hookWorkspaces } from '../core/activation.mjs';
+import { PLUGIN_REPOSITORY, PLUGIN_VERSION } from '../core/plugin-meta.mjs';
 import { loadSettings } from '../core/settings.mjs';
 import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
+import {
+  readInstalledVersion,
+  readRecentReleaseNotes,
+  readUpdateState,
+  reconcileReleaseNotesState,
+  runUpdateCheck,
+  runUpdateInstall,
+} from '../core/updater.mjs';
+
+const FALLBACK_CLI_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined'
+  ? __DRAGON_RIDER_VERSION__
+  : PLUGIN_VERSION;
+
+const VALID_UPDATE_ACTIONS = new Set(['status', 'check', 'install', 'notes']);
 
 const VALID_COMMANDS = new Set([
   'mode',
@@ -55,6 +70,7 @@ const VALID_COMMANDS = new Set([
   'escalate',
   'rollback',
   'cancel',
+  'update',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -73,6 +89,9 @@ const VALUE_FLAGS = new Set([
   'instruction',
   'executor',
   'reviewer',
+  'repo',
+  'plugin-root',
+  'limit',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -126,12 +145,17 @@ function readStdinUtf8(ioOpts = {}) {
 function parseCliArgs(argv) {
   const list = Array.isArray(argv) ? argv : [];
   let command = '';
+  let subcommand = '';
   const flags = {};
   let startIdx = 0;
 
   if (list.length > 0 && !String(list[0]).startsWith('-')) {
     command = String(list[0] || '').trim().toLowerCase();
     startIdx = 1;
+    if (command === 'update' && list.length > 1 && !String(list[1]).startsWith('-')) {
+      subcommand = String(list[1] || '').trim().toLowerCase();
+      startIdx = 2;
+    }
   }
 
   for (let i = startIdx; i < list.length; i += 1) {
@@ -144,7 +168,11 @@ function parseCliArgs(argv) {
     }
 
     if (!token.startsWith('--')) {
-      return { error: `Unexpected positional argument: ${token}`, command, flags };
+      if (command === 'update' && !subcommand && !token.startsWith('-')) {
+        subcommand = token.trim().toLowerCase();
+        continue;
+      }
+      return { error: `Unexpected positional argument: ${token}`, command, subcommand, flags };
     }
 
     const eqIdx = token.indexOf('=');
@@ -169,7 +197,7 @@ function parseCliArgs(argv) {
       } else {
         const next = list[i + 1];
         if (next === undefined || String(next).startsWith('--') || String(next) === '-h') {
-          return { error: `Missing value for --${key}`, command, flags };
+          return { error: `Missing value for --${key}`, command, subcommand, flags };
         }
         val = String(next);
         i += 1;
@@ -178,10 +206,39 @@ function parseCliArgs(argv) {
       continue;
     }
 
-    return { error: `Unknown flag: --${key}`, command, flags };
+    return { error: `Unknown flag: --${key}`, command, subcommand, flags };
   }
 
-  return { error: '', command, flags };
+  return { error: '', command, subcommand, flags };
+}
+
+function resolveCliPluginRoot({ flagPluginRoot, ioPluginRoot, cwd, env }) {
+  if (typeof flagPluginRoot === 'string' && flagPluginRoot.trim()) {
+    return resolve(cwd, flagPluginRoot.trim());
+  }
+  if (typeof ioPluginRoot === 'string' && ioPluginRoot.trim()) {
+    return resolve(cwd, ioPluginRoot.trim());
+  }
+  const envRoot = String(env?.PLUGIN_ROOT || env?.AGY_PLUGIN_ROOT || '').trim();
+  if (envRoot) {
+    return resolve(envRoot);
+  }
+  try {
+    const scriptDir = dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      resolve(scriptDir, '..'),
+      resolve(scriptDir, '..', '..'),
+      scriptDir,
+    ];
+    for (const dir of candidates) {
+      if (existsSync(join(dir, 'plugin.json'))) {
+        return dir;
+      }
+    }
+    return resolve(scriptDir, '..', '..');
+  } catch {
+    return '';
+  }
 }
 
 function parsePositiveIntFlag(raw, name) {
@@ -250,6 +307,7 @@ function formatUsage() {
     '  escalate --run <id> --reason <text> [--data-dir <dir>] [--json]',
     '  rollback --run <id> [--round <n>] [--force] [--data-dir <dir>] [--json]',
     '  cancel   (--run <id> | --workspace <dir>) [--data-dir <dir>] [--json]',
+    '  update   [status|check|install|notes] [--repo <owner/repo>] [--plugin-root <dir>] [--limit <n>] [--force] [--data-dir <dir>] [--json]',
     '',
     'Exit codes: 0=ok | 1=error | 2=invalid args/contract | 3=warning | 4=needs human decision',
   ].join('\n');
@@ -319,6 +377,27 @@ function fitCompactJsonOutput(payload) {
 
 function formatTextOutput(command, result) {
   const safe = redactCredentialsDeep(result).value;
+  if (command === 'update') {
+    const lines = [
+      `[catdragon update ${safe.action || 'status'}] ok=${Boolean(safe.ok)} exit=${safe.exitCode}${safe.status ? ` status=${safe.status}` : ''}`,
+    ];
+    if (safe.currentVersion) lines.push(`currentVersion: v${safe.currentVersion}`);
+    if (safe.latestVersion) lines.push(`latestVersion: v${safe.latestVersion}`);
+    if (safe.applied !== undefined) lines.push(`applied: ${Boolean(safe.applied)}`);
+    if (safe.canInstall !== undefined) lines.push(`canInstall: ${Boolean(safe.canInstall)}`);
+    if (Array.isArray(safe.entries)) {
+      lines.push(`entries: ${safe.entries.length}`);
+      for (const entry of safe.entries.slice(0, 5)) {
+        const firstLine = typeof entry.summary === 'string' && entry.summary.trim()
+          ? entry.summary.trim().split('\n')[0]
+          : '';
+        lines.push(`- v${entry.version}${entry.date ? ` (${entry.date})` : ''}${firstLine ? `: ${firstLine}` : ''}`);
+      }
+    }
+    if (safe.releaseUrl) lines.push(`releaseUrl: ${safe.releaseUrl}`);
+    if (safe.error || safe.message) lines.push(`message: ${safe.error || safe.message}`);
+    return redactDragonText(lines.join('\n'));
+  }
   if (command === 'dispatch' || command === 'resume') {
     const rec = safe.receipt || {};
     const files = Array.isArray(rec.changedFiles) ? rec.changedFiles.slice(0, 6).join(', ') : '';
@@ -430,7 +509,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   const cwd = ioOpts.cwd ? resolve(ioOpts.cwd) : process.cwd();
   const env = ioOpts.env || process.env;
 
-  const { error, command, flags } = parseCliArgs(list);
+  const { error, command, subcommand, flags } = parseCliArgs(list);
   const asJson = Boolean(flags.json);
 
   if (flags.help || command === 'help' || (list.length === 0 && !error)) {
@@ -477,6 +556,10 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
   if (!roundParsed.ok) {
     return failInvalid(command, roundParsed.error, { asJson, writeOut });
   }
+  const limitParsed = parsePositiveIntFlag(flags.limit, 'limit');
+  if (!limitParsed.ok) {
+    return failInvalid(command, limitParsed.error, { asJson, writeOut });
+  }
 
   const buildDeps = (convIdHint = flagConvId || envConvId) => createDragonBridgeDeps({
     closing: ['audit', 'cancel', 'rollback', 'escalate', 'status'].includes(command),
@@ -500,7 +583,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
         { asJson, writeOut, compactReceipt: false });
       return EXIT_CODES.OK;
     }
-    if (!gate.active && !['audit', 'cancel', 'rollback', 'escalate', 'status', 'intent'].includes(command)
+    if (!gate.active && !['audit', 'cancel', 'rollback', 'escalate', 'status', 'intent', 'update'].includes(command)
       && !(command === 'trust' && flags.revoke)) {
       emitOutput(command, { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: gate.reason,
         message: '龙骑士待命。暂停新增工作，保留状态、审计、取消、撤销信任、回滚和人工升级。' },
@@ -509,6 +592,148 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
     }
     if (flags.instruction !== undefined && !['intent','dispatch','roles','review'].includes(command)) {
       return failInvalid(command, 'Unsupported --instruction.', { asJson, writeOut });
+    }
+    if ((flags.repo !== undefined || flags['plugin-root'] !== undefined || flags.limit !== undefined) && command !== 'update') {
+      return failInvalid(command, 'Flags --repo, --plugin-root and --limit are only supported by update.', { asJson, writeOut });
+    }
+    if (command === 'update') {
+      const action = subcommand || 'status';
+      if (!VALID_UPDATE_ACTIONS.has(action)) {
+        return failInvalid(command, `Unknown update action: ${action}. Expected status|check|install|notes.`, { asJson, writeOut });
+      }
+      const pluginRoot = resolveCliPluginRoot({
+        flagPluginRoot: flags['plugin-root'],
+        ioPluginRoot: ioOpts.pluginRoot,
+        cwd,
+        env,
+      });
+      const currentVersion = ioOpts.currentVersion || readInstalledVersion(pluginRoot, FALLBACK_CLI_VERSION);
+      const repoOverride = flags.repo !== undefined ? String(flags.repo).trim() : undefined;
+      const settings = loadSettings({ dataDir });
+
+      if (action === 'status') {
+        reconcileReleaseNotesState({
+          dataDir,
+          pluginRoot,
+          currentVersion,
+          ...(repoOverride !== undefined ? { repository: repoOverride } : {}),
+        });
+        const updateState = readUpdateState({ dataDir, currentVersion });
+        const result = {
+          ok: true,
+          exitCode: EXIT_CODES.OK,
+          command: 'update',
+          action: 'status',
+          currentVersion: updateState.currentVersion || currentVersion,
+          latestVersion: updateState.latestVersion || '',
+          status: updateState.status,
+          canInstall: Boolean(updateState.canInstall),
+          repository: settings.autoUpdate?.repository || PLUGIN_REPOSITORY,
+          autoCheckOnStart: settings.autoUpdate?.autoCheckOnStart !== false,
+          autoInstallOnIdle: Boolean(settings.autoUpdate?.autoInstallOnIdle),
+          checkIntervalHours: settings.autoUpdate?.checkIntervalHours ?? 6,
+          updateState,
+        };
+        emitOutput(command, result, { asJson, writeOut, compactReceipt: false });
+        return EXIT_CODES.OK;
+      }
+
+      if (action === 'check') {
+        const updateState = await runUpdateCheck({
+          dataDir,
+          pluginRoot,
+          settings,
+          currentVersion,
+          ...(repoOverride !== undefined ? { repository: repoOverride } : {}),
+          force: Boolean(flags.force),
+          ...(ioOpts.fetchImpl ? { fetchImpl: ioOpts.fetchImpl } : {}),
+        });
+        let exitCode = EXIT_CODES.OK;
+        if (updateState.status === 'fork-source-blocked' || updateState.status === 'invalid-config') {
+          exitCode = EXIT_CODES.INVALID_CONTRACT;
+        } else if (updateState.status === 'failed' || updateState.status === 'rate-limited') {
+          exitCode = EXIT_CODES.ERROR;
+        }
+        const result = {
+          ok: exitCode === EXIT_CODES.OK,
+          exitCode,
+          command: 'update',
+          action: 'check',
+          status: updateState.status,
+          currentVersion: updateState.currentVersion || currentVersion,
+          latestVersion: updateState.latestVersion || '',
+          canInstall: Boolean(updateState.canInstall),
+          ...(updateState.error ? { error: updateState.error, message: updateState.error } : {}),
+          updateState,
+        };
+        emitOutput(command, result, { asJson, writeOut, compactReceipt: false });
+        return exitCode;
+      }
+
+      if (action === 'install') {
+        const res = await runUpdateInstall({
+          dataDir,
+          pluginRoot,
+          settings,
+          currentVersion,
+          ...(repoOverride !== undefined ? { repository: repoOverride } : {}),
+          triggerSource: 'manual',
+          force: Boolean(flags.force),
+          stopOtherSidecars: true,
+          ...(ioOpts.fetchImpl ? { fetchImpl: ioOpts.fetchImpl } : {}),
+          ...(ioOpts.isBusyFn ? { isBusyFn: ioOpts.isBusyFn } : {}),
+        });
+        let exitCode = EXIT_CODES.OK;
+        if (!res.ok) {
+          const st = res.updateState?.status;
+          if (st === 'fork-source-blocked' || st === 'invalid-config') {
+            exitCode = EXIT_CODES.INVALID_CONTRACT;
+          } else if (
+            res.reason === 'busy'
+            || /已有更新任务正在执行中|获取更新锁失败/.test(String(res.error || ''))
+          ) {
+            exitCode = EXIT_CODES.NEEDS_HUMAN;
+          } else {
+            exitCode = EXIT_CODES.ERROR;
+          }
+        }
+        const result = {
+          ok: Boolean(res.ok),
+          exitCode,
+          command: 'update',
+          action: 'install',
+          applied: Boolean(res.applied),
+          willSelfRestart: Boolean(res.willSelfRestart),
+          status: res.updateState?.status || '',
+          currentVersion: res.updateState?.currentVersion || currentVersion,
+          latestVersion: res.updateState?.latestVersion || '',
+          ...(res.error ? { error: res.error, message: res.error } : {}),
+          updateState: res.updateState,
+        };
+        emitOutput(command, result, { asJson, writeOut, compactReceipt: false });
+        return exitCode;
+      }
+
+      const notes = readRecentReleaseNotes({
+        dataDir,
+        pluginRoot,
+        currentVersion,
+        ...(limitParsed.value !== undefined ? { limit: limitParsed.value } : {}),
+        ...(repoOverride !== undefined ? { repository: repoOverride } : {}),
+      });
+      const result = {
+        ok: true,
+        exitCode: EXIT_CODES.OK,
+        command: 'update',
+        action: 'notes',
+        currentVersion: notes.currentVersion,
+        pendingReleaseNotes: notes.pendingReleaseNotes,
+        entries: notes.entries,
+        highlightVersions: notes.highlightVersions,
+        releaseUrl: notes.releaseUrl,
+      };
+      emitOutput(command, result, { asJson, writeOut, compactReceipt: false });
+      return EXIT_CODES.OK;
     }
     if (command === 'intent') {
       const intent = parseRoleInstruction(flags.instruction, flags.executor);
