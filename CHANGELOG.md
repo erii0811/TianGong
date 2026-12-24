@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## v0.5.0（2026-12-24）
+
+**Antigravity 插件安装包**　下载附件 `dragon-rider-v0.5.0.zip`，解压后按包内 README 安装；升级至 v0.5.0 后，后续版本可直接在插件内检查更新或启用空闲静默热更新。已有 v0.4.0 / v0.4.1 配置完全兼容。
+
+### 新增与增强
+- **插件内检查更新与静默热更新引擎**：默认消费 `erii0811/TianGong` GitHub Release 产出的 `dragon-rider-v<ver>.bundle.gz` 与 `.sha256` 校验文件（GitHub API 限流时自动降级 Web Redirect 探测），全链路拦截原版上游仓 `jlxzl/TianGong` 并校验 `forkOrigin: "dragon-rider"`、整包及逐文件 SHA-256。
+- **空闲保护、三档原子写入与逆序回滚**：启动检查默认开启、空闲自动安装默认关闭；自动安装前基于运行账本与宿主写入窗口双重核验空闲状态，按普通文件 -> 清单配置 -> `plugin.json` 三档原子落盘，任一环节失败逆序完整回滚并清理精确匹配的旧静态规则，自重启或停止旧 Sidecar 前先释放更新锁。
+- **Sidecar 接入、天工优先门控与 `catdragon update` CLI**：接入面板更新检查、立即安装、发版说明查询与已读确认 RPC 及脱敏诊断摘要；天工启用或状态不明时后台轮询保持静默零网络；新增 `catdragon update [status|check|install|notes]` 维护子命令与生产包装入口自重启退出。
+- **控制台更新面板与原生无障碍发版说明弹窗**：新增顶部版本胶囊、可折叠更新提示横幅、「检查更新与热更新」设置区及原生 `<dialog>` 发版说明弹窗，支持亮暗双主题 WCAG AA 对比度、焦点闭环与异步竞态保护，全程零 `innerHTML`、零 emoji 且与天工命名空间完全隔离。
+
+### 升级与缓存
+- 从 v0.4.0 / v0.4.1 升级无需迁移配置。本次发版未修改 `rules/AGENTS.md`、`skills/ride-dragon/SKILL.md` 元信息或 `mcp_config.json`，分发文件维持 13 项不变，**不会触发现存活跃会话的 Prompt Cache 重建**。
+
 ## v0.4.1（2026-12-22）
 
 **Antigravity 插件安装包**　下载附件 `dragon-rider-v0.4.1.zip`，解压后按包内 README 安装。已有 v0.4.0 配置可继续使用。

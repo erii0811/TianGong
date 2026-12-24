@@ -6,7 +6,7 @@ Dragon Rider routes native Antigravity Swarm members and supports separately aut
 
 ## Install and check the source
 
-Use Node.js 22.13 or newer. Download `dragon-rider-v0.4.1.zip` from [the published release](https://github.com/erii0811/TianGong/releases/tag/v0.4.1). Wait until the host is idle. Extract the archive and run `./scripts/install.ps1 -SkipBuild` in PowerShell or `SKIP_BUILD=1 bash scripts/install.sh` in Bash from the extracted plugin directory. The default location is `~/.gemini/config/plugins/dragon-rider/`. Upgrading from v0.4.0 preserves settings and the static prompt prefix. Upgrades from older versions may remove the stock static rule while preserving customized rules.
+Use Node.js 22.13 or newer. Download `dragon-rider-v0.5.0.zip` from [the published release](https://github.com/erii0811/TianGong/releases/tag/v0.5.0). Wait until the host is idle. Extract the archive and run `./scripts/install.ps1 -SkipBuild` in PowerShell or `SKIP_BUILD=1 bash scripts/install.sh` in Bash from the extracted plugin directory. The default location is `~/.gemini/config/plugins/dragon-rider/`. Upgrading from v0.4.0 or v0.4.1 preserves settings and the static prompt prefix; from v0.5.0 onward, future releases can be checked and applied in-plugin or via `node dist/catdragon-cli.mjs update check|install`. Upgrades from older versions may remove the stock static rule while preserving customized rules.
 
 Restart Antigravity and run `node dist/catdragon-cli.mjs mode --json` from the plugin directory to check activation. Use `/swarm` for native members. Dragon Rider requires an explicit model by default and lets you enable role-based autofill in the panel. See the [acceptance report](docs/native-swarm-acceptance.md) for the routing defaults and test coverage.
 

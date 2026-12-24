@@ -4,7 +4,7 @@
 
 ## 安装与升级
 
-使用 Node.js 22.13 或更高版本。从[龙骑士 v0.4.1](https://github.com/erii0811/TianGong/releases/tag/v0.4.1) 下载 `dragon-rider-v0.4.1.zip`。在宿主空闲时解压，进入解压后的 `dragon-rider-v0.4.1` 目录，在 PowerShell 中执行 `./scripts/install.ps1 -SkipBuild`，或在 Bash 中执行 `SKIP_BUILD=1 bash scripts/install.sh`。重启 Antigravity 后确认龙骑士已启用。
+使用 Node.js 22.13 或更高版本。从[龙骑士 v0.5.0](https://github.com/erii0811/TianGong/releases/tag/v0.5.0) 下载 `dragon-rider-v0.5.0.zip`。在宿主空闲时解压，进入解压后的 `dragon-rider-v0.5.0` 目录，在 PowerShell 中执行 `./scripts/install.ps1 -SkipBuild`，或在 Bash 中执行 `SKIP_BUILD=1 bash scripts/install.sh`。重启 Antigravity 后确认龙骑士已启用。升级至 v0.5.0 后，后续版本可直接在龙骑士控制台内检查更新或空闲静默热更新。
 
 默认安装到 `~/.gemini/config/plugins/dragon-rider`。更新时保留用户设置。GitHub 自动生成的源码压缩包需要单独构建。
 
@@ -15,7 +15,7 @@
 - 用 `/ride-dragon` 请求跨模型协作。首次外部执行前仍需明确授权工作区。切换期间已发出的任务保留审计与回滚证据，停止新派工和写回。可继续使用 `status`、`audit`、`cancel`、`rollback` 或 `escalate`，原有安全校验继续生效。
 - 全局开关为龙骑士数据目录 `settings.json` 的顶层 `enabled`。设为 `false` 会卸载面板，用户可手动改回 `true`。仅关闭 M3 内核可保留原生路由。
 - 查询原会话的日常复核进度可运行 `node <龙骑士安装目录>/dist/catdragon-cli.mjs review --status --workspace . --contract <原复核清单> --conversation-id <原会话ID> --json`。查看 `overallStatus` 与各方 `reviewStatus`，查询不会启动模型。
-- 从 v0.4.0 升级无需迁移配置，缓存敏感项保持不变。从更早版本升级时使用完整分发包，避免覆盖解压遗留旧的 `rules/AGENTS.md`。新安装脚本仅移除已知原版静态规则，自定义规则保留。旧版升级可能触发 Prompt Cache 前缀重算。
+- 从 v0.4.0 / v0.4.1 升级无需迁移配置，缓存敏感项保持不变；也支持通过 `node <龙骑士安装目录>/dist/catdragon-cli.mjs update check --json` 核验新版本或执行 `update install` 热更新。从更早版本升级时使用完整分发包，避免覆盖解压遗留旧的 `rules/AGENTS.md`。新安装脚本仅移除已知原版静态规则，自定义规则保留。旧版升级可能触发 Prompt Cache 前缀重算。
 
 ## 核心能力
 
@@ -33,7 +33,7 @@ npm run build
 # 运行全量测试
 npm test
 
-# 构建离线发行包（release/dragon-rider-v0.4.1.zip + .bundle.gz + .sha256）
+# 构建离线发行包（release/dragon-rider-v0.5.0.zip + .bundle.gz + .sha256）
 npm run build:release
 
 # 对照已核验的天工固定提交，详见源码仓库 docs/native-swarm-acceptance.md

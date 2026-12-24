@@ -13,7 +13,7 @@ import {
   type ReleaseNotesPayload
 } from './release-notes-modal';
 
-export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.4.1';
+export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.5.0';
 const DEFAULT_UPDATE_REPOSITORY = 'erii0811/TianGong';
 
 export interface UpdateState {
