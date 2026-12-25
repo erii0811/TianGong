@@ -26,6 +26,8 @@ let testFiles = explicitFiles.length > 0
 
 if ((isQuick || isRelated) && explicitFiles.length === 0) {
   const quickNames = new Set([
+    'gateway-models.test.mjs',
+    'gateway-receipts.test.mjs',
     'swarm-activation.test.mjs',
     'swarm-routing.test.mjs',
     'swarm-ui.test.mjs',

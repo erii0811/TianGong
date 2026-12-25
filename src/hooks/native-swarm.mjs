@@ -1,12 +1,84 @@
 import { createHash } from 'node:crypto';
 import { countTranscriptCompactions, getConversationHierarchy, isAutomationHookPayload, readConversationFamilySummaries } from '../core/antigravity-transcript.mjs';
+import { isGatewayConfirmed, MODEL_CREDENTIAL_SEG_RE, readGateway } from '../core/gateway-models.mjs';
 import { stripCodeBlocksAndInlineCode } from '../core/shell-parse.mjs';
 import { getStateKey, markStateKey } from '../core/state.mjs';
 import { isSafeConversationId } from '../core/plugin-meta.mjs';
 import { formatRoleTable, routeTool, sanitizeRouting } from '../core/swarm-routing.mjs';
 import { attachMonitorGuide, isMonitorCoordinator, MONITOR_NOTICE } from '../core/swarm-monitor.mjs';
 import { recordDecision, recordToolCompletion, verifyPending } from '../core/swarm-receipts.mjs';
-import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
+import { detectCredentialLabel, redactCredentialsDeep } from '../core/privacy-redact.mjs';
+
+const pendingDecisionByCtx = new WeakMap();
+
+function isGatewayActive(gateway) {
+  return Boolean(gateway && (isGatewayConfirmed(gateway) || gateway.sourceStatus === 'unconfirmed'));
+}
+
+function resolveHookGateway(ctx) {
+  if (ctx && Object.hasOwn(ctx, 'gateway') && ctx.gateway !== undefined) {
+    return ctx.gateway;
+  }
+  return readGateway(ctx?.gatewayOptions);
+}
+
+function selectRoutingInputs(ctx, gateway) {
+  const qg = ctx?.settings?.modules?.quotaGuard;
+  const gatewayActive = isGatewayActive(gateway);
+  const modelRouting = (!gatewayActive && qg?.modelRouting?.gateway === true && qg?.nativeRouting)
+    ? qg.nativeRouting
+    : qg?.modelRouting;
+  const gatewayRouting = qg?.gatewayRouting;
+  return { modelRouting, gatewayRouting, gatewayActive };
+}
+
+function extractCallerModel(payload, ctx) {
+  const raw = (typeof payload?.callerModel === 'string' && payload.callerModel)
+    ? payload.callerModel
+    : (typeof payload?.model === 'string' && payload.model)
+      ? payload.model
+      : (typeof ctx?.callerModel === 'string' && ctx.callerModel)
+        ? ctx.callerModel
+        : '';
+  if (!raw) return '';
+  if (MODEL_CREDENTIAL_SEG_RE.test(raw) || detectCredentialLabel(raw)) return '';
+  return raw;
+}
+
+function isOverwriteClean(overwrite) {
+  if (!overwrite || typeof overwrite !== 'object' || Array.isArray(overwrite)) return false;
+  try {
+    const check = redactCredentialsDeep(overwrite);
+    if (check.failed || check.count) return false;
+    const rawJson = JSON.stringify(overwrite);
+    return Boolean(rawJson) && JSON.stringify(check.value) === rawJson;
+  } catch {
+    return false;
+  }
+}
+
+function commitRouteDecision(payload, pending, finalResult, ctx) {
+  const { route, gateway, callerModel } = pending;
+  const mode = route.mode === 'gateway' ? 'gateway' : 'native';
+  const roleSelection = typeof route.roleSelection === 'string' ? route.roleSelection : '';
+  const gatewayConfigVersion = mode === 'gateway'
+    ? (route.gatewayConfigVersion || (isGatewayActive(gateway) ? (gateway.configVersion || '') : ''))
+    : '';
+  try {
+    recordDecision(payload, route, ctx, {
+      finalResult,
+      gateway,
+      mode,
+      callerModel: Object.hasOwn(route, 'callerModel')
+        ? (typeof route.callerModel === 'string' ? route.callerModel : '')
+        : callerModel,
+      roleSelection,
+      gatewayConfigVersion,
+    });
+  } catch {
+    /* logging is optional */
+  }
+}
 
 function roleTable(payload, ctx) {
   const id = payload.conversationId;
@@ -23,15 +95,31 @@ function roleTable(payload, ctx) {
   if (self?.parentConversationId || self?.nestingDepth || isAutomationHookPayload(self) ||
     /^(?:swarm[-_])?(monitor|narrator)(?:[-_]?\d+)?$/i.test(self?.agentName)) return;
   if (!explicit && !family.some(row => row.parentConversationId === id && row.isRunning && row.agentName)) return;
-  const routing = sanitizeRouting(ctx.settings.modules?.quotaGuard?.modelRouting);
+
+  const gateway = resolveHookGateway(ctx);
+  const { modelRouting, gatewayRouting, gatewayActive } = selectRoutingInputs(ctx, gateway);
+  const routing = sanitizeRouting(modelRouting);
+  const tableText = gatewayActive
+    ? formatRoleTable(modelRouting, { gateway, gatewayRouting })
+    : formatRoleTable(routing);
   const notice = isMonitorCoordinator(payload, self) ? MONITOR_NOTICE : '';
-  const digest = createHash('sha256').update(JSON.stringify(routing)).update(notice).digest('hex').slice(0, 16);
+  const modeTag = gatewayActive ? `${gateway.sourceStatus}:${gateway.configVersion || ''}` : 'native';
+  const digest = createHash('sha256')
+    .update(JSON.stringify(routing))
+    .update('\0')
+    .update(modeTag)
+    .update('\0')
+    .update(tableText)
+    .update('\0')
+    .update(notice)
+    .digest('hex')
+    .slice(0, 16);
   const compactions = countTranscriptCompactions(id, ctx);
   if (previous?.digest === digest && previous.compactions === compactions) return;
   markStateKey(key, { digest, compactions }, ctx);
   return { injectSteps: [ctx.prepareSystemMessage([
     '【龙骑士 · 原生 Swarm】由 Coordinator 按授权范围用 swarm(action="add") 创建 Worker，切换使用 swarm(action="model")。',
-    formatRoleTable(routing),
+    tableText,
     routing.requireExplicitSwarmModel ? '创建成员须显式提供 model。' : '创建时可省略 model。',
     routing.autoFillModelByRoleName && routing.requireExplicitSwarmModel ? '可识别角色漏填时自动补齐。' : '',
     routing.enforceMonitorModel ? 'monitor 与 narrator 锁定看门狗模型。' : '',
@@ -48,23 +136,49 @@ export const nativeSwarm = {
       return roleTable(payload, ctx);
     },
     PreToolUse(payload, ctx) {
+      if (ctx && typeof ctx === 'object') pendingDecisionByCtx.delete(ctx);
       const call = payload.toolCall;
       const selfName = String(call?.args?.action).trim().toLowerCase() === 'model'
         ? getConversationHierarchy(payload.conversationId, ctx)?.self?.agentName || payload.agentName : '';
-      const route = routeTool(payload, ctx.settings.modules?.quotaGuard?.modelRouting, { selfName, catalog: ctx.catalog });
+      const gateway = resolveHookGateway(ctx);
+      const { modelRouting, gatewayRouting } = selectRoutingInputs(ctx, gateway);
+      const callerModel = extractCallerModel(payload, ctx);
+      const route = routeTool(payload, modelRouting, {
+        catalog: ctx.catalog,
+        selfName,
+        gateway,
+        gatewayRouting,
+        callerModel,
+      });
       if (!route) return;
-      if (route.result.overwrite) {
-        const check = redactCredentialsDeep(route.result.overwrite);
-        if (check.failed || check.count) {
+
+      let output = route.result;
+      if (output.decision === 'allow') {
+        if (output.overwrite && !isOverwriteClean(output.overwrite)) {
           // Never echo a sensitive prompt through an overwrite or the decision log.
-          return { decision: 'allow' };
+          output = { decision: 'allow' };
+        } else {
+          try { output = attachMonitorGuide(payload, route, ctx); }
+          catch { output = route.result; } // Optional guidance cannot weaken model routing.
         }
       }
-      try { recordDecision(payload, route, ctx); } catch { /* logging is optional */ }
-      try { return attachMonitorGuide(payload, route, ctx); }
-      catch { return route.result; } // Optional guidance cannot weaken model routing.
+
+      const pending = { route, gateway, callerModel };
+      if (ctx?.deferReceiptRecord === true) {
+        pendingDecisionByCtx.set(ctx, pending);
+      } else {
+        commitRouteDecision(payload, pending, output, ctx);
+      }
+      return output;
     },
     PostToolUse(payload, ctx) { recordToolCompletion(payload, ctx); },
     Stop(payload, ctx) { verifyPending(payload.conversationId, ctx); },
+  },
+  afterPreToolUseFinal(payload, finalResult, ctx) {
+    if (!ctx || typeof ctx !== 'object') return;
+    const pending = pendingDecisionByCtx.get(ctx);
+    pendingDecisionByCtx.delete(ctx);
+    if (!pending) return;
+    commitRouteDecision(payload, pending, finalResult, ctx);
   },
 };

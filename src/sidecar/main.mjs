@@ -13,6 +13,12 @@ import { PLUGIN_VERSION, SIDECAR_ID, getPluginDataDir } from '../core/plugin-met
 import { getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { activation, clientWorkspaces, workspacePaths } from '../core/activation.mjs';
 import {
+  createGatewayCatalogStore,
+  isGatewayConfirmed,
+  readGateway,
+  refreshGatewayCatalog,
+} from '../core/gateway-models.mjs';
+import {
   compareVersions,
   readUpdateState,
   reconcileReleaseNotesState,
@@ -151,9 +157,16 @@ export async function startSidecar(options = {}) {
   let selfRestartRequested = false;
   let selfRestartPromise = null;
   let activationTimer = null;
+  let gatewayPrewarmTimer = null;
   let attached = false;
   let draining = false;
   let lastUpdateStateFingerprint = '';
+  const catalogStore = options.catalogStore || createGatewayCatalogStore();
+  let runningConfigVersion = typeof options.runningConfigVersion === 'string'
+    ? options.runningConfigVersion
+    : '';
+  let lastPrewarmedConfigVersion = '';
+  let gatewayPrewarmInFlight = null;
 
   const exitOnSelfRestart = options.exitOnSelfRestart ?? isManagedSidecarEntry();
 
@@ -224,10 +237,63 @@ export async function startSidecar(options = {}) {
     }
   };
 
+  function resolveGatewayOptions() {
+    const base = typeof options.gatewayOptions === 'function'
+      ? (options.gatewayOptions() || {})
+      : (options.gatewayOptions && typeof options.gatewayOptions === 'object' && !Array.isArray(options.gatewayOptions)
+          ? options.gatewayOptions
+          : {});
+    return runningConfigVersion && !base.runningConfigVersion
+      ? { ...base, runningConfigVersion }
+      : { ...base };
+  }
+
+  function syncRunningConfigVersion() {
+    if (runningConfigVersion) return runningConfigVersion;
+    try {
+      const gw = readGateway(resolveGatewayOptions());
+      if (gw?.configVersion) {
+        runningConfigVersion = gw.configVersion;
+      }
+    } catch { /* Fail-Open */ }
+    return runningConfigVersion;
+  }
+
+  function scheduleGatewayPrewarm() {
+    if (shuttingDown || options.enableGatewayPrewarm === false || gatewayPrewarmTimer) return;
+    gatewayPrewarmTimer = setTimeout(() => {
+      gatewayPrewarmTimer = null;
+      if (shuttingDown || !currentMode().active) return;
+      syncRunningConfigVersion();
+      let gwState;
+      try {
+        gwState = readGateway(resolveGatewayOptions());
+      } catch {
+        return;
+      }
+      if (!isGatewayConfirmed(gwState)) return;
+      if (lastPrewarmedConfigVersion === gwState.configVersion) return;
+      lastPrewarmedConfigVersion = gwState.configVersion;
+      const refreshOpts = {
+        ...resolveGatewayOptions(),
+        state: gwState,
+        store: catalogStore,
+      };
+      const job = Promise.resolve()
+        .then(() => refreshGatewayCatalog(refreshOpts))
+        .catch(() => {})
+        .finally(() => {
+          if (gatewayPrewarmInFlight === job) gatewayPrewarmInFlight = null;
+        });
+      gatewayPrewarmInFlight = job;
+    }, 0);
+    gatewayPrewarmTimer.unref?.();
+  }
+
   function currentMode() {
     try {
       const roots = [...(options.workspaceRoots || options.knownWorkspaces || []), ...clientWorkspaces(dataDir)];
-      return activation({ settings: loadSettings({ dataDir }), configDir: options.configDir,
+      return activation({ settings: loadSettings({ dataDir, project: false }), configDir: options.configDir,
         roots: workspacePaths({ workspaceRoot: process.env.ANTIGRAVITY_WORKSPACE_ROOT, workspacePaths: roots }) });
     } catch { return { active: false, reason: 'unknown' }; }
   }
@@ -237,6 +303,8 @@ export async function startSidecar(options = {}) {
     const { active } = currentMode();
     if (active === attached) return;
     if (active) {
+      syncRunningConfigVersion();
+      scheduleGatewayPrewarm();
       bridge.start();
       attached = true;
     } else {
@@ -252,6 +320,9 @@ export async function startSidecar(options = {}) {
     pluginRoot,
     version,
     knownWorkspaces: options.knownWorkspaces || options.workspaceRoots || [],
+    gatewayOptions: resolveGatewayOptions,
+    catalogStore,
+    ...(typeof options.getCatalog === 'function' ? { getCatalog: options.getCatalog } : {}),
     getBridgeStatus: () => (bridge ? bridge.getStatus() : { connected: false, attachedTargets: 0, cdpPort: null }),
     onSettingsChanged: (saved) => {
       bridge?.broadcast('settings_updated', { settings: saved });
@@ -270,6 +341,10 @@ export async function startSidecar(options = {}) {
     shuttingDown = true;
     shutdownPromise = (async () => {
       clearInterval(activationTimer);
+      if (gatewayPrewarmTimer) {
+        clearTimeout(gatewayPrewarmTimer);
+        gatewayPrewarmTimer = null;
+      }
       if (backgroundUpdater) {
         try {
           backgroundUpdater.stop();
@@ -317,6 +392,7 @@ export async function startSidecar(options = {}) {
     }).active))) {
       throw Object.assign(new Error('龙骑士待命'), { code: 'PASSIVE', status: 409 });
     }
+    if (!revoke) syncRunningConfigVersion();
     return panelRpc.dispatch(method, params);
   }
 
@@ -341,6 +417,11 @@ export async function startSidecar(options = {}) {
     startedAt: Date.now(),
   };
   writeFileSync(runtimeFilePath, `${JSON.stringify(runtimeRecord, null, 2)}\n`, { mode: 0o600 });
+
+  if (currentMode().active) {
+    syncRunningConfigVersion();
+    scheduleGatewayPrewarm();
+  }
 
   if (options.enableCdp !== false) {
     bridge = (options.bridgeFactory || createCdpBridge)({
@@ -383,8 +464,8 @@ export async function startSidecar(options = {}) {
           if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer);
           settingsDebounceTimer = setTimeout(() => {
             settingsDebounceTimer = null;
-            if (shuttingDown) return;
-            const latest = loadSettings({ dataDir });
+            if (shuttingDown || !currentMode().active) return;
+            const latest = loadSettings({ dataDir, gatewayOptions: resolveGatewayOptions() });
             bridge?.broadcast('settings_updated', { settings: latest });
           }, 120);
           settingsDebounceTimer.unref?.();
@@ -427,6 +508,7 @@ export async function startSidecar(options = {}) {
     rpc: { ...panelRpc, dispatch: guardedRpc },
     currentMode,
     reconcile,
+    getRunningConfigVersion: () => runningConfigVersion,
     bridge,
     updater: backgroundUpdater,
     shutdown,

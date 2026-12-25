@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## v0.6.0（2026-12-25）
+
+**Antigravity 插件安装包**　已有 v0.5.0 用户可直接在龙骑士控制台检查更新或执行空闲静默热更新；首次安装或离线升级请下载 `dragon-rider-v0.6.0.zip`，解压后按包内 README 安装。关闭网关后原有原生配置与派工行为完整恢复，无需迁移配置。
+
+### 新增与增强
+- **Magpie / 企业网关生效配置确认与目录查询**：按宿主版本自动区分旧版 `~/.antigravity/settings.json` 与 2.30+ `~/.gemini/config/config.json`，逐字段遵循「管理员设置 > 宿主进程环境 > 用户文件」优先级且不拼接冲突文件；明确区分原生模式、普通网关已开启、已确认使用 Magpie、配置来源无法确认以及磁盘配置变更重启提示。目录查询仅在面板与后台通过 `magpie antigravity`、`magpie models antigravity` 及受限本机回环 `models.listSource`（限超时、1MB 上限、禁重定向、禁凭据）执行，派工 Hook 全程零 CLI 与网络阻塞。
+- **严格单元素档位派工与配置物理隔离**：独立保存原生 `modelRouting` 与网关完整 ID `gatewayRouting`（保留大小写、区分无后缀与显式 `:none`、保留显式空 `workflowModel`），采用私有 `WeakMap` 绑定防伪造且绝不将派生档位写回原生偏好。仅解析 `models.tiers.pro` / `flash` / `flashLite`（映射为 `flash_lite`）并严格要求原始单元素合法数组（不先过滤/去重），多档映射到同一完整 ID 时自动选档拒绝并列出冲突档位；仅允许 `pro` / `flash` / `flash_lite` / `inherit` 四种工具值并拦截大小写键冲突、独立强度参数与非法批量成员，失绑返回显式 `deny`（`gateway_model_unbound`）并与意外异常 Fail-Open 分离，角色提示表与派工共用决策。
+- **派工时固定预期值的不可变回执与安全隔离**：在全部 Hook 合并与脱敏后冻结 v2 派工快照，后续改绑、关闭网关或重启均不改变旧单预期值；按目标成员创建/切换独立时间窗首个完成的 `PLANNER_RESPONSE` 核验 `verified` / `mismatch` / `pending` / `unverifiable` 并防串单去重，同步事件与 `0600` 诊断导出的分字段白名单与凭据拦截。网关回执仅证明成员观察到的模型，不自动授予 M3 Gemini 审查资格或外部执行器权限。
+- **控制台网关路由体验与上游路由校准**：面板与 RPC 共用模式及配置版本 409 乐观并发锁与统一竞态序号（过期保存保留草稿，允许保存合法未绑定/多档冲突选择并标明「暂停派工」），独立展示 Magpie 可选、桌面目录三态（已列出 / 未列出 / 目录未知）与 7 级推理强度（`xhigh` 显示为 `Extra`、`max` 显示为 `Max`），路由下拉框全断点单行定高对齐；锁定 `TianGong v1.11.1`（`cce658cec84d`）完成原生 85 组与网关样本校准，并新增中英文 README 程序简介插图。
+
+### 升级与缓存
+- 从 v0.4.0 / v0.4.1 / v0.5.0 升级无需迁移配置。本次发版未修改 `rules/AGENTS.md`、`skills/ride-dragon/SKILL.md` 元信息或 `mcp_config.json`，分发文件维持 13 项不变，**不会触发现存活跃会话的 Prompt Cache 重建**。
+
 ## v0.5.0（2026-12-24）
 
 **Antigravity 插件安装包**　下载附件 `dragon-rider-v0.5.0.zip`，解压后按包内 README 安装；升级至 v0.5.0 后，后续版本可直接在插件内检查更新或启用空闲静默热更新。已有 v0.4.0 / v0.4.1 配置完全兼容。

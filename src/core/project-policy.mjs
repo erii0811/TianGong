@@ -12,6 +12,7 @@ import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import { parseCheckedJson } from './checked-json.mjs';
 import { requirePlainPath } from './plugin-meta.mjs';
 import { sanitizeSettings } from './settings.mjs';
+import { gatewayForRoles, projectRouting } from './gateway-models.mjs';
 
 export const REPO_DRAGON_DIRNAME = '.dragon-rider';
 export const MAX_REPO_POLICY_BYTES = 64 * 1024;
@@ -117,8 +118,11 @@ function extractRepoDragonOverrides(doc) {
 
 /**
  * 解析龙骑士工作区生效策略（全局配置 + 仓库单调收紧层）
+ * - 以纯净原生配置 + 持久化网关完整 ID 为基础，绝不把派生档位写回原生 modelRouting
+ * - 结束时用本轮可信 gatewayForRoles(baseSettings.modules.quotaGuard.modelRouting.roles) 在新角色对象上重新绑定 WeakMap
  */
 export function resolveEffectivePolicy(baseSettings, workspaceRoot = '') {
+  const trustedGateway = gatewayForRoles(baseSettings?.modules?.quotaGuard?.modelRouting?.roles);
   const sanitized = sanitizeSettings(baseSettings);
   const result = {
     settings: sanitized,
@@ -127,8 +131,13 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot = '') {
     ignoredKeys: [],
   };
 
+  const finalize = (settingsObj) => {
+    result.settings = trustedGateway ? projectRouting(settingsObj, trustedGateway) : settingsObj;
+    return result;
+  };
+
   const ws = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : '';
-  if (!ws) return result;
+  if (!ws) return finalize(sanitized);
 
   const absRoot = resolve(ws);
   const dragonPolicyPath = join(absRoot, REPO_DRAGON_DIRNAME, 'policy.json');
@@ -143,7 +152,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot = '') {
   } else if (primary.status === 'invalid') {
     // 明确存在但无效/不安全的 .dragon-rider/policy.json 不得静默回退到 .tiangong/policy.json
     result.policySources.push('.dragon-rider/policy.json (ignored: invalid)');
-    return result;
+    return finalize(sanitized);
   } else {
     const legacy = readSafeRepoPolicyFile(absRoot, legacyTiangongPath);
     if (legacy.status === 'ok') {
@@ -151,7 +160,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot = '') {
       sourceLabel = '.tiangong/policy.json (read-only)';
     }
   }
-  if (!doc) return result;
+  if (!doc) return finalize(sanitized);
 
   result.policySources.push(sourceLabel);
   const overrides = extractRepoDragonOverrides(doc);
@@ -243,12 +252,11 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot = '') {
     result.ignoredKeys.push(`catRideDragon.${key}`);
   }
 
-  result.settings = {
+  return finalize({
     ...sanitized,
     modules: {
       ...sanitized.modules,
       catRideDragon: crd,
     },
-  };
-  return result;
+  });
 }

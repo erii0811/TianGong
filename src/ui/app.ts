@@ -4,7 +4,14 @@
  * - 零 emoji，四态完备（Normal / 180ms 防闪烁 Loading / Empty / Error + Retry），递增序号防异步竞态
  */
 
-import { renderModelRouting, type HostModel } from './swarm-routing';
+import {
+  createDefaultNativeGateway,
+  normalizeGatewayState,
+  renderModelRouting,
+  type GatewayState,
+  type HostModel,
+  type RoutingController,
+} from './swarm-routing';
 import {
   createReleaseNotesModal,
   isEditableFocused,
@@ -13,7 +20,7 @@ import {
   type ReleaseNotesPayload
 } from './release-notes-modal';
 
-export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.5.0';
+export const APP_VERSION = typeof __DRAGON_RIDER_VERSION__ !== 'undefined' ? __DRAGON_RIDER_VERSION__ : '0.6.0';
 const DEFAULT_UPDATE_REPOSITORY = 'erii0811/TianGong';
 
 export interface UpdateState {
@@ -323,15 +330,15 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   let activeTab = 'overview';
   let activeFilter = 'all';
   let searchQuery = '';
-  let stateSeq = 0;
+  let routingSyncSeq = 0;
   let doctorSeq = 0;
-  let runsSeq = 0;
   let updateReqSeq = 0;
   let updateStateSeq = 0;
   let updateAckSeq = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let doctorDelayTimer: ReturnType<typeof setTimeout> | null = null;
   let runsDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let catalogDelayTimer: ReturnType<typeof setTimeout> | null = null;
   let updateDelayTimer: ReturnType<typeof setTimeout> | null = null;
 
   let runningPluginVersion = String(options.version || APP_VERSION);
@@ -343,8 +350,15 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   let autoPromptedReleaseVersion = '';
 
   let cachedRuns: any[] = [];
+  let hasLoadedState = false;
+  let renderedSettings: any = null;
+  let renderedGateway: GatewayState = createDefaultNativeGateway();
   let modelCatalog: HostModel[] = [];
-  let readRoutingChanges: ReturnType<typeof renderModelRouting>;
+  let latestServerSettings: any = null;
+  let latestServerGateway: GatewayState = createDefaultNativeGateway();
+  let pendingConflictReason: '' | 'mode_switch' | 'save_409_mode' | 'save_409_stale' = '';
+  let baselineNonRouting: string | null = null;
+  let routingController: RoutingController | undefined;
   let cachedTrusted: any[] = [];
   let cachedDoctorWorkspaces: any[] = [];
   let cachedCoexistence: any = null;
@@ -737,7 +751,109 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     }
   }
 
-  function fillSettingsForm(settings: any): void {
+  const NON_ROUTING_CHECKBOX_IDS = [
+    'dr-opt-global-enabled',
+    'dr-opt-enabled',
+    'dr-opt-auto-inject',
+    'dr-opt-stop-guard',
+    'dr-opt-role-switch',
+    'dr-opt-external-review',
+    'dr-opt-disable-mcp',
+    'dr-opt-hygiene',
+    'dr-opt-auto-delete',
+    'dr-upd-auto-check',
+    'dr-upd-auto-install',
+  ] as const;
+
+  const NON_ROUTING_VALUE_IDS = [
+    'dr-opt-executor',
+    'dr-opt-reviewer',
+    'dr-opt-gemini-model',
+    'dr-opt-workspace-mode',
+    'dr-opt-sandbox',
+    'dr-opt-proxy',
+    'dr-opt-codex-path',
+    'dr-opt-model',
+    'dr-opt-effort',
+    'dr-opt-timeout',
+    'dr-opt-max-rounds',
+    'dr-opt-max-files',
+    'dr-opt-max-lines',
+    'dr-opt-deny-globs',
+    'dr-upd-interval',
+    'dr-upd-repo',
+  ] as const;
+
+  function snapshotNonRoutingForm(): string {
+    const snap: Record<string, boolean | string> = {};
+    for (const id of NON_ROUTING_CHECKBOX_IDS) {
+      const el = $<HTMLInputElement>(id);
+      if (el) snap[id] = Boolean(el.checked);
+    }
+    for (const id of NON_ROUTING_VALUE_IDS) {
+      const el = $<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(id);
+      if (el) snap[id] = String(el.value ?? '');
+    }
+    return JSON.stringify(snap);
+  }
+
+  function hasNonRoutingUnsavedChanges(): boolean {
+    if (baselineNonRouting === null) return false;
+    return snapshotNonRoutingForm() !== baselineNonRouting;
+  }
+
+  function hasUnsavedDraft(): boolean {
+    return Boolean(routingController?.hasUnsavedChanges() || hasNonRoutingUnsavedChanges());
+  }
+
+  function showRoutingConflict(
+    reason: 'mode_switch' | 'save_409_mode' | 'save_409_stale',
+    message: string
+  ): void {
+    pendingConflictReason = reason;
+    const box = $('dr-routing-conflict');
+    const txt = $('dr-routing-conflict-text');
+    if (txt) txt.textContent = message;
+    if (box) {
+      box.setAttribute('data-conflict', reason);
+      box.hidden = false;
+    }
+  }
+
+  function clearRoutingConflict(): void {
+    pendingConflictReason = '';
+    const box = $('dr-routing-conflict');
+    const txt = $('dr-routing-conflict-text');
+    const wasVisible = Boolean(box && !box.hidden);
+    const activeEl =
+      (shadow as any)?.activeElement ||
+      (typeof document !== 'undefined' ? document.activeElement : null);
+    const focusInBox = Boolean(
+      wasVisible &&
+      box &&
+      activeEl &&
+      (activeEl === box ||
+        activeEl === $('dr-btn-routing-reload') ||
+        (typeof (box as any).contains === 'function' && (box as any).contains(activeEl)))
+    );
+    if (txt) txt.textContent = '';
+    if (box) {
+      box.removeAttribute('data-conflict');
+      box.hidden = true;
+    }
+    if (focusInBox) {
+      const target = $<HTMLElement>('dr-btn-refresh-catalog');
+      if (target && (target as any).isConnected !== false && typeof target.focus === 'function') {
+        try {
+          target.focus();
+        } catch {
+          // 忽略模拟环境聚焦异常
+        }
+      }
+    }
+  }
+
+  function fillNonRoutingSettingsForm(settings: any): void {
     const crd = settings?.modules?.catRideDragon || {};
     const setChecked = (id: string, val: boolean) => {
       const el = $<HTMLInputElement>(id);
@@ -776,7 +892,181 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     setChecked('dr-upd-auto-install', Boolean(au.autoInstallOnIdle));
     setValue('dr-upd-interval', au.checkIntervalHours ?? 6);
     setValue('dr-upd-repo', au.repository || DEFAULT_UPDATE_REPOSITORY);
-    readRoutingChanges = renderModelRouting(shadow, settings?.modules?.quotaGuard?.modelRouting, modelCatalog);
+    baselineNonRouting = snapshotNonRoutingForm();
+  }
+
+  function fillSettingsForm(
+    settings: any,
+    gateway: GatewayState = renderedGateway,
+    catalog: HostModel[] = modelCatalog
+  ): void {
+    fillNonRoutingSettingsForm(settings);
+    routingController = renderModelRouting(
+      shadow,
+      settings?.modules?.quotaGuard,
+      catalog,
+      gateway
+    );
+  }
+
+  function applyRoutingAndSettingsSync(params: {
+    settings?: any;
+    gateway?: GatewayState | null;
+    modelCatalog?: HostModel[];
+    forceOverwriteDraft?: boolean;
+  }): { applied: boolean; modeChanged: boolean; draftPreserved: boolean; configVersionChanged: boolean } {
+    const hasIncomingGateway = params.gateway !== undefined;
+    const nextGateway = hasIncomingGateway
+      ? normalizeGatewayState(params.gateway)
+      : (hasLoadedState ? renderedGateway : createDefaultNativeGateway());
+    const nextCatalog = nextGateway.active
+      ? nextGateway.models
+      : (Array.isArray(params.modelCatalog)
+          ? params.modelCatalog
+          : (renderedGateway.active ? [] : modelCatalog));
+    const rawSettings = params.settings ?? latestServerSettings ?? renderedSettings;
+    const incomingHasModelRouting = Boolean(
+      rawSettings?.modules?.quotaGuard?.modelRouting &&
+      typeof rawSettings.modules.quotaGuard.modelRouting === 'object'
+    );
+    let nextSettings = rawSettings;
+    if (params.settings && renderedSettings && !hasIncomingGateway) {
+      const prevModules = renderedSettings.modules || {};
+      const inModules = params.settings.modules || {};
+      const nextModules: Record<string, any> = {
+        ...prevModules,
+        ...inModules,
+      };
+      if (!incomingHasModelRouting && prevModules.quotaGuard?.modelRouting) {
+        nextModules.quotaGuard = prevModules.quotaGuard;
+      } else if (prevModules.quotaGuard && inModules.quotaGuard && typeof inModules.quotaGuard === 'object') {
+        nextModules.quotaGuard = {
+          ...(prevModules.quotaGuard.gatewayRouting && inModules.quotaGuard.gatewayRouting === undefined
+            ? { gatewayRouting: prevModules.quotaGuard.gatewayRouting }
+            : {}),
+          ...inModules.quotaGuard,
+        };
+      }
+      if (prevModules.catRideDragon && inModules.catRideDragon && typeof inModules.catRideDragon === 'object') {
+        nextModules.catRideDragon = { ...prevModules.catRideDragon, ...inModules.catRideDragon };
+      }
+      nextSettings = {
+        ...renderedSettings,
+        ...params.settings,
+        ...(renderedSettings.autoUpdate && params.settings.autoUpdate && typeof params.settings.autoUpdate === 'object'
+          ? { autoUpdate: { ...renderedSettings.autoUpdate, ...params.settings.autoUpdate } }
+          : {}),
+        modules: nextModules,
+      };
+    }
+
+    if (nextSettings) latestServerSettings = nextSettings;
+    if (hasIncomingGateway) {
+      latestServerGateway = nextGateway;
+    }
+
+    if (!hasLoadedState || params.forceOverwriteDraft) {
+      hasLoadedState = true;
+      renderedSettings = nextSettings;
+      renderedGateway = nextGateway;
+      modelCatalog = nextCatalog;
+      if (hasIncomingGateway || params.forceOverwriteDraft) {
+        clearRoutingConflict();
+      }
+      if (renderedSettings) {
+        fillSettingsForm(renderedSettings, renderedGateway, modelCatalog);
+      }
+      return { applied: true, modeChanged: false, draftPreserved: false, configVersionChanged: false };
+    }
+
+    const prevMode = renderedGateway.mode;
+    const nextMode = nextGateway.mode;
+    const prevConfigVersion = renderedGateway.configVersion;
+    const nextConfigVersion = nextGateway.configVersion;
+    const configVersionChanged = Boolean(prevConfigVersion && nextConfigVersion && prevConfigVersion !== nextConfigVersion);
+    const routingDraft = routingController?.readDraft();
+    const dirtyRouting = Boolean(routingDraft?.hasChanges);
+    const dirtyNonRouting = hasNonRoutingUnsavedChanges();
+    const dirty = dirtyRouting || dirtyNonRouting;
+
+    if (nextMode !== prevMode) {
+      if (!dirty) {
+        renderedSettings = nextSettings;
+        renderedGateway = nextGateway;
+        modelCatalog = nextCatalog;
+        clearRoutingConflict();
+        if (renderedSettings) {
+          fillSettingsForm(renderedSettings, renderedGateway, modelCatalog);
+        }
+        return { applied: true, modeChanged: true, draftPreserved: false, configVersionChanged };
+      }
+      const nextLabel = nextMode === 'gateway' ? '网关模式' : '原生模式';
+      const prevLabel = prevMode === 'gateway' ? '网关模式' : '原生模式';
+      showRoutingConflict(
+        'mode_switch',
+        `检测到宿主连接模式已切换为${nextLabel}（当前草稿基于${prevLabel}）。已完整保护你的未保存草稿，请重新核对后点击「重新加载最新状态」切换视图。`
+      );
+      return { applied: false, modeChanged: true, draftPreserved: true, configVersionChanged };
+    }
+
+    // 同模式刷新：若无未保存草稿则整单刷新；若有未保存草稿则仅保留真实脏段草稿并同步最新三态/目录
+    if (!dirty) {
+      renderedSettings = nextSettings;
+      if (hasIncomingGateway) {
+        renderedGateway = nextGateway;
+        modelCatalog = nextCatalog;
+        clearRoutingConflict();
+      }
+      if (renderedSettings) {
+        fillSettingsForm(renderedSettings, renderedGateway, modelCatalog);
+      }
+      return { applied: true, modeChanged: false, draftPreserved: false, configVersionChanged };
+    }
+
+    renderedSettings = nextSettings || renderedSettings;
+    if (hasIncomingGateway) {
+      renderedGateway = nextGateway;
+      modelCatalog = nextCatalog;
+    }
+    if (!dirtyNonRouting && renderedSettings) {
+      fillNonRoutingSettingsForm(renderedSettings);
+    }
+    if (renderedSettings && (hasIncomingGateway || incomingHasModelRouting)) {
+      routingController = renderModelRouting(
+        shadow,
+        renderedSettings?.modules?.quotaGuard,
+        modelCatalog,
+        renderedGateway,
+        dirtyRouting ? { draft: routingDraft } : undefined
+      );
+    }
+    if (hasIncomingGateway && pendingConflictReason !== '') {
+      clearRoutingConflict();
+    }
+    return { applied: true, modeChanged: false, draftPreserved: true, configVersionChanged };
+  }
+
+  function resetRunsRefreshUi(): void {
+    if (runsDelayTimer) {
+      clearTimeout(runsDelayTimer);
+      runsDelayTimer = null;
+    }
+    const runsLoading = $('dr-runs-loading');
+    if (runsLoading) runsLoading.hidden = true;
+  }
+
+  function resetCatalogRefreshUi(): void {
+    if (catalogDelayTimer) {
+      clearTimeout(catalogDelayTimer);
+      catalogDelayTimer = null;
+    }
+    const loadingEl = $('dr-routing-loading');
+    if (loadingEl) loadingEl.hidden = true;
+    const btn = $<HTMLButtonElement>('dr-btn-refresh-catalog');
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
   }
 
   function renderDoctorResult(doc: any): void {
@@ -925,16 +1215,16 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     }
   }
 
-  async function refreshStateAndRuns(): Promise<void> {
-    const seq = ++stateSeq;
-    const rSeq = ++runsSeq;
+  async function refreshStateAndRuns(opts: { forceOverwriteDraft?: boolean } = {}): Promise<void> {
+    const seq = ++routingSyncSeq;
     const baseUpdateSeq = updateStateSeq;
     const runsLoading = $('dr-runs-loading');
     const runsErr = $('dr-runs-error');
 
-    if (runsDelayTimer) clearTimeout(runsDelayTimer);
+    resetRunsRefreshUi();
+    resetCatalogRefreshUi();
     runsDelayTimer = setTimeout(() => {
-      if (!unmounted && rSeq === runsSeq && runsLoading) runsLoading.hidden = false;
+      if (!unmounted && seq === routingSyncSeq && runsLoading) runsLoading.hidden = false;
     }, 180);
 
     try {
@@ -943,9 +1233,9 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
         options.callHost('panel.catRideDragonRuns', { limit: 30 }),
         options.callHost('panel.catRideDragonRuns', { summaryOnly: true, limit: 20 }),
       ]);
-      if (unmounted || seq !== stateSeq) return;
-      if (runsDelayTimer) clearTimeout(runsDelayTimer);
-      if (runsLoading) runsLoading.hidden = true;
+      if (unmounted || seq !== routingSyncSeq) return;
+      resetRunsRefreshUi();
+      resetCatalogRefreshUi();
       if (runsErr) runsErr.hidden = true;
 
       cachedRuns = Array.isArray(runsDetail?.runs) ? runsDetail.runs : [];
@@ -976,11 +1266,21 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
           renderUpdateState(cachedUpdateState);
         }
       }
-      modelCatalog = Array.isArray(stateData?.modelCatalog) ? stateData.modelCatalog : [];
-      fillSettingsForm(stateData?.settings);
+
+      const incomingCatalog = Array.isArray(stateData?.modelCatalog) ? stateData.modelCatalog : [];
+      const syncResult = applyRoutingAndSettingsSync({
+        settings: stateData?.settings,
+        gateway: stateData?.gateway !== undefined ? stateData.gateway : null,
+        modelCatalog: incomingCatalog,
+        forceOverwriteDraft: Boolean(opts.forceOverwriteDraft),
+      });
       renderTrustedList(stateData?.trustedWorkspaces || [], stateData?.doctorWorkspaces || []);
       renderRunsTable();
-      if (!cachedRunsMeta.complete || cachedRunsMeta.truncated) {
+      if (syncResult.modeChanged && syncResult.draftPreserved) {
+        showToast('检测到宿主连接模式已变更，已保护未保存草稿，请重新核对后再切换。', 'neutral');
+      } else if (syncResult.draftPreserved && syncResult.configVersionChanged) {
+        showToast('宿主网关配置已更新，已保留你的未保存草稿，请核对各角色绑定状态后再保存。', 'neutral');
+      } else if (!cachedRunsMeta.complete || cachedRunsMeta.truncated) {
         showToast(
           !cachedRunsMeta.complete
             ? '部分历史运行记录未能完整扫描，顶部计数为已扫描下界，请用 CLI status --run 核实。'
@@ -988,9 +1288,9 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
         );
       }
     } catch (err: any) {
-      if (unmounted || seq !== stateSeq) return;
-      if (runsDelayTimer) clearTimeout(runsDelayTimer);
-      if (runsLoading) runsLoading.hidden = true;
+      if (unmounted || seq !== routingSyncSeq) return;
+      resetRunsRefreshUi();
+      resetCatalogRefreshUi();
       const wrap = $('dr-runs-table-wrap');
       const empty = $('dr-runs-empty');
       if (wrap) wrap.hidden = true;
@@ -1001,6 +1301,68 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
         if (msg) msg.textContent = `加载状态失败：${err?.message || '未知错误'}`;
       }
       showToast(`加载龙骑士状态失败：${err?.message || '未知错误'}`, 'error');
+    }
+  }
+
+  async function refreshModelCatalog(): Promise<void> {
+    const seq = ++routingSyncSeq;
+    const btn = $<HTMLButtonElement>('dr-btn-refresh-catalog');
+    const loadingEl = $('dr-routing-loading');
+    resetRunsRefreshUi();
+    resetCatalogRefreshUi();
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+    }
+    catalogDelayTimer = setTimeout(() => {
+      if (!unmounted && seq === routingSyncSeq && loadingEl) {
+        loadingEl.hidden = false;
+      }
+    }, 180);
+
+    try {
+      const res = await options.callHost('panel.refreshModelCatalog', { force: true });
+      if (unmounted || seq !== routingSyncSeq) return;
+      resetRunsRefreshUi();
+      resetCatalogRefreshUi();
+
+      const nextGateway = res?.gateway !== undefined ? normalizeGatewayState(res.gateway) : renderedGateway;
+      const nextCatalog = nextGateway.active
+        ? nextGateway.models
+        : (Array.isArray(res?.modelCatalog)
+            ? res.modelCatalog
+            : (Array.isArray(res?.catalog?.models) ? res.catalog.models : (renderedGateway.active ? [] : modelCatalog)));
+
+      const syncResult = applyRoutingAndSettingsSync({
+        settings: res?.settings,
+        gateway: res?.gateway !== undefined ? nextGateway : undefined,
+        modelCatalog: nextCatalog,
+        forceOverwriteDraft: false,
+      });
+
+      if (syncResult.modeChanged && syncResult.draftPreserved) {
+        showToast('检测到宿主连接模式已变更，已保护未保存草稿，请重新核对后再切换。', 'neutral');
+      } else if (nextGateway.active && nextGateway.stale && nextGateway.failed) {
+        showToast('目录刷新失败，已保留同配置旧目录（已过期）。', 'error');
+      } else if (nextGateway.active && nextGateway.failed) {
+        showToast('网关模型目录暂不可用，仅展示配置已知项并保留历史选择。', 'error');
+      } else if (syncResult.modeChanged) {
+        showToast(nextGateway.active ? '已切换至网关模式并刷新模型目录。' : '已恢复原生模式并刷新模型目录。', 'ok');
+      } else if (syncResult.draftPreserved && syncResult.configVersionChanged) {
+        showToast('宿主网关配置已更新，已保留你的未保存草稿，请核对各角色绑定状态后再保存。', 'neutral');
+      } else if (syncResult.draftPreserved) {
+        showToast('已刷新模型目录并保留当前未保存草稿。', 'ok');
+      } else {
+        showToast('已刷新模型目录。', 'ok');
+      }
+    } catch (err: any) {
+      if (unmounted || seq !== routingSyncSeq) return;
+      resetCatalogRefreshUi();
+      showToast(`刷新模型目录失败：${err?.message || '未知错误'}`, 'error');
+    } finally {
+      if (!unmounted && seq === routingSyncSeq) {
+        resetCatalogRefreshUi();
+      }
     }
   }
 
@@ -1061,6 +1423,45 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
 
   async function handleSaveSettings(ev: Event): Promise<void> {
     ev.preventDefault();
+
+    // 保存前模式/冲突校验：若已知宿主已切换模式或存在未核销的 409 冲突，拒绝直接覆写并完整保留草稿
+    if (
+      pendingConflictReason === 'mode_switch' ||
+      pendingConflictReason === 'save_409_mode' ||
+      (hasLoadedState && latestServerGateway.mode !== renderedGateway.mode)
+    ) {
+      const serverMode = latestServerGateway.mode !== renderedGateway.mode
+        ? latestServerGateway.mode
+        : (renderedGateway.mode === 'gateway' ? 'native' : 'gateway');
+      const actualLabel = serverMode === 'gateway' ? '网关模式' : '原生模式';
+      const draftLabel = renderedGateway.mode === 'gateway' ? '网关模式' : '原生模式';
+      showRoutingConflict(
+        pendingConflictReason === 'save_409_mode' ? 'save_409_mode' : 'mode_switch',
+        `保存已阻止：宿主连接模式已切换为${actualLabel}，当前未保存草稿基于${draftLabel}。已完整保留草稿，请重新核对后点击「重新加载最新状态」。`
+      );
+      showToast('连接模式已变更，已阻止跨模式保存并保留未保存草稿，请先重新核对并刷新。', 'error');
+      return;
+    }
+
+    if (
+      pendingConflictReason === 'save_409_stale' ||
+      (
+        hasLoadedState &&
+        renderedGateway.mode === 'gateway' &&
+        latestServerGateway.mode === 'gateway' &&
+        Boolean(renderedGateway.configVersion) &&
+        Boolean(latestServerGateway.configVersion) &&
+        latestServerGateway.configVersion !== renderedGateway.configVersion
+      )
+    ) {
+      showRoutingConflict(
+        'save_409_stale',
+        '保存已阻止：宿主网关配置版本已过期。已完整保留你的未保存草稿，请点击「刷新模型目录」核对最新档位状态后保存，或点击「重新加载最新状态」。'
+      );
+      showToast('宿主网关配置版本已变更，已阻止保存并保留未保存草稿，请先刷新模型目录核对后再保存。', 'error');
+      return;
+    }
+
     const saveBtn = $<HTMLButtonElement>('dr-btn-save-settings');
     if (saveBtn) {
       saveBtn.disabled = true;
@@ -1074,7 +1475,19 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const modelRouting = readRoutingChanges?.();
+    const routingPatch = routingController?.readPatch();
+    let quotaGuardPatch: Record<string, unknown> | undefined;
+    if (routingPatch) {
+      if (routingPatch.mode === 'gateway') {
+        const qg: Record<string, unknown> = {};
+        if (routingPatch.gatewayRouting) qg.gatewayRouting = routingPatch.gatewayRouting;
+        if (routingPatch.modelRouting) qg.modelRouting = routingPatch.modelRouting;
+        if (Object.keys(qg).length > 0) quotaGuardPatch = qg;
+      } else if (routingPatch.modelRouting) {
+        quotaGuardPatch = { modelRouting: routingPatch.modelRouting };
+      }
+    }
+
     const rawIntervalStr = readVal('dr-upd-interval');
     const parsedInterval = rawIntervalStr ? Number(rawIntervalStr) : NaN;
     const checkIntervalHours = Number.isFinite(parsedInterval)
@@ -1090,7 +1503,7 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
         repository: readVal('dr-upd-repo') || DEFAULT_UPDATE_REPOSITORY,
       },
       modules: {
-        ...(modelRouting ? { quotaGuard: { modelRouting } } : {}),
+        ...(quotaGuardPatch ? { quotaGuard: quotaGuardPatch } : {}),
         catRideDragon: {
           enabled: readChecked('dr-opt-enabled'),
           autoInjectEnabled: readChecked('dr-opt-auto-inject'),
@@ -1117,16 +1530,92 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
       },
     };
 
+    const saveParams: Record<string, unknown> = { settings: payload };
+    if (hasLoadedState) {
+      saveParams.expectedMode = renderedGateway.mode;
+      if (renderedGateway.configVersion) {
+        saveParams.expectedConfigVersion = renderedGateway.configVersion;
+      }
+    }
+
+    // 递增统一序号，避免保存前启动的旧刷新响应在保存期间覆写草稿、加载态或冲突提示
+    const seq = ++routingSyncSeq;
+    resetRunsRefreshUi();
+    resetCatalogRefreshUi();
+
     try {
-      const res = await options.callHost('panel.saveSettings', { settings: payload });
-      if (unmounted) return;
+      const res = await options.callHost('panel.saveSettings', saveParams);
+      if (unmounted || seq !== routingSyncSeq) return;
+      routingSyncSeq += 1;
+      resetRunsRefreshUi();
+      resetCatalogRefreshUi();
+      const prevWasGateway = renderedGateway.active;
+      const nextGateway = res?.gateway !== undefined ? normalizeGatewayState(res.gateway) : renderedGateway;
+      const nextCatalog = nextGateway.active
+        ? nextGateway.models
+        : (prevWasGateway ? [] : modelCatalog);
       if (res?.settings) {
-        fillSettingsForm(res.settings);
+        applyRoutingAndSettingsSync({
+          settings: res.settings,
+          gateway: nextGateway,
+          modelCatalog: nextCatalog,
+          forceOverwriteDraft: true,
+        });
         renderTelemetry({ settings: res.settings });
       }
-      showToast('配置已保存并立即生效。', 'ok');
+      if (!nextGateway.active && prevWasGateway) {
+        void refreshStateAndRuns();
+      }
+      const pausedCount = nextGateway.active && Array.isArray(nextGateway.pausedRoles)
+        ? nextGateway.pausedRoles.length
+        : 0;
+      showToast(
+        pausedCount > 0
+          ? `配置已保存并立即生效（当前有 ${pausedCount} 个角色处于暂停派工状态）。`
+          : '配置已保存并立即生效。',
+        'ok'
+      );
     } catch (err: any) {
-      if (!unmounted) showToast(`保存配置失败：${err?.message || '未知错误'}`, 'error');
+      if (unmounted || seq !== routingSyncSeq) return;
+      const code = String(err?.code || '');
+      const isModeMismatch = code === 'GATEWAY_MODE_MISMATCH';
+      const isConfigStale = code === 'GATEWAY_CONFIG_STALE';
+      const isConflict409 = isModeMismatch || isConfigStale;
+      if (isConflict409) {
+        // 409 冲突必须完整保留用户未保存草稿，绝不覆写表单控件
+        if (isModeMismatch) {
+          if (err?.actualMode === 'gateway' || err?.actualMode === 'native') {
+            latestServerGateway = {
+              ...latestServerGateway,
+              mode: err.actualMode,
+              active: err.actualMode === 'gateway',
+            };
+          }
+          const actualLabel = err?.actualMode === 'gateway'
+            ? '网关模式'
+            : (err?.actualMode === 'native' ? '原生模式' : '新连接模式');
+          const expectedLabel = (err?.expectedMode || renderedGateway.mode) === 'gateway' ? '网关模式' : '原生模式';
+          showRoutingConflict(
+            'save_409_mode',
+            `保存未写入（409 模式不匹配）：宿主已切换为${actualLabel}，与当前表单的${expectedLabel}不一致。已完整保留你的未保存草稿，请重新核对后点击「重新加载最新状态」。`
+          );
+          showToast('保存冲突：宿主连接模式已变更，已保留未保存草稿，请重新核对并刷新。', 'error');
+        } else {
+          if (typeof err?.actualConfigVersion === 'string' && err.actualConfigVersion) {
+            latestServerGateway = {
+              ...latestServerGateway,
+              configVersion: err.actualConfigVersion,
+            };
+          }
+          showRoutingConflict(
+            'save_409_stale',
+            '保存未写入（409 配置版本已过期）：宿主网关配置已发生变化。已完整保留你的未保存草稿，请点击「刷新模型目录」核对最新档位状态后保存，或点击「重新加载最新状态」。'
+          );
+          showToast('保存冲突：宿主网关配置版本已变更，已保留未保存草稿，请重新核对并刷新。', 'error');
+        }
+      } else {
+        showToast(`保存配置失败：${err?.message || '未知错误'}`, 'error');
+      }
     } finally {
       if (!unmounted && saveBtn) {
         saveBtn.disabled = false;
@@ -1463,6 +1952,8 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
       showToast('当前环境不支持自动复制，请手动选中下方文本框复制。');
     }
   });
+  $('dr-btn-refresh-catalog')?.addEventListener('click', () => { void refreshModelCatalog(); });
+  $('dr-btn-routing-reload')?.addEventListener('click', () => { void refreshStateAndRuns({ forceOverwriteDraft: true }); });
   $('dr-settings-form')?.addEventListener('submit', (ev) => { handleSaveSettings(ev); });
   $('dr-btn-trust-add')?.addEventListener('click', () => { addWorkspaceTrust(); });
 
@@ -1545,8 +2036,94 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
   const offSettings = typeof options.onEvent === 'function'
     ? options.onEvent('settings_updated', (payload) => {
         if (unmounted || !payload?.settings) return;
-        fillSettingsForm(payload.settings);
-        renderTelemetry({ settings: payload.settings });
+        const incomingGw = payload.gateway !== undefined ? normalizeGatewayState(payload.gateway) : undefined;
+        const dirty = hasUnsavedDraft();
+
+        // 生产 Sidecar 广播 settings_updated 可能仅含 { settings } 而无 gateway 字段：从投影 modelRouting 推断模式与版本
+        if (incomingGw === undefined && hasLoadedState) {
+          const mr = payload.settings?.modules?.quotaGuard?.modelRouting;
+          if (mr && typeof mr === 'object') {
+            const projectedMode: 'native' | 'gateway' = mr.gateway === true ? 'gateway' : 'native';
+            const projectedVer = typeof mr.gatewayConfigVersion === 'string' ? mr.gatewayConfigVersion : '';
+            if (projectedMode !== renderedGateway.mode) {
+              latestServerSettings = payload.settings;
+              latestServerGateway = {
+                ...latestServerGateway,
+                mode: projectedMode,
+                active: projectedMode === 'gateway',
+                ...(projectedVer ? { configVersion: projectedVer } : {}),
+              };
+              renderTelemetry({ settings: payload.settings });
+              if (dirty) {
+                const nextLabel = projectedMode === 'gateway' ? '网关模式' : '原生模式';
+                const prevLabel = renderedGateway.mode === 'gateway' ? '网关模式' : '原生模式';
+                showRoutingConflict(
+                  'mode_switch',
+                  `检测到宿主连接模式已切换为${nextLabel}（当前草稿基于${prevLabel}）。已完整保护你的未保存草稿，请重新核对后点击「重新加载最新状态」。`
+                );
+              } else {
+                void refreshStateAndRuns();
+              }
+              return;
+            }
+            if (
+              projectedMode === 'gateway' &&
+              renderedGateway.mode === 'gateway' &&
+              projectedVer &&
+              projectedVer !== renderedGateway.configVersion
+            ) {
+              renderTelemetry({ settings: payload.settings });
+              void refreshStateAndRuns();
+              return;
+            }
+          }
+        }
+
+        if (dirty) {
+          if (incomingGw) {
+            latestServerSettings = payload.settings;
+            latestServerGateway = incomingGw;
+            if (incomingGw.mode !== renderedGateway.mode) {
+              const nextLabel = incomingGw.mode === 'gateway' ? '网关模式' : '原生模式';
+              const prevLabel = renderedGateway.mode === 'gateway' ? '网关模式' : '原生模式';
+              showRoutingConflict(
+                'mode_switch',
+                `检测到宿主连接模式已切换为${nextLabel}（当前草稿基于${prevLabel}）。已完整保护你的未保存草稿，请重新核对后点击「重新加载最新状态」。`
+              );
+            } else {
+              applyRoutingAndSettingsSync({
+                settings: payload.settings,
+                gateway: incomingGw,
+                modelCatalog: incomingGw.active ? incomingGw.models : modelCatalog,
+                forceOverwriteDraft: false,
+              });
+            }
+          } else {
+            applyRoutingAndSettingsSync({
+              settings: payload.settings,
+              gateway: undefined,
+              modelCatalog,
+              forceOverwriteDraft: false,
+            });
+          }
+          renderTelemetry({ settings: latestServerSettings || payload.settings });
+          return;
+        }
+
+        const prevWasGateway = renderedGateway.active;
+        const nextCatalog = incomingGw
+          ? (incomingGw.active ? incomingGw.models : (prevWasGateway ? [] : modelCatalog))
+          : modelCatalog;
+        applyRoutingAndSettingsSync({
+          settings: payload.settings,
+          gateway: incomingGw,
+          modelCatalog: nextCatalog,
+          forceOverwriteDraft: false,
+        });
+        renderTelemetry({ settings: latestServerSettings || payload.settings });
+        if (incomingGw && !incomingGw.active && prevWasGateway) {
+          void refreshStateAndRuns();
+        }
       })
     : null;
 
@@ -1579,6 +2156,7 @@ export function mountDragonRiderPanel(hostEl: HTMLElement, options: MountOptions
     if (toastTimer) clearTimeout(toastTimer);
     if (doctorDelayTimer) clearTimeout(doctorDelayTimer);
     if (runsDelayTimer) clearTimeout(runsDelayTimer);
+    if (catalogDelayTimer) clearTimeout(catalogDelayTimer);
     if (updateDelayTimer) clearTimeout(updateDelayTimer);
     if (typeof offSettings === 'function') offSettings();
     if (typeof offUpdateState === 'function') offUpdateState();

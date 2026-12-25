@@ -14,7 +14,7 @@ export const PACKAGE_ID = 'dragon-rider';
 export const SIDECAR_ID = 'dragon-rider-bridge';
 export const FORK_ORIGIN = 'dragon-rider';
 export const FORK_SCHEMA_VERSION = 1;
-export const PLUGIN_VERSION = '0.5.0';
+export const PLUGIN_VERSION = '0.6.0';
 
 export const PLUGIN_REPOSITORY = 'erii0811/TianGong';
 export const PLUGIN_REPOSITORY_URL = `https://github.com/${PLUGIN_REPOSITORY}`;

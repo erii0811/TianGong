@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,15 @@ import {
   releaseChecksumFilename,
   sha256Hex,
 } from '../src/core/release-package.mjs';
-import { loadSettings, saveSettings } from '../src/core/settings.mjs';
+import { appendEvent } from '../src/core/events.mjs';
+import {
+  GATEWAY_EFFORT_LABELS,
+  UNBOUND_GATEWAY,
+  createGatewayCatalogStore,
+  gatewayForRoles,
+  readGateway,
+} from '../src/core/gateway-models.mjs';
+import { getSettingsPath, loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { checkDispatchReadiness } from '../packages/cat-ride-dragon/src/doctor.mjs';
 import { getLockPath } from '../packages/cat-ride-dragon/src/lock.mjs';
@@ -1514,4 +1523,1262 @@ test('R3 cli_update_commands: catdragon update status/check/install/notes offlin
   } finally {
     rmSync(lockPath, { force: true });
   }
+});
+
+function createGatewayPanelSandbox(t, prefix = 'dr-s4-gw-') {
+  const { base, defer } = createUpdaterSandbox(t, prefix);
+  const home = join(base, 'home');
+  const dataDir = join(base, 'plugin-data');
+  const adminDir = join(base, 'admin');
+  const configDir = join(base, 'host-config');
+  const workspace = join(base, 'ws');
+  const legacyPath = join(home, '.antigravity', 'settings.json');
+  const modernPath = join(home, '.gemini', 'config', 'config.json');
+  const adminSettingsPath = join(adminDir, 'admin_settings.json');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(adminDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const writeJson = (filePath, doc) => {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, typeof doc === 'string' ? doc : `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+  };
+
+  const gatewayOptions = (extra = {}) => ({
+    home,
+    env: {},
+    platform: 'linux',
+    adminSettingsPath,
+    hostVersion: '2.35.0',
+    ...extra,
+  });
+
+  return {
+    base,
+    defer,
+    home,
+    dataDir,
+    adminDir,
+    configDir,
+    workspace,
+    legacyPath,
+    modernPath,
+    adminSettingsPath,
+    writeJson,
+    gatewayOptions,
+  };
+}
+
+async function startGatewayLoopbackMock(defer, handler) {
+  const server = createServer(handler);
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  defer(() => new Promise((resolveClose) => {
+    server.close(() => resolveClose());
+    server.closeAllConnections?.();
+  }));
+  const addr = server.address();
+  return {
+    port: addr.port,
+    listUrl: `http://127.0.0.1:${addr.port}/v1/models?format=antigravity`,
+  };
+}
+
+test('S4 gateway_getState_and_redaction: exposes full sanitized gateway state without credentials and preserves dual routing', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-getstate-');
+  const secretKeyA = ['sk', '1234567890abcdefghijklmnop123456'].join('-');
+  const secretKeyB = ['sk', '9876543210zyxwvutsrqponmlk987654'].join('-');
+  const catalogStore = createGatewayCatalogStore();
+
+  saveSettings({
+    modules: {
+      quotaGuard: {
+        modelRouting: {
+          roles: { l1Core: 'gemini-4-carbon-high', monitor: 'gemini-4-hydrogen-low' },
+          workflowModel: 'gemini-4-neon-high',
+        },
+        gatewayRouting: {
+          roles: { l1Core: 'Cloud/Core:High', codeReviewer: 'cloud/shared:max', monitor: 'cloud/unbound:low' },
+          researchSubagentModel: 'cloud/default:none',
+          workflowModel: '',
+        },
+      },
+    },
+  }, { dataDir: sb.dataDir, gateway: null });
+
+  sb.writeJson(sb.modernPath, {
+    gateway: {
+      enabled: true,
+      url: 'http://user:topsecret@127.0.0.1:9000/v1',
+      apiKey: secretKeyA,
+    },
+    models: {
+      defaultModelId: 'cloud/default:none',
+      tiers: {
+        pro: ['Cloud/Core:High'],
+        flash: ['cloud/shared:max'],
+        flashLite: ['cloud/shared:max'],
+      },
+    },
+  });
+
+  const nativeCatalog = [{ id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] }];
+  let hostVer = '2.35.0';
+  const panelRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore,
+    getCatalog: async () => nativeCatalog,
+    gatewayOptions: () => sb.gatewayOptions({
+      hostVersion: hostVer,
+      env: { AGY_LLM_GATEWAY_API_KEY: secretKeyB },
+    }),
+  });
+
+  // 1. Confirmed gateway state exposes all 21 gateway fields, zero credentials, dual routing & pausedRoles
+  const state = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(state.ok, true);
+  assert.equal(state.gateway.mode, 'gateway');
+  assert.equal(state.gateway.active, true);
+  assert.equal(state.gateway.sourceStatus, 'confirmed');
+  assert.equal(state.gateway.providerStatus, 'gateway_enabled');
+  assert.equal(state.gateway.diagnostic, '');
+  assert.equal(state.gateway.diagnosticCode, '');
+  assert.match(state.gateway.configVersion, /^[a-f0-9]{16}$/);
+  assert.equal(state.gateway.restartRecommended, false);
+  assert.deepEqual(state.gateway.tiers, {
+    pro: 'Cloud/Core:High',
+    flash: 'cloud/shared:max',
+    flash_lite: 'cloud/shared:max',
+  });
+  assert.equal(state.gateway.tierDetails.pro.valid, true);
+  assert.equal(state.gateway.tierDetails.pro.modelId, 'Cloud/Core:High');
+  assert.deepEqual(state.gateway.bound, ['Cloud/Core:High', 'cloud/shared:max']);
+  assert.deepEqual(state.gateway.ambiguous, [{ modelId: 'cloud/shared:max', tiers: ['flash', 'flash_lite'] }]);
+  assert.equal(state.gateway.desktopStatus, 'unknown');
+  assert.equal(state.gateway.desktopIds, null);
+  assert.ok(Array.isArray(state.gateway.models) && state.gateway.models.length >= 2);
+  assert.deepEqual(state.gateway.effortLabels, GATEWAY_EFFORT_LABELS);
+  assert.equal(state.gateway.stale, false);
+  assert.equal(state.gateway.failed, false);
+  assert.equal(state.gateway.fetchedAt, 0);
+  assert.equal(state.gateway.defaultModelId, 'cloud/default:none');
+
+  const pausedByRole = new Map(state.gateway.pausedRoles.map((item) => [item.role, item]));
+  assert.equal(pausedByRole.has('l1Core'), false, 'uniquely bound l1Core must not be paused');
+  assert.equal(pausedByRole.has('workflowModel'), false, 'explicit empty workflowModel must not be paused');
+  assert.deepEqual(pausedByRole.get('codeReviewer'), {
+    role: 'codeReviewer',
+    modelId: 'cloud/shared:max',
+    status: 'ambiguous',
+    reason: 'ambiguous',
+    tiers: ['flash', 'flash_lite'],
+  });
+  assert.deepEqual(pausedByRole.get('monitor'), {
+    role: 'monitor',
+    modelId: 'cloud/unbound:low',
+    status: 'unbound',
+    reason: 'unbound',
+    tiers: [],
+  });
+  assert.deepEqual(pausedByRole.get('researchSubagentModel'), {
+    role: 'researchSubagentModel',
+    modelId: 'cloud/default:none',
+    status: 'unbound',
+    reason: 'unbound',
+    tiers: [],
+  });
+  for (const unselectedRole of ['lightReviewer', 'visualReviewer', 'l2Worker', 'fixer']) {
+    assert.deepEqual(pausedByRole.get(unselectedRole), {
+      role: unselectedRole,
+      modelId: '',
+      status: 'unselected',
+      reason: 'unselected',
+      tiers: [],
+    });
+  }
+
+  // Dual routing preserved in settings without overwriting native with derived tiers
+  assert.equal(state.settings.modules.quotaGuard.modelRouting.gateway, true);
+  assert.equal(state.settings.modules.quotaGuard.modelRouting.roles.l1Core, 'pro');
+  assert.equal(state.settings.modules.quotaGuard.modelRouting.roles.codeReviewer, UNBOUND_GATEWAY);
+  assert.equal(state.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(state.settings.modules.quotaGuard.nativeRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(state.settings.modules.quotaGuard.nativeRouting.workflowModel, 'gemini-4-neon-high');
+  assert.equal(state.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'Cloud/Core:High');
+  assert.equal(state.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+
+  // Strict zero credential leakage in panel.getState payload
+  const serialized = JSON.stringify(state);
+  assert.equal(serialized.includes(secretKeyA), false);
+  assert.equal(serialized.includes(secretKeyB), false);
+  assert.equal(serialized.includes('apiKey'), false);
+  assert.equal(serialized.includes('topsecret'), false);
+
+  // 2. Unconfirmed dual-file conflict degrades cleanly to native mode with diagnosticCode
+  hostVer = '';
+  sb.writeJson(sb.legacyPath, { gateway: { enabled: true }, models: { tiers: { pro: ['cloud/other:high'] } } });
+  const conflictState = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(conflictState.gateway.mode, 'native');
+  assert.equal(conflictState.gateway.active, false);
+  assert.equal(conflictState.gateway.sourceStatus, 'unconfirmed');
+  assert.equal(conflictState.gateway.providerStatus, 'unconfirmed');
+  assert.equal(conflictState.gateway.diagnosticCode, 'dual_file_conflict');
+  assert.ok(conflictState.gateway.diagnostic.length > 0);
+  assert.deepEqual(conflictState.gateway.pausedRoles, []);
+  assert.match(conflictState.gateway.configVersion, /^[a-f0-9]{16}$/);
+  assert.deepEqual(conflictState.modelCatalog, nativeCatalog);
+
+  // 3. Disabled (native) state returns native catalog & untouched native + gateway settings
+  hostVer = '2.35.0';
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+  const nativeState = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(nativeState.gateway.mode, 'native');
+  assert.equal(nativeState.gateway.active, false);
+  assert.equal(nativeState.gateway.sourceStatus, 'disabled');
+  assert.equal(nativeState.gateway.providerStatus, 'none');
+  assert.deepEqual(nativeState.gateway.pausedRoles, []);
+  assert.equal(nativeState.settings.modules.quotaGuard.modelRouting.gateway, undefined);
+  assert.equal(nativeState.settings.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(nativeState.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'Cloud/Core:High');
+  assert.equal(nativeState.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+  assert.deepEqual(nativeState.modelCatalog, nativeCatalog);
+});
+
+test('S4 gateway_refreshModelCatalog_and_nonblocking: distinguishes desktop missing vs failure, retains stale on CLI error, never blocks other RPCs', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-refresh-');
+  const catalogStore = createGatewayCatalogStore();
+
+  let desktopMode = 'ok';
+  const srv = await startGatewayLoopbackMock(sb.defer, (_req, res) => {
+    if (desktopMode === 'ok') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      // Desktop knows cloud/core:high, explicitly omits cloud/extra:low
+      res.end(JSON.stringify({ list: [{ modelId: 'cloud/core:high' }] }));
+    } else {
+      res.writeHead(302, { Location: 'http://127.0.0.1:9999/redirect-fail' });
+      res.end();
+    }
+  });
+
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: {
+      listSource: srv.listUrl,
+      tiers: { pro: ['cloud/core:high'], flash: ['cloud/extra:low'] },
+    },
+  });
+
+  let cliMode = 'slow_ok';
+  let releaseSlowCli = null;
+  const slowCliGate = new Promise((resolveGate) => { releaseSlowCli = resolveGate; });
+  const execMagpie = async (args) => {
+    if (cliMode === 'slow_ok') {
+      await slowCliGate;
+    }
+    if (cliMode === 'fail') {
+      throw new Error('magpie cli timeout');
+    }
+    if (args[0] === 'antigravity') return '  Antigravity  magpie/1.5.0  connected\n';
+    return '  cloud/core  Core  low/high\n  cloud/extra  Extra  low\n';
+  };
+
+  const nativeModels = [{ id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'high'] }];
+  const panelRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore,
+    getCatalog: async () => nativeModels,
+    gatewayOptions: () => sb.gatewayOptions({ execMagpie }),
+  });
+
+  // 1. Slow panel.refreshModelCatalog must NOT block concurrent panel.getState
+  const refreshPromise = panelRpc.dispatch('panel.refreshModelCatalog', {});
+  let refreshSettled = false;
+  refreshPromise.then(() => { refreshSettled = true; }, () => { refreshSettled = true; });
+  const concurrentState = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(concurrentState.ok, true);
+  assert.equal(refreshSettled, false, 'panel.getState must resolve while panel.refreshModelCatalog is still in-flight');
+
+  releaseSlowCli();
+  const resOk = await refreshPromise;
+  assert.equal(resOk.ok, true);
+  assert.equal(resOk.mode, 'gateway');
+  assert.match(resOk.configVersion, /^[a-f0-9]{16}$/);
+  assert.ok(resOk.fetchedAt > 0);
+  assert.equal(resOk.gateway.providerStatus, 'magpie_confirmed');
+  assert.equal(resOk.gateway.desktopStatus, 'known');
+  assert.deepEqual(resOk.gateway.desktopIds, ['cloud/core:high']);
+  assert.equal(resOk.gateway.desktopIds.includes('cloud/extra:low'), false, 'desktop missing item stays distinguishable');
+  assert.deepEqual(resOk.catalog.models.map((m) => m.id), ['cloud/core', 'cloud/extra']);
+  assert.equal(resOk.gateway.stale, false);
+  assert.equal(resOk.gateway.failed, false);
+
+  // 2. CLI failure under SAME configVersion retains previous models & desktopIds with stale=true, failed=true
+  cliMode = 'fail';
+  const resStale = await panelRpc.dispatch('panel.refreshModelCatalog', { force: true });
+  assert.equal(resStale.ok, true);
+  assert.equal(resStale.mode, 'gateway');
+  assert.equal(resStale.configVersion, resOk.configVersion);
+  assert.equal(resStale.gateway.stale, true);
+  assert.equal(resStale.gateway.failed, true);
+  assert.equal(resStale.gateway.providerStatus, 'magpie_confirmed');
+  assert.deepEqual(resStale.gateway.models.map((m) => m.id), ['cloud/core', 'cloud/extra']);
+  assert.equal(resStale.gateway.desktopStatus, 'known');
+  assert.deepEqual(resStale.gateway.desktopIds, ['cloud/core:high']);
+  assert.equal(resStale.fetchedAt, resOk.fetchedAt);
+
+  // 3. Desktop read failure (redirect) yields desktopStatus='unknown', desktopIds=null (distinct from known missing!)
+  cliMode = 'ok';
+  desktopMode = 'redirect';
+  const resDesktopFail = await panelRpc.dispatch('panel.refreshModelCatalog', { force: true });
+  assert.equal(resDesktopFail.ok, true);
+  assert.equal(resDesktopFail.gateway.providerStatus, 'magpie_confirmed');
+  assert.equal(resDesktopFail.gateway.desktopStatus, 'unknown');
+  assert.equal(resDesktopFail.gateway.desktopIds, null);
+  assert.equal(resDesktopFail.gateway.stale, false);
+  assert.equal(resDesktopFail.gateway.failed, false);
+
+  // 4. CLI failure under NEW configVersion does NOT reuse stale V1 catalog
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { listSource: srv.listUrl, tiers: { pro: ['cloud/v2:max'] } },
+  });
+  cliMode = 'fail';
+  const resV2Fail = await panelRpc.dispatch('panel.refreshModelCatalog', { force: true });
+  assert.equal(resV2Fail.ok, true);
+  assert.notEqual(resV2Fail.configVersion, resOk.configVersion);
+  assert.equal(resV2Fail.gateway.stale, false);
+  assert.equal(resV2Fail.gateway.failed, true);
+  assert.equal(resV2Fail.gateway.providerStatus, 'gateway_enabled');
+  assert.deepEqual(resV2Fail.gateway.models.map((m) => m.id), ['cloud/v2']);
+  assert.equal(resV2Fail.fetchedAt, 0);
+
+  // 5. Native mode refresh safely refreshes host catalog
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+  const resNative = await panelRpc.dispatch('panel.refreshModelCatalog', {});
+  assert.equal(resNative.ok, true);
+  assert.equal(resNative.mode, 'native');
+  assert.equal(resNative.gateway.active, false);
+  assert.equal(resNative.catalog.mode, 'native');
+  assert.equal(resNative.catalog.source, 'host');
+  assert.deepEqual(resNative.catalog.models, nativeModels);
+  assert.ok(resNative.fetchedAt > 0);
+
+  // 6. Native empty catalog falls back to source: 'builtin' with fetchedAt: 0
+  const emptyNativeRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore: createGatewayCatalogStore(),
+    getCatalog: async () => [],
+    gatewayOptions: () => sb.gatewayOptions(),
+  });
+  const resBuiltin = await emptyNativeRpc.dispatch('panel.refreshModelCatalog', {});
+  assert.equal(resBuiltin.ok, true);
+  assert.equal(resBuiltin.mode, 'native');
+  assert.equal(resBuiltin.catalog.source, 'builtin');
+  assert.ok(resBuiltin.catalog.models.length > 0);
+  assert.deepEqual(resBuiltin.modelCatalog, []);
+  assert.equal(resBuiltin.fetchedAt, 0);
+
+  // 7. Mid-refresh V1 -> V2 switch preserves concurrent deduplication (force: false coalesces with in-flight V2)
+  const dedupStore = createGatewayCatalogStore();
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { listSource: srv.listUrl, tiers: { pro: ['cloud/dedup-v1:high'] } },
+  });
+  let releaseV1 = null;
+  const v1Gate = new Promise((r) => { releaseV1 = r; });
+  let releaseV2 = null;
+  const v2Gate = new Promise((r) => { releaseV2 = r; });
+  let v1Entered = false;
+  let v2Entered = false;
+  let v2AntigravityCalls = 0;
+  let phase = 'v1';
+  const dedupRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore: dedupStore,
+    gatewayOptions: () => sb.gatewayOptions({
+      execMagpie: async (args) => {
+        if (phase === 'v1') {
+          if (args[0] === 'antigravity') v1Entered = true;
+          await v1Gate;
+          return args[0] === 'antigravity' ? 'Antigravity magpie/1.5.0\n' : '  cloud/dedup-v1  V1  high\n';
+        }
+        if (args[0] === 'antigravity') {
+          v2AntigravityCalls += 1;
+          v2Entered = true;
+        }
+        await v2Gate;
+        return args[0] === 'antigravity' ? 'Antigravity magpie/1.6.0\n' : '  cloud/dedup-v2  V2  max\n';
+      },
+    }),
+  });
+  const reqA = dedupRpc.dispatch('panel.refreshModelCatalog', { force: false });
+  assert.equal(await waitForCondition(() => v1Entered, 1500), true);
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { listSource: srv.listUrl, tiers: { pro: ['cloud/dedup-v2:max'] } },
+  });
+  phase = 'v2';
+  const reqB = dedupRpc.dispatch('panel.refreshModelCatalog', { force: false });
+  assert.equal(await waitForCondition(() => v2Entered, 1500), true);
+  releaseV1();
+  await new Promise((r) => setTimeout(r, 40));
+  releaseV2();
+  const [resA, resB] = await Promise.all([reqA, reqB]);
+  assert.equal(v2AntigravityCalls, 1, 'secondary V1->V2 refresh with force=false must coalesce with in-flight V2 refresh');
+  assert.equal(resA.configVersion, resB.configVersion);
+  assert.deepEqual(resA.catalog.models.map((m) => m.id), ['cloud/dedup-v2']);
+  assert.deepEqual(resB.catalog.models.map((m) => m.id), ['cloud/dedup-v2']);
+
+  // 8. Mid-refresh gateway -> native switch refreshes native host catalog cleanly
+  desktopMode = 'ok';
+  let releaseGwToNative = null;
+  const gwToNativeGate = new Promise((r) => { releaseGwToNative = r; });
+  let gwToNativeEntered = false;
+  let nativeCallsAfterSwitch = 0;
+  const switchRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore: createGatewayCatalogStore(),
+    getCatalog: async () => {
+      nativeCallsAfterSwitch += 1;
+      return nativeModels;
+    },
+    gatewayOptions: () => sb.gatewayOptions({
+      execMagpie: async (args) => {
+        if (args[0] === 'antigravity') gwToNativeEntered = true;
+        await gwToNativeGate;
+        return args[0] === 'antigravity' ? 'Antigravity magpie/1.6.0\n' : '  cloud/dedup-v2  V2  max\n';
+      },
+    }),
+  });
+  const gwToNativeReq = switchRpc.dispatch('panel.refreshModelCatalog', {});
+  assert.equal(await waitForCondition(() => gwToNativeEntered, 1500), true);
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+  releaseGwToNative();
+  const gwToNativeRes = await gwToNativeReq;
+  assert.equal(gwToNativeRes.ok, true);
+  assert.equal(gwToNativeRes.mode, 'native');
+  assert.equal(gwToNativeRes.gateway.active, false);
+  assert.equal(nativeCallsAfterSwitch, 1);
+  assert.equal(gwToNativeRes.catalog.source, 'host');
+  assert.deepEqual(gwToNativeRes.catalog.models, nativeModels);
+
+  // 9. Mid-refresh native -> gateway switch runs gateway catalog refresh cleanly
+  let releaseNativeToGw = null;
+  const nativeToGwGate = new Promise((r) => { releaseNativeToGw = r; });
+  let nativeEntered = false;
+  const switchBackRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore: createGatewayCatalogStore(),
+    getCatalog: async () => {
+      nativeEntered = true;
+      await nativeToGwGate;
+      return nativeModels;
+    },
+    gatewayOptions: () => sb.gatewayOptions({
+      execMagpie: async (args) => (
+        args[0] === 'antigravity'
+          ? 'Antigravity magpie/1.7.0\n'
+          : '  cloud/back-gw  BackGW  high\n'
+      ),
+    }),
+  });
+  const nativeToGwReq = switchBackRpc.dispatch('panel.refreshModelCatalog', {});
+  assert.equal(await waitForCondition(() => nativeEntered, 1500), true);
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { listSource: srv.listUrl, tiers: { pro: ['cloud/back-gw:high'] } },
+  });
+  releaseNativeToGw();
+  const nativeToGwRes = await nativeToGwReq;
+  assert.equal(nativeToGwRes.ok, true);
+  assert.equal(nativeToGwRes.mode, 'gateway');
+  assert.equal(nativeToGwRes.gateway.active, true);
+  assert.equal(nativeToGwRes.gateway.providerStatus, 'magpie_confirmed');
+  assert.deepEqual(nativeToGwRes.catalog.models.map((m) => m.id), ['cloud/back-gw']);
+});
+
+test('S4 gateway_saveSettings_validation_optimistic_lock_and_roundtrip: enforces mode/version checks, allows unbound IDs with pausedRoles, blocks invalid inputs', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-save-');
+  const catalogStore = createGatewayCatalogStore();
+  const nativeCatalog = [
+    { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  ];
+
+  // Seed custom native routing while gateway is disabled
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+  const panelRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore,
+    getCatalog: async () => nativeCatalog,
+    gatewayOptions: () => sb.gatewayOptions(),
+  });
+
+  const initNativeState = await panelRpc.dispatch('panel.getState', {});
+  const savedNative = await panelRpc.dispatch('panel.saveSettings', {
+    expectedMode: 'native',
+    expectedConfigVersion: initNativeState.gateway.configVersion,
+    patch: {
+      modules: {
+        quotaGuard: {
+          modelRouting: {
+            roles: { l1Core: 'gemini-4-carbon-high', monitor: 'gemini-4-hydrogen-low' },
+            workflowModel: 'gemini-4-neon-high',
+          },
+        },
+      },
+    },
+  });
+  assert.equal(savedNative.ok, true);
+  assert.equal(savedNative.mode, 'native');
+
+  // Enable gateway with pro bound and flash/flashLite ambiguous
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: {
+      tiers: {
+        pro: ['Cloud/Core:High'],
+        flash: ['cloud/shared:low'],
+        flashLite: ['cloud/shared:low'],
+      },
+    },
+  });
+  const gwState1 = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(gwState1.gateway.mode, 'gateway');
+
+  // 1. Save valid unbound + ambiguous + bound full IDs and explicit empty workflowModel: ''
+  const savedGw = await panelRpc.dispatch('panel.saveSettings', {
+    expectedMode: 'gateway',
+    expectedConfigVersion: gwState1.gateway.configVersion,
+    patch: {
+      modules: {
+        quotaGuard: {
+          gatewayRouting: {
+            roles: {
+              l1Core: 'cloud/fast:max',
+              codeReviewer: 'cloud/shared:low',
+              monitor: 'Cloud/Core:High',
+            },
+            researchSubagentModel: 'cloud/fast:none',
+            workflowModel: '',
+          },
+          modelRouting: {
+            enforceMonitorModel: false,
+          },
+        },
+      },
+    },
+  });
+  assert.equal(savedGw.ok, true);
+  assert.equal(savedGw.mode, 'gateway');
+  assert.equal(savedGw.configVersion, gwState1.gateway.configVersion);
+  assert.equal(savedGw.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/fast:max');
+  assert.equal(savedGw.settings.modules.quotaGuard.gatewayRouting.roles.codeReviewer, 'cloud/shared:low');
+  assert.equal(savedGw.settings.modules.quotaGuard.gatewayRouting.roles.monitor, 'Cloud/Core:High');
+  assert.equal(savedGw.settings.modules.quotaGuard.gatewayRouting.researchSubagentModel, 'cloud/fast:none');
+  assert.equal(savedGw.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+  assert.equal(savedGw.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(savedGw.settings.modules.quotaGuard.modelRouting.enforceMonitorModel, false);
+
+  const pausedMap = new Map(savedGw.gateway.pausedRoles.map((r) => [r.role, r]));
+  assert.deepEqual(pausedMap.get('l1Core'), {
+    role: 'l1Core',
+    modelId: 'cloud/fast:max',
+    status: 'unbound',
+    reason: 'unbound',
+    tiers: [],
+  });
+  assert.deepEqual(pausedMap.get('codeReviewer'), {
+    role: 'codeReviewer',
+    modelId: 'cloud/shared:low',
+    status: 'ambiguous',
+    reason: 'ambiguous',
+    tiers: ['flash', 'flash_lite'],
+  });
+  assert.deepEqual(pausedMap.get('researchSubagentModel'), {
+    role: 'researchSubagentModel',
+    modelId: 'cloud/fast:none',
+    status: 'unbound',
+    reason: 'unbound',
+    tiers: [],
+  });
+  assert.equal(pausedMap.has('monitor'), false);
+  assert.equal(pausedMap.has('workflowModel'), false);
+
+  // Verify raw disk JSON has zero derived tiers and untouched native modelRouting
+  const settingsFile = getSettingsPath(sb.dataDir);
+  const diskAfterGwSave = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(diskAfterGwSave.modules.quotaGuard.modelRouting.gateway, undefined);
+  assert.equal(diskAfterGwSave.modules.quotaGuard.nativeRouting, undefined);
+  assert.equal(diskAfterGwSave.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(diskAfterGwSave.modules.quotaGuard.modelRouting.workflowModel, 'gemini-4-neon-high');
+  assert.equal(diskAfterGwSave.modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/fast:max');
+  assert.equal(diskAfterGwSave.modules.quotaGuard.gatewayRouting.workflowModel, '');
+
+  // 2. Reject invalid gateway IDs, display names, credentials, derived tier writeback & conflicting dual routing
+  const diskSnapshot1 = readFileSync(settingsFile, 'utf8');
+  const invalidPatches = [
+    { gatewayRouting: { roles: { l1Core: 'Cloud Fast (Max)' } } },
+    { gatewayRouting: { roles: { l1Core: 'pro' } } },
+    { gatewayRouting: { roles: { l1Core: 'gemini-4-neon-xhigh' } } },
+    { gatewayRouting: { roles: { l1Core: `cloud/${['sk', '1234567890abcdefghijklmnop'].join('-')}` } } },
+    { gatewayRouting: { roles: { l1Core: 'https://evil.example/v1/model' } } },
+    { gatewayRouting: { roles: { unknownRole: 'cloud/fast:max' } } },
+    { gatewayRouting: { forgedTiers: { pro: 'cloud/fast:max' } } },
+    { gatewayRouting: { researchSubagentModel: `Bearer ${['sk', '1234567890abcdefghijklmnop'].join('-')}` } },
+    { gatewayRouting: { workflowModel: 'Cloud Workflow (High)' } },
+    { modelRouting: { roles: { l1Core: 'pro' } } },
+    { modelRouting: { roles: { l1Core: UNBOUND_GATEWAY } } },
+    { modelRouting: { roles: { l1Core: 'cloud/fast:max' } } },
+    {
+      gatewayRouting: { roles: { l1Core: 'cloud/a:high' } },
+      modules: { quotaGuard: { gatewayRouting: { roles: { l1Core: 'cloud/b:high' } } } },
+    },
+    {
+      modelRouting: { enforceMonitorModel: true },
+      modules: { quotaGuard: { modelRouting: { enforceMonitorModel: false } } },
+    },
+    {
+      modules: {
+        quotaGuard: {
+          gatewayRouting: { roles: { l1Core: 'cloud/a:high' } },
+          modelRouting: { gateway: true, roles: { l1Core: 'cloud/b:high' } },
+        },
+      },
+    },
+  ];
+  for (const badPatch of invalidPatches) {
+    await assert.rejects(
+      panelRpc.dispatch('panel.saveSettings', {
+        expectedMode: 'gateway',
+        expectedConfigVersion: gwState1.gateway.configVersion,
+        patch: badPatch,
+      }),
+      { code: 'INVALID_PARAMS' },
+      `must reject invalid patch: ${JSON.stringify(badPatch)}`,
+    );
+  }
+  assert.equal(readFileSync(settingsFile, 'utf8'), diskSnapshot1, 'invalid saves must leave disk unchanged');
+
+  // 3. Optimistic lock: expectedMode & expectedConfigVersion mismatches reject (409) without touching disk
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'native',
+      patch: { modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_MODE_MISMATCH' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      patch: { expectedMode: 'native', modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_MODE_MISMATCH' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'gateway',
+      expectedConfigVersion: '0000000000000000',
+      patch: { modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_CONFIG_STALE' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      patch: {
+        expectedMode: 'gateway',
+        expectedConfigVersion: '0000000000000000',
+        modules: { catRideDragon: { maxRounds: 9 } },
+      },
+    }),
+    (err) => err?.code === 'GATEWAY_CONFIG_STALE' && err?.status === 409,
+  );
+  // Regression (#32/#34): outer empty string / null placeholder must NEVER swallow inner optimistic lock metadata
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: '',
+      patch: { expectedMode: 'native', modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_MODE_MISMATCH' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: null,
+      patch: { expectedMode: 'native', modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_MODE_MISMATCH' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedConfigVersion: null,
+      patch: { expectedConfigVersion: '0000000000000000', modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_CONFIG_STALE' && err?.status === 409,
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedConfigVersion: '',
+      patch: { expectedConfigVersion: '0000000000000000', modules: { catRideDragon: { maxRounds: 9 } } },
+    }),
+    (err) => err?.code === 'GATEWAY_CONFIG_STALE' && err?.status === 409,
+  );
+  assert.equal(readFileSync(settingsFile, 'utf8'), diskSnapshot1);
+
+  // Changing host gateway tier on disk invalidates previous expectedConfigVersion
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { tiers: { pro: ['Cloud/CoreV2:High'] } },
+  });
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'gateway',
+      expectedConfigVersion: gwState1.gateway.configVersion,
+      patch: { gatewayRouting: { roles: { l1Core: 'Cloud/CoreV2:High' } } },
+    }),
+    (err) => err?.code === 'GATEWAY_CONFIG_STALE' && err?.status === 409,
+  );
+  assert.equal(readFileSync(settingsFile, 'utf8'), diskSnapshot1);
+
+  // 4. Repeated gateway roundtrip saves keep native routing untouched & workflowModel: ''
+  for (let i = 0; i < 3; i += 1) {
+    const cur = await panelRpc.dispatch('panel.getState', {});
+    const round = await panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: cur.gateway.mode,
+      expectedConfigVersion: cur.gateway.configVersion,
+      settings: cur.settings,
+    });
+    assert.equal(round.ok, true);
+    assert.equal(round.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+    assert.equal(round.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  }
+  const diskAfterRoundtrips = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(diskAfterRoundtrips.modules.quotaGuard.modelRouting.gateway, undefined);
+  assert.equal(diskAfterRoundtrips.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(diskAfterRoundtrips.modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/fast:max');
+  assert.equal(diskAfterRoundtrips.modules.quotaGuard.gatewayRouting.workflowModel, '');
+
+  // 5. Switch back to native: expectedMode='gateway' rejected, strict native checkRouting enforced, workflowModel: '' kept
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+  const diskBeforeNative = readFileSync(settingsFile, 'utf8');
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'gateway',
+      patch: { gatewayRouting: { roles: { l1Core: 'Cloud/CoreV2:High' } } },
+    }),
+    (err) => err?.code === 'GATEWAY_MODE_MISMATCH' && err?.status === 409,
+  );
+  assert.equal(readFileSync(settingsFile, 'utf8'), diskBeforeNative);
+
+  const nativeState2 = await panelRpc.dispatch('panel.getState', {});
+  assert.equal(nativeState2.gateway.mode, 'native');
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'native',
+      expectedConfigVersion: nativeState2.gateway.configVersion,
+      patch: { modelRouting: { roles: { l1Core: 'gemini-4-carbon-xhigh' } } },
+    }),
+    { code: 'INVALID_PARAMS' },
+  );
+  await assert.rejects(
+    panelRpc.dispatch('panel.saveSettings', {
+      expectedMode: 'native',
+      expectedConfigVersion: nativeState2.gateway.configVersion,
+      patch: { modelRouting: { gateway: true, roles: { l1Core: 'pro' } } },
+    }),
+    { code: 'INVALID_PARAMS' },
+  );
+  const nativeSavedEmptyWf = await panelRpc.dispatch('panel.saveSettings', {
+    expectedMode: 'native',
+    expectedConfigVersion: nativeState2.gateway.configVersion,
+    patch: { modelRouting: { workflowModel: '' } },
+  });
+  assert.equal(nativeSavedEmptyWf.ok, true);
+  assert.equal(nativeSavedEmptyWf.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(nativeSavedEmptyWf.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/fast:max');
+  assert.equal(nativeSavedEmptyWf.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+});
+
+test('S4 gateway_importSettings_forged_binding_ignored_and_reset: strips forged gateway bindings and preserves dual isolation', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-import-');
+  const catalogStore = createGatewayCatalogStore();
+  sb.writeJson(sb.modernPath, { gateway: { enabled: false } });
+
+  const panelRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore,
+    gatewayOptions: () => sb.gatewayOptions(),
+  });
+
+  const forgedPayload = {
+    enabled: true,
+    modules: {
+      quotaGuard: {
+        nativeRouting: {
+          roles: { l1Core: 'gemini-4-carbon-high' },
+          workflowModel: '',
+        },
+        modelRouting: {
+          gateway: true,
+          gatewayConfigVersion: 'aaaaaaaaaaaaaaaa',
+          roles: { l1Core: 'pro', monitor: 'flash' },
+          researchSubagentModel: 'flash_lite',
+          workflowModel: UNBOUND_GATEWAY,
+        },
+        gatewayState: {
+          sourceStatus: 'confirmed',
+          enabled: true,
+          tiers: { pro: 'evil/hijack:max' },
+        },
+        gatewayRouting: {
+          roles: {
+            l1Core: 'Cloud/Core:High',
+            monitor: 'pro',
+            fixer: `cloud/${['sk', '1234567890abcdefghijklmnop'].join('-')}`,
+          },
+          researchSubagentModel: 'cloud/fast:none',
+          workflowModel: '',
+        },
+      },
+    },
+  };
+
+  const imported = await panelRpc.dispatch('panel.importSettings', {
+    confirmOverwrite: true,
+    settings: forgedPayload,
+  });
+  assert.equal(imported.ok, true);
+  assert.equal(imported.mode, 'native');
+  assert.equal(imported.gateway.active, false);
+  assert.equal(imported.settings.modules.quotaGuard.modelRouting.gateway, undefined);
+  assert.equal(imported.settings.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(imported.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(imported.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'Cloud/Core:High');
+  assert.equal(imported.settings.modules.quotaGuard.gatewayRouting.roles.monitor, '');
+  assert.equal(imported.settings.modules.quotaGuard.gatewayRouting.roles.fixer, '');
+  assert.equal(imported.settings.modules.quotaGuard.gatewayRouting.researchSubagentModel, 'cloud/fast:none');
+  assert.equal(imported.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+  assert.equal(gatewayForRoles(imported.settings.modules.quotaGuard.modelRouting.roles), undefined);
+
+  const rawDisk = readFileSync(getSettingsPath(sb.dataDir), 'utf8');
+  assert.equal(rawDisk.includes('gatewayState'), false);
+  assert.equal(rawDisk.includes('evil/hijack:max'), false);
+  assert.equal(rawDisk.includes('sk-1234567890'), false);
+  assert.equal(rawDisk.includes('"gateway": true'), false);
+
+  const resetRes = await panelRpc.dispatch('panel.resetSettings', {});
+  assert.equal(resetRes.ok, true);
+  assert.equal(resetRes.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(resetRes.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+  assert.equal(resetRes.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, '');
+
+  // Active gateway mode import must also ignore forged gatewayState/derived tiers and bind ONLY to real host config
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: { tiers: { pro: ['Cloud/RealHost:High'] } },
+  });
+  const forgedActiveImport = {
+    enabled: true,
+    modules: {
+      quotaGuard: {
+        nativeRouting: {
+          roles: { l1Core: 'gemini-4-carbon-high' },
+          workflowModel: '',
+        },
+        modelRouting: {
+          gateway: true,
+          gatewayConfigVersion: 'bbbbbbbbbbbbbbbb',
+          roles: { l1Core: 'flash', monitor: 'pro' },
+          researchSubagentModel: 'flash_lite',
+          workflowModel: UNBOUND_GATEWAY,
+        },
+        gatewayState: {
+          sourceStatus: 'confirmed',
+          enabled: true,
+          tiers: { pro: 'evil/hijack:max', flash: 'Cloud/RealHost:High' },
+        },
+        gatewayRouting: {
+          roles: {
+            l1Core: 'Cloud/RealHost:High',
+            monitor: 'pro',
+            fixer: `cloud/${['sk', '1234567890abcdefghijklmnop'].join('-')}`,
+          },
+          researchSubagentModel: 'cloud/unbound:none',
+          workflowModel: '',
+        },
+      },
+    },
+  };
+  const importedActive = await panelRpc.dispatch('panel.importSettings', {
+    confirmOverwrite: true,
+    settings: forgedActiveImport,
+  });
+  assert.equal(importedActive.ok, true);
+  assert.equal(importedActive.mode, 'gateway');
+  assert.equal(importedActive.gateway.active, true);
+  assert.equal(importedActive.gateway.tiers.pro, 'Cloud/RealHost:High');
+  assert.equal(importedActive.settings.modules.quotaGuard.modelRouting.roles.l1Core, 'pro');
+  assert.equal(importedActive.settings.modules.quotaGuard.modelRouting.roles.monitor, UNBOUND_GATEWAY);
+  assert.equal(importedActive.settings.modules.quotaGuard.modelRouting.workflowModel, '');
+  assert.equal(importedActive.settings.modules.quotaGuard.nativeRouting.roles.l1Core, 'gemini-4-carbon-high');
+  assert.equal(importedActive.settings.modules.quotaGuard.gatewayRouting.roles.l1Core, 'Cloud/RealHost:High');
+  assert.equal(importedActive.settings.modules.quotaGuard.gatewayRouting.roles.monitor, '');
+  assert.equal(importedActive.settings.modules.quotaGuard.gatewayRouting.roles.fixer, '');
+  assert.equal(importedActive.settings.modules.quotaGuard.gatewayRouting.workflowModel, '');
+  const trustedAfterImport = gatewayForRoles(importedActive.settings.modules.quotaGuard.modelRouting.roles);
+  assert.equal(trustedAfterImport?.tiers?.pro, 'Cloud/RealHost:High');
+  const rawDiskActive = readFileSync(getSettingsPath(sb.dataDir), 'utf8');
+  assert.equal(rawDiskActive.includes('gatewayState'), false);
+  assert.equal(rawDiskActive.includes('evil/hijack:max'), false);
+  assert.equal(rawDiskActive.includes('sk-1234567890'), false);
+  assert.equal(rawDiskActive.includes('"gateway": true'), false);
+  assert.equal(JSON.parse(rawDiskActive).modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-carbon-high');
+});
+
+test('S4 gateway_exportDiagnostics_allowlist_and_zero_leak: projects S1 swarmFields and redacted gateway summary with 0600 file mode', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-diag-');
+  const catalogStore = createGatewayCatalogStore();
+  const secretKeyA = ['sk', '1234567890abcdefghijklmnop123456'].join('-');
+  const secretKeyB = ['sk', '9876543210zyxwvutsrqponmlk987654'].join('-');
+  const hostSecret = 'HOST_CONFIG_SECRET_999';
+
+  sb.writeJson(sb.modernPath, {
+    gateway: {
+      enabled: true,
+      url: 'http://user:pw@127.0.0.1:9123/secret-endpoint',
+      apiKey: secretKeyA,
+    },
+    hostExtraSecret: hostSecret,
+    models: {
+      listSource: 'http://127.0.0.1:9123/v1/models?format=antigravity',
+      tiers: {
+        pro: ['Cloud/Core:High'],
+        flash: ['cloud/fast:low', 'cloud/extra:low'],
+      },
+    },
+  });
+
+  const gwOpts = sb.gatewayOptions({ env: { AGY_LLM_GATEWAY_API_KEY: secretKeyB } });
+  const liveGw = readGateway(gwOpts);
+
+  saveSettings({
+    modules: {
+      quotaGuard: {
+        gatewayRouting: {
+          roles: { l1Core: 'Cloud/Core:High', monitor: 'cloud/unbound:max' },
+          workflowModel: '',
+        },
+      },
+    },
+  }, { dataDir: sb.dataDir, gatewayOptions: gwOpts });
+
+  appendEvent({
+    event: 'SwarmReceipt',
+    rule: 'gateway_receipt',
+    action: 'verified',
+    conversationId: 'raw-conv-secret-uuid-1234',
+    target: 'SECRET_REQUEST_BODY_PAYLOAD',
+    reason: 'SECRET_USER_PROMPT_BODY',
+    trace: '0123456789abcdef',
+    role: 'l1Core',
+    requestedModel: 'inherit',
+    routedModel: 'pro',
+    actualModel: 'pro',
+    mode: 'gateway',
+    tier: 'inherit',
+    finalTier: 'pro',
+    callerModel: 'Cloud/Core:High',
+    roleSelection: 'Cloud/Core:High',
+    expectedModel: 'Cloud/Core:High',
+    observedModel: 'Cloud/Core:High',
+    receiptStatus: 'verified',
+    gatewayConfigVersion: liveGw.configVersion,
+  }, { dataDir: sb.dataDir });
+
+  appendEvent({
+    event: 'SwarmRoute',
+    rule: 'gateway_route',
+    action: 'deny',
+    conversationId: 'raw-conv-secret-uuid-5678',
+    callerModel: `Bearer ${secretKeyA}`,
+    observedModel: 'https://evil.example/secret-path',
+    expectedModel: 'C:\\Users\\alice\\secret.txt',
+    mode: 'gateway',
+    receiptStatus: 'unverifiable',
+    unverifiableReason: 'tier_unbound',
+  }, { dataDir: sb.dataDir });
+
+  const panelRpc = createDragonPanelRpc({
+    dataDir: sb.dataDir,
+    catalogStore,
+    gatewayOptions: gwOpts,
+  });
+
+  const diagRes = await panelRpc.dispatch('panel.exportDiagnostics', {});
+  assert.equal(diagRes.ok, true);
+  const diskRaw = readFileSync(diagRes.filePath, 'utf8');
+  assert.deepEqual(JSON.parse(diskRaw), diagRes.diagnostics);
+
+  const gwDiag = diagRes.diagnostics.gateway;
+  assert.equal(gwDiag.mode, 'gateway');
+  assert.equal(gwDiag.active, true);
+  assert.equal(gwDiag.sourceStatus, 'confirmed');
+  assert.equal(gwDiag.providerStatus, 'gateway_enabled');
+  assert.equal(gwDiag.configVersion, liveGw.configVersion);
+  assert.equal(gwDiag.diagnosticCode, '');
+  assert.deepEqual(gwDiag.tiers.pro, {
+    bound: true,
+    modelId: 'Cloud/Core:High',
+    reason: '',
+    source: 'user',
+  });
+  assert.deepEqual(gwDiag.tiers.flash, {
+    bound: false,
+    modelId: '',
+    reason: 'multiple_elements',
+    source: 'user',
+  });
+  assert.ok(gwDiag.pausedRoles.some((p) => p.role === 'monitor' && p.reason === 'unbound'));
+
+  const receiptEv = diagRes.diagnostics.recentEvents.find((e) => e.event === 'SwarmReceipt');
+  assert.equal(receiptEv.mode, 'gateway');
+  assert.equal(receiptEv.tier, 'inherit');
+  assert.equal(receiptEv.finalTier, 'pro');
+  assert.equal(receiptEv.callerModel, 'Cloud/Core:High');
+  assert.equal(receiptEv.expectedModel, 'Cloud/Core:High');
+  assert.equal(receiptEv.observedModel, 'Cloud/Core:High');
+  assert.equal(receiptEv.receiptStatus, 'verified');
+  assert.equal(receiptEv.gatewayConfigVersion, liveGw.configVersion);
+  assert.equal(Object.hasOwn(receiptEv, 'conversationId'), false);
+  assert.equal(Object.hasOwn(receiptEv, 'target'), false);
+  assert.equal(Object.hasOwn(receiptEv, 'reason'), false);
+
+  const poisonedEv = diagRes.diagnostics.recentEvents.find((e) => e.event === 'SwarmRoute');
+  assert.equal(poisonedEv.callerModel, undefined);
+  assert.equal(poisonedEv.observedModel, undefined);
+  assert.equal(poisonedEv.expectedModel, undefined);
+  assert.equal(poisonedEv.unverifiableReason, 'tier_unbound');
+
+  for (const forbidden of [
+    secretKeyA,
+    secretKeyB,
+    'apiKey',
+    hostSecret,
+    'raw-conv-secret-uuid',
+    'SECRET_REQUEST_BODY_PAYLOAD',
+    'SECRET_USER_PROMPT_BODY',
+    'secret-endpoint',
+    '9123/v1/models',
+    'alice\\secret.txt',
+    sb.modernPath,
+  ]) {
+    assert.equal(diskRaw.includes(forbidden), false, `diagnostics must never leak: ${forbidden}`);
+  }
+
+  const fileStat = statSync(diagRes.filePath);
+  assert.equal(fileStat.isFile(), true);
+  if (process.platform !== 'win32') {
+    assert.equal(fileStat.mode & 0o777, 0o600);
+  }
+});
+
+test('S4 sidecar_passive_prewarm_gating_nonblocking_and_restartRecommended: gates prewarm behind activation and tracks runningConfigVersion without modifying host config', async t => {
+  const sb = createGatewayPanelSandbox(t, 'dr-s4-sidecar-');
+
+  // Install TianGong plugin in host configDir so dragon-rider starts passive
+  const tgDir = join(sb.configDir, 'plugins', 'tiangong');
+  mkdirSync(tgDir, { recursive: true });
+  writeFileSync(join(tgDir, 'plugin.json'), JSON.stringify({ name: 'tiangong' }));
+  const setTianGongEnabled = (enabled) => {
+    writeFileSync(join(sb.configDir, 'config.json'), JSON.stringify({ plugins: { tiangong: { enabled } } }));
+  };
+  setTianGongEnabled(true);
+
+  let desktopHits = 0;
+  const srv = await startGatewayLoopbackMock(sb.defer, (_req, res) => {
+    desktopHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ list: [{ modelId: 'Cloud/Core:High' }] }));
+  });
+
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: {
+      listSource: srv.listUrl,
+      tiers: { pro: ['Cloud/Core:High'] },
+    },
+  });
+
+  let cliCalls = 0;
+  const passiveExecMagpie = async (args) => {
+    if (args[0] === 'antigravity') {
+      cliCalls += 1;
+      return 'Antigravity magpie/1.5.0\n';
+    }
+    return '  Cloud/Core  Core  high\n';
+  };
+
+  // Part A: Passive mode must NEVER trigger gateway prewarm, settings.json watch gateway reads, or allow panel.refreshModelCatalog
+  let passiveGatewayOptionReads = 0;
+  const passiveSidecar = await startSidecar({
+    dataDir: sb.dataDir,
+    pluginRoot: join(sb.base, 'plugin'),
+    configDir: sb.configDir,
+    workspaceRoots: [sb.workspace],
+    registerSignals: false,
+    watchSettings: true,
+    enableCdp: true,
+    enableAutoUpdate: false,
+    activationPollMs: 60_000,
+    gatewayOptions: () => {
+      passiveGatewayOptionReads += 1;
+      return sb.gatewayOptions({ execMagpie: passiveExecMagpie });
+    },
+    bridgeFactory: () => ({
+      start() {},
+      stop() {},
+      getStatus: () => ({ connected: false, attachedTargets: 0, cdpPort: null }),
+      broadcast() {},
+    }),
+  });
+  sb.defer(() => passiveSidecar.shutdown());
+
+  assert.equal(passiveSidecar.currentMode().active, false);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(cliCalls, 0, 'passive sidecar must not invoke magpie CLI');
+  assert.equal(desktopHits, 0, 'passive sidecar must not fetch listSource');
+  assert.equal(passiveGatewayOptionReads, 0, 'passive sidecar startup must not read gateway config');
+
+  // External settings.json edit while passive must trigger zero gateway config reads after watcher debounce
+  saveSettings({ modules: { catRideDragon: { maxRounds: 4 } } }, { dataDir: sb.dataDir, gateway: null });
+  await new Promise((r) => setTimeout(r, 260));
+  assert.equal(passiveGatewayOptionReads, 0, 'passive settings.json watcher must not read gateway config');
+  assert.equal(cliCalls, 0);
+  assert.equal(desktopHits, 0);
+
+  // Passive mode panel.refreshModelCatalog over HTTP /rpc returns 409 PASSIVE
+  const passiveRefreshResp = await fetch(`http://127.0.0.1:${passiveSidecar.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${passiveSidecar.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'panel.refreshModelCatalog', params: {} }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(passiveRefreshResp.status, 409);
+  const passiveRefreshJson = await passiveRefreshResp.json();
+  assert.equal(passiveRefreshJson.ok, false);
+  assert.equal(passiveRefreshJson.code, 'PASSIVE');
+  assert.equal(passiveGatewayOptionReads, 0, 'rejected PASSIVE refresh RPC must not read gateway config');
+
+  setTianGongEnabled(false);
+  await passiveSidecar.reconcile();
+  const warmed = await waitForCondition(() => cliCalls >= 1 && desktopHits >= 1, 2000);
+  assert.equal(warmed, true, 'becoming active should asynchronously prewarm gateway catalog');
+  const activeState = await passiveSidecar.rpc.dispatch('panel.getState', {});
+  assert.equal(activeState.gateway.providerStatus, 'magpie_confirmed');
+  assert.equal(activeState.gateway.desktopStatus, 'known');
+  await passiveSidecar.shutdown();
+
+  // Part B: Active startup prewarm does not block startSidecar() and tracks runningConfigVersion -> restartRecommended
+  const dataDir2 = join(sb.base, 'plugin-data-2');
+  mkdirSync(dataDir2, { recursive: true });
+  let releasePrewarm = null;
+  let prewarmFinished = false;
+  const prewarmGate = new Promise((resolveGate) => { releasePrewarm = resolveGate; });
+  const slowExecMagpie = async (args) => {
+    await prewarmGate;
+    if (args[0] === 'antigravity') return 'Antigravity magpie/1.6.0\n';
+    prewarmFinished = true;
+    return '  Cloud/Core  Core  high\n';
+  };
+
+  const activeSidecar = await startSidecar({
+    dataDir: dataDir2,
+    pluginRoot: join(sb.base, 'plugin'),
+    configDir: sb.configDir,
+    workspaceRoots: [sb.workspace],
+    registerSignals: false,
+    watchSettings: false,
+    enableCdp: false,
+    enableAutoUpdate: false,
+    gatewayOptions: () => sb.gatewayOptions({ execMagpie: slowExecMagpie }),
+  });
+  sb.defer(() => activeSidecar.shutdown());
+
+  // startSidecar returned immediately without awaiting slow execMagpie
+  assert.equal(prewarmFinished, false, 'startSidecar must not block on gateway catalog prewarm');
+  const initialConfigVersion = activeSidecar.getRunningConfigVersion();
+  assert.match(initialConfigVersion, /^[a-f0-9]{16}$/);
+
+  releasePrewarm();
+  const prewarmDone = await waitForCondition(async () => {
+    const st = await activeSidecar.rpc.dispatch('panel.getState', {});
+    return st.gateway.providerStatus === 'magpie_confirmed';
+  }, 2000);
+  assert.equal(prewarmDone, true);
+
+  const stBeforeEdit = await activeSidecar.rpc.dispatch('panel.getState', {});
+  assert.equal(stBeforeEdit.gateway.configVersion, initialConfigVersion);
+  assert.equal(stBeforeEdit.gateway.restartRecommended, false);
+
+  // Externally edit host gateway config on disk -> restartRecommended becomes true; Sidecar never modifies host file
+  sb.writeJson(sb.modernPath, {
+    gateway: { enabled: true },
+    models: {
+      listSource: srv.listUrl,
+      tiers: { pro: ['Cloud/CoreV2:Max'] },
+    },
+  });
+  const hostBytesAfterExternalEdit = readFileSync(sb.modernPath, 'utf8');
+
+  const httpStateResp = await fetch(`http://127.0.0.1:${activeSidecar.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${activeSidecar.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'panel.getState', params: {} }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(httpStateResp.status, 200);
+  const httpStateJson = await httpStateResp.json();
+  assert.equal(httpStateJson.ok, true);
+  assert.notEqual(httpStateJson.result.gateway.configVersion, initialConfigVersion);
+  assert.equal(httpStateJson.result.gateway.restartRecommended, true);
+
+  // Stale expectedConfigVersion over HTTP /rpc returns structured 409 GATEWAY_CONFIG_STALE
+  const staleHttpResp = await fetch(`http://127.0.0.1:${activeSidecar.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${activeSidecar.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      method: 'panel.saveSettings',
+      params: {
+        expectedMode: 'gateway',
+        expectedConfigVersion: initialConfigVersion,
+        patch: { gatewayRouting: { roles: { l1Core: 'Cloud/CoreV2:Max' } } },
+      },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(staleHttpResp.status, 409);
+  const staleHttpJson = await staleHttpResp.json();
+  assert.equal(staleHttpJson.ok, false);
+  assert.equal(staleHttpJson.code, 'GATEWAY_CONFIG_STALE');
+
+  // Mode mismatch over HTTP /rpc returns structured 409 GATEWAY_MODE_MISMATCH
+  const mismatchHttpResp = await fetch(`http://127.0.0.1:${activeSidecar.port}/rpc`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${activeSidecar.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      method: 'panel.saveSettings',
+      params: {
+        expectedMode: 'native',
+        patch: { modules: { catRideDragon: { maxRounds: 8 } } },
+      },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(mismatchHttpResp.status, 409);
+  const mismatchHttpJson = await mismatchHttpResp.json();
+  assert.equal(mismatchHttpJson.ok, false);
+  assert.equal(mismatchHttpJson.code, 'GATEWAY_MODE_MISMATCH');
+  assert.equal(existsSync(getSettingsPath(dataDir2)), false, 'rejected 409 HTTP saves must not create or write settings.json');
+  assert.equal(readFileSync(sb.modernPath, 'utf8'), hostBytesAfterExternalEdit, 'sidecar must never modify host config file');
 });

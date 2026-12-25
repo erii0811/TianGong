@@ -9,12 +9,27 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { readEventWindow, swarmFields } from '../core/events.mjs';
+import {
+  DEFAULT_GATEWAY_ROUTING,
+  GATEWAY_EFFORT_LABELS,
+  GATEWAY_EXPLICIT_TIERS,
+  GATEWAY_ROLES,
+  UNBOUND_GATEWAY,
+  createGatewayCatalogStore,
+  gatewayCatalog,
+  gatewayForRoles,
+  isGatewayConfirmed,
+  isValidGatewayModelId,
+  readGateway,
+  refreshGatewayCatalog,
+  resolveGatewayTierForModel,
+} from '../core/gateway-models.mjs';
 import { cachedCatalog, refreshCatalog } from '../core/host-catalog.mjs';
-import { isValidModel, DEFAULT_ROUTING } from '../core/swarm-routing.mjs';
+import { FALLBACK_CATALOG, isValidModel, DEFAULT_ROUTING } from '../core/swarm-routing.mjs';
 import { PLUGIN_META, PLUGIN_VERSION, getPluginDataDir, requirePlainPath, safeSignalIdentifier } from '../core/plugin-meta.mjs';
 import { isBlockedUpstreamRepo } from '../core/release-package.mjs';
 import { resolveEffectivePolicy } from '../core/project-policy.mjs';
-import { cloneDefaults, loadSettings, saveSettings } from '../core/settings.mjs';
+import { cloneDefaults, importSettings, loadSettings, loadStoredSettings, saveSettings } from '../core/settings.mjs';
 import {
   acknowledgeReleaseNotes,
   parseRepositorySlug,
@@ -34,6 +49,27 @@ import {
 import { detectCoexistingCdpManagers } from './paths.mjs';
 
 const WS_HASH_RE = /^[a-f0-9]{16}$/;
+const HEX_16_RE = /^[a-f0-9]{16}$/;
+const GATEWAY_ROUTING_KEYS = new Set(['roles', 'researchSubagentModel', 'workflowModel']);
+const GATEWAY_EXPLICIT_TIER_SET = new Set(GATEWAY_EXPLICIT_TIERS);
+const GATEWAY_SOURCE_STATUSES = new Set(['disabled', 'confirmed', 'unconfirmed']);
+const GATEWAY_PROVIDER_STATUSES = new Set(['none', 'gateway_enabled', 'magpie_confirmed', 'unconfirmed']);
+const GATEWAY_DIAGNOSTIC_CODES = new Set([
+  'admin_file_corrupt',
+  'invalid_env_enabled',
+  'user_file_corrupt',
+  'dual_file_corrupt',
+  'dual_file_conflict',
+]);
+const GATEWAY_TIER_REASONS = new Set(['', 'missing', 'not_array', 'empty', 'multiple_elements', 'invalid_element']);
+const GATEWAY_FIELD_SOURCES = new Set(['default', 'user', 'env', 'admin']);
+const NATIVE_EFFORT_LABELS = Object.freeze({
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra',
+  max: 'Max',
+});
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
@@ -44,6 +80,148 @@ function createInvalidParamsError(message) {
   err.code = 'INVALID_PARAMS';
   err.status = 400;
   return err;
+}
+
+function createGatewayConflictError(code, message, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = 409;
+  Object.assign(err, extra);
+  return err;
+}
+
+function computePausedRoles(gwState, settings) {
+  if (!isGatewayConfirmed(gwState)) return [];
+  const gwRouting = isPlainObject(settings?.modules?.quotaGuard?.gatewayRouting)
+    ? settings.modules.quotaGuard.gatewayRouting
+    : DEFAULT_GATEWAY_ROUTING;
+  const paused = [];
+
+  function inspectSlot(slotName, rawId, allowEmpty) {
+    const modelId = typeof rawId === 'string' && isValidGatewayModelId(rawId) ? rawId : '';
+    if (!modelId) {
+      if (allowEmpty) return;
+      paused.push({
+        role: slotName,
+        modelId: '',
+        status: 'unselected',
+        reason: 'unselected',
+        tiers: [],
+      });
+      return;
+    }
+    const lookup = resolveGatewayTierForModel(gwState, modelId);
+    if (lookup.status === 'bound') return;
+    paused.push({
+      role: slotName,
+      modelId,
+      status: lookup.status,
+      reason: lookup.status,
+      tiers: [...lookup.tiers],
+    });
+  }
+
+  for (const role of GATEWAY_ROLES) {
+    inspectSlot(role, gwRouting.roles?.[role], false);
+  }
+  inspectSlot('researchSubagentModel', gwRouting.researchSubagentModel, false);
+  inspectSlot('workflowModel', gwRouting.workflowModel, true);
+  return paused;
+}
+
+function cloneTierDetailSafe(detail) {
+  const valid = Boolean(detail?.valid) && isValidGatewayModelId(detail?.modelId);
+  return {
+    valid,
+    modelId: valid ? detail.modelId : '',
+    reason: valid ? '' : (GATEWAY_TIER_REASONS.has(detail?.reason) ? detail.reason : 'missing'),
+    rawCount: Number.isSafeInteger(detail?.rawCount) && detail.rawCount >= 0 ? detail.rawCount : 0,
+    source: GATEWAY_FIELD_SOURCES.has(detail?.source) ? detail.source : 'default',
+  };
+}
+
+function buildGatewayPayload(gwState, settings, store) {
+  const confirmed = isGatewayConfirmed(gwState);
+  const cat = gatewayCatalog(gwState, { store });
+  const sourceStatus = GATEWAY_SOURCE_STATUSES.has(gwState?.sourceStatus) ? gwState.sourceStatus : 'disabled';
+  const providerStatus = GATEWAY_PROVIDER_STATUSES.has(cat.providerStatus) ? cat.providerStatus : 'none';
+  const diagnosticCode = GATEWAY_DIAGNOSTIC_CODES.has(gwState?.diagnosticCode) ? gwState.diagnosticCode : '';
+  const configVersion = HEX_16_RE.test(gwState?.configVersion || '') ? gwState.configVersion : '';
+  const tierDetails = {
+    pro: cloneTierDetailSafe(cat.tierDetails?.pro),
+    flash: cloneTierDetailSafe(cat.tierDetails?.flash),
+    flash_lite: cloneTierDetailSafe(cat.tierDetails?.flash_lite),
+  };
+  const tiers = {
+    pro: tierDetails.pro.valid ? tierDetails.pro.modelId : '',
+    flash: tierDetails.flash.valid ? tierDetails.flash.modelId : '',
+    flash_lite: tierDetails.flash_lite.valid ? tierDetails.flash_lite.modelId : '',
+  };
+
+  return {
+    mode: confirmed ? 'gateway' : 'native',
+    active: confirmed,
+    sourceStatus,
+    providerStatus,
+    diagnostic: gwState?.diagnostic ? redactDragonText(gwState.diagnostic) : '',
+    diagnosticCode,
+    configVersion,
+    restartRecommended: Boolean(gwState?.restartRecommended),
+    tiers,
+    tierDetails,
+    bound: [...cat.bound],
+    ambiguous: cat.ambiguous.map((item) => ({
+      modelId: item.modelId,
+      tiers: [...item.tiers],
+    })),
+    desktopStatus: cat.desktopStatus === 'known' ? 'known' : 'unknown',
+    desktopIds: cat.desktopStatus === 'known' && Array.isArray(cat.desktopIds) ? [...cat.desktopIds] : null,
+    models: cat.models.map((m) => ({ id: m.id, label: m.label, efforts: [...m.efforts] })),
+    effortLabels: { ...GATEWAY_EFFORT_LABELS },
+    stale: Boolean(cat.stale),
+    failed: Boolean(cat.failed),
+    fetchedAt: Number(cat.fetchedAt) || 0,
+    defaultModelId: confirmed && isValidGatewayModelId(gwState?.defaultModelId) ? gwState.defaultModelId : '',
+    pausedRoles: computePausedRoles(gwState, settings),
+  };
+}
+
+function summarizeGatewayForDiagnostics(gateway) {
+  const summarizeTier = (detail) => ({
+    bound: Boolean(detail?.valid && detail?.modelId),
+    modelId: detail?.valid && isValidGatewayModelId(detail?.modelId) ? detail.modelId : '',
+    reason: GATEWAY_TIER_REASONS.has(detail?.reason) ? detail.reason : 'missing',
+    source: GATEWAY_FIELD_SOURCES.has(detail?.source) ? detail.source : 'default',
+  });
+  return {
+    mode: gateway.mode === 'gateway' ? 'gateway' : 'native',
+    active: Boolean(gateway.active),
+    sourceStatus: GATEWAY_SOURCE_STATUSES.has(gateway.sourceStatus) ? gateway.sourceStatus : 'disabled',
+    providerStatus: GATEWAY_PROVIDER_STATUSES.has(gateway.providerStatus) ? gateway.providerStatus : 'none',
+    configVersion: HEX_16_RE.test(gateway.configVersion || '') ? gateway.configVersion : '',
+    diagnosticCode: GATEWAY_DIAGNOSTIC_CODES.has(gateway.diagnosticCode) ? gateway.diagnosticCode : '',
+    restartRecommended: Boolean(gateway.restartRecommended),
+    desktopStatus: gateway.desktopStatus === 'known' ? 'known' : 'unknown',
+    stale: Boolean(gateway.stale),
+    failed: Boolean(gateway.failed),
+    catalogModelCount: Array.isArray(gateway.models) ? gateway.models.length : 0,
+    boundCount: Array.isArray(gateway.bound) ? gateway.bound.length : 0,
+    ambiguousCount: Array.isArray(gateway.ambiguous) ? gateway.ambiguous.length : 0,
+    tiers: {
+      pro: summarizeTier(gateway.tierDetails?.pro),
+      flash: summarizeTier(gateway.tierDetails?.flash),
+      flash_lite: summarizeTier(gateway.tierDetails?.flash_lite),
+    },
+    pausedRoles: Array.isArray(gateway.pausedRoles)
+      ? gateway.pausedRoles.map((item) => ({
+          role: safeSignalIdentifier(item?.role || '', 32),
+          reason: safeSignalIdentifier(item?.reason || '', 24),
+          tiers: Array.isArray(item?.tiers)
+            ? item.tiers.filter((t) => GATEWAY_EXPLICIT_TIER_SET.has(t))
+            : [],
+        }))
+      : [],
+  };
 }
 
 function parseTrustedAtMs(raw) {
@@ -89,6 +267,9 @@ export function createDragonPanelRpc({
   knownWorkspaces = [],
   getCatalog = refreshCatalog,
   getMode,
+  gatewayOptions = null,
+  catalogStore = null,
+  runningConfigVersion = '',
   updaterDeps = null,
   fetchImpl = null,
   isBusyFn = null,
@@ -96,7 +277,26 @@ export function createDragonPanelRpc({
   onUpdateStateWritten = null,
 } = {}) {
   const resolvedDataDir = getPluginDataDir(dataDir);
-  const getSettings = () => loadSettings({ dataDir: resolvedDataDir });
+  const resolvedCatalogStore = catalogStore || createGatewayCatalogStore();
+
+  function resolveGatewayOpts() {
+    const base = typeof gatewayOptions === 'function'
+      ? (gatewayOptions() || {})
+      : (isPlainObject(gatewayOptions) ? gatewayOptions : {});
+    if (runningConfigVersion && !base.runningConfigVersion) {
+      return { ...base, runningConfigVersion };
+    }
+    return { ...base };
+  }
+
+  function readCurrentGateway() {
+    return readGateway(resolveGatewayOpts());
+  }
+
+  const getSettings = (gwState) => loadSettings({
+    dataDir: resolvedDataDir,
+    gateway: gwState !== undefined ? gwState : readCurrentGateway(),
+  });
   const updater = {
     readUpdateState: updaterDeps?.readUpdateState || readUpdateState,
     runUpdateCheck: updaterDeps?.runUpdateCheck || runUpdateCheck,
@@ -132,14 +332,100 @@ export function createDragonPanelRpc({
       }
     }
   }
-  function checkRouting(patch) {
-    const current = getSettings().modules.quotaGuard.modelRouting;
+  function assertNoDuplicateRoutingObjects(patch) {
     if (Object.hasOwn(patch, 'modelRouting') && Object.hasOwn(patch.modules?.quotaGuard || {}, 'modelRouting')) {
       throw createInvalidParamsError('请只提供一份模型配表。');
     }
-    const routing = patch.modelRouting ?? patch.modules?.quotaGuard?.modelRouting;
-    if (routing === undefined) return;
-    if (!isPlainObject(routing) || ('roles' in routing && !isPlainObject(routing.roles))) {
+    if (Object.hasOwn(patch, 'gatewayRouting') && Object.hasOwn(patch.modules?.quotaGuard || {}, 'gatewayRouting')) {
+      throw createInvalidParamsError('请只提供一份网关模型配表。');
+    }
+  }
+
+  function validateGatewayRoutingPatch(gwRouting) {
+    if (!isPlainObject(gwRouting)) {
+      throw createInvalidParamsError('网关模型配表格式无效。');
+    }
+    for (const key of Object.keys(gwRouting)) {
+      if (!GATEWAY_ROUTING_KEYS.has(key)) {
+        throw createInvalidParamsError(`网关模型配表包含不支持的字段：${key}。`);
+      }
+    }
+    if (Object.hasOwn(gwRouting, 'roles') && gwRouting.roles !== undefined) {
+      if (!isPlainObject(gwRouting.roles)) {
+        throw createInvalidParamsError('网关角色配表必须是对象。');
+      }
+      for (const [role, value] of Object.entries(gwRouting.roles)) {
+        if (!Object.hasOwn(DEFAULT_GATEWAY_ROUTING.roles, role)) {
+          throw createInvalidParamsError('未知的网关角色。');
+        }
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || (value !== '' && !isValidGatewayModelId(value))) {
+          throw createInvalidParamsError('网关模型标识格式无效，请使用合法的完整模型 ID（不得填写显示名、档位名或凭据）。');
+        }
+      }
+    }
+    if (Object.hasOwn(gwRouting, 'researchSubagentModel') && gwRouting.researchSubagentModel !== undefined) {
+      const value = gwRouting.researchSubagentModel;
+      if (typeof value !== 'string' || (value !== '' && !isValidGatewayModelId(value))) {
+        throw createInvalidParamsError('子代理网关模型标识格式无效，请使用合法的完整模型 ID。');
+      }
+    }
+    if (Object.hasOwn(gwRouting, 'workflowModel') && gwRouting.workflowModel !== undefined) {
+      const value = gwRouting.workflowModel;
+      if (typeof value !== 'string' || (value !== '' && !isValidGatewayModelId(value))) {
+        throw createInvalidParamsError('工作流网关模型标识格式无效，请留空或使用合法的完整模型 ID。');
+      }
+    }
+  }
+
+  function validateProjectedModelRouting(mr, gwRouting) {
+    if (!isPlainObject(mr)) {
+      throw createInvalidParamsError('模型配表格式无效。');
+    }
+    const isProjectedValue = (v) => (
+      typeof v === 'string'
+      && (v === '' || v === UNBOUND_GATEWAY || GATEWAY_EXPLICIT_TIER_SET.has(v) || isValidGatewayModelId(v))
+    );
+    if (Object.hasOwn(mr, 'roles') && mr.roles !== undefined) {
+      if (!isPlainObject(mr.roles)) {
+        throw createInvalidParamsError('模型配表格式无效。');
+      }
+      for (const [role, value] of Object.entries(mr.roles)) {
+        if (!Object.hasOwn(DEFAULT_GATEWAY_ROUTING.roles, role)) {
+          throw createInvalidParamsError('未知的原生角色。');
+        }
+        if (value === undefined) continue;
+        if (!isProjectedValue(value)) {
+          throw createInvalidParamsError('网关投影模型配表包含非法模型值。');
+        }
+        if (
+          isPlainObject(gwRouting)
+          && isValidGatewayModelId(value)
+          && (!isPlainObject(gwRouting.roles) || !Object.hasOwn(gwRouting.roles, role) || gwRouting.roles[role] !== value)
+        ) {
+          throw createInvalidParamsError('请勿提交冲突的双份网关路由配置。');
+        }
+      }
+    }
+    for (const field of ['researchSubagentModel', 'workflowModel']) {
+      if (!Object.hasOwn(mr, field) || mr[field] === undefined) continue;
+      const value = mr[field];
+      if (!isProjectedValue(value)) {
+        throw createInvalidParamsError('网关投影模型配表包含非法模型值。');
+      }
+      if (
+        isPlainObject(gwRouting)
+        && isValidGatewayModelId(value)
+        && (!Object.hasOwn(gwRouting, field) || gwRouting[field] !== value)
+      ) {
+        throw createInvalidParamsError('请勿提交冲突的双份网关路由配置。');
+      }
+    }
+  }
+
+  function checkNativeRouting(routing) {
+    const current = loadStoredSettings({ dataDir: resolvedDataDir }).modules.quotaGuard.modelRouting;
+    if (!isPlainObject(routing) || ('roles' in routing && routing.roles !== undefined && !isPlainObject(routing.roles))) {
       throw createInvalidParamsError('模型配表格式无效。');
     }
     const catalog = getCatalog === refreshCatalog ? cachedCatalog(resolvedDataDir) : choices;
@@ -150,10 +436,126 @@ export function createDragonPanelRpc({
     }
     for (const [key, value] of Object.entries(routing.roles || {})) {
       if (!Object.hasOwn(DEFAULT_ROUTING.roles, key)) throw createInvalidParamsError('未知的原生角色。');
-      check(value, current.roles[key]);
+      if (value !== undefined) check(value, current.roles[key]);
     }
-    if ('researchSubagentModel' in routing) check(routing.researchSubagentModel, current.researchSubagentModel);
-    if (routing.workflowModel) check(routing.workflowModel, current.workflowModel);
+    if (Object.hasOwn(routing, 'researchSubagentModel') && routing.researchSubagentModel !== undefined) {
+      check(routing.researchSubagentModel, current.researchSubagentModel);
+    }
+    if (Object.hasOwn(routing, 'workflowModel') && routing.workflowModel !== undefined && routing.workflowModel !== '') {
+      check(routing.workflowModel, current.workflowModel);
+    }
+  }
+
+  function checkRoutingForSave(patch, gwState) {
+    assertNoDuplicateRoutingObjects(patch);
+    const gwRouting = Object.hasOwn(patch, 'gatewayRouting')
+      ? patch.gatewayRouting
+      : patch.modules?.quotaGuard?.gatewayRouting;
+    const mr = Object.hasOwn(patch, 'modelRouting')
+      ? patch.modelRouting
+      : patch.modules?.quotaGuard?.modelRouting;
+
+    if (gwRouting !== undefined) {
+      validateGatewayRoutingPatch(gwRouting);
+    }
+
+    if (isGatewayConfirmed(gwState)) {
+      if (mr !== undefined) {
+        if (!isPlainObject(mr)) {
+          throw createInvalidParamsError('模型配表格式无效。');
+        }
+        if (mr.gateway === true) {
+          validateProjectedModelRouting(mr, gwRouting);
+        } else {
+          checkNativeRouting(mr);
+        }
+      }
+      return;
+    }
+
+    if (mr !== undefined) {
+      if (!isPlainObject(mr)) {
+        throw createInvalidParamsError('模型配表格式无效。');
+      }
+      if (mr.gateway === true) {
+        throw createInvalidParamsError('当前处于原生模式，禁止保存网关投影模型配表。');
+      }
+      checkNativeRouting(mr);
+    }
+  }
+
+  function extractSaveParams(params) {
+    if (!isPlainObject(params)) {
+      throw createInvalidParamsError('settings 参数必须是对象。');
+    }
+    let rawPatch;
+    let wrapped = false;
+    if (Object.hasOwn(params, 'patch')) {
+      if (!isPlainObject(params.patch)) throw createInvalidParamsError('patch 参数必须是非数组对象。');
+      rawPatch = params.patch;
+      wrapped = true;
+    } else if (Object.hasOwn(params, 'settings')) {
+      if (!isPlainObject(params.settings)) throw createInvalidParamsError('settings 参数必须是非数组对象。');
+      rawPatch = params.settings;
+      wrapped = true;
+    } else {
+      rawPatch = params;
+    }
+
+    const pickMeta = (key) => {
+      const fromOuter = Object.hasOwn(params, key) ? params[key] : undefined;
+      const fromInner = wrapped && Object.hasOwn(rawPatch, key) ? rawPatch[key] : undefined;
+      if (
+        fromOuter !== undefined && fromOuter !== null && fromOuter !== ''
+        && fromInner !== undefined && fromInner !== null && fromInner !== ''
+        && String(fromOuter) !== String(fromInner)
+      ) {
+        throw createInvalidParamsError(`参数 ${key} 存在冲突值。`);
+      }
+      return (fromOuter !== undefined && fromOuter !== null && fromOuter !== '') ? fromOuter : fromInner;
+    };
+
+    const expectedMode = pickMeta('expectedMode');
+    const expectedConfigVersion = pickMeta('expectedConfigVersion');
+    const cleanPatch = { ...rawPatch };
+    delete cleanPatch.expectedMode;
+    delete cleanPatch.expectedConfigVersion;
+    return { cleanPatch, expectedMode, expectedConfigVersion };
+  }
+
+  function assertExpectedGatewayState(gwState, { expectedMode, expectedConfigVersion }) {
+    const actualMode = isGatewayConfirmed(gwState) ? 'gateway' : 'native';
+    const actualConfigVersion = gwState?.configVersion || '';
+
+    if (expectedMode !== undefined && expectedMode !== null && expectedMode !== '') {
+      if ((expectedMode !== 'native' && expectedMode !== 'gateway') || expectedMode !== actualMode) {
+        throw createGatewayConflictError(
+          'GATEWAY_MODE_MISMATCH',
+          actualMode === 'gateway'
+            ? '当前已处于网关模式，与提交时的原生模式不一致，请刷新后再保存。'
+            : '当前并非已确认的网关模式，与提交时的模式不一致，请刷新后再保存。',
+          {
+            expectedMode: String(expectedMode),
+            actualMode,
+            sourceStatus: gwState?.sourceStatus || 'disabled',
+          }
+        );
+      }
+    }
+
+    if (expectedConfigVersion !== undefined && expectedConfigVersion !== null && expectedConfigVersion !== '') {
+      if (String(expectedConfigVersion) !== actualConfigVersion) {
+        throw createGatewayConflictError(
+          'GATEWAY_CONFIG_STALE',
+          '宿主网关配置版本已变更，请刷新后再保存。',
+          {
+            expectedConfigVersion: String(expectedConfigVersion),
+            actualConfigVersion,
+            sourceStatus: gwState?.sourceStatus || 'disabled',
+          }
+        );
+      }
+    }
   }
 
   // 进程内维护当前会话已显式传入的未脱敏工作区根目录，供 Doctor 工作区下拉定向核验（不落盘明文）
@@ -216,8 +618,13 @@ export function createDragonPanelRpc({
     }
 
     if (method === 'panel.getState') {
-      const settings = getSettings();
-      choices = await getCatalog(resolvedDataDir);
+      const gwState = readCurrentGateway();
+      const settings = getSettings(gwState);
+      const gateway = buildGatewayPayload(gwState, settings, resolvedCatalogStore);
+      if (!gateway.active) {
+        const nativeChoices = await getCatalog(resolvedDataDir);
+        choices = Array.isArray(nativeChoices) ? nativeChoices : [];
+      }
       const trusted = listTrustedWorkspacesSafe(resolvedDataDir);
       const runsSummary = await dragonCoreRpc.diagnostics();
       const bridge = typeof getBridgeStatus === 'function' ? getBridgeStatus() : {};
@@ -230,8 +637,9 @@ export function createDragonPanelRpc({
           version,
         },
         settings,
+        gateway,
         updateState,
-        modelCatalog: choices,
+        modelCatalog: gateway.active ? gateway.models : choices,
         trustedWorkspaces: trusted,
         doctorWorkspaces: listDoctorWorkspaces(),
         runsSummary,
@@ -244,31 +652,143 @@ export function createDragonPanelRpc({
       };
     }
 
-    if (method === 'panel.saveSettings') {
+    if (method === 'panel.refreshModelCatalog') {
       if (!isPlainObject(params)) {
-        throw createInvalidParamsError('settings 参数必须是对象。');
+        throw createInvalidParamsError('refreshModelCatalog 参数必须是对象。');
       }
-      let patch;
-      if (Object.hasOwn(params, 'patch')) {
-        if (!isPlainObject(params.patch)) throw createInvalidParamsError('patch 参数必须是非数组对象。');
-        patch = params.patch;
-      } else if (Object.hasOwn(params, 'settings')) {
-        if (!isPlainObject(params.settings)) throw createInvalidParamsError('settings 参数必须是非数组对象。');
-        patch = params.settings;
+      const force = Boolean(params.force);
+      const initialGw = readCurrentGateway();
+      if (isGatewayConfirmed(initialGw)) {
+        await refreshGatewayCatalog({
+          ...resolveGatewayOpts(),
+          state: initialGw,
+          store: resolvedCatalogStore,
+          force,
+        });
       } else {
-        patch = params;
+        try {
+          const refreshed = await getCatalog(resolvedDataDir);
+          choices = Array.isArray(refreshed) ? refreshed : [];
+        } catch {
+          choices = getCatalog === refreshCatalog ? cachedCatalog(resolvedDataDir) : choices;
+        }
       }
-      checkAutoUpdate(patch);
-      checkRouting(patch);
-      const saved = saveSettings(patch, { dataDir: resolvedDataDir });
+
+      const latestGw = readCurrentGateway();
+      if (
+        isGatewayConfirmed(latestGw)
+        && (!isGatewayConfirmed(initialGw) || latestGw.configVersion !== initialGw.configVersion)
+      ) {
+        await refreshGatewayCatalog({
+          ...resolveGatewayOpts(),
+          state: latestGw,
+          store: resolvedCatalogStore,
+          force,
+        });
+      } else if (isGatewayConfirmed(initialGw) && !isGatewayConfirmed(latestGw)) {
+        try {
+          const refreshed = await getCatalog(resolvedDataDir);
+          choices = Array.isArray(refreshed) ? refreshed : [];
+        } catch {
+          choices = getCatalog === refreshCatalog ? cachedCatalog(resolvedDataDir) : choices;
+        }
+      }
+
+      const settings = getSettings(latestGw);
+      const gateway = buildGatewayPayload(latestGw, settings, resolvedCatalogStore);
+      if (gateway.active) {
+        const cat = gatewayCatalog(latestGw, { store: resolvedCatalogStore });
+        const catalog = {
+          mode: 'gateway',
+          source: cat.source,
+          models: gateway.models,
+          effortLabels: gateway.effortLabels,
+          desktopStatus: gateway.desktopStatus,
+          desktopIds: gateway.desktopIds,
+          bound: gateway.bound,
+          tiers: gateway.tiers,
+          tierDetails: gateway.tierDetails,
+          ambiguous: gateway.ambiguous,
+          stale: gateway.stale,
+          failed: gateway.failed,
+          fetchedAt: gateway.fetchedAt,
+          configVersion: gateway.configVersion,
+        };
+        return {
+          ok: true,
+          mode: 'gateway',
+          configVersion: gateway.configVersion,
+          gateway,
+          catalog,
+          modelCatalog: gateway.models,
+          settings,
+          fetchedAt: gateway.fetchedAt,
+        };
+      }
+
+      const fetchedAt = choices.length > 0 ? Date.now() : 0;
+      const catalogModels = choices.length > 0
+        ? choices.map((m) => ({ id: m.id, label: m.label, efforts: [...(m.efforts || [])] }))
+        : FALLBACK_CATALOG.map((m) => ({ id: m.id, label: m.label, efforts: [...m.efforts] }));
+      const catalog = {
+        mode: 'native',
+        source: choices.length > 0 ? 'host' : 'builtin',
+        models: catalogModels,
+        effortLabels: { ...NATIVE_EFFORT_LABELS },
+        fetchedAt,
+      };
+      return {
+        ok: true,
+        mode: 'native',
+        configVersion: gateway.configVersion,
+        gateway,
+        catalog,
+        modelCatalog: choices,
+        settings,
+        fetchedAt,
+      };
+    }
+
+    if (method === 'panel.saveSettings') {
+      const { cleanPatch, expectedMode, expectedConfigVersion } = extractSaveParams(params);
+      const gwState = readCurrentGateway();
+      assertExpectedGatewayState(gwState, { expectedMode, expectedConfigVersion });
+      checkAutoUpdate(cleanPatch);
+      checkRoutingForSave(cleanPatch, gwState);
+      const saved = saveSettings(cleanPatch, {
+        dataDir: resolvedDataDir,
+        gatewayOptions: resolveGatewayOpts(),
+        expectedMode,
+        expectedConfigVersion,
+      });
+      const finalGw = gatewayForRoles(saved?.modules?.quotaGuard?.modelRouting?.roles) || readCurrentGateway();
+      const gateway = buildGatewayPayload(finalGw, saved, resolvedCatalogStore);
       notifySettingsChanged(saved);
-      return { ok: true, settings: saved };
+      return {
+        ok: true,
+        mode: gateway.mode,
+        configVersion: gateway.configVersion,
+        settings: saved,
+        gateway,
+      };
     }
 
     if (method === 'panel.resetSettings') {
-      const saved = saveSettings(cloneDefaults(), { dataDir: resolvedDataDir, replace: true });
+      const saved = saveSettings(cloneDefaults(), {
+        dataDir: resolvedDataDir,
+        replace: true,
+        gatewayOptions: resolveGatewayOpts(),
+      });
+      const finalGw = gatewayForRoles(saved?.modules?.quotaGuard?.modelRouting?.roles) || readCurrentGateway();
+      const gateway = buildGatewayPayload(finalGw, saved, resolvedCatalogStore);
       notifySettingsChanged(saved);
-      return { ok: true, settings: saved };
+      return {
+        ok: true,
+        mode: gateway.mode,
+        configVersion: gateway.configVersion,
+        settings: saved,
+        gateway,
+      };
     }
 
     if (method === 'panel.importSettings') {
@@ -276,10 +796,33 @@ export function createDragonPanelRpc({
         throw createInvalidParamsError('导入配置需要 confirmOverwrite=true 及合法的非数组 settings 对象。');
       }
       checkAutoUpdate(params.settings);
-      checkRouting(params.settings);
-      const saved = saveSettings(params.settings, { dataDir: resolvedDataDir, replace: true });
+      assertNoDuplicateRoutingObjects(params.settings);
+      const rawMr = Object.hasOwn(params.settings, 'modelRouting')
+        ? params.settings.modelRouting
+        : params.settings.modules?.quotaGuard?.modelRouting;
+      if (rawMr !== undefined && !isPlainObject(rawMr)) {
+        throw createInvalidParamsError('模型配表格式无效。');
+      }
+      const rawGw = Object.hasOwn(params.settings, 'gatewayRouting')
+        ? params.settings.gatewayRouting
+        : params.settings.modules?.quotaGuard?.gatewayRouting;
+      if (rawGw !== undefined && !isPlainObject(rawGw)) {
+        throw createInvalidParamsError('网关模型配表格式无效。');
+      }
+      const saved = importSettings(params.settings, {
+        dataDir: resolvedDataDir,
+        gatewayOptions: resolveGatewayOpts(),
+      });
+      const finalGw = gatewayForRoles(saved?.modules?.quotaGuard?.modelRouting?.roles) || readCurrentGateway();
+      const gateway = buildGatewayPayload(finalGw, saved, resolvedCatalogStore);
       notifySettingsChanged(saved);
-      return { ok: true, settings: saved };
+      return {
+        ok: true,
+        mode: gateway.mode,
+        configVersion: gateway.configVersion,
+        settings: saved,
+        gateway,
+      };
     }
 
     if (method === 'panel.checkUpdate') {
@@ -460,7 +1003,10 @@ export function createDragonPanelRpc({
     }
 
     if (method === 'panel.exportDiagnostics') {
-      const settings = getSettings();
+      const gwState = readCurrentGateway();
+      const settings = getSettings(gwState);
+      const gateway = buildGatewayPayload(gwState, settings, resolvedCatalogStore);
+      const gatewaySummary = summarizeGatewayForDiagnostics(gateway);
       const runsSummary = await dragonCoreRpc.diagnostics();
       const crdSummary = summarizeCatRideDragonForDiagnostics(settings);
       const updateState = readPreservedUpdateState();
@@ -500,6 +1046,7 @@ export function createDragonPanelRpc({
           version,
           dataDir: '<LOCAL_PATH>',
         },
+        gateway: gatewaySummary,
         settingsSummary: {
           enabled: Boolean(settings.enabled),
           modules: {
@@ -528,6 +1075,7 @@ export function createDragonPanelRpc({
         filePath,
         diagnostics,
         plugin: diagnostics.plugin,
+        gateway: gatewaySummary,
         settingsSummary: crdSummary,
         runsSummary,
         trustedWorkspaceCount: trusted.length,

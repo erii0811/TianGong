@@ -14,8 +14,14 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
-import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
+import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { safeSignalIdentifier } from './plugin-meta.mjs';
+import {
+  GATEWAY_EXPLICIT_TIERS,
+  GATEWAY_TIERS,
+  MODEL_CREDENTIAL_SEG_RE,
+  isValidGatewayModelId,
+} from './gateway-models.mjs';
 
 export const MAX_EVENTS = 200;
 const COMPACT_TRIGGER_BYTES = 48 * 1024;
@@ -148,17 +154,125 @@ export function appendEvent(entry, { dataDir, reviewRetry = false } = {}) {
   }
 }
 
-// Shared allowlist for disk and exported diagnostics. No tool arguments or workspace paths.
+export const SWARM_EVENT_MODES = Object.freeze(['native', 'gateway']);
+export const SWARM_EVENT_ROLES = Object.freeze([
+  'l1Core',
+  'codeReviewer',
+  'lightReviewer',
+  'visualReviewer',
+  'l2Worker',
+  'fixer',
+  'monitor',
+  'subagent',
+  'workflow',
+]);
+export const SWARM_RECEIPT_STATUSES = Object.freeze(['verified', 'mismatch', 'pending', 'unverifiable']);
+export const SWARM_UNVERIFIABLE_REASONS = Object.freeze([
+  'config_unconfirmed',
+  'config_changed',
+  'tier_unbound',
+  'tier_ambiguous',
+  'tier_invalid',
+  'inherit_unknown_caller',
+  'caller_model_missing',
+  'member_unmatched',
+  'transcript_missing',
+  'transcript_empty',
+  'receipt_expired',
+  'receipt_ambiguous',
+  'observed_model_invalid',
+  'workflow_untracked',
+  'tool_failed',
+]);
+
+const SWARM_MODE_SET = new Set(SWARM_EVENT_MODES);
+const SWARM_ROLE_SET = new Set(SWARM_EVENT_ROLES);
+const SWARM_RECEIPT_STATUS_SET = new Set(SWARM_RECEIPT_STATUSES);
+const SWARM_UNVERIFIABLE_REASON_SET = new Set(SWARM_UNVERIFIABLE_REASONS);
+const SWARM_TOOL_TIER_SET = new Set(GATEWAY_TIERS);
+const SWARM_EXPLICIT_TIER_SET = new Set(GATEWAY_EXPLICIT_TIERS);
+const NATIVE_SWARM_MODEL_RE = /^gemini-[a-z0-9._-]{1,100}$/;
+const HEX_16_RE = /^[a-f0-9]{16}$/;
+
+function safeNativeModel(value) {
+  return typeof value === 'string'
+    && NATIVE_SWARM_MODEL_RE.test(value)
+    && !detectCredentialLabel(value)
+    && !MODEL_CREDENTIAL_SEG_RE.test(value)
+    ? value
+    : '';
+}
+
+function safeToolTier(value) {
+  return typeof value === 'string' && SWARM_TOOL_TIER_SET.has(value) ? value : '';
+}
+
+function safeLegacyModelOrTier(value) {
+  return safeNativeModel(value) || safeToolTier(value);
+}
+
+function safeStrictModelOrTier(value) {
+  if (typeof value !== 'string') return '';
+  if (SWARM_TOOL_TIER_SET.has(value)) return value;
+  const native = safeNativeModel(value);
+  if (native) return native;
+  return isValidGatewayModelId(value) ? value : '';
+}
+
+function safeAmbiguousTiers(value) {
+  if (!Array.isArray(value)) return [];
+  const present = new Set();
+  for (const item of value) {
+    if (typeof item === 'string' && SWARM_EXPLICIT_TIER_SET.has(item)) {
+      present.add(item);
+    }
+  }
+  return GATEWAY_EXPLICIT_TIERS.filter((tier) => present.has(tier));
+}
+
+// Shared allowlist for disk and exported diagnostics. No tool arguments, prompts, credentials, paths, URLs, or raw conversation IDs.
 export function swarmFields(entry) {
   if (!['SwarmRoute', 'SwarmReceipt'].includes(entry?.event)) return {};
-  const model = v => /^gemini-[a-z0-9._-]{1,100}$/.test(v) ? v : '';
-  return {
-    trace: /^[a-f0-9]{16}$/.test(entry.trace) ? entry.trace : '',
-    role: /^(?:l1Core|codeReviewer|lightReviewer|visualReviewer|l2Worker|fixer|monitor|subagent)$/.test(entry.role) ? entry.role : '',
-    requestedModel: model(entry.requestedModel),
-    routedModel: model(entry.routedModel),
-    actualModel: model(entry.actualModel),
+  const out = {
+    trace: typeof entry.trace === 'string' && HEX_16_RE.test(entry.trace) ? entry.trace : '',
+    role: typeof entry.role === 'string' && SWARM_ROLE_SET.has(entry.role) ? entry.role : '',
+    requestedModel: safeLegacyModelOrTier(entry.requestedModel),
+    routedModel: safeLegacyModelOrTier(entry.routedModel),
+    actualModel: safeLegacyModelOrTier(entry.actualModel),
   };
+
+  if (typeof entry.mode === 'string' && SWARM_MODE_SET.has(entry.mode)) {
+    out.mode = entry.mode;
+  }
+  const tier = safeToolTier(entry.tier);
+  if (tier) out.tier = tier;
+  const finalTier = safeToolTier(entry.finalTier);
+  if (finalTier) out.finalTier = finalTier;
+
+  const callerModel = safeStrictModelOrTier(entry.callerModel);
+  if (callerModel) out.callerModel = callerModel;
+  const roleSelection = safeStrictModelOrTier(entry.roleSelection);
+  if (roleSelection) out.roleSelection = roleSelection;
+  const expectedModel = safeStrictModelOrTier(entry.expectedModel);
+  if (expectedModel) out.expectedModel = expectedModel;
+  const observedModel = safeStrictModelOrTier(entry.observedModel);
+  if (observedModel) out.observedModel = observedModel;
+
+  if (typeof entry.receiptStatus === 'string' && SWARM_RECEIPT_STATUS_SET.has(entry.receiptStatus)) {
+    out.receiptStatus = entry.receiptStatus;
+  }
+  if (typeof entry.unverifiableReason === 'string' && SWARM_UNVERIFIABLE_REASON_SET.has(entry.unverifiableReason)) {
+    out.unverifiableReason = entry.unverifiableReason;
+  }
+  const ambiguousTiers = safeAmbiguousTiers(entry.ambiguousTiers);
+  if (ambiguousTiers.length > 0) {
+    out.ambiguousTiers = ambiguousTiers;
+  }
+  if (typeof entry.gatewayConfigVersion === 'string' && HEX_16_RE.test(entry.gatewayConfigVersion)) {
+    out.gatewayConfigVersion = entry.gatewayConfigVersion;
+  }
+
+  return out;
 }
 
 /**
