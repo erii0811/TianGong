@@ -6,7 +6,7 @@
 
 ## 中文简介
 
-### 当前版本能力（`0.2.0-alpha.1`）
+### 当前版本能力（`0.2.0-alpha.2`）
 
 1. **双根目录 Markdown 记忆与智能召回（10 个工具之 5 个记忆工具）**
    - 新建记忆时可选择全局或任一可见的 DSH 工作区，包括没有活跃会话的项目。切换列表保留草稿的目标。项目移除或目录失效时，保存会停止并提示重新选择。
@@ -20,7 +20,8 @@
    - **账号余额与预算提醒**：接入 `deepseekAccount`（60 秒缓存），在「用量洞察」顶部展示账户余额与预算卡，并在超过用户设定低水位阈值时按「每会话每币种 1 次」温和提醒（余额不可知或未登录时绝不按 0 处理、绝不阻断对话）。
 
 3. **P3 事中安全围栏与非阻断命令纠偏**
-   - **安全与审查**默认拒绝高危递归删除、明文凭据读取和破坏性 SQL。危险 Git 首次询问，超过同轮上限拒绝。达到源码变更阈值时提醒独立审查。守卫审计可静默质量提醒。记忆评审提供纠错、采纳和撤销。工程蓝图按实际测试结果和文件版本验收。
+   - **安全与审查**默认拒绝高危递归删除、明文凭据读取和破坏性 SQL。危险 Git 首次询问，超过同轮上限拒绝。达到源码变更阈值时须核验独立审查，静默和聊天标记不能解除欠审。例外只适用于经原生单次批准的低风险本地提交。记忆评审提供复发分析、纠错、采纳、撤销和项目技能库。工程蓝图区分本地测试与交付验收，支持原主会话暂停、恢复和安全收工。在已登记的工作区暂停并排空后，可确认一次跨主会话接力。后继仅承接调度，旧根经 DSH 工具管线的写入受限。重启后请先核对并重连后继。交接结果不明时保持冻结，禁止重新创建或自动提交。
+   - **实机证明**由管理员在 Host 配置 `liveAuthority` 中固定验收方公钥、工作区、任务、套件、DSH 版本和实测范围。v2 另需 `artifact` 和 `environment` 两项 SHA-256 摘要。Desktop 须选择 `gpuMode`，默认启动对应 `default`，经批准仅跳过 DX12 信息采集时对应 `skip-dx12-info`。插件不会改变启动参数。旧版证明须重签。高风险任务完成本地测试及独立审查后，交付核验会生成最多 1 小时有效的请求。独立方实测签发后再次核验并明确确认。签发私钥不进入插件。审后变化、换代、缺证、过期或上游高风险任务失效时停止计入交付，紧急批准不能豁免。正式发行另需独立双签。
    - **命令纠偏（`tools/post-execute`）**：对已校准的引号/heredoc 语法错误或连续两次同类诊断失败（`option` / `package` / `path`）非阻断追加脱敏写法建议。
 
 4. **P4 开发服务器管理（5 个开发服务工具）**
@@ -38,7 +39,7 @@
 
 **TianGong (`@erii0811/tiangong-dsh`)** is a native DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`) plugin combining dual-root Markdown memory recall, context/usage analytics, cross-session search, balance alerts, runtime safety guards, and workspace dev server management.
 
-### Release Highlights (`0.2.0-alpha.1`)
+### Release Highlights (`0.2.0-alpha.2`)
 
 1. **Dual-Root Markdown Memory & Triggered Recall (5 `memory_*` Tools)**
    - Save a memory globally or choose any visible DSH workspace, including one with no active sessions. Switching the list keeps the draft destination fixed. If the workspace disappears or its directory becomes unavailable, saving stops until you select a valid destination.

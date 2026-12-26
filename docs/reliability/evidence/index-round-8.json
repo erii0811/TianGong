@@ -1,0 +1,42 @@
+{
+  "scope": "unsigned-isolated-evidence-index",
+  "decision": "deferred",
+  "production": {
+    "challengeRegistered": false,
+    "permissionsSigned": false,
+    "signatures": 0,
+    "consumed": false
+  },
+  "release": false,
+  "candidate": {
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "version": "0.2.0-alpha.2",
+    "build": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b"
+  },
+  "environment": "eff59c5fd835ff63f76489dc417b3bbeb2cf6e96c6552d4970532bc3f8ac9d18",
+  "targetChannel": null,
+  "targetTag": null,
+  "pending": [
+    "dedicated Windows environment and reversible upgrade",
+    "managed activation, actual logon, first installer relaunch, four alternate routes",
+    "four policy denials with independent controls, trusted audit and two people",
+    "production challenge and authorization to consume",
+    "separate publication authorization"
+  ],
+  "evidence": {
+    "baseline-round-7.json": "5ae38553b5789c6559bbedf3e5bd9d53c412770f86b9ac378be5681ee7350860",
+    "candidate-round-7.json": "2f035afd9aa08e63289ab58001d9420d76d465c00e1f773bda284a619374d619",
+    "channels-round-7.json": "2e630c85e4bb34605cb96b16ca2ccfb82abe9bc38917e3916c5bc42b10145502",
+    "checks-round-7.json": "38eeffa2eef8f2187ff7b146d027163c3b8e426c28d78d71a0bbfab94752cc99",
+    "deployment-round-7.json": "eff59c5fd835ff63f76489dc417b3bbeb2cf6e96c6552d4970532bc3f8ac9d18",
+    "desktop-exit-round-7.json": "655f26de0c01217a9519a725005c5bd7c44c70410ce51bd18bf75ee59dcb817f",
+    "faults-round-7.json": "2f3db19d822a79eab77e823d66d6195776ce15bc510a8878c3bb48f8bbf1c6e1",
+    "native-faults-round-7.json": "5d4363c121595498eb1f05800ca65ab69fd0a6eaa3d42f2ee970c4ce9e005e36",
+    "pilots-round-7.json": "cf481a9c46393912031180387f82fc3887b436c08af50441184a49acbc39fbd9",
+    "rehearsal-round-7.json": "3c75b00331840412fe016893d899eb31090b0239a2fc3750c286d8fabba5bcb3",
+    "summary-round-7.json": "8d5fe9d8079da7ac10be4e995da1dfb9f271c48c84f6e1783c4ff9d0fa4cedaa",
+    "windows-entries-round-7.json": "7b7a6f1227dfe75b966d92c5db78e1f260fb1d0c42567858066961b25909f408"
+  }
+}

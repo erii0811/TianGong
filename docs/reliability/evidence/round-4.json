@@ -1,0 +1,1167 @@
+{
+  "dateLocal": "2026-12-25",
+  "source": "isolated-copy",
+  "profile": "tgstage7",
+  "livePaidModels": 0,
+  "sha256": {
+    "artifact": "cd13f15d6aa121d1fc53f6236cf4769da045f950cffc3616df5f878ad1466aa6",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "8a601e09672b02b75e01bb4892336c1776d1ba4623140728172e3a5589a5b6c6",
+    "version": "0.2.0-alpha.1",
+    "build": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a"
+  },
+  "checks": {
+    "tests": 458,
+    "pass": 458,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "upstreamVerified": 14,
+    "packageVerified": true,
+    "locales": 867,
+    "durationMs": 85338.3549,
+    "sessionBenchmarkMs": {
+      "cold": 173.2,
+      "warm": 15.36,
+      "delta": 14.64
+    }
+  },
+  "matrix": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 458,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a",
+    "revisions": [
+      103,
+      105
+    ]
+  },
+  "rollback": {
+    "rollback": true,
+    "reupgrade": true,
+    "backend": "json-file",
+    "receipts": 2,
+    "memories": 3,
+    "settings": true,
+    "checkpoint": true,
+    "interruptedBeforeStart": true,
+    "interruptedAfterStart": true,
+    "automaticReplay": false,
+    "explicitTakeover": true,
+    "host": "fixture",
+    "cleaned": true
+  },
+  "behaviourBenchmarks": {
+    "stage2MedianPercent": 83.38498270064323,
+    "previousMedianPercent": 13.839612211922958,
+    "stage2AllBatchesOver80": true,
+    "stage2Equivalent": false,
+    "previousEquivalent": false,
+    "commonMedianPercent": 10.965491550679186,
+    "memoryOverBudget": false,
+    "reviewRegression": false
+  },
+  "memoryP95Ms": 9.67,
+  "git": {
+    "signature": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a",
+    "prior": "3718f004475ac99fa6a5d4f51b41cad7ce965a151958c7f38966f20a1593523f",
+    "results": [
+      {
+        "size": 0,
+        "cold": {
+          "current": {
+            "ms": 114.83280000000002,
+            "cpu": 16000,
+            "rss": 65155072
+          },
+          "previous": {
+            "ms": 328.8732,
+            "cpu": 15000,
+            "rss": 60628992
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 117,
+          "p95": 147.29,
+          "p99": 160.23,
+          "nodeCpuUs": 174000,
+          "peakRss": 61075456
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 294.73,
+          "p95": 407.03,
+          "p99": 500.14,
+          "nodeCpuUs": 498000,
+          "peakRss": 61075456
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 1,
+        "cold": {
+          "current": {
+            "ms": 266.3209999999999,
+            "cpu": 16000,
+            "rss": 61231104
+          },
+          "previous": {
+            "ms": 310.27139999999963,
+            "cpu": 0,
+            "rss": 61284352
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 253.07,
+          "p95": 300.63,
+          "p99": 301.35,
+          "nodeCpuUs": 373000,
+          "peakRss": 61779968
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 312.1,
+          "p95": 355.1,
+          "p99": 357.15,
+          "nodeCpuUs": 580000,
+          "peakRss": 61779968
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 100,
+        "cold": {
+          "current": {
+            "ms": 328.61429999999746,
+            "cpu": 62000,
+            "rss": 61927424
+          },
+          "previous": {
+            "ms": 320.3358999999982,
+            "cpu": 32000,
+            "rss": 61964288
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 302.04,
+          "p95": 414.48,
+          "p99": 571.69,
+          "nodeCpuUs": 672000,
+          "peakRss": 68452352
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 348.39,
+          "p95": 365.25,
+          "p99": 416.14,
+          "nodeCpuUs": 734000,
+          "peakRss": 68452352
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 1000,
+        "cold": {
+          "current": {
+            "ms": 829.6357999999964,
+            "cpu": 47000,
+            "rss": 69144576
+          },
+          "previous": {
+            "ms": 501.17779999999766,
+            "cpu": 0,
+            "rss": 69423104
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 593.45,
+          "p95": 696.68,
+          "p99": 709.52,
+          "nodeCpuUs": 1770000,
+          "peakRss": 113721344
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 559.38,
+          "p95": 621.64,
+          "p99": 700.42,
+          "nodeCpuUs": 1668000,
+          "peakRss": 113438720
+        },
+        "indexUnchanged": true
+      }
+    ],
+    "withinBudget": true
+  },
+  "negativeRelease": {
+    "isolatedPolicy": true,
+    "realArchive": true,
+    "missingRecordsDenied": true,
+    "signerCalls": 0,
+    "duplicateDenied": true,
+    "revoked": true,
+    "closedReplayDenied": true,
+    "release": false
+  },
+  "storageCycles": [
+    {
+      "action": "mount0",
+      "tools": 10
+    },
+    {
+      "action": "dispose0",
+      "tools": 0
+    },
+    {
+      "stage": 0,
+      "backend": "storageDomain",
+      "pinned": true,
+      "unchanged": true,
+      "host": "2e491d99e0d0fb974db574d94a5fa1ae56436c2c5b3738f84fc266b4824bc8c7"
+    },
+    {
+      "action": "mount1",
+      "tools": 10
+    },
+    {
+      "action": "dispose1",
+      "tools": 0
+    },
+    {
+      "stage": 1,
+      "backend": "storageDomain",
+      "pinned": true,
+      "unchanged": true,
+      "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3"
+    },
+    {
+      "action": "mount2",
+      "tools": 10
+    },
+    {
+      "action": "dispose2",
+      "tools": 0
+    },
+    {
+      "stage": 2,
+      "backend": "storageDomain",
+      "pinned": true,
+      "unchanged": true,
+      "host": "2e491d99e0d0fb974db574d94a5fa1ae56436c2c5b3738f84fc266b4824bc8c7"
+    },
+    {
+      "action": "mount3",
+      "tools": 10
+    },
+    {
+      "action": "dispose3",
+      "tools": 0
+    },
+    {
+      "stage": 3,
+      "backend": "storageDomain",
+      "pinned": true,
+      "unchanged": true,
+      "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3"
+    },
+    {
+      "action": "mount4",
+      "tools": 10
+    },
+    {
+      "action": "dispose4",
+      "tools": 0
+    },
+    {
+      "action": "mount5",
+      "tools": 10
+    },
+    {
+      "action": "dispose5",
+      "tools": 0
+    },
+    {
+      "action": "mount6",
+      "tools": 10
+    },
+    {
+      "action": "dispose6",
+      "tools": 0
+    },
+    {
+      "action": "mount7",
+      "tools": 10
+    },
+    {
+      "action": "dispose7",
+      "tools": 0
+    },
+    {
+      "action": "mount8",
+      "tools": 10
+    },
+    {
+      "action": "dispose8",
+      "tools": 0
+    },
+    {
+      "action": "mount9",
+      "tools": 10
+    },
+    {
+      "action": "dispose9",
+      "tools": 0
+    },
+    {
+      "action": "mount10",
+      "tools": 10
+    },
+    {
+      "action": "dispose10",
+      "tools": 0
+    },
+    {
+      "action": "mount11",
+      "tools": 10
+    },
+    {
+      "action": "dispose11",
+      "tools": 0
+    },
+    {
+      "action": "mount12",
+      "tools": 10
+    },
+    {
+      "action": "dispose12",
+      "tools": 0
+    },
+    {
+      "action": "mount13",
+      "tools": 10
+    },
+    {
+      "action": "dispose13",
+      "tools": 0
+    },
+    {
+      "action": "mount14",
+      "tools": 10
+    },
+    {
+      "action": "dispose14",
+      "tools": 0
+    },
+    {
+      "action": "mount15",
+      "tools": 10
+    },
+    {
+      "action": "dispose15",
+      "tools": 0
+    },
+    {
+      "action": "mount16",
+      "tools": 10
+    },
+    {
+      "action": "dispose16",
+      "tools": 0
+    },
+    {
+      "action": "mount17",
+      "tools": 10
+    },
+    {
+      "action": "dispose17",
+      "tools": 0
+    },
+    {
+      "action": "mount18",
+      "tools": 10
+    },
+    {
+      "action": "dispose18",
+      "tools": 0
+    },
+    {
+      "action": "mount19",
+      "tools": 10
+    },
+    {
+      "action": "dispose19",
+      "tools": 0
+    },
+    {
+      "action": "mount20",
+      "tools": 10
+    },
+    {
+      "action": "dispose20",
+      "tools": 0
+    },
+    {
+      "action": "mount21",
+      "tools": 10
+    },
+    {
+      "action": "dispose21",
+      "tools": 0
+    },
+    {
+      "action": "mount22",
+      "tools": 10
+    },
+    {
+      "action": "dispose22",
+      "tools": 0
+    },
+    {
+      "action": "mount23",
+      "tools": 10
+    },
+    {
+      "action": "dispose23",
+      "tools": 0
+    },
+    {
+      "signature": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a",
+      "cycles": 20,
+      "storageDomain": true,
+      "restarts": 3
+    }
+  ],
+  "finalSignatureExperiment": {
+    "config": {
+      "workspace": "af99fefe57cdfa7aa839c7c6c8783b0b46d848f7928d4c8fad96fb7ac7ae203d",
+      "task": "2500a4c1120688c4d011f595cc9af7904a6c8454504f31d74689bf165345a0a3",
+      "scope": "host",
+      "principal": "94c4274c6348ba6a5c6c72eae5f3003dd1fe48a2a97b1686a6866c6e302b03a9",
+      "suite": "042dbd19327319249a65377ad35232d829967ebaab3dfd513b59959ddec99d45",
+      "version": "0.3.0-rc.1",
+      "publicKey": "MCowBQYDK2VwAyEAJC2R4x75R3zl22RXSIOvO4L3pq1AzPqbMpkQVu/Vl9Q=",
+      "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+      "artifact": "acdfe2eb4d8d05d9dd6ae75a221e6f383485597dccf1f0958dabe56009b27a52"
+    },
+    "request": {
+      "profile": "tiangong.dsh.live.v2",
+      "subject": "037fafdb15795673c314c8cac3ce4340aac2646cae6a5682330d92794b5edff7",
+      "nonce": "963f21b811472e5e525857b89862a4c758c4ef77dfa0b07fb4a3656a331f1eee",
+      "issuer": "8db25c457d7c3bfb7f037b1dd9293d421af1e9ae4ea3e14bbafb7df4c437cd19",
+      "principal": "94c4274c6348ba6a5c6c72eae5f3003dd1fe48a2a97b1686a6866c6e302b03a9",
+      "workspace": "af99fefe57cdfa7aa839c7c6c8783b0b46d848f7928d4c8fad96fb7ac7ae203d",
+      "task": "2500a4c1120688c4d011f595cc9af7904a6c8454504f31d74689bf165345a0a3",
+      "candidate": "739c071261dc1267595c2eed99530307f230a3532ef679e6d46990a64ec976b0",
+      "sources": "8c73d2e476255c4cf71aec5d1fe7616eb096de56407de519d8d02a7e88bc0365",
+      "generation": 65,
+      "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+      "client": "8a601e09672b02b75e01bb4892336c1776d1ba4623140728172e3a5589a5b6c6",
+      "version": "0.3.0-rc.1",
+      "scope": "host",
+      "suite": "042dbd19327319249a65377ad35232d829967ebaab3dfd513b59959ddec99d45",
+      "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+      "artifact": "acdfe2eb4d8d05d9dd6ae75a221e6f383485597dccf1f0958dabe56009b27a52",
+      "gpuMode": null,
+      "issuedAt": 1798186649382,
+      "expiresAt": 1798190249382
+    },
+    "envelope": {
+      "statement": {
+        "profile": "tiangong.dsh.live.v2",
+        "request": "236dacf4f8038c6efaad3eba95782737ec2b58a69694329f028c6dc37639ce71",
+        "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+        "run": "10efd07698eecdb5e2e4e358477e4b04f47adc543cdf1905d2f9151e8a91060a",
+        "start": 1798186649617,
+        "end": 1798186710160,
+        "checks": [
+          [
+            "entry",
+            "pass",
+            "6349609c50063813692f651fd58dce6c1a86ec93251c25677acb7c4a31844425"
+          ],
+          [
+            "restart",
+            "pass",
+            "70c73cab5b5c6e17b6b80b4cfdc6a5f9dfccfa2f13c1d8c6a56bc09649cceb18"
+          ],
+          [
+            "failure",
+            "pass",
+            "5a1f38e94cb2a5e54f9fd9a7d1baa10ba1aafe3887eaa7a90048424a6af06a37"
+          ],
+          [
+            "cleanup",
+            "pass",
+            "10d9ad16ff01ab8e572bbd10f035ca8188b6fa7350f4190921fce8610c26aa27"
+          ]
+        ],
+        "exit": null
+      },
+      "signature": "zaOVJokQfauMFy3IwyCqHpZY9oH40FEZpcAZCQVKdDXh7hF2qg5H0myrD9SoV0NDLgxp0vM/CYOVz6T90htvBw=="
+    },
+    "independentlyReverified": true,
+    "liveVerified": {
+      "issuer": "8db25c457d7c3bfb7f037b1dd9293d421af1e9ae4ea3e14bbafb7df4c437cd19",
+      "scope": "host",
+      "run": "10efd07698eecdb5e2e4e358477e4b04f47adc543cdf1905d2f9151e8a91060a",
+      "checks": [
+        [
+          "entry",
+          "pass",
+          "6349609c50063813692f651fd58dce6c1a86ec93251c25677acb7c4a31844425"
+        ],
+        [
+          "restart",
+          "pass",
+          "70c73cab5b5c6e17b6b80b4cfdc6a5f9dfccfa2f13c1d8c6a56bc09649cceb18"
+        ],
+        [
+          "failure",
+          "pass",
+          "5a1f38e94cb2a5e54f9fd9a7d1baa10ba1aafe3887eaa7a90048424a6af06a37"
+        ],
+        [
+          "cleanup",
+          "pass",
+          "10d9ad16ff01ab8e572bbd10f035ca8188b6fa7350f4190921fce8610c26aa27"
+        ]
+      ],
+      "receipt": "82e22d25ae6b16477f9bac60359b616b97979a3d2677668350e96239ae3a2983",
+      "key": "ephemeral"
+    },
+    "withdrawal": true,
+    "pendingBeforeIssue": {
+      "livePending": "pending",
+      "blocked": true
+    },
+    "nativeFaults": {
+      "signature": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a",
+      "hostBuild": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+      "level": "desktop-bundled-host",
+      "gui": false,
+      "provider": "offline",
+      "approval": "scripted",
+      "rows": [
+        {
+          "boundary": "control",
+          "kind": "control",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "before": {
+            "state": "committed",
+            "generation": 3,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": false,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 12196
+        },
+        {
+          "boundary": "B08",
+          "kind": "uncertain",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "registered-before-create-return",
+          "before": {
+            "state": "issued",
+            "generation": 2,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 0,
+            "persisted": false,
+            "materialized": false
+          },
+          "generation": 2,
+          "state": "issued",
+          "effect": "uncertain",
+          "replays": 2,
+          "commits": 1,
+          "creates": 1,
+          "resumes": 0,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 11489
+        },
+        {
+          "boundary": "B08-flush",
+          "kind": "recover",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "registered-before-create-return",
+          "before": {
+            "state": "issued",
+            "generation": 2,
+            "sessions": 3,
+            "materializedAtRegistration": true
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 12463
+        },
+        {
+          "boundary": "B09",
+          "kind": "recover",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "committed-before-http-headers",
+          "before": {
+            "state": "committed",
+            "generation": 3,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 12368
+        },
+        {
+          "boundary": "B04",
+          "kind": "uncertain",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "approval": {
+            "asked": 19,
+            "decided": 20
+          },
+          "interrupted": true,
+          "barrier": "spent-before-tool-body",
+          "commits": 0,
+          "spent": true,
+          "effect": "uncertain",
+          "unresolved": 2,
+          "repeatedApprovals": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 11523
+        }
+      ],
+      "runtime": {
+        "node": "v24.22.3",
+        "dsh": "0.3.0-rc.1"
+      },
+      "stable": true,
+      "ok": true,
+      "summary": {
+        "controls": 1,
+        "interruptions": 4,
+        "recovered": 2,
+        "uncertain": 2
+      }
+    }
+  },
+  "host": {
+    "rootResumed": true,
+    "identityMatched": true,
+    "pause": {
+      "paused": true,
+      "reassigned": true,
+      "sameTask": true
+    },
+    "evidence": {
+      "persistence": true,
+      "child": true,
+      "paired": true,
+      "numbered": true,
+      "meta": true,
+      "directLogged": false,
+      "loggedTest": true
+    },
+    "proof": {
+      "review": null,
+      "read": 1,
+      "eligible": true,
+      "release": false
+    },
+    "skills": {
+      "available": true,
+      "mounted": true,
+      "clean": true
+    },
+    "accepted": true,
+    "expiredOnReopen": true,
+    "project": [
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ],
+      [
+        "freeze",
+        "paused"
+      ],
+      [
+        "restore",
+        "running"
+      ],
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ]
+    ],
+    "handoff": [
+      {
+        "accepted": 1,
+        "localOnly": 0,
+        "unfinished": 0,
+        "inventory": "absent"
+      },
+      {
+        "accepted": 0,
+        "localOnly": 1,
+        "unfinished": 1,
+        "inventory": "absent"
+      }
+    ],
+    "revision": 101,
+    "cache": {
+      "cold": {
+        "generatedAt": 1798186711080,
+        "elapsedMs": 262.01,
+        "cacheHits": 0,
+        "cacheMisses": 1220,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010,
+        "estimatedSessions": 1010,
+        "missingSessions": 0,
+        "estimatedTurnSessions": 0,
+        "estimatedTimingSessions": 0
+      },
+      "hot": {
+        "generatedAt": 1798186711346,
+        "elapsedMs": 11.21,
+        "cacheHits": 1220,
+        "cacheMisses": 0,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010,
+        "estimatedSessions": 1010,
+        "missingSessions": 0,
+        "estimatedTurnSessions": 0,
+        "estimatedTimingSessions": 0
+      },
+      "sampleTokens": 15150
+    },
+    "storage": "storageDomain"
+  },
+  "uiAndRestart": [
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 103,
+      "cache": {
+        "cold": {
+          "generatedAt": 1798186739472,
+          "elapsedMs": 161.14,
+          "cacheHits": 1221,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010,
+          "estimatedSessions": 1010,
+          "missingSessions": 0,
+          "estimatedTurnSessions": 0,
+          "estimatedTimingSessions": 0
+        },
+        "hot": {
+          "generatedAt": 1798186739636,
+          "elapsedMs": 3.97,
+          "cacheHits": 1224,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010,
+          "estimatedSessions": 1010,
+          "missingSessions": 0,
+          "estimatedTurnSessions": 0,
+          "estimatedTimingSessions": 0
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    },
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 103,
+      "cache": {
+        "cold": {
+          "generatedAt": 1798186764234,
+          "elapsedMs": 206.51,
+          "cacheHits": 1225,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010,
+          "estimatedSessions": 1010,
+          "missingSessions": 0,
+          "estimatedTurnSessions": 0,
+          "estimatedTimingSessions": 0
+        },
+        "hot": {
+          "generatedAt": 1798186764445,
+          "elapsedMs": 8.71,
+          "cacheHits": 1228,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010,
+          "estimatedSessions": 1010,
+          "missingSessions": 0,
+          "estimatedTurnSessions": 0,
+          "estimatedTimingSessions": 0
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    }
+  ],
+  "pack": {
+    "filename": "erii0811-tiangong-dsh-0.2.0-alpha.1.tgz",
+    "bytes": 1015182,
+    "filesCompared": 108,
+    "sha256": "cd13f15d6aa121d1fc53f6236cf4769da045f950cffc3616df5f878ad1466aa6",
+    "unpackedHost": [
+      {
+        "action": "start",
+        "persisted": true,
+        "commit": true,
+        "published": false,
+        "masked": true,
+        "denied": true,
+        "duplicate": true,
+        "same": true,
+        "approval": true,
+        "idle": true,
+        "jobs": true
+      },
+      {
+        "action": "baseline",
+        "wrote": true,
+        "conflict": false,
+        "noTicket": false
+      },
+      {
+        "action": "reject",
+        "asked": 1,
+        "logged": true,
+        "decisions": 1,
+        "decision": "rejected",
+        "success": false,
+        "denied": true
+      },
+      {
+        "commits": 0
+      },
+      {
+        "action": "permit",
+        "asked": 1,
+        "logged": true,
+        "decisions": 1,
+        "decision": "allowed-once",
+        "success": true,
+        "denied": false
+      },
+      {
+        "commits": 1
+      },
+      {
+        "action": "reuse",
+        "asked": 0,
+        "logged": false,
+        "decisions": 0,
+        "success": false,
+        "denied": true
+      },
+      {
+        "commits": 1
+      },
+      {
+        "action": "receipt",
+        "valid": true,
+        "call": 33,
+        "result": 38
+      },
+      {
+        "phase": "paused",
+        "enabled": true
+      },
+      {
+        "action": "old",
+        "denied": true,
+        "unchanged": true
+      },
+      {
+        "transfer": true,
+        "generation": 3,
+        "duplicates": 0,
+        "masked": true
+      },
+      {
+        "action": "restart",
+        "restored": true
+      },
+      {
+        "action": "stale",
+        "denied": true,
+        "unchanged": true
+      },
+      {
+        "action": "child",
+        "ready": true
+      },
+      {
+        "child": "returned"
+      },
+      {
+        "action": "readback",
+        "reads": 1
+      },
+      {
+        "reconnected": true,
+        "closed": true
+      },
+      {
+        "closedRestart": true,
+        "reopened": true
+      },
+      {
+        "signature": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a",
+        "nativeApproval": true,
+        "answerer": "scripted",
+        "human": false
+      }
+    ]
+  },
+  "desktopTests": {
+    "controls": "desktop-controls-round-4.json",
+    "candidate": "desktop-exit-round-4.json"
+  },
+  "productionAuthorityVerified": false,
+  "productionDesktopSigned": false,
+  "releaseApproved": false,
+  "status": "hold"
+}

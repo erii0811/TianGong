@@ -1,8 +1,8 @@
 /** 只记录来自工具执行器的结果。普通命令、启动服务、模型自述均不能证明入口行为正确。 */
 import { needsDailyReview } from './daily-review.mjs';
 import { isWriteToolName } from './session-input.mjs';
+import { isGitCommitToolCall } from './safety-guard.mjs';
 import { randomUUID } from 'node:crypto';
-import { hasActiveEscapeMarker } from './escape-hatch.mjs';
 import {
   PROTOCOL_PROMPT_SECTION_NAME, PROTOCOL_PROMPT_SECTION_ORDER, REMINDER_MESSAGE_SOURCE_KIND,
 } from '../shared/constants.mjs';
@@ -93,6 +93,7 @@ export function installVerification(ctx, { store, auditStore, sessionInputTracke
   if (typeof ctx.on !== 'function') return () => {};
   const notified = new Map();
   const starts = new WeakMap();
+  const committed = new WeakMap();
   let disposed = false;
   const anchor = exec => {
     const activity = tracker.getTurnActivity(exec);
@@ -103,12 +104,15 @@ export function installVerification(ctx, { store, auditStore, sessionInputTracke
     return next();
   };
   // 原生执行器在同一 exec 上依次调用 execute、post-execute 和 result。
-  // 仅最终结果可完成审查与实测，后到的旧版本或被策略替换的结果没有确认效力。
+  // 终态只参与提醒分级。它不能证明审查者、读取范围或结论。
   const final = (exec, result) => {
     const start = starts.get(exec);
     starts.delete(exec);
     if (disposed || !start || !succeeded(exec, result) || start !== anchor(exec)) return;
-    if (!isWriteToolName(exec.name ?? exec.toolName)) tracker.observeSuccessfulTool(exec, result);
+    const session = exec.agent?.session ?? exec.session;
+    if (session && typeof session === 'object' && result.value?.kind === 'foreground' && result.value.exitCode === 0
+      && result.value.timedOut === false && result.value.aborted === false && result.value.signal == null
+      && isGitCommitToolCall(exec)) committed.set(session, start);
     const level = verificationLevel(exec, result);
     if (level !== 'none') tracker.recordVerification(exec, level);
   };
@@ -120,29 +124,26 @@ export function installVerification(ctx, { store, auditStore, sessionInputTracke
     }
     try {
       const guards = settings(store).guards ?? {};
-      const user = tracker.getAuthorizedUserInput(exec);
       const before = tracker.getTurnActivity(exec);
       const writing = isWriteToolName(exec.name ?? exec.toolName);
       if (writing) tracker.observeSuccessfulTool(exec, result);
       const activity = tracker.getTurnActivity(exec);
       if (!activity.writeSeq) return response;
       const level = verificationLevel(exec, result);
-      let rule, reason, marker;
+      let rule, reason;
       if (writing && !needsDailyReview(before, guards) && needsDailyReview(activity, guards)) {
         rule = 'daily_review_write';
-        marker = '#skip-review';
         reason = '【天工代码审查】本轮已变更 ' + activity.files + ' 个源码文件，约 ' + activity.changedLines
           + ' 行。交付前请对最新改动做独立复核，并验证修复。';
       } else if (guards.liveVerificationEnabled !== false && activity.verification !== 'live'
         && starts.get(exec) === anchor(exec) && ['build_or_unit', 'secondary'].includes(level)) {
         rule = 'live_verification';
-        marker = '#skip-verify';
         reason = NOTICE;
       } else return response;
       const id = exec.session?.id ?? exec.agent?.session?.id ?? exec.sessionId;
       const key = rule + '/' + id;
       const version = anchor(exec);
-      if (!id || notified.get(key) === version || hasActiveEscapeMarker(user, marker)) return response;
+      if (!id || notified.get(key) === version) return response;
       const silent = auditStore.isRuleSilenced(rule);
       notified.set(key, version);
       if (notified.size > 512) notified.delete(notified.keys().next().value);
@@ -158,6 +159,31 @@ export function installVerification(ctx, { store, auditStore, sessionInputTracke
       return response;
     }
   };
+  // DSH 的 stopping 未必区分正常结束与额度耗尽。只记录欠项，不触发额外模型调用。
+  // 串行监听器必须返回 undefined，不能拦截后续宿主监听器。
+  const stopping = async ({ agent, turn, signal } = {}) => {
+    const session = agent?.session;
+    try {
+      if (disposed || signal?.aborted || !session?.id || session.header?.origin === 'subagent'
+        || session.header?.delegationDepth > 0 || tracker.getCurrentTurn(session) !== turn) return;
+      const activity = tracker.getTurnActivity(session);
+      if (!activity.writeSeq || committed.get(session) === anchor(session)) return;
+      const guards = settings(store).guards ?? {};
+      const missing = [];
+      if (needsDailyReview(activity, guards)) missing.push('当前改动的独立审查');
+      if (guards.liveVerificationEnabled !== false && activity.verification !== 'live') missing.push('实机入口验证');
+      const key = 'turn-end/' + session.id;
+      if (!missing.length || notified.get(key) === turn) return;
+      notified.set(key, turn);
+      if (notified.size > 512) notified.delete(notified.keys().next().value);
+      const rule = 'turn_end_pending';
+      await auditStore.record({ hook: 'turn-end', rule, sessionId: session.id, turn,
+        action: auditStore.isRuleSilenced(rule) ? 'silent_skip' : 'remind',
+        target: activity.writeAnchor, reason: '【天工收尾】仍待核实' + missing.join('、') + '。' });
+    } catch {
+      // 收尾记录失败不改变门禁，也不影响宿主正常结束。
+    }
+  };
   const stops = [];
   function dispose() {
     disposed = true;
@@ -167,7 +193,8 @@ export function installVerification(ctx, { store, auditStore, sessionInputTracke
     }
   }
   try {
-    for (const [event, callback] of [['tools/execute', begin], ['tools/post-execute', post], ['tools/result', final]]) {
+    for (const [event, callback] of [['tools/execute', begin], ['tools/post-execute', post], ['tools/result', final],
+      ['agent/turn-stopping', stopping]]) {
       const stop = ctx.on(event, callback);
       stops.push(typeof stop === 'function' ? stop : () => stop?.dispose ? stop.dispose() : ctx.off?.(event, callback));
     }

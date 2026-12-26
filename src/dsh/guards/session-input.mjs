@@ -1,7 +1,7 @@
 /**
  * 天工 DSH 会话用户输入与轮次写入观测器（Wave 0 冻结共享底座）
  * - 通过 `ctx.on('session/event', ...)` 轻量追踪每个会话的首条用户消息、最近一条用户消息、当前轮次与本轮写入工具观测，
- *   供首轮 taskText 相关度排序、只读路径过滤、冷索引查找边界提示与 P3 事中安全围栏放行标记共用。
+ *   供首轮 taskText 相关度排序、只读路径过滤、冷索引查找边界提示与本轮守卫观察共用。
  * - 使用有界 LRU Map<sessionId>（上限 500）+ WeakMap<sessionObj>，避免内存泄漏并在 dispose() 时全量清空。
  */
 
@@ -13,11 +13,9 @@ const MAX_INPUT_CHARS = 16384;
 const WRITE_TOOL_NAME_RE = /(?:^|[_:/.-])(?:write|edit|replace|patch|create_file|delete_file|remove_file|rename_file|save_file|apply_patch|multi_replace|notebook_edit)/i;
 
 
-const REVIEW_TOOLS = /^(?:task|subagent|spawn_agent|fork_agent|delegate|code_review|review_agent)$/i;
-const REVIEW_TASK = /\b(?:review(?:er|ing)?|audit|inspect the diff)\b|审查|评审|审阅|复核|代码审计/i;
 const IGNORED_SOURCES = /(?:^|\/)(?:node_modules|dist|docs?|tests?|__tests__|fixtures?|__fixtures__|spec|coverage|\.git|\.tiangong(?:-dsh)?)(?:\/|$)|(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|cargo\.lock|poetry\.lock|go\.sum|composer\.lock|readme|license)$|(?:^|[./_-])(?:tests?|spec)(?:[._-]|$)|\.(?:mdx?|rst|txt|pdf|svg|ico|png|gif|jpe?g|webp|bmp|avif|lock|map|mp[34]|wav|woff2?)$/i;
 
-function sourceFile(raw, cwd) {
+export function sourceFile(raw, cwd) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   const path = raw.replace(/\\/g, '/');
   const root = typeof cwd === 'string' ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : '';
@@ -44,12 +42,8 @@ function resetActivity(st) {
   st.authorizedInput = '';
   st.files = new Set();
   st.changedLines = 0;
-  st.reviewed = false;
-  st.pendingReviews = new Map();
   st.verification = 'none';
   st.gitAskCount = 0;
-  st.reviewAsks = 0;
-  st.hygiene = new Map();
 }
 
 const VERIFICATION = ['none', 'build_or_unit', 'secondary', 'live'];
@@ -204,15 +198,16 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     if (!text) return;
     const st = getOrCreateState(source);
     if (!st) return;
-    resetActivity(st);
-    if (!st.firstInput) st.firstInput = text;
-    st.latestInput = text;
-    st.authorizedInput = trusted && rawText.length <= MAX_INPUT_CHARS ? text : '';
     const parsedTurn = toOptionalNonNegativeInt(turn);
     if (parsedTurn !== undefined && parsedTurn !== st.turn) {
+      resetActivity(st);
       st.turn = parsedTurn;
       st.writeTurn = -1;
     }
+    // 同一轮可插入多条消息，不能因此抹除欠审或重置危险 Git 的确认次数。
+    if (!st.firstInput) st.firstInput = text;
+    st.latestInput = text;
+    st.authorizedInput = trusted && rawText.length <= MAX_INPUT_CHARS ? text : '';
   };
 
   const noteTurnStart = (source, turn) => {
@@ -221,6 +216,7 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     if (!st) return;
     const parsedTurn = toOptionalNonNegativeInt(turn);
     const nextTurn = parsedTurn !== undefined ? parsedTurn : st.turn + 1;
+    st.activeTurn = nextTurn;
     if (nextTurn !== st.turn) {
       resetActivity(st);
       st.latestInput = '';
@@ -256,17 +252,7 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     st.changedLines += Math.ceil(changedLines);
     st.writeSeq++;
     st.writeAnchor = String(++nextAnchor);
-    st.reviewed = false;
-    st.reviewAsks = 0;
-    st.pendingReviews.clear();
     st.verification = 'none';
-    return true;
-  };
-
-  const recordReviewSubagent = (source) => {
-    const st = !disposed && peekState(source);
-    if (!st?.files?.size) return false;
-    st.reviewed = true;
     return true;
   };
 
@@ -276,22 +262,7 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
       || /^(?:error|failed|failure|abort(?:ed)?|cancelled|canceled|timed_out|refusal)$/i.test(result.status || '')) return false;
     const name = exec?.toolName || exec?.name || exec?.tool?.name || '';
     const args = exec?.arguments ?? exec?.args ?? {};
-    if (REVIEW_TOOLS.test(name)) {
-      const purpose = [name, args.subagent_type, args.agentPreset, args.description, args.prompt, args.task].join(' ').replace(/_/g, ' ');
-      if (!REVIEW_TASK.test(purpose) || /\b(?:do not|don't|skip) review\b|无需审查|不做审查/i.test(purpose)) return false;
-      const value = result?.value;
-      const status = value?.stopReason ?? value?.status ?? result?.status;
-      if (value?.kind === 'activation' || status === 'running' || status === 'started') {
-        const st = peekState(exec);
-        if (st?.files.size && typeof value?.name === 'string' && value.name) {
-          lruSet(st.pendingReviews, value.name, st.writeSeq, 32);
-        }
-        return false;
-      }
-      if (/^(?:spawn_agent|fork_agent)$/i.test(name) && !status) return false;
-      return (typeof status === 'string' && /^(?:completed|success|succeeded|done)$/i.test(status)) && recordReviewSubagent(exec);
-    }
-    if (!isWriteToolName(name)) return false;
+    if (!isWriteToolName(name) || (name === 'str_replace_editor' && args.command === 'view')) return false;
     if (/^(?:started|pending|running|queued|failed|aborted|canceled|cancelled|error)$/i.test(result.status ?? result.value?.status ?? '')) return false;
     recordWriteToolInTurn(exec, name);
     const diffs = result?.meta?.diffs;
@@ -328,7 +299,8 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
       changedLines: st?.changedLines || 0,
       writeSeq: st?.files?.size ? st.writeSeq : 0,
       writeAnchor: st?.files?.size ? st.writeAnchor : '',
-      reviewed: Boolean(st?.reviewed),
+      // 兼容旧调用者。完成通知与子代理自述不构成独立审查证明。
+      reviewed: false,
       verification: st?.verification || 'none',
       gitAskCount: st?.gitAskCount || 0,
     };
@@ -339,23 +311,6 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     if (!st) return limit > 0;
     if (st.gitAskCount >= limit) return false;
     st.gitAskCount++;
-    return true;
-  };
-
-  const claimReviewAsk = (source) => {
-    const st = !disposed && peekState(source);
-    if (!st) return true;
-    if (st.reviewAsks >= 2) return false;
-    st.reviewAsks++;
-    return true;
-  };
-
-  const noteHygiene = (source, root, fingerprint) => {
-    const st = !disposed && getOrCreateState(source);
-    if (!st) return true;
-    if (!fingerprint) return st.hygiene.delete(root);
-    if (st.hygiene.get(root) === fingerprint) return false;
-    lruSet(st.hygiene, root, fingerprint, 16);
     return true;
   };
 
@@ -401,20 +356,15 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
             noteTurnStart(session, event.data?.turn);
             return;
           }
+          if (event.type === 'turn/end') {
+            const st = peekState(session);
+            if (st) delete st.activeTurn;
+            return;
+          }
           if (event.type === 'user/message') {
             const source = event.data?.source ?? event.data?.message?.source;
             const kind = source?.kind;
             const form = source?.form;
-            // 宿主 activation 仅表示启动。只认本轮最后写入后登记、且宿主报告成功的子代理。
-            if (kind === 'subagent-settled' && form === 'notice') {
-              const name = /^Background subagent ([a-z0-9-]+)\s/i.exec(source.summary || '')?.[1];
-              const st = peekState(session);
-              if (name && st && st.pendingReviews.get(name) === st.writeSeq) {
-                st.pendingReviews.delete(name);
-                if (source.stopReason === 'completed') recordReviewSubagent(session);
-              }
-              return;
-            }
             if (
               (typeof kind === 'string' && kind.trim() && kind.trim() !== 'user')
               || (typeof form === 'string' && form.trim().toLowerCase() === 'notice')
@@ -431,9 +381,11 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
             } else {
               const st = peekState(session);
               if (st) {
-                resetActivity(st);
                 st.latestInput = '';
+                st.authorizedInput = '';
+                st.stepInput = '';
                 if (msgTurn !== undefined && msgTurn !== st.turn) {
+                  resetActivity(st);
                   st.turn = msgTurn;
                   st.writeTurn = -1;
                 }
@@ -473,13 +425,10 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     noteTurnStart,
     recordWriteToolInTurn,
     recordSubstantiveWrite,
-    recordReviewSubagent,
     observeSuccessfulTool,
     recordVerification,
     getTurnActivity,
     claimGitAsk,
-    claimReviewAsk,
-    noteHygiene,
     hasWriteToolInTurn,
     getFirstUserInput,
     getLatestUserInput,
@@ -495,6 +444,10 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
       return disposed ? '' : peekState(source)?.authorizedInput || '';
     },
     getCurrentTurn,
+    getActiveTurn(source) {
+      const st = !disposed && peekState(source);
+      return st && st.activeTurn === st.turn ? st.turn : undefined;
+    },
     markColdNoticeSent,
     dispose,
   };

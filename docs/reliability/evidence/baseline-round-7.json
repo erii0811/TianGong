@@ -1,0 +1,71 @@
+{
+  "type": "round-6-readback",
+  "production": false,
+  "release": false,
+  "localIgnoredLibAtStart": {
+    "host": "7f160987d13e011be55bfbc97fd1292bb7940e10aaa9f88216a87da681e0d8d7",
+    "client": "6bdbfdcc9d45ee2ed8bb7c63437392be6548b1d23fc56ee2597cd6025a441f31"
+  },
+  "originalInventory": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+    "version": "0.2.0-alpha.1",
+    "build": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43"
+  },
+  "rebuiltBeforeEdits": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+  "filesVerified": 108,
+  "environment": "16b86333955def0f274b55f16cb32138a7f4e7018986d60d9fbdb67a723d75ec",
+  "entrySHA256": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+  "interrupt": {
+    "matchesEarlierPilot": true,
+    "steps": [
+      "host",
+      "client",
+      "mounted",
+      "done",
+      "host",
+      "client",
+      "shutdown"
+    ],
+    "events": [
+      {
+        "time": "2026-12-25T08:55:53.836Z",
+        "event": "started"
+      },
+      {
+        "time": "2026-12-25T08:55:56.673Z",
+        "event": "workspace-ready"
+      },
+      {
+        "time": "2026-12-25T08:55:56.677Z",
+        "event": "state"
+      },
+      {
+        "time": "2026-12-25T08:56:11.049Z",
+        "event": "started"
+      },
+      {
+        "time": "2026-12-25T08:56:13.882Z",
+        "event": "workspace-ready"
+      },
+      {
+        "time": "2026-12-25T08:56:13.886Z",
+        "event": "state"
+      },
+      {
+        "time": "2026-12-25T08:56:16.811Z",
+        "event": "quit-requested"
+      }
+    ],
+    "observationsSHA256": "a5521967da2c43c455f2b9f8a9ffcb3142272852dd5760be7513abbc4b32004b",
+    "journalSHA256": [
+      "e5affee84d5164dadd6a107064fa79b2d9335bab5d4913f442a6486f9c9eaaf2",
+      "6f177d7b0d64fe283e000859a41d4370780780f792c6d0fdd5f125dd0cdb7403"
+    ],
+    "quitDelayMs": 2929,
+    "detached": true,
+    "cause": "undetermined"
+  },
+  "unchangedHost": true
+}

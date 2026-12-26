@@ -20,6 +20,33 @@ function scope(files) {
   return paths;
 }
 
+// files 是蓝图允许的最大范围，仅经调度器判为只读的角色才可共享它。
+function occupancy(task, role) {
+  const declared = scope(task?.files);
+  const reads = task?.readFiles ?? [];
+  const resources = task?.resources ?? [];
+  if (!declared || !Array.isArray(reads) || !Array.isArray(resources)
+    || resources.some(key => typeof key !== 'string' || !/^[\w.-]+:[\w./-]{1,128}$/.test(key))) return null;
+  const extra = reads.length ? scope(reads) : new Set();
+  if (!extra) return null;
+  return {
+    files: new Set([...declared, ...extra]),
+    writes: role === 'review' || role === 'verify' ? new Set() : declared,
+    resources: new Set(resources.map(key => key.toLowerCase())),
+  };
+}
+
+function conflicts(a, b) {
+  if (!a || !b) return true;
+  for (const key of a.resources) if (b.resources.has(key)) return true;
+  for (const [writers, readers] of [[a.writes, b.files], [b.writes, a.files]]) {
+    for (const file of writers) for (const path of readers) {
+      if (file === path || file.startsWith(path + '/') || path.startsWith(file + '/')) return true;
+    }
+  }
+  return false;
+}
+
 function profile(task, override = {}) {
   const role = override.role ?? task.role ?? (task.canVerify || /^(?:验收|验证|verify\b)/i.test(task.title)
     ? 'verify' : /^(?:审查|复核|review\b)/i.test(task.title) ? 'review' : 'implement');
@@ -140,7 +167,7 @@ export function schedule(tasks, options = {}) {
   const mode = ['orchestrate', 'auto', 'adaptive'].includes(options.mode) ? options.mode : 'assist';
   const requested = options.requested === undefined ? null : Array.isArray(options.requested) ? options.requested : [];
   const jobs = options.active === undefined ? [] : Array.isArray(options.active) ? options.active : [null];
-  const active = jobs.map(job => ({ id: job?.id, paths: scope(job?.files) }));
+  const active = jobs.map(job => ({ id: job?.id, paths: occupancy(job, job?.role) }));
   const byId = new Map(tasks.map(task => [task.id, task]));
   const limit = options.limit === undefined ? 2 : count(options.limit) ? Math.min(64, options.limit) : 0;
   const remaining = (budget, spent, valid) => budget === undefined ? Infinity
@@ -158,13 +185,12 @@ export function schedule(tasks, options = {}) {
     : (b.netGainMs ?? 0) - (a.netGainMs ?? 0));
   for (const item of order) {
     const task = byId.get(item.id);
-    const paths = scope(task.files);
+    const paths = occupancy(task, item.role);
     // 前项预留之后可能只剩低开销配置可用，重选时仍保留手动锁定和同配置收益门槛。
     if (!item.reason && (item.estimatedTokens > tokens || overCost(item.estimatedCost, cost))) {
       Object.assign(item, route(task, routing, tokens, cost));
     }
-    item.conflicts = active.filter(job => job.id === item.id || !job.paths
-      || (paths && [...paths].some(path => job.paths.has(path)))).map(job => job.id);
+    item.conflicts = active.filter(job => job.id === item.id || conflicts(paths, job.paths)).map(job => job.id);
     item.reason = exclusion(item, task, paths, { byId, active, mode, requested, serial, limit });
     if (item.reason) continue;
     item.reason = requested ? 'manual' : 'positive-gain';

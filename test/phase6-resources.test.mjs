@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { digest } from '../src/dsh/engineering/ledger.mjs';
 
 function fixture(t) {
   const base = mkdtempSync(join(tmpdir(), 'tg-resources-'));
@@ -43,6 +44,20 @@ test('X01 X02 X03 只检查同工作区原生可见工具，未展开无扫描�
   assert.deepEqual((await service.resources({})).capabilities.image,[]);
   await service.dispose();
   await assert.rejects(service.resources({}));
+});
+
+test('显式根采样隔离同项目其他会话，跨项目、子会话和失效选择不得回退', async t => {
+  const {ctx,root,service} = fixture(t);
+  const before = ctx.agents.list();
+  ctx.agents.list = () => [...before,{id:'ui',session:{id:'ui',header:{cwd:root}}}];
+  ctx.tools.getAll = agent => [{name:agent.id==='one'?'generate_3d':'image_generate'}];
+  const query = name => service.resources({ lead:digest(name).slice(0,16) });
+  assert.equal((await service.resources({})).scopes,2);
+  const one = await query('one');
+  assert.equal(one.scopes,1);
+  assert.equal(one.availableScopes,2);
+  assert.deepEqual(one.capabilities,{image:[],model3d:['generate_3d'],graph:[]});
+  for (const name of ['other','child','unknown']) await assert.rejects(query(name),{code:'tiangong/conflict'});
 });
 
 test('X11 本地引用图按需读取，处理循环、失效、凭据和不完整引用', async t => {

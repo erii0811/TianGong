@@ -101,15 +101,15 @@ tools/pre-execute 只收紧决定。execute、post-execute 与 result 按调用�
 | Q06 | `src/modules/quota-guard/command-retry.mjs` | `guards/command-retry` | 实录 | 重复诊断给出简短纠偏，定时唤醒不重置 |
 | Q07 | `src/core/daily-review-stats.mjs` | `guards/session-input` | 契约 | 按源码变化统计行数与文件，文档和测试排除 |
 | Q08 | `src/core/daily-review-evidence.mjs` | `guards/daily-review` | 契约 | 达阈值后提示独立复核，启动消息或过时结果不算完成 |
-| Q09 | `src/modules/quota-guard/daily-review-guard.mjs` | `guards/safety-guard` | 契约 | 提交摘要提示清单与验证，其他询问不消耗审查次数 |
+| Q09 | `src/modules/quota-guard/daily-review-guard.mjs` | `guards/safety-guard` | 契约 | 提交时检查独立复核，文本、静默与重复询问不能豁免欠审 |
 | Q10 | `src/core/repo-hygiene-audit.mjs` | `guards/repo-hygiene` | 契约 | 使用真实暂存版本，指定路径和全量跟踪模式检查正确来源 |
 | Q11 | `src/modules/quota-guard/repo-hygiene-guard.mjs` | `guards/repo-hygiene` | 契约 | 检查个人路径、BOM、双向控制字符、规则大小与失效链接 |
 | Q12 | `src/core/project-policy.mjs` | `guards/repo-hygiene` | 替代 | 自定义规则用有界字面量，未执行项目脚本或自定义正则 |
 | Q13 | `src/modules/quota-guard/live-verification-guard.mjs` | `guards/verification` | 契约 | 分级识别测试、服务就绪与浏览器通过，失败或过时无效 |
 | Q14 | `src/core/verification-diagnostic.mjs` | `guards/verification` | 替代 | 构建成功后提醒核对入口和披露缺口，未强制续跑模型 |
-| Q15 | `src/modules/quota-guard/stop.mjs` | `guards/verification` | 替代 | 首次越过审查阈值发提示，宿主无已验证通用停止续跑门禁 |
+| Q15 | `src/modules/quota-guard/stop.mjs` | `guards/verification` | 替代 | 触发审查阈值后记录回合欠项，不强制续跑或授予验收 |
 | Q16 | `src/core/audit-display.mjs` | `guards/audit-store` | 实机 | 审计保留至多 200 条，可按动作筛选和确认清空 |
-| Q17 | `src/core/settings.mjs` | `client/panels/WorkbenchTab` | 实机 | 临时静默一小时和恢复可用，安全规则保持生效 |
+| Q17 | `src/core/settings.mjs` | `client/panels/WorkbenchTab` | 实机 | 临时静默一小时和恢复只影响提示，硬拒绝和独立审查保留 |
 | Q18 | `src/modules/quota-guard/on-demand-inject.mjs` | `guards/verification` | 实机 | 标准预设组装工程提示，关闭相关设置后停止生成 |
 | Q19 | `src/modules/quota-guard/test-craft-guard.mjs` | `engineering/observers` | 替代 | 通过可验证的测试摘要与回执约束交付，未覆盖领域规则库 |
 | Q20 | `src/core/ui-static-audit.mjs` | `client/styles` | 替代 | 限定样式范围并检查真实截图和控制台，未提供任意外部 UI 的审计 CLI |

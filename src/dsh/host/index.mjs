@@ -18,8 +18,9 @@ import { createGuardAuditStore } from '../guards/audit-store.mjs';
 import { installProtocol, installVerification } from '../guards/verification.mjs';
 import { createEngineeringService } from '../engineering/service.mjs';
 import { createMemoryReview } from '../memory/review.mjs';
+import { createSkillService } from '../skills/service.mjs';
 import { installWorkbenchRpc } from '../rpc/workbench-rpc.mjs';
-import { installSafetyGuards } from '../guards/safety-guard.mjs';
+import { installSafetyGuards, recheckCommit } from '../guards/safety-guard.mjs';
 import { createSessionInputTracker } from '../guards/session-input.mjs';
 import { installMemoryPromptSection } from '../memory/injection.mjs';
 import { installMemoryReminders } from '../memory/reminders.mjs';
@@ -192,9 +193,9 @@ function resolveDefaultWorkspaceRoot(config) {
 
 function runCleanup(fn) {
   if (typeof fn === 'function') {
-    fn();
+    return fn();
   } else if (typeof fn?.dispose === 'function') {
-    fn.dispose();
+    return fn.dispose();
   }
 }
 
@@ -336,9 +337,18 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
   let auditStore;
   let engineering;
   let review;
-  const closeServices = () => Promise.allSettled([engineering, review, auditStore, devServerSupervisor]
-    .map(async service => service?.dispose?.()))
-    .finally(() => store.dispose());
+  let skills;
+  const deferred = [];
+  let cleanupFailed = false;
+  const closeServices = async () => {
+    const results = await Promise.allSettled([...deferred, ...[skills, engineering, review, auditStore, devServerSupervisor]
+      .map(async service => service?.dispose?.())]);
+    await store.dispose();
+    const drained = !cleanupFailed && results.every(item=>item.status==='fulfilled');
+    if (!drained) logger?.warn?.('[tiangong] Incomplete runtime cleanup');
+    // Transient Cordis notification, never a DSH session event or an authorization.
+    try { ctx.emit?.('tiangong-dsh/drain',{drained}); } catch {}
+  };
 
   const disposers = [];
   let disposed = false;
@@ -347,8 +357,10 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     while (disposers.length > 0) {
       const fn = disposers.pop();
       try {
-        runCleanup(fn);
+        const pending = runCleanup(fn);
+        if (pending && typeof pending.then==='function') deferred.push(pending);
       } catch {
+        cleanupFailed = true;
         // 清理尽力而为，不阻断后续释放
       }
     }
@@ -361,9 +373,21 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     auditStore = createGuardAuditStore(ctx, {
       dshHome, memoryOnly: Boolean(safeConfig.memoryOnly), forceJsonFallback: Boolean(safeConfig.forceJsonFallback), logger,
     });
-    engineering = createEngineeringService(ctx, common);
+    const commits = new WeakMap();
+    engineering = createEngineeringService(ctx, { ...common, liveAuthority:safeConfig.liveAuthority,
+      feedback: row => review?.observe(row),
+      getActiveTurn: sessionInputTracker.getActiveTurn,
+      finalCheck(exec) {
+        const previous = commits.get(exec);
+        if (!previous) return;
+        commits.delete(exec);
+        const result = recheckCommit(exec,previous,{ctx,store,defaultWorkspaceRoot:resolveActiveWorkspaceRoot,sessionInputTracker,auditStore,requiresLive:engineering.requiresLive});
+        if (!result.approved) throw Object.assign(new Error(result.reason),{code:'tiangong/conflict'});
+      },
+    });
     review = createMemoryReview({ ctx, ...common, memoryService, checkSource: engineering.checkSource });
-    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering, review, isDisposed: () => disposed }));
+    skills = createSkillService({ctx,...common});
+    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering, review, skills, isDisposed: () => disposed }));
 
     disposers.push(
       installMemoryAndSettingsRpc(ctx, {
@@ -471,6 +495,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
 
     disposers.push(
       installMemoryReminders(ctx, {
+        feedback: row => review?.observe(row),
         store,
         memoryService,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
@@ -491,6 +516,9 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     disposers.push(installVerification(ctx, { store, auditStore, sessionInputTracker }));
     disposers.push(
       installSafetyGuards(ctx, {
+        reviewPolicy: engineering.reviewPolicy,
+        requiresLive: engineering.requiresLive,
+        beforeCommit: args => commits.set(args.exec,args),
         store,
         auditStore,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,

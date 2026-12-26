@@ -74,7 +74,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
       { session, sessionId: 'sess-c1', name: 'bash', arguments: { command: 'rm -rf dist' } },
       { settings: createDefaultSettings(), sessionInputTracker: tracker },
     );
-    assert.equal(allowed.kind, 'allow');
+    assert.equal(allowed.kind, 'deny');
 
     // (b) Real user does NOT authorize bypass; plugin notice mentioning #allow-danger must NOT grant bypass
     emit(session, {
@@ -417,7 +417,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
         { session, sessionId: 'sess-img-turn', name: 'bash', arguments: { command: 'rm -rf dist' } },
         { settings: createDefaultSettings(), sessionInputTracker: tracker },
       ).kind,
-      'allow',
+      'deny',
     );
 
     // Turn 2: image-only real user message (empty text) must clear latestInput but keep firstInput
@@ -452,7 +452,7 @@ describe('Final L1 Audit Cross-Wave Regression Suite', () => {
         { session, sessionId: 'sess-img-turn', name: 'bash', arguments: { command: 'git commit -m "test"' } },
         { settings: createDefaultSettings(), sessionInputTracker: tracker, activity: { files: 3, changedLines: 8 } },
       ).kind,
-      'ask',
+      'deny',
       'Whitespace-only turn must clear previous turn #skip-review bypass',
     );
     tracker.dispose();

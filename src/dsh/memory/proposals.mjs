@@ -20,6 +20,8 @@ const HASH = /^[0-9a-f]{16}$/;
 const FIELDS = new Set([
   'id', 'kind', 'status', 'scope', 'key', 'title', 'body', 'reason', 'source',
   'createdMs', 'decidedMs', 'previousBody', 'expectedHash', 'appliedHash', 'transition', 'fileIdentity',
+  'expectedIdentity', 'metadataHash', 'sourceRoot', 'taskId', 'receiptId', 'fingerprint', 'evidence',
+  'stagedKey', 'stagedHash', 'stagedIdentity', 'stagedDeleted',
 ]);
 
 function invalid() {
@@ -40,6 +42,23 @@ function validate(rows) {
       || (item.fileIdentity !== undefined && !HASH.test(item.fileIdentity))
       || !['', 'approve', 'undo'].includes(item.transition)) invalid();
     ids.add(item.id);
+    for (const field of ['expectedIdentity', 'stagedHash', 'stagedIdentity']) {
+      if (item[field] !== undefined && !HASH.test(item[field])) invalid();
+    }
+    for (const field of ['metadataHash', 'sourceRoot', 'fingerprint', 'evidence']) {
+      if (item[field] !== undefined && (typeof item[field] !== 'string' || !/^[a-f0-9]{64}$/.test(item[field]))) invalid();
+    }
+    if (item.stagedKey !== undefined && (!item.transition || typeof item.stagedKey !== 'string'
+      || !item.stagedKey.startsWith(item.scope + ':') || !/^(project|global):[^\\/:]+\.md$/i.test(item.stagedKey))) invalid();
+    if (item.stagedDeleted !== undefined && (item.stagedDeleted !== true || item.transition !== 'undo'
+      || item.kind !== 'experience' || item.status !== 'approved')) invalid();
+    if (item.taskId !== undefined || item.receiptId !== undefined || item.sourceRoot !== undefined) {
+      if (item.kind !== 'experience' || item.scope !== 'project' || !item.sourceRoot
+        || ![item.taskId, item.receiptId].every(id => typeof id === 'string' && /^[\w.-]{1,128}$/.test(id))
+        || item.source !== item.taskId + ' · ' + item.receiptId) invalid();
+    }
+    if ((item.fingerprint !== undefined || item.evidence !== undefined)
+      && (!item.fingerprint || !item.evidence || item.taskId || item.kind !== 'experience')) invalid();
     for (const [field, limit] of [
       ['key', 300], ['title', MEMORY_LIMITS.maxTitleChars], ['body', MEMORY_LIMITS.maxBodyChars],
       ['previousBody', MEMORY_LIMITS.maxBodyChars], ['reason', MEMORY_LIMITS.maxReasonChars],

@@ -494,11 +494,11 @@ describe('Suite 1: Upstream v0.29.0 General Hardening (command-retry / reminders
       { name: 'run_command', arguments: { CommandLine: 'git commit -m "feat: sync"' } },
       { settings: createDefaultSettings(), lastUserInput: '请帮我提交改动', activity: { files: 3, changedLines: 8 } },
     );
-    assert.equal(res.kind, 'ask');
+    assert.equal(res.kind, 'deny');
     assert.equal(res.category, 'commit_review');
-    assert.match(res.reason, /独立代码审查/);
-    assert.match(res.reason, /不自证放行/);
-    assert.match(res.reason, /#skip-review/);
+    assert.match(res.reason, /独立审查/);
+    assert.match(res.reason, /已阻止提交/);
+    assert.doesNotMatch(res.reason, /#skip-review/);
   });
 });
 

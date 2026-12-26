@@ -5,7 +5,7 @@
  * - 所有读写删与索引重建均经 paths.mjs 的 assertSafeMemoryPath 守卫，不调用绑定 ~/.tiangong 的 upstream 写入函数
  */
 
-import { lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { MEMORY_LIMITS, MEMORY_TYPES } from '../shared/constants.mjs';
 import { atomicWriteFileSync, withFileLockSync } from '../../upstream/atomic-fs.mjs';
@@ -34,6 +34,38 @@ import {
 } from './types.mjs';
 
 const MAX_MEMORY_FILE_BYTES = 256 * 1024;
+
+// Persist the identity of the exact object about to be renamed. A matching body
+// alone is insufficient when a different process recreates a memory.
+function replaceMemory(root, path, bytes, scope, prepare, options) {
+  if (!prepare) return atomicWriteFileSync(path, bytes, options);
+  const stage = assertSafeMemoryPath(root, '.review-' + prepare.id + '.tmp');
+  if (lstatSync(stage, { throwIfNoEntry: false })) throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, 'Review stage changed.');
+  atomicWriteFileSync(stage, bytes, { beforeReplace() {
+    options.beforeReplace();
+    assertSafeMemoryPath(root, stage);
+    if (lstatSync(stage, { throwIfNoEntry: false })) throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, 'Review stage changed.');
+  } });
+  const hash = computeMemoryContentHash(bytes);
+  const original = lstatSync(stage, { bigint: true });
+  const verify = () => {
+    assertSafeMemoryPath(root, stage, {allowMissing:false});
+    const now = lstatSync(stage, { bigint: true });
+    if (!now.isFile() || now.nlink !== 1n || !now.ino || now.dev !== original.dev || now.ino !== original.ino
+      || now.birthtimeNs !== original.birthtimeNs || now.mtimeNs !== original.mtimeNs
+      || hashMemoryFileBytes(stage) !== hash) throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, 'Review stage changed.');
+  };
+  try {
+    verify();
+    prepare.record({ key: scope + ':' + basename(path), contentHash: hash, filePath: stage });
+    options.beforeReplace();
+    verify();
+    renameSync(stage, path);
+  } catch (err) {
+    try { verify(); unlinkSync(stage); } catch { /* leave any unrecognized replacement untouched */ }
+    throw err;
+  }
+}
 
 function toLocalDateStr(ms) {
   const d = new Date(ms);
@@ -107,7 +139,7 @@ function assertNotIndexFile(targetPath) {
 /**
  * 扫描单个原生根目录下的记忆 Markdown 文件并返回经脱敏的记录数组。
  */
-export function listRootMemories(rootDir, scope) {
+export function listRootMemories(rootDir, scope, includeKey) {
   const normalizedScope = normalizeMemoryScope(scope);
   if (typeof rootDir !== 'string' || !rootDir.trim()) return [];
   const rootAbs = resolve(rootDir);
@@ -126,6 +158,7 @@ export function listRootMemories(rootDir, scope) {
 
   for (const name of names) {
     if (isSkippableFileName(name)) continue;
+    if (includeKey && !includeKey(normalizedScope + ':' + name)) continue;
     const filePath = join(rootAbs, name);
     if (!isSafeMemoryPath(rootAbs, filePath, { allowMissing: false, expectDirectory: false })) continue;
     const st = lstatSync(filePath, { throwIfNoEntry: false });
@@ -191,7 +224,7 @@ export function rebuildRootIndex(rootDir, scope, entries) {
 /**
  * 创建单条原生记忆文件并在释放目录锁后原子重建 MEMORY.md 索引。
  */
-export function createRootMemory(rootDir, scope, mem = {}) {
+export function createRootMemory(rootDir, scope, mem = {}, { verifyWrite, prepareWrite, afterWrite } = {}) {
   const normalizedScope = normalizeMemoryScope(scope);
   if (typeof rootDir !== 'string' || !rootDir.trim()) {
     throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Memory root directory is required.');
@@ -273,12 +306,13 @@ export function createRootMemory(rootDir, scope, mem = {}) {
       throw createMemoryError(MEMORY_ERROR_CODES.VALIDATION, 'Serialized memory file exceeds 256 KB limit.');
     }
 
-    atomicWriteFileSync(targetPath, serialized, {
+    replaceMemory(rootAbs, targetPath, serialized, normalizedScope, prepareWrite, {
       beforeReplace: () => {
         assertSafeMemoryPath(rootAbs, targetPath, { allowMissing: true, expectDirectory: false });
         if (lstatSync(targetPath, { throwIfNoEntry: false })) {
           throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, 'Target memory file appeared concurrently.');
         }
+        verifyWrite?.();
       },
     });
 
@@ -286,6 +320,7 @@ export function createRootMemory(rootDir, scope, mem = {}) {
     const parsed = st ? readMemoryFile(targetPath) : null;
     if (st && parsed && !parsed.encodingBlocked) {
       createdRecord = buildRecordFromParsed(parsed, st, { scope: normalizedScope, fileName, filePath: targetPath });
+      afterWrite?.(createdRecord);
     } else {
       createdRecord = redactMemoryRecord({
         key: `${normalizedScope}:${fileName}`,
@@ -320,7 +355,7 @@ export function createRootMemory(rootDir, scope, mem = {}) {
 /**
  * 更新单条原生记忆文件并在释放数据锁后原子重建 MEMORY.md 索引；如传递 expectedHash 则执行并发版本校验。
  */
-export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expectedHash = '' } = {}) {
+export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expectedHash = '', verifyWrite, prepareWrite, afterWrite } = {}) {
   const normalizedScope = normalizeMemoryScope(scope);
   if (typeof rootDir !== 'string' || !rootDir.trim()) {
     throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Memory root directory is required.');
@@ -430,7 +465,7 @@ export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expec
       throw createMemoryError(MEMORY_ERROR_CODES.VALIDATION, 'Serialized memory file exceeds 256 KB limit.');
     }
 
-    atomicWriteFileSync(targetPath, serialized, {
+    replaceMemory(rootAbs, targetPath, serialized, normalizedScope, prepareWrite, {
       beforeReplace: () => {
         assertSafeMemoryPath(rootAbs, targetPath, { allowMissing: false, expectDirectory: false });
         if (cleanExpected) {
@@ -443,6 +478,7 @@ export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expec
             );
           }
         }
+        verifyWrite?.();
       },
     });
 
@@ -454,6 +490,7 @@ export function updateRootMemory(rootDir, scope, existing, nextMem = {}, { expec
         fileName,
         filePath: targetPath,
       });
+      afterWrite?.(updatedRecord);
     } else {
       updatedRecord = redactMemoryRecord({
         key: `${normalizedScope}:${fileName}`,

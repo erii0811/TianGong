@@ -1,0 +1,185 @@
+{
+  "challenge": "0fa8fbfaf9590c7f97eafe20d0b56dfce8991a3bbdb87c3c175a124a3a32500b",
+  "signature": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+  "entryTest": {
+    "routes": [
+      {
+        "route": "unmanaged-owner",
+        "observedFlag": false,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "workspaceReady": true,
+        "nativeGpu": true,
+        "gpuDelayMs": 15,
+        "secondExit": 20,
+        "journalAfterExit": true
+      },
+      {
+        "route": "direct-with-flag",
+        "observedFlag": true,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "workspaceReady": true,
+        "nativeGpu": true,
+        "gpuDelayMs": 21,
+        "secondExit": 20,
+        "journalAfterExit": true
+      },
+      {
+        "route": "guarded",
+        "observedFlag": true,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "workspaceReady": true,
+        "nativeGpu": true,
+        "gpuDelayMs": 22,
+        "secondExit": 0,
+        "journalAfterExit": true
+      },
+      {
+        "route": "guarded-restart",
+        "observedFlag": true,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "workspaceReady": true,
+        "nativeGpu": true,
+        "gpuDelayMs": 19,
+        "secondExit": 20,
+        "journalAfterExit": true
+      }
+    ],
+    "entrySHA256": "5f4b5647afb9219c542df68e3563225fdacf73326c6db020c9f6431787d9eba1",
+    "settingsSHA256": "5a70a05bec934299d3b8bd8285c0672a3603afaaa66cb84c367ae6e72bfd7313",
+    "secondLaunchSingleOwner": true,
+    "busyRejected": true,
+    "tamperRejected": true,
+    "activationObserved": true,
+    "minimizedFirst": true,
+    "copiedMetadataRejected": true,
+    "complete": true,
+    "production": false,
+    "release": false
+  },
+  "observations": [
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    }
+  ],
+  "launcher": {
+    "signature": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+    "cycles": 0,
+    "gpuMode": "skip-dx12-info",
+    "desktop": true,
+    "crashRestart": false,
+    "disabledRestart": false,
+    "clean": true,
+    "challenge": "0fa8fbfaf9590c7f97eafe20d0b56dfce8991a3bbdb87c3c175a124a3a32500b",
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "environment": "99fc8c4760e027a2c1c712c1298f7ffbe186de256cbfe3560df256927c3212c8",
+    "preexisting": 0,
+    "remaining": 0
+  }
+}

@@ -1,0 +1,196 @@
+{
+  "challenge": "0fa8fbfaf9590c7f97eafe20d0b56dfce8991a3bbdb87c3c175a124a3a32500b",
+  "signature": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+  "entryTest": {
+    "routes": [
+      {
+        "route": "managed",
+        "launchUtcMs": 1798288848406,
+        "deploymentVerified": true,
+        "journalAfterExit": true,
+        "exitUtcMs": 1798288865401,
+        "gpuDelayMs": 20,
+        "updatedParameter": false,
+        "shortcutVerified": true,
+        "observedFlag": true,
+        "workspaceReady": true,
+        "profileIsolated": true
+      },
+      {
+        "route": "managed-restart",
+        "launchUtcMs": 1798288866693,
+        "deploymentVerified": true,
+        "journalAfterExit": true,
+        "exitUtcMs": 1798288881811,
+        "gpuDelayMs": 20,
+        "updatedParameter": false,
+        "shortcutVerified": true,
+        "observedFlag": true,
+        "workspaceReady": true,
+        "profileIsolated": true
+      },
+      {
+        "route": "startup-copy",
+        "launchUtcMs": 1798288883191,
+        "deploymentVerified": true,
+        "journalAfterExit": true,
+        "exitUtcMs": 1798288898856,
+        "gpuDelayMs": 25,
+        "updatedParameter": false,
+        "shortcutVerified": true,
+        "observedFlag": true,
+        "workspaceReady": true,
+        "profileIsolated": true
+      },
+      {
+        "route": "updated-argument",
+        "launchUtcMs": 1798288900087,
+        "deploymentVerified": true,
+        "journalAfterExit": true,
+        "exitUtcMs": 1798288914796,
+        "gpuDelayMs": 21,
+        "updatedParameter": true,
+        "shortcutVerified": true,
+        "observedFlag": true,
+        "workspaceReady": true,
+        "profileIsolated": true
+      }
+    ],
+    "entrySHA256": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+    "secondLaunchSingleOwner": true,
+    "repeat": {
+      "exitCode": 0,
+      "ownerRechecked": true,
+      "ownerArgsUnchanged": true,
+      "ownerManaged": true,
+      "activationObserved": false
+    },
+    "logonObserved": false,
+    "realUpdaterObserved": false,
+    "complete": true,
+    "production": false,
+    "release": false
+  },
+  "observations": [
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    },
+    {
+      "step": "host",
+      "count": 0
+    },
+    {
+      "step": "client",
+      "count": 0
+    },
+    {
+      "step": "mounted",
+      "count": 10,
+      "panelErrors": 0,
+      "themes": [
+        "light",
+        "dark"
+      ],
+      "style": 1,
+      "drains": 0,
+      "errors": 0,
+      "tools": 10,
+      "projection": true
+    },
+    {
+      "step": "done",
+      "count": 0
+    }
+  ],
+  "launcher": {
+    "signature": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+    "cycles": 0,
+    "gpuMode": "skip-dx12-info",
+    "desktop": true,
+    "crashRestart": false,
+    "disabledRestart": false,
+    "clean": true,
+    "challenge": "0fa8fbfaf9590c7f97eafe20d0b56dfce8991a3bbdb87c3c175a124a3a32500b",
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "environment": "99fc8c4760e027a2c1c712c1298f7ffbe186de256cbfe3560df256927c3212c8",
+    "preexisting": 0,
+    "remaining": 0
+  }
+}

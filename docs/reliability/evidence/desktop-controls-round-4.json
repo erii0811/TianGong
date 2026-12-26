@@ -1,0 +1,741 @@
+{
+  "host": "7f6ec666bba87d8e0f006fadd37e83f4e89a30e1ee38427949e7ea77e748c3d7",
+  "client": "8a601e09672b02b75e01bb4892336c1776d1ba4623140728172e3a5589a5b6c6",
+  "source": "isolated-windows-desktop-controls",
+  "baseline": {
+    "launcherSHA256": "0817bb70f5df89731822229dea5b0b29a4cf646d67173da1db86b873d793a27c",
+    "wrapperSHA256": "dab95fa62efd3e0acdbf50d861a4603bce98d65d39799ca7d8a648f37cf24b7b"
+  },
+  "intervention": {
+    "launcherSHA256": "d530b2c221e59934c9341950d3012658cd8e6b88f67830a621a9522329547f90",
+    "wrapperSHA256": "4bb558347725b5d1db9050833525dab8d80e86d4ae3734d31437fe6739d31813"
+  },
+  "rows": [
+    {
+      "mode": "default",
+      "hold": 135000,
+      "attempt": {
+        "enabled": false,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "disposed",
+            "count": 0,
+            "style": null,
+            "drains": 0,
+            "errors": 0,
+            "tools": 0,
+            "projection": false
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "absent",
+        "killMs": 135361,
+        "diagnostics": [],
+        "present": false,
+        "selected": false,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "9125811c30a49863eb72dc59d60e8d1f9fedfb1608e9a88a87928caf947456d5",
+        "cycles": 0,
+        "arm": "absent",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "observedPrimaries": 1,
+        "observedGpu": 2,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 1,
+        "gpuAssists": 1,
+        "launcherExit": 0,
+        "unattendedClean": false,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 292,
+                "cpuMs": 781,
+                "endMs": 135391,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              },
+              {
+                "bornMs": 120301,
+                "cpuMs": 25391,
+                "endMs": 146006,
+                "exitCode": null,
+                "assisted": true,
+                "glDisabled": true,
+                "adapterArgs": true,
+                "secondary": true
+              }
+            ],
+            "exitMs": 135369
+          }
+        ]
+      },
+      "exitCode": 2
+    },
+    {
+      "mode": "default",
+      "hold": 135000,
+      "attempt": {
+        "enabled": false,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "disposed",
+            "count": 0,
+            "style": null,
+            "drains": 0,
+            "errors": 0,
+            "tools": 0,
+            "projection": false
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "disabled",
+        "killMs": 135300,
+        "diagnostics": [],
+        "present": true,
+        "selected": false,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "9125811c30a49863eb72dc59d60e8d1f9fedfb1608e9a88a87928caf947456d5",
+        "cycles": 0,
+        "arm": "disabled",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "observedPrimaries": 1,
+        "observedGpu": 2,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 1,
+        "gpuAssists": 1,
+        "launcherExit": 0,
+        "unattendedClean": false,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 300,
+                "cpuMs": 734,
+                "endMs": 135329,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              },
+              {
+                "bornMs": 120321,
+                "cpuMs": 25453,
+                "endMs": 146228,
+                "exitCode": null,
+                "assisted": true,
+                "glDisabled": true,
+                "adapterArgs": true,
+                "secondary": true
+              }
+            ],
+            "exitMs": 135307
+          }
+        ]
+      },
+      "exitCode": 2
+    },
+    {
+      "mode": "default",
+      "hold": 135000,
+      "attempt": {
+        "enabled": true,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "mounted",
+            "count": 10,
+            "style": 1,
+            "drains": 0,
+            "errors": 0,
+            "tools": 10,
+            "projection": true
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "enabled",
+        "killMs": 135427,
+        "diagnostics": [],
+        "present": true,
+        "selected": true,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "9125811c30a49863eb72dc59d60e8d1f9fedfb1608e9a88a87928caf947456d5",
+        "cycles": 0,
+        "arm": "enabled",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "observedPrimaries": 1,
+        "observedGpu": 2,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 1,
+        "gpuAssists": 1,
+        "launcherExit": 0,
+        "unattendedClean": false,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 303,
+                "cpuMs": 766,
+                "endMs": 135454,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              },
+              {
+                "bornMs": 120314,
+                "cpuMs": 25719,
+                "endMs": 146518,
+                "exitCode": null,
+                "assisted": true,
+                "glDisabled": true,
+                "adapterArgs": true,
+                "secondary": true
+              }
+            ],
+            "exitMs": 135433
+          }
+        ]
+      },
+      "exitCode": 2
+    },
+    {
+      "mode": "skip-dx12-info",
+      "hold": 135000,
+      "attempt": {
+        "enabled": false,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "disposed",
+            "count": 0,
+            "style": null,
+            "drains": 0,
+            "errors": 0,
+            "tools": 0,
+            "projection": false
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "absent",
+        "gpuMode": "skip-dx12-info",
+        "killMs": 135462,
+        "diagnostics": [],
+        "present": false,
+        "selected": false,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "eab8447c9e6922937359becb860999fad2389c379efc231c8d6beb5c40f756ec",
+        "cycles": 0,
+        "arm": "absent",
+        "gpuMode": "skip-dx12-info",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "gpuMode": "skip-dx12-info",
+        "noAssist": true,
+        "observedPrimaries": 1,
+        "observedGpu": 1,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 0,
+        "gpuAssists": 0,
+        "launcherExit": 0,
+        "unattendedClean": true,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 306,
+                "cpuMs": 984,
+                "endMs": 135503,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              }
+            ],
+            "exitMs": 135475
+          }
+        ]
+      },
+      "exitCode": 0
+    },
+    {
+      "mode": "skip-dx12-info",
+      "hold": 135000,
+      "attempt": {
+        "enabled": false,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "disposed",
+            "count": 0,
+            "style": null,
+            "drains": 0,
+            "errors": 0,
+            "tools": 0,
+            "projection": false
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "disabled",
+        "gpuMode": "skip-dx12-info",
+        "killMs": 135379,
+        "diagnostics": [],
+        "present": true,
+        "selected": false,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "eab8447c9e6922937359becb860999fad2389c379efc231c8d6beb5c40f756ec",
+        "cycles": 0,
+        "arm": "disabled",
+        "gpuMode": "skip-dx12-info",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "gpuMode": "skip-dx12-info",
+        "noAssist": true,
+        "observedPrimaries": 1,
+        "observedGpu": 1,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 0,
+        "gpuAssists": 0,
+        "launcherExit": 0,
+        "unattendedClean": true,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 321,
+                "cpuMs": 938,
+                "endMs": 135412,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              }
+            ],
+            "exitMs": 135387
+          }
+        ]
+      },
+      "exitCode": 0
+    },
+    {
+      "mode": "skip-dx12-info",
+      "hold": 135000,
+      "attempt": {
+        "enabled": true,
+        "finished": true,
+        "observations": [
+          {
+            "step": "host",
+            "count": 0
+          },
+          {
+            "step": "client",
+            "count": 0
+          },
+          {
+            "step": "mounted",
+            "count": 10,
+            "style": 1,
+            "drains": 0,
+            "errors": 0,
+            "tools": 10,
+            "projection": true
+          },
+          {
+            "step": "done",
+            "count": 0
+          }
+        ],
+        "isolated": true,
+        "idle": true,
+        "protocolSame": true,
+        "arm": "enabled",
+        "gpuMode": "skip-dx12-info",
+        "killMs": 135446,
+        "diagnostics": [],
+        "present": true,
+        "selected": true,
+        "primaryKilled": true,
+        "journal": [
+          "started",
+          "workspace-ready"
+        ]
+      },
+      "launcher": {
+        "signature": "eab8447c9e6922937359becb860999fad2389c379efc231c8d6beb5c40f756ec",
+        "cycles": 0,
+        "arm": "enabled",
+        "gpuMode": "skip-dx12-info",
+        "desktop": true,
+        "crashRestart": false,
+        "disabledRestart": false,
+        "clean": true,
+        "preexisting": 5,
+        "remaining": 5
+      },
+      "verdict": {
+        "gpuMode": "skip-dx12-info",
+        "noAssist": true,
+        "observedPrimaries": 1,
+        "observedGpu": 1,
+        "nativeGpu": true,
+        "primaryOnly": true,
+        "late": 0,
+        "gpuAssists": 0,
+        "launcherExit": 0,
+        "unattendedClean": true,
+        "timeline": [
+          {
+            "primary": 1,
+            "gpus": [
+              {
+                "bornMs": 311,
+                "cpuMs": 844,
+                "endMs": 135466,
+                "exitCode": 0,
+                "assisted": false,
+                "glDisabled": false,
+                "adapterArgs": false,
+                "secondary": false
+              }
+            ],
+            "exitMs": 135448
+          }
+        ]
+      },
+      "exitCode": 0
+    }
+  ],
+  "excluded": [
+    {
+      "reason": "quit-before-intentional-termination",
+      "observations": [
+        {
+          "signature": "ed73c180af82f8f3878eefc6a9ee59d4e2d2295159848fe97d15a19fca79c5f1",
+          "preexisting": 5,
+          "arm": "absent",
+          "hold": 145000
+        },
+        {
+          "enabled": false,
+          "finished": false,
+          "observations": [
+            {
+              "step": "host",
+              "count": 0
+            },
+            {
+              "step": "client",
+              "count": 0
+            },
+            {
+              "step": "disposed",
+              "count": 0,
+              "style": null,
+              "drains": 0,
+              "errors": 0,
+              "tools": 0,
+              "projection": false
+            },
+            {
+              "step": "done",
+              "count": 0
+            },
+            {
+              "step": "shutdown",
+              "count": 0
+            }
+          ],
+          "isolated": true,
+          "idle": true,
+          "protocolSame": true,
+          "arm": "absent",
+          "killMs": 145389,
+          "diagnostics": [],
+          "present": false,
+          "selected": false
+        },
+        {
+          "observedPrimaries": 1,
+          "observedGpu": 2,
+          "nativeGpu": true,
+          "primaryOnly": true,
+          "late": 0,
+          "gpuAssists": 0,
+          "launcherExit": 1,
+          "unattendedClean": false,
+          "timeline": [
+            {
+              "primary": 1,
+              "gpus": [
+                {
+                  "bornMs": 329,
+                  "cpuMs": 828,
+                  "endMs": 143097,
+                  "exitCode": 0,
+                  "assisted": false
+                },
+                {
+                  "bornMs": 120346,
+                  "cpuMs": 22328,
+                  "endMs": 143105,
+                  "exitCode": 0,
+                  "assisted": false
+                }
+              ],
+              "exitMs": 143489
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "reason": "no-explicit-success-exit-code",
+      "observations": [
+        {
+          "signature": "eab8447c9e6922937359becb860999fad2389c379efc231c8d6beb5c40f756ec",
+          "preexisting": 5,
+          "arm": "enabled",
+          "hold": 135000,
+          "gpuMode": "skip-dx12-info"
+        },
+        {
+          "enabled": true,
+          "finished": true,
+          "observations": [
+            {
+              "step": "host",
+              "count": 0
+            },
+            {
+              "step": "client",
+              "count": 0
+            },
+            {
+              "step": "mounted",
+              "count": 10,
+              "style": 1,
+              "drains": 0,
+              "errors": 0,
+              "tools": 10,
+              "projection": true
+            },
+            {
+              "step": "done",
+              "count": 0
+            }
+          ],
+          "isolated": true,
+          "idle": true,
+          "protocolSame": true,
+          "arm": "enabled",
+          "gpuMode": "skip-dx12-info",
+          "killMs": 135378,
+          "diagnostics": [],
+          "present": true,
+          "selected": true,
+          "primaryKilled": true,
+          "journal": [
+            "started",
+            "workspace-ready"
+          ]
+        },
+        {
+          "signature": "eab8447c9e6922937359becb860999fad2389c379efc231c8d6beb5c40f756ec",
+          "cycles": 0,
+          "arm": "enabled",
+          "gpuMode": "skip-dx12-info",
+          "desktop": true,
+          "crashRestart": false,
+          "disabledRestart": false,
+          "clean": true,
+          "preexisting": 5,
+          "remaining": 5
+        },
+        {
+          "gpuMode": "skip-dx12-info",
+          "noAssist": true,
+          "observedPrimaries": 1,
+          "observedGpu": 1,
+          "nativeGpu": true,
+          "primaryOnly": true,
+          "late": 0,
+          "gpuAssists": 0,
+          "launcherExit": 0,
+          "unattendedClean": true,
+          "timeline": [
+            {
+              "primary": 1,
+              "gpus": [
+                {
+                  "bornMs": 347,
+                  "cpuMs": 1031,
+                  "endMs": 135404,
+                  "exitCode": 0,
+                  "assisted": false,
+                  "glDisabled": false,
+                  "adapterArgs": false,
+                  "secondary": false
+                }
+              ],
+              "exitMs": 135380
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "release": false
+}

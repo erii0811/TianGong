@@ -493,7 +493,7 @@ function renderMatchedReminderBlock(safeEntry, safeTrigger, maxCharsPerBlock) {
     ...safeEntry,
     scope: safeEntry.scope === 'project' ? 'project_private' : safeEntry.scope,
   };
-  return renderReminderBlock(
+  const rendered = renderReminderBlock(
     adaptedEntry,
     {
       body: safeEntry.body,
@@ -505,6 +505,7 @@ function renderMatchedReminderBlock(safeEntry, safeTrigger, maxCharsPerBlock) {
       maxChars: maxCharsPerBlock,
     },
   );
+  return safeEntry.id == null ? rendered.replace(/^#(?:null|undefined) /,'') : rendered;
 }
 
 function normalizeTriggerSignaturePart(triggers) {
@@ -815,7 +816,7 @@ export function buildReminderMessage(matchedItems, { maxCharsPerBlock } = {}) {
 
   const text = redactTextForOutput([REMINDER_HEADER, ...blocks].join('\n\n'));
   const titleSummary = safeList
-    .map(({ entry }) => `#${entry.id ?? '?'} ${String(entry.title || '').trim()}`.trim())
+    .map(({ entry }) => (entry.id == null ? '' : '#'+entry.id+' ') + String(entry.title || '').trim())
     .join('；');
   const rawSummary = `天工记忆提醒（${safeList.length} 条）：${titleSummary}`;
   const safeSummary = redactTextForOutput(rawSummary);
@@ -992,12 +993,41 @@ function extractMemoryGetObservation(result, resultText) {
  */
 export function installMemoryReminders(
   ctx,
-  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, sessionInputTracker, logger } = {},
+  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, sessionInputTracker, feedback, logger } = {},
 ) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-reminders') : ctx?.logger);
   let sessionObjMap = new WeakMap();
   const sessionIdMap = new Map();
+  const pending = new Map();
   let disposed = false;
+
+  // 只把实际出现在相同会话 user/message 中的提醒计为送达。下游拦截、换根和取消均不推断使用。
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const expectDelivery = (source, message, matches, workspaceRoot) => {
+    const sessionId = extractSessionId(source);
+    if (!feedback || !sessionId || !workspaceRoot) return;
+    const rows = matches.filter(m => !m.entry.readOnly && ['project', 'global'].includes(m.entry.source))
+      .slice(0, 100).map(({ entry }) => ({
+        taskRef: hash([sessionId, source.turn ?? source.toolStep?.turn ?? message.id]),
+        sourceEventRef: hash([message.id, entry.key]), memoryVersion: hash(memoryRevisionToken(entry)),
+        fingerprint: hash(['reminder-v1', entry.key]), exposure: true, outcome: 'unknown',
+      }));
+    if (rows.length) lruSet(pending, message.id, { sessionId, workspaceRoot, content: hash(message.content), rows }, 128);
+  };
+  const onDelivery = (session, event) => {
+    if (disposed || event?.type !== 'user/message' || !pending.size) return;
+    const message = event.data?.message ?? event.data;
+    const expected = pending.get(message?.id);
+    if (!expected || expected.sessionId !== session?.id) return;
+    pending.delete(message.id);
+    try {
+      if (message.source?.kind !== REMINDER_MESSAGE_SOURCE_KIND || expected.content !== hash(message.content)
+        || resolveWorkspaceFromSessionOrExec(ctx, { session }, '') !== expected.workspaceRoot) return;
+      for (const row of expected.rows) {
+        Promise.resolve(feedback({ ...row, workspaceRoot: expected.workspaceRoot })).catch(() => {});
+      }
+    } catch { /* 观察失败不改变宿主事件流。 */ }
+  };
 
   const createFreshSessionState = () => ({
     remindedVersions: new Map(),
@@ -1116,6 +1146,7 @@ export function installMemoryReminders(
   const clearSessionState = () => {
     sessionObjMap = new WeakMap();
     sessionIdMap.clear();
+    pending.clear();
   };
 
   if (typeof ctx?.on !== 'function' || !memoryService || typeof memoryService.listActiveForDelivery !== 'function') {
@@ -1168,7 +1199,7 @@ export function installMemoryReminders(
             if (hasErrorSignal) fields.push('errorCategories');
             if (rawPathCandidates.length) fields.push('paths');
             if (memoryService.hasReminderTriggers?.({ workspaceRoot, fields }) !== false) {
-              activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+              activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot, reminderFields:fields });
             }
           } catch (err) {
             activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on tools/post-execute: ${err?.message ?? err}`);
@@ -1256,6 +1287,7 @@ export function installMemoryReminders(
         remindedVersions.set(m.entry.key, memoryRevisionToken(m.entry));
       }
       recordNativeHitsAsync(memoryService, unseenMatched, workspaceRoot, activeLogger);
+      expectDelivery(exec, reminderMsg, unseenMatched, workspaceRoot);
 
       const base = downstream && typeof downstream === 'object' ? downstream : {};
       const prevContexts = Array.isArray(base.additionalContexts) ? base.additionalContexts : [];
@@ -1312,7 +1344,7 @@ export function installMemoryReminders(
       if (memoryService.hasReminderTriggers?.({ workspaceRoot, fields: ['keywords'] }) === false) return decision;
       let activeEntries = [];
       try {
-        activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot });
+        activeEntries = await memoryService.listActiveForDelivery({ workspaceRoot, reminderFields:['keywords'] });
       } catch (err) {
         activeLogger?.warn?.(`[tiangong-reminders] Failed to load active memories on agent/pre-step: ${err?.message ?? err}`);
         return decision;
@@ -1354,6 +1386,7 @@ export function installMemoryReminders(
         }
       }
       recordNativeHitsAsync(memoryService, unseenMatched, workspaceRoot, activeLogger);
+      expectDelivery(payload, reminderMsg, unseenMatched, workspaceRoot);
 
       return {
         ...decision,
@@ -1382,6 +1415,7 @@ export function installMemoryReminders(
   try {
     registerHook('tools/post-execute', onPostExecute);
     registerHook('agent/pre-step', onPreStep);
+    if (typeof feedback === 'function') registerHook('session/event', onDelivery);
   } catch (err) {
     while (unsubscribers.length > 0) {
       const fn = unsubscribers.pop();

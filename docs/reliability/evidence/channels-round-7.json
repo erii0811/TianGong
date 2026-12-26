@@ -1,0 +1,50 @@
+{
+  "recordedAt": "2026-12-26T11:54:48.820Z",
+  "scope": "public-read-only-preflight",
+  "targetChannel": null,
+  "ownerAuthorization": false,
+  "release": false,
+  "github": {
+    "url": "https://github.com/erii0811/TianGong/releases/tag/dsh-v0.2.0-alpha.1",
+    "assets": "https://github.com/erii0811/TianGong/releases/expanded_assets/dsh-v0.2.0-alpha.1",
+    "tag": "dsh-v0.2.0-alpha.1",
+    "commit": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+    "prerelease": true,
+    "asset": {
+      "artifact": "1e2ad265b4ed50d5abd22998070e1d9a2efca6a4d68f05ff50e11da4eaab098a",
+      "host": "7f160987d13e011be55bfbc97fd1292bb7940e10aaa9f88216a87da681e0d8d7",
+      "client": "6bdbfdcc9d45ee2ed8bb7c63437392be6548b1d23fc56ee2597cd6025a441f31",
+      "version": "0.2.0-alpha.1"
+    },
+    "files": 97,
+    "priorArchiveMatchesPublishedDigest": true,
+    "apiRateLimited": true,
+    "remoteTagsMatched": [
+      "dsh-v0.2.0-alpha.0",
+      "dsh-v0.2.0-alpha.1"
+    ],
+    "tagPattern": "dsh-v0.2.0-*",
+    "alpha2ReleasePageHttp": 404
+  },
+  "npm": {
+    "url": "https://registry.npmjs.org/@erii0811%2ftiangong-dsh",
+    "http": 404,
+    "availabilityConfirmed": false
+  },
+  "round6": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+    "version": "0.2.0-alpha.1",
+    "build": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43"
+  },
+  "labCandidate": {
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "version": "0.2.0-alpha.2",
+    "build": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b"
+  },
+  "versionReserved": false,
+  "releaseUploaded": false
+}

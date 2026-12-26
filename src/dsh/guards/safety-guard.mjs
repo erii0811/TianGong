@@ -4,19 +4,19 @@
  *   「只收紧不放宽」单调合并原则（`cancel / deny > ask > allow`）。
  * - 覆盖 4 类危险操作围栏（递归强删、明文读取凭据/私钥、破坏性 SQL、危险 Git 历史改写，受 `guards.dangerousCommandEnabled` 控制）
  *   与 `git commit` 提交前审查确认门禁（受 `guards.commitReviewEnabled` 控制）。
- * - 单轮放行标记 `#allow-danger` / `#skip-review` 统一经 `hasActiveEscapeMarker` 判定（围栏代码块/行内代码/引用行/引号示例不放行）。
+ * - 消息标记和静默仅影响普通通知，不授予工具执行权限。
  * - 任何回显到 `reason` 的命令/路径片段直接传原串给 `redactTextForOutput` 脱敏（保留 Bidi 切点感知）并截断，绝不写磁盘。
  */
 
 import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
+import { createHash } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { createSessionInputTracker } from './session-input.mjs';
 import { inspectRepoHygiene } from './repo-hygiene.mjs';
 import { buildDailyReviewReason, needsDailyReview } from './daily-review.mjs';
 import { createDefaultSettings, GUARD_LIMITS } from '../shared/constants.mjs';
 import { redactTextForOutput, stripControlAndBidi } from '../memory/types.mjs';
-import { hasActiveEscapeMarker } from './escape-hatch.mjs';
 
 const MAX_COMMAND_CHARS = 256 * 1024;
 const MAX_RECURSION_DEPTH = 6;
@@ -1971,6 +1971,7 @@ function isCommandStageGitCommit(cmd) {
   if (cmd.program !== 'git') return false;
   const { subCmd, subArgs } = cmd.git;
   if (subCmd !== 'commit') return false;
+  let dryRun = false;
   for (let i = 0; i < subArgs.length; i += 1) {
     const tok = subArgs[i];
     if (!tok) continue;
@@ -1980,12 +1981,12 @@ function isCommandStageGitCommit(cmd) {
       continue;
     }
     if (tok.startsWith('-') && tok !== '-') {
-      if (GIT_COMMIT_NON_EXEC_FLAGS.has(tok.toLowerCase())) {
-        return false;
-      }
+      // 含反向开关的组合不能靠第一个 --dry-run 断定无副作用。
+      if (/^--no-(?:dry-run|short|porcelain)$/.test(tok)) return true;
+      if (GIT_COMMIT_NON_EXEC_FLAGS.has(tok)) dryRun = true;
     }
   }
-  return true;
+  return !dryRun;
 }
 
 // ============================================================================
@@ -2061,20 +2062,6 @@ export function isGitCommitToolCall(exec) {
   return Boolean(call && getCommands(call).some(isCommandStageGitCommit));
 }
 
-function resolveUserInput(exec, options, runtime) {
-  if (!runtime && typeof exec?.lastUserInput === 'string') return exec.lastUserInput;
-  if (!runtime && typeof options?.lastUserInput === 'string') return options.lastUserInput;
-  if (!runtime && typeof options?.userInput === 'string') return options.userInput;
-  try {
-    const tracker = options?.sessionInputTracker;
-    const tracked = tracker?.getAuthorizedUserInput?.(exec) ?? (!runtime ? tracker?.getLatestUserInput?.(exec) : '');
-    return typeof tracked === 'string' ? tracked : '';
-  } catch {
-    return '';
-  }
-}
-
-
 const AUDIT_RULE = {
   recursive_delete: 'safety_fence_fs',
   secret_read: 'safety_fence_secret',
@@ -2118,36 +2105,54 @@ function currentDirectory(ctx, exec, call, defaultWorkspaceRoot) {
   return typeof base === 'string' && isAbsolute(base) ? base : '';
 }
 
-function commitTargets(call, commits, runtime) {
-  if (remoteWorkspace(runtime.ctx?.get?.('workingDirectory') ?? runtime.ctx?.workingDirectory, call.exec)) return [];
-  const base = currentDirectory(runtime.ctx, call.exec, call, runtime.defaultWorkspaceRoot);
-  const targets = [];
-  for (const stage of commits) {
-    let root = base;
-    const end = stage.args.length - stage.git.subArgs.length - 1;
-    for (let i = 0; i < end; i++) {
-      const flag = stage.args[i];
-      if (flag.startsWith('-C')) {
-        const dir = flag === '-C' ? stage.args[++i] : flag.slice(2);
-        if (dir) root = isAbsolute(dir) ? dir : root ? resolve(root, dir) : '';
-      } else if (GIT_GLOBAL_VALUE_FLAGS.has(flag)) {
-        i++;
-      }
-    }
-    const flags = collectFlagsBeforeDoubleDash(stage.git.subArgs, GIT_COMMIT_VALUE_FLAGS);
-    const all = flags.some((flag) => flag === '--all' || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(flag));
-    const paths = [];
-    const args = stage.git.subArgs;
-    for (let i = 0; i < args.length; i++) {
-      const token = args[i];
-      if (token === '--') { paths.push(...args.slice(i + 1)); break; }
-      if (GIT_COMMIT_VALUE_FLAGS.has(token) || /^-[a-zA-Z]*[mFcCt]$/.test(token)) i++;
-      else if (!token.startsWith('-')) paths.push(token);
-    }
-    const include = flags.some(flag => flag === '--include' || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(flag));
-    if (root) targets.push([root, { includeTracked: all, paths, include }]);
+// 只接受确定的本地单步调用。包装器、环境赋值、复合命令、交互选取与替换索引都需要分步。
+function commitTarget(call, commits, runtime) {
+  const stage = commits[0];
+  if (commits.length !== 1 || getCommands(call).length !== 1 || stage.text !== call.rawCmd.trim()
+    || !/^git(?:\.exe)?\s/i.test(stage.text) || /[$\x60\r\n<>%]/.test(stage.text)
+    || call.argsObj?.env || call.argsObj?.run_in_background
+    || remoteWorkspace(runtime.ctx?.get?.('workingDirectory') ?? runtime.ctx?.workingDirectory, call.exec)) return null;
+  let cwd = currentDirectory(runtime.ctx, call.exec, call, runtime.defaultWorkspaceRoot);
+  const end = stage.args.length - stage.git.subArgs.length - 1;
+  for (let i = 0; i < end; i++) {
+    const flag = stage.args[i];
+    if (flag === '--no-pager') continue;
+    if (!flag.startsWith('-C')) return null;
+    const dir = flag === '-C' ? stage.args[++i] : flag.slice(2);
+    if (dir) cwd = isAbsolute(dir) ? dir : cwd ? resolve(cwd, dir) : '';
   }
-  return targets;
+  const args = stage.git.subArgs;
+  const paths = [];
+  let includeTracked = false, include = false, only = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (tok === '--') { paths.push(...args.slice(i + 1)); break; }
+    if (!tok.startsWith('-')) { paths.push(tok); continue; }
+    if (tok.startsWith('--')) {
+      const flag = tok.split('=', 1)[0];
+      if (flag === '--pathspec-from-file') return null;
+      if (GIT_COMMIT_VALUE_FLAGS.has(flag)) {
+        if (tok === flag) i++;
+      } else if (tok === '--all') includeTracked = true;
+      else if (tok === '--include') include = true;
+      else if (tok === '--only') only = true;
+      else if (!/^--(?:no-)?(?:verify|edit|signoff|quiet|verbose|status|allow-empty|allow-empty-message|gpg-sign(?:=.*)?)$/.test(tok)) return null;
+      continue;
+    }
+    // -am 等短旗标簇中，消息参数内的 a、i 等字符不是额外选项。
+    for (let j = 1; j < tok.length; j++) {
+      const flag = tok[j];
+      if ('mFcCt'.includes(flag)) { if (j === tok.length - 1) i++; break; }
+      if (flag === 'S') break;
+      if (flag === 'a') includeTracked = true;
+      else if (flag === 'i') include = true;
+      else if (flag === 'o') only = true;
+      else if (!'nqvse'.includes(flag)) return null;
+    }
+  }
+  if (!cwd || (includeTracked && (paths.length || only || include)) || (include && only)
+    || ((include || only) && !paths.length) || paths.some(p => !p || /[*?\[\]{}~]/.test(p))) return null;
+  return { cwd, selection: { includeTracked, paths, include } };
 }
 
 function buildDangerReason(hit, kind) {
@@ -2156,7 +2161,6 @@ function buildDangerReason(hit, kind) {
   const parts = ['【天工安全围栏】检测到高危操作（' + hit.summary + '），' + action + '。'];
   const snippet = summarizeRedactedSnippet(hit.target);
   if (snippet) parts.push('目标/命令片段：' + snippet);
-  parts.push('如本轮确需放行，请在用户消息正文附上 #allow-danger。');
   return redactTextForOutput(parts.join(' '));
 }
 
@@ -2168,70 +2172,104 @@ function readActivity(tracker, exec) {
   }
 }
 
-function isSilenced(auditStore, rule) {
-  try {
-    return (auditStore?.isRuleSilenced?.(rule) ?? auditStore?.getSilenceStatus?.()?.active) === true;
-  } catch {
-    return false;
-  }
+function unknownCommit(auditStore, exec) {
+  const reason = '【天工提交检查】无法确定本次提交范围。请在本地仓库分步暂存，核对 git diff --cached 后单独提交。';
+  recordAudit(auditStore, exec, 'repo_hygiene_commit', 'deny', reason);
+  return { kind: 'deny', category: 'repo_hygiene', ruleId: 'repo_hygiene_commit', reason };
 }
 
-function checkCommitQuality(call, commits, cfg, options, runtime, userInput, activity) {
+function readCommit(call, commits, cfg, runtime, activity) {
+  const target = commitTarget(call, commits, runtime);
+  if (!target) return null;
   const { exec } = call;
-  const { sessionInputTracker: tracker } = options;
+  const { selection } = target;
+  const scan = inspectRepoHygiene(target.cwd, {
+    personalPaths: cfg.repoHygienePersonalPaths, hygiene: cfg.repoHygieneEnabled !== false, ...selection,
+    requiresLive:runtime?.requiresLive,
+  });
+  if (scan.complete) {
+    // 绑定实际调用、目标目录、候选版本、启用策略和写入锚点，不缓存原文或文件内容。
+    scan.fingerprint = createHash('sha256').update(JSON.stringify([
+      1, scan.fingerprint, target.cwd, selection, call.toolName, call.rawCmd, exec.callId,
+      exec.agent?.session?.id ?? exec.session?.id ?? exec.sessionId, cfg.repoHygieneEnabled, cfg.repoHygienePersonalPaths,
+      cfg.commitReviewEnabled, cfg.commitReviewMinFiles, cfg.commitReviewMinLines,
+      activity?.writeAnchor, activity?.files, activity?.changedLines,
+    ])).digest('hex');
+  }
+  return { exec, cwd: scan.root, selection, scan };
+}
+
+// Host 在审批和独立审查回读均结束后、实际派发前调用。不得在此重新取得授权。
+export function recheckCommit(exec, previous, { ctx, store, defaultWorkspaceRoot, sessionInputTracker, auditStore, requiresLive } = {}) {
+  try {
+    if (exec && exec === previous?.exec && previous.scan?.complete && !exec.signal?.aborted) {
+      const call = prepareToolCall(exec);
+      const commits = getCommands(call).filter(isCommandStageGitCommit);
+      const current = readCommit(call, commits, safeGetSettings(store).guards ?? {},
+        { ctx, defaultWorkspaceRoot, requiresLive }, readActivity(sessionInputTracker, exec));
+      if (current?.scan.complete && !current.scan.block.length && current.cwd === previous.cwd
+        && current.scan.fingerprint === previous.scan.fingerprint) return { approved: true };
+    }
+  } catch {
+    // 无法重读也不能沿用先前的判定。
+  }
+  const reason = '【天工提交检查】提交范围、版本或策略已变化或无法核实，请重新检查后提交。';
+  recordAudit(auditStore, exec, 'repo_hygiene_commit', 'deny', reason);
+  return { approved: false, reason };
+}
+
+function checkCommitQuality(call, commits, cfg, runtime, activity) {
+  const { exec } = call;
   const auditStore = runtime?.auditStore;
-  const warnings = [];
-  let workspace = '';
+  let checked;
   if (runtime) {
-    for (const [cwd, selection] of commitTargets(call, commits, runtime)) {
-      workspace ||= cwd;
-      if (cfg.repoHygieneEnabled === false) continue;
-      const scan = inspectRepoHygiene(cwd, { personalPaths: cfg.repoHygienePersonalPaths, ...selection });
-      workspace = scan.root || workspace;
-      warnings.push(...scan.warn);
-      const rule = 'repo_hygiene_commit';
-      const silent = isSilenced(auditStore, rule);
-      if (!scan.block.length) {
-        tracker?.noteHygiene?.(exec, scan.root, '');
-        if (scan.warn.length) recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow', scan.warn.join('、'));
-        continue;
-      }
-      const summary = scan.block.slice(0, 4).join('、');
-      if (silent || hasActiveEscapeMarker(userInput, '#skip-hygiene')) {
-        recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow',
-          (silent ? '临时静默' : '#skip-hygiene') + '，已跳过仓库卫生门禁。' + summary);
-        continue;
-      }
-      const reason = redactTextForOutput('【天工仓库卫生】已阻止提交。' + summary
-        + '。请修复并重新暂存。本轮如需放行，请在用户消息正文附上 #skip-hygiene。');
-      // 同一指纹只去重审计，重复尝试不能绕过未修复的泄露风险。
-      let first = true;
-      try { first = tracker?.noteHygiene?.(exec, scan.root, scan.fingerprint) !== false; } catch {}
-      if (first) recordAudit(auditStore, exec, rule, 'deny', reason);
+    checked = readCommit(call, commits, cfg, runtime, activity);
+    if (!checked) return unknownCommit(auditStore, exec);
+    const { scan } = checked;
+    const rule = 'repo_hygiene_commit';
+    if (scan.block.length) {
+      const reason = redactTextForOutput('【天工仓库卫生】已阻止提交。' + scan.block.slice(0, 4).join('、')
+        + '。请修复并重新暂存。');
+      recordAudit(auditStore, exec, rule, 'deny', '仓库卫生检查未通过。');
       return { kind: 'deny', category: 'repo_hygiene', ruleId: rule, reason };
     }
+    if (!scan.complete) return unknownCommit(auditStore, exec);
+    if (scan.warn.length) recordAudit(auditStore, exec, rule, 'allow', '仓库卫生检查有提示。');
+    // 索引中可能包含跨轮或外部写入。两种信号均可触发复核，不能相加重复计数。
+    activity = { ...activity, reviewed: false,
+      files: Math.max(activity?.files ?? 0, scan.files),
+      changedLines: Math.max(activity?.changedLines ?? 0, scan.changedLines) };
   }
-  if (!needsDailyReview(activity, cfg)) return null;
+  if (!checked?.scan.liveRequired && !needsDailyReview(activity, cfg)) {
+    if (checked) runtime.beforeCommit?.(checked);
+    return null;
+  }
+  const { scan, selection } = checked ?? {};
   const rule = 'daily_review_commit';
-  const silent = isSilenced(auditStore, rule);
-  if (silent || hasActiveEscapeMarker(userInput, '#skip-review')) {
-    recordAudit(auditStore, exec, rule, silent ? 'silent_skip' : 'allow',
-      silent ? '临时静默，已跳过本轮提交审查。' : '用户指定 #skip-review，已跳过本轮提交审查。');
-    return null;
-  }
-  if (runtime?.hostAsked) return null;
-  if (runtime && tracker?.claimReviewAsk?.(exec) === false) {
-    recordAudit(auditStore, exec, rule, 'allow', '同一写入锚点已提示两次。');
-    return null;
+  let detail;
+  if (scan && typeof runtime.reviewPolicy === 'function') {
+    try {
+      const review = runtime.reviewPolicy({ exec, cwd: scan.root, activity, selection });
+      if (!scan.liveRequired && review?.nativeApprovalPending === true && runtime.beforeCommit && cfg.repoHygieneEnabled !== false) {
+        // The host execute wrapper must obtain a fresh native approval and commit the one-use audit first.
+        runtime.beforeCommit(checked);
+        return null;
+      }
+      if (review?.approved === true) {
+        runtime.beforeCommit?.(checked);
+        recordAudit(auditStore, exec, rule, 'allow', '已核实当前候选的独立审查证据。');
+        return null;
+      }
+      if (typeof review?.reason === 'string') detail = summarizeRedactedSnippet(review.reason);
+    } catch {
+      detail = '审查证据暂时无法核实。';
+    }
   }
   const reason = buildDailyReviewReason(activity, {
-    root: workspace,
-    warnings,
-    snippet: summarizeRedactedSnippet(call.rawCmd),
-    showVerification: cfg.liveVerificationEnabled !== false && !hasActiveEscapeMarker(userInput, '#skip-verify'),
+    root: scan?.root, warnings: scan?.warn, detail, showVerification: cfg.liveVerificationEnabled !== false,
   });
-  recordAudit(auditStore, exec, rule, 'ask', reason);
-  return { kind: 'ask', reason, category: 'commit_review', ruleId: 'tiangong_commit_review' };
+  recordAudit(auditStore, exec, rule, 'deny', '当前候选缺少有效独立审查。');
+  return { kind: 'deny', reason, category: 'commit_review', ruleId: 'tiangong_commit_review' };
 }
 
 function evaluateGuard(exec, options, runtime) {
@@ -2241,42 +2279,33 @@ function evaluateGuard(exec, options, runtime) {
   if (!call) return { kind: 'allow' };
   const tracker = options?.sessionInputTracker;
   const hit = cfg.dangerousCommandEnabled === false ? null : classifyPreparedDanger(call);
-  const commits = cfg.commitReviewEnabled === false && (!runtime || cfg.repoHygieneEnabled === false)
+  const commits = !runtime?.requiresLive && cfg.commitReviewEnabled === false && (!runtime || cfg.repoHygieneEnabled === false)
     ? [] : getCommands(call).filter(isCommandStageGitCommit);
   if (!hit && !commits.length) return { kind: 'allow' };
 
-  // 宿主钩子只信任会话原生用户消息，禁止从工具参数或回显读取逃生口。
-  const userInput = resolveUserInput(exec, options, runtime);
   const activity = options.activity ?? readActivity(tracker, exec);
   const auditStore = runtime?.auditStore;
   let pending = null;
   if (hit) {
     const rule = AUDIT_RULE[hit.category];
-    if (hasActiveEscapeMarker(userInput, '#allow-danger')) {
-      recordAudit(auditStore, exec, rule, 'allow', '用户指定 #allow-danger，本轮放行。', hit.summary);
-    } else {
-      const limit = Number.isInteger(cfg.dangerousGitMaxAskPerTurn)
-        ? Math.max(0, Math.min(3, cfg.dangerousGitMaxAskPerTurn)) : GUARD_LIMITS.defaultMaxGitAskPerTurn;
-      const ask = hit.category === 'dangerous_git' && (activity?.gitAskCount || 0) < limit;
-      const kind = ask ? 'ask' : 'deny';
-      const reason = buildDangerReason(hit, kind);
-      pending = { kind, reason, category: hit.category, ruleId: hit.ruleId };
-      if (!ask) {
-        recordAudit(auditStore, exec, rule, kind, reason, hit.summary);
-        return pending;
-      }
+    const limit = Number.isInteger(cfg.dangerousGitMaxAskPerTurn)
+      ? Math.max(0, Math.min(3, cfg.dangerousGitMaxAskPerTurn)) : GUARD_LIMITS.defaultMaxGitAskPerTurn;
+    const ask = hit.category === 'dangerous_git' && (activity?.gitAskCount || 0) < limit;
+    const kind = ask ? 'ask' : 'deny';
+    const reason = buildDangerReason(hit, kind);
+    pending = { kind, reason, category: hit.category, ruleId: hit.ruleId };
+    if (!ask) {
+      recordAudit(auditStore, exec, rule, kind, hit.summary, hit.summary);
+      return pending;
     }
   }
   if (commits.length) {
-    let quality;
     try {
-      quality = checkCommitQuality(call, commits, cfg, options, runtime, userInput, activity);
+      const quality = checkCommitQuality(call, commits, cfg, runtime, activity);
+      if (quality) return quality;
     } catch {
-      // 质量门禁异常绝不能放宽前面已作出的安全决定。
+      return unknownCommit(auditStore, exec);
     }
-    if (quality?.kind === 'deny') return quality;
-    if (!pending && quality) return quality;
-    if (quality) pending.reason += ' ' + quality.reason;
   }
   if (pending) {
     try {
@@ -2285,9 +2314,10 @@ function evaluateGuard(exec, options, runtime) {
         pending.reason = buildDangerReason(hit, 'deny');
       }
     } catch {
-      // 即使计数器不可用，也保留已计算出的 ask。
+      pending.kind = 'deny';
+      pending.reason = '【天工安全围栏】无法核实本轮确认次数，已阻止执行。';
     }
-    recordAudit(auditStore, exec, AUDIT_RULE[hit.category], pending.kind, pending.reason, hit.summary);
+    recordAudit(auditStore, exec, AUDIT_RULE[hit.category], pending.kind, hit.summary, hit.summary);
     return pending;
   }
   return { kind: 'allow' };
@@ -2312,10 +2342,10 @@ function normalizeDecisionKind(rawKind) {
  * 在 DSH Host 上挂载 M5 事中安全围栏与 `git commit` 审查确认门禁（监听 `tools/pre-execute`）。
  * 严格遵循「只收紧不放宽」（`cancel / deny > ask > allow`），返回幂等 `dispose()`。
  * @param {object} ctx
- * @param {{ store?: object, sessionInputTracker?: object, auditStore?: object, logger?: object, defaultWorkspaceRoot?: string | Function }} [options]
+ * @param {{ store?: object, sessionInputTracker?: object, auditStore?: object, logger?: object, defaultWorkspaceRoot?: string | Function, reviewPolicy?: Function, beforeCommit?: Function }} [options]
  * @returns {() => void}
  */
-export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStore, logger, defaultWorkspaceRoot } = {}) {
+export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStore, logger, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive } = {}) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-safety-guard') : ctx?.logger);
   let disposed = false;
   let offPreExecute = null;
@@ -2329,7 +2359,7 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStor
 
   const ownedTracker = sessionInputTracker ? null : createSessionInputTracker(ctx, { logger: activeLogger });
   const options = { store, sessionInputTracker: sessionInputTracker ?? ownedTracker };
-  const runtime = { ctx, auditStore, defaultWorkspaceRoot };
+  const runtime = { ctx, auditStore, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive };
 
   const onPreExecute = async (exec, next) => {
     const runNext = () => (typeof next === 'function' ? next() : undefined);
@@ -2348,7 +2378,7 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStor
     }
 
     try {
-      const evaluated = evaluateGuard(exec, options, downstreamKind === 'ask' ? { ...runtime, hostAsked: true } : runtime);
+      const evaluated = evaluateGuard(exec, options, runtime);
       if (evaluated.kind === 'deny' || (evaluated.kind === 'ask' && downstreamKind !== 'ask')) {
         const base = isPlainRecord(downstream) ? downstream : {};
         const merged = {
@@ -2363,7 +2393,7 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStor
       return downstream;
     } catch {
       activeLogger?.warn?.('[tiangong-safety-guard] pre-execute guard failed.');
-      return downstream;
+      return { kind: 'deny', reason: '【天工安全围栏】无法核实本次操作，已阻止执行。' };
     }
   };
 

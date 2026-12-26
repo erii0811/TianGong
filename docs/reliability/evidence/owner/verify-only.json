@@ -1,0 +1,14 @@
+{
+  "scope": "temporary-profile-offline-verification-only",
+  "build": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+  "environment": "99fc8c4760e027a2c1c712c1298f7ffbe186de256cbfe3560df256927c3212c8",
+  "approvedClaim": false,
+  "activated": false,
+  "release": false,
+  "validReadback": true,
+  "badPin": true,
+  "profileDrift": true,
+  "toolDrift": true,
+  "linkDrift": true,
+  "detached": true
+}

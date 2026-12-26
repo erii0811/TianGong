@@ -80,20 +80,20 @@ test('优先读取快照，等待下游期间切换配置后按新设置求值�
   assert.equal(clones, 2);
 });
 
-test('混合命令仅共享单次解析，保留规则优先级和两个互不替代的逃生口', () => {
+test('混合命令仅共享单次解析，保留规则优先级，文本标记不再具备放行权', () => {
   const command = 'git reset --hard HEAD; cat .env; git commit -m "review"; rm -rf ./out';
   const exec = execFor({ id: 'mixed' }, command);
   const activity = { files: 3, changedLines: 8, reviewed: false };
   assert.equal(classifyDangerousToolCall(exec).category, 'recursive_delete');
   assert.equal(isGitCommitToolCall(exec), true);
   assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#skip-review' }).category, 'recursive_delete');
-  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger' }).category, 'commit_review');
-  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger #skip-review' }).kind, 'allow');
+  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger' }).category, 'recursive_delete');
+  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger #skip-review' }).kind, 'deny');
   exec.arguments = { command: 'git commit --dry-run' };
   assert.equal(evaluatePreExecuteGuard(exec).kind, 'allow');
   exec.arguments = JSON.stringify({ command: 'git commit -m "review"', sql: 'DROP TABLE example' });
   assert.equal(evaluatePreExecuteGuard(exec).category, 'destructive_sql');
-  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger' }).category, 'commit_review');
+  assert.equal(evaluatePreExecuteGuard(exec, { activity, userInput: '#allow-danger' }).category, 'destructive_sql');
 });
 
 test('长命令先按完整原串处理 Bidi 凭据，再按码点截断，不切断代理对', () => {
@@ -124,7 +124,7 @@ test('会话消息块、通知与工具 id 不串线，空输入和换轮立即�
   assert.equal(tracker.getLatestUserInput(exec), '检查\n#allow-danger');
   assert.equal(tracker.getFirstUserInput({ sessionId: ' turns ' }), '检查\n#allow-danger');
   assert.equal(tracker.getLatestUserInput({ id: 'turns', callId: 'turns', arguments: {} }), '');
-  assert.equal((await pre(exec, allow)).kind, 'allow');
+  assert.equal((await pre(exec, allow)).kind, 'deny');
   assert.equal(tracker.hasWriteToolInTurn(exec), true);
   event(session, { type: 'user/message', data: { turn: 4, content: [{ type: 'image' }] } });
   assert.equal(tracker.hasWriteToolInTurn(exec), false);

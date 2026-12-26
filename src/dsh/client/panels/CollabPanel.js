@@ -100,10 +100,19 @@ export function CollabPanel({ connection, t, data, refresh }) {
     setWriting(true);
     setNotice('');
     try {
-      await request(connection, { ...pending.body, confirmed: true }, controller.signal);
+      if (pending.challenge) {
+        unwrapRpcResult(await callTiangongRpc(connection,RPC_CHANNELS.engineering,'engineering.armException',
+          {workspaceId,workspaceRoot,id:pending.challenge.id,candidate:pending.challenge.candidate,confirmed:true},
+          controller.signal));
+      } else {
+        const next=await request(connection, { ...pending.body, confirmed: true }, controller.signal);
+        if (!controller.signal.aborted && ['transfer','reconcileTransfer'].includes(pending.body.action)) {
+          setChoice({role:'review',lead:next.lead});
+        }
+      }
       if (controller.signal.aborted) return;
       if (pending.body.action === 'checkpoint') setDraft(null);
-      setNotice(c('done', { action: pending.label }));
+      setNotice(pending.challenge?c('armed'):c('done', { action: pending.label }));
       void refresh?.();
     } catch (err) {
       if (!controller.signal.aborted) setNotice(errorText(err));
@@ -117,6 +126,24 @@ export function CollabPanel({ connection, t, data, refresh }) {
   }
 
   const locked = loading || writing || data.readOnly || view?.readOnly || view?.revision !== revision;
+  async function previewException(taskId,lead) {
+    if (locked || write.current || pending) return;
+    const controller = new AbortController();
+    write.current=controller;
+    setWriting(true);
+    try {
+      const body={workspaceId,workspaceRoot,taskId,lead,revision};
+      const challenge=unwrapRpcResult(await callTiangongRpc(connection,RPC_CHANNELS.engineering,
+        'engineering.previewException',body,controller.signal));
+      if (!controller.signal.aborted) setPending({key:'exception/'+taskId,body,challenge,label:c('action.exception'),
+        description:c('exceptionHint',{files:challenge.files.join(', '),candidate:challenge.candidate.slice(0,16),
+          lead,until:new Date(challenge.expires).toLocaleTimeString()})});
+    } catch {
+      if (!controller.signal.aborted) setNotice(c('unavailableException'));
+    } finally {
+      if (write.current===controller){write.current=null;setWriting(false);}
+    }
+  }
   function action(name, params, description, disabled = false, tone = '') {
     const key = name + '/' + (params.taskId ?? '');
     const label = c('action.' + name);
@@ -124,8 +151,13 @@ export function CollabPanel({ connection, t, data, refresh }) {
       hint(pending.description),
       row(button(t('work.confirm') + ' · ' + label, confirm, locked || disabled, 'Danger'),
         button(t('work.cancel'), () => setPending(null), writing)));
-    const body = { workspaceId, workspaceRoot, revision, epoch: view.epoch, action: name === 'batch' ? 'dispatch' : name, ...params };
-    return button(label, () => setPending({ key, label, body, description }), locked || !!pending || disabled, tone);
+    const body = { workspaceId, workspaceRoot, revision, epoch: view.epoch, generation: view.orchestration?.generation,
+      action: name === 'batch' ? 'dispatch' : name, ...params };
+    const frozen = view.orchestration?.frozen && !['freeze','restore','finish','reopen','takeover','cancel','transfer','reconcileTransfer','reconcileOperations'].includes(name);
+    return button(label, () => {
+      if (['dispatch','resume','freeze','finish','transfer'].includes(body.action)) body.requestId = globalThis.crypto.randomUUID();
+      setPending({ key, label, body, description });
+    }, locked || !!pending || disabled || frozen, tone);
   }
   function select(label, value, items, change, disabled = false) {
     return field(label, h('select', { 'aria-label': label,
@@ -136,7 +168,7 @@ export function CollabPanel({ connection, t, data, refresh }) {
   function content() {
     if (!available) return hint(c('empty'));
     if (!view) return null;
-    const { hosts, routes, records, selection, inspection, spent } = view;
+    const { hosts, routes, records, selection, inspection, spent, orchestration: flow } = view;
     const lead = view.lead || '';
     const model = choice.model ?? routes[0] ?? '';
     const route = { ...choice, lead, model };
@@ -204,17 +236,42 @@ export function CollabPanel({ connection, t, data, refresh }) {
         busy ? control('pause') : null,
         busy || paused || interrupted || needsTest || ['failed', 'budget', 'stalled'].includes(state) ? control('takeover') : null,
         busy || paused ? control('cancel') : null,
+        flow?.owner===lead && lead && !flow.frozen && workspaceId && !active && !task.liveRequired && !task.resources?.length
+          && task.files.length<=2 && item.risk!=='high'
+          ? pending?.key==='exception/'+id ? action('exception',{taskId:id},pending.description)
+            : button(c('action.exception'),()=>previewException(id,lead),locked||!!pending) : null,
         canClose && record.nativeStatus === 'in_progress' ? control('close') : null));
     }
 
     return h(React.Fragment, null,
       stale ? row(hint(c('error.conflict')), button(t('work.reload'), () => refresh?.(), writing)) : null,
+      flow ? h('section',{className:'tg-dsh-workItem'},
+        row(h('strong',null,c('phase.'+flow.phase)),chip(c('generation',{n:flow.generation})),
+          chip(c('budgetLeft',{n:number(flow.budget.available),reserve:number(flow.budget.reserve)}))),
+        flow.checkpoint ? hint(c('point',{at:new Date(flow.checkpoint.at).toLocaleString(),
+          ids:flow.checkpoint.drift.join(', ')||'—'})) : null,
+        flow.report ? hint(c('report',{done:flow.report.done.join(', ')||'—',remaining:flow.report.unfinished.join(', ')||'—',
+          unknown:flow.report.unknown.length,local:flow.report.localOnly?.join(', ')||'—',jobs:flow.report.jobs.length})) : null,
+        flow.report?.inventory ? hint(c('inventory.'+flow.report.inventory.kind,flow.report.inventory)) : null,
+        row(...(flow.phase==='closed'?['reopen']:flow.phase==='paused'?['restore','finish']:
+          ['pending','transferring'].includes(flow.phase)?['finish']:['freeze','finish']).map(name=>
+          h(React.Fragment,{key:name},action(name,{lead},c('control.'+name),!lead || !!draft)))),
+        flow.transfer?.enabled ? action('transfer',{lead,enableTeam:true,checkpoint:flow.checkpoint.id},
+          c('control.transfer'),lead!==flow.owner || !!draft) : null,
+        flow.unresolvedOperations && ['pending','reconciling'].includes(flow.phase)
+          ? action('reconcileOperations',{lead},c('control.reconcileOperations',{n:flow.unresolvedOperations}),lead!==flow.owner) : null,
+        flow.transfer?.disposition==='uncertain' ? hint(c('uncertainTransfer',{target:flow.transfer.target})) : null,
+        flow.phase==='transferring' || flow.transfer?.reconnect
+          ? action('reconcileTransfer',{lead:flow.owner,enableTeam:true,checkpoint:flow.transfer.checkpoint},
+            c('control.reconcileTransfer'),!!draft) : null,
+        flow.transfer?.state==='committed' ? hint(c('transferred',{target:flow.transfer.target}))
+          : flow.phase==='paused' && !flow.transfer?.enabled ? hint(c('transferDisabled')) : null) : null,
       row(chip(c('mode.' + view.mode)), chip(c('spent', { used: number(spent), max: number(view.tokenBudget) })),
         chip(c('slots', { n: selection.availableSlots }))),
       grid(select(c('mode'), mode, modes.map(id => [id, c('mode.' + id)]), value => change('mode', value),
         active || data.readOnly || view.readOnly),
         numeric('limit', 8), numeric('tokenBudget', 10000000)),
-      row(action('checkpoint', { mode, limit, tokenBudget }, c('saveHint', {
+      row(action('checkpoint', { mode, limit, tokenBudget, lead }, c('saveHint', {
         mode: c('mode.' + mode), limit, budget: number(tokenBudget),
       }), active || invalid), draft ? button(t('work.cancel'), () => setDraft(null), !!pending) : null,
       hint(invalid ? c('invalid') : draft ? c('unsaved') : c('policy.' + mode))),

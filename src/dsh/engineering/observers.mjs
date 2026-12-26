@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve } from 'node:path';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
 import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { digest, reject } from './ledger.mjs';
+import { workspaceIdentity } from './claims.mjs';
 import { snapshot, testCommand } from './blueprint.mjs';
 
 export { workspaceOf };
@@ -87,6 +88,7 @@ function passingCount(command, root, result) {
   const { stdout, stderr } = value;
   if (typeof stdout.text !== 'string' || typeof stderr.text !== 'string' || stdout.text.length + stderr.text.length > 512 * 1024) return 0;
   const output = (stdout.text + '\n' + stderr.text).replace(/\x1b\[[0-9;]*m/g, '').replaceAll('\r', '');
+  if (/^[ℹ#]\s*(?:todo|skipped|cancelled) [1-9]|\b[1-9]\d* (?:skipped|ignored|deselected|xfailed|pending|todo)\b| # (?:SKIP|TODO)\b/im.test(output)) return 0;
   if (/^(?:not ok\b|FAIL\b|Bail out!|[ℹ#]\s*(?:fail|cancelled) [1-9])|\b[1-9]\d* (?:failed|errors?)\b/im.test(output)) return 0;
   if (command.endsWith('pytest')) {
     return Number(output.match(/^[= ]*(\d+) passed\b[^\n]* in [\d.]+s[= ]*$/m)?.[1] ?? 0);
@@ -106,7 +108,7 @@ function passingCount(command, root, result) {
   const pass = [...output.matchAll(/^[ℹ#] pass (\d+)$/gm)];
   const fail = [...output.matchAll(/^[ℹ#] fail (\d+)$/gm)];
   if (tests.length !== 1 || pass.length !== 1 || fail.length !== 1 || fail[0][1] !== '0'
-    || Number(tests[0][1]) < Number(pass[0][1])) return 0;
+    || tests[0][1] !== pass[0][1]) return 0;
   // Node 在默认隔离模式下会把没有任何用例的文件本身报告为通过。
   // 显式要求至少有一个命名用例，并从通过数剔除文件级兜底条目。
   let filesOnly = 0;
@@ -121,7 +123,7 @@ function passingCount(command, root, result) {
   return named ? Math.max(0, Number(pass[0][1]) - filesOnly) : 0;
 }
 
-export function installEvidence(ctx, { ledgerFor, writable, logger }) {
+export function installEvidence(ctx, { ledgerFor, writable, logger, coordination, beforeDispatch, feedback, finalCheck, observeResult }) {
   const handles = [];
   const calls = new WeakMap();
   let closed = false;
@@ -148,10 +150,11 @@ export function installEvidence(ctx, { ledgerFor, writable, logger }) {
       // 新尝试立即撤销该命令旧回执，失败、取消、崩溃或后到的旧成功都不得恢复它。
       data.runs = [{ id, command, startedAt: Date.now() }, ...data.runs.filter((run) => run.command !== command)];
     });
-    return { id, command, name: exec.name, root, ledger, before };
+    return { id, command, name: exec.name, root, ledger, before, actor:exec.agent.session.id,
+      callId:exec.callId, workspace:workspaceIdentity(root) };
   }
 
-  async function execute(exec, next) {
+  async function capture(exec, next) {
     let attempt;
     try { attempt = begin(exec); }
     catch { warn('[tiangong] Test evidence capture unavailable.'); }
@@ -159,13 +162,23 @@ export function installEvidence(ctx, { ledgerFor, writable, logger }) {
     try {
       if (attempt && !closed) {
         const passed = passingCount(attempt.command, attempt.root, result);
-        if (Number.isSafeInteger(passed) && passed > 0) calls.set(exec, { ...attempt, passed });
+        calls.set(exec, { ...attempt, passed });
       }
     } catch { /* 取证失败不得改变工具结果。 */ }
     return result;
   }
 
+  async function execute(exec, next) {
+    if (beforeDispatch) await beforeDispatch(exec);
+    const start = () => {
+      finalCheck?.(exec);
+      return capture(exec,next);
+    };
+    return coordination?.execute ? coordination.execute(exec,start) : start();
+  }
+
   function finalized(exec, result) {
+    if (!closed) try { observeResult?.(exec,result); } catch { warn('[tiangong] Operation result remains uncertain.'); }
     const attempt = calls.get(exec);
     if (!attempt || closed) return;
     calls.delete(exec);
@@ -173,7 +186,9 @@ export function installEvidence(ctx, { ledgerFor, writable, logger }) {
       const { id, root, command, ledger, before, passed } = attempt;
       if (!writable() || exec.signal?.aborted || exec.host || exec.name !== attempt.name
         || testCommand(exec.arguments?.command) !== command || workspaceOf(ctx, exec.agent?.session) !== root
-        || passingCount(command, root, result) !== passed) return;
+        || exec.agent?.session?.id !== attempt.actor || exec.callId !== attempt.callId
+        || workspaceIdentity(root) !== attempt.workspace || passingCount(command, root, result) !== passed) return;
+      const observations = [];
       ledger.update((data) => {
         const run = data.runs.find((item) => item.id === id);
         if (!run) return false;
@@ -181,10 +196,25 @@ export function installEvidence(ctx, { ledgerFor, writable, logger }) {
         const matched = data.tasks.filter((task) => task.command === command
           && before.get(task.id) && before.get(task.id) === after.get(task.id));
         if (!matched.length) return false;
+        if (passed > 0 || (result?.value?.kind === 'foreground' && result.value.exitCode > 0)) {
+          for (const task of matched) observations.push({
+            workspaceRoot:root, taskRef:digest(task.id), sourceEventRef:digest(JSON.stringify([id,task.id])),runRef:digest(id),
+            fingerprint:digest('test-v1:' + command), outcome:passed>0?'success':'failure',
+          });
+        }
+        if (!Number.isSafeInteger(passed) || passed<=0) return false;
+        run.actor = attempt.actor;
+        run.workspace = attempt.workspace;
+        run.tool = attempt.name;
+        if (typeof attempt.callId==='string' && attempt.callId.length<=256) run.callId = attempt.callId;
+        if (Array.isArray(result.content) && result.content.length) run.outputDigest = digest(JSON.stringify(result.content));
         run.at = Date.now();
         run.passed = passed;
         run.proofs = Object.fromEntries(matched.map(({ id }) => [id, before.get(id)]));
       });
+      if (feedback) for (const row of observations) {
+        Promise.resolve(feedback(row)).catch(()=>warn('[tiangong] Feedback unavailable.'));
+      }
     } catch { warn('[tiangong] Test evidence could not be sealed.'); }
   }
 
@@ -196,12 +226,15 @@ export function installEvidence(ctx, { ledgerFor, writable, logger }) {
   }
   try {
     if (typeof ctx.on === 'function') {
-      for (const [name, callback] of [['tools/execute', execute], ['tools/result', finalized]]) {
-        const off = ctx.on(name, callback);
+      const hooks=[['tools/execute', execute], ['tools/result', finalized]];
+      if (coordination?.prepare) hooks.unshift(['tools/pre-execute',coordination.prepare]);
+      for (const [name, callback] of hooks) {
+        const off = ctx.on(name, callback, name==='tools/pre-execute' ? {prepend:true} : undefined);
         handles.push(typeof off === 'function' ? off
           : () => typeof off?.dispose === 'function' ? off.dispose() : ctx.off?.(name, callback));
       }
     }
   } catch { dispose(); }
+  dispose.registered = !closed && handles.length===(coordination?.prepare?3:2);
   return dispose;
 }

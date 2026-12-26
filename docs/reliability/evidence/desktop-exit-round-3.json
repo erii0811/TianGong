@@ -1,0 +1,492 @@
+{
+  "signature": "e8785341651cc6c6684986b2b6525d9692525e2338f6a0487f3cecccf343451b",
+  "wrapperSHA256": "8808a43ec897ae14691e90215adaf5fcb3538057c55a4a3b14359c1b4da806a0",
+  "preexisting": 5,
+  "attempts": [
+    {
+      "enabled": true,
+      "finished": true,
+      "observations": [
+        {
+          "step": "host",
+          "count": 0
+        },
+        {
+          "step": "client",
+          "count": 0
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 0,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 1,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 1,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 2,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 2,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 3,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 3,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 4,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 4,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 5,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 5,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 6,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 6,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 7,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 7,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 8,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 8,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 9,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 9,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 10,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 10,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 11,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 11,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 12,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 12,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 13,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 13,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 14,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 14,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 15,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 15,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 16,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 16,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 17,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 17,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 18,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 18,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 19,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 19,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 20,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 20,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "done",
+          "count": 0
+        }
+      ],
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true
+    },
+    {
+      "enabled": true,
+      "finished": true,
+      "observations": [
+        {
+          "step": "host",
+          "count": 0
+        },
+        {
+          "step": "client",
+          "count": 0
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 0,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": 0,
+          "drains": 1,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "done",
+          "count": 0
+        }
+      ],
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true
+    },
+    {
+      "enabled": false,
+      "finished": true,
+      "observations": [
+        {
+          "step": "host",
+          "count": 0
+        },
+        {
+          "step": "client",
+          "count": 0
+        },
+        {
+          "step": "disposed",
+          "count": 0,
+          "style": null,
+          "drains": 0,
+          "errors": 0,
+          "tools": 0,
+          "projection": false
+        },
+        {
+          "step": "mounted",
+          "count": 10,
+          "style": 1,
+          "drains": 0,
+          "errors": 0,
+          "tools": 10,
+          "projection": true
+        },
+        {
+          "step": "done",
+          "count": 0
+        }
+      ],
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true
+    }
+  ],
+  "launcher": {
+    "signature": "e8785341651cc6c6684986b2b6525d9692525e2338f6a0487f3cecccf343451b",
+    "cycles": 20,
+    "desktop": true,
+    "crashRestart": true,
+    "disabledRestart": true,
+    "clean": true,
+    "preexisting": 5,
+    "remaining": 5
+  },
+  "verdict": {
+    "observedPrimaries": 3,
+    "gpuAssists": 1,
+    "launcherExit": 0,
+    "unattendedClean": false
+  },
+  "exitCode": 2
+}

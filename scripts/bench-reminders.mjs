@@ -54,9 +54,25 @@ try {
     const ms = performance.now() - begin;
     assert.equal(result.additionalContexts?.length ?? 0, n ? 1 : 0);
     if (n) assert.match(JSON.stringify(result.additionalContexts), /Guide/);
+    const firstReads=reads;
+    const hot=[];
+    if(n===1000) for(let i=0;i<31;i++) {
+      reads=0;
+      hit=undefined;
+      const start=performance.now();
+      const reminder=await hooks.get('tools/post-execute')({sessionId:'hot-'+i,cwd:work,
+        arguments:{path:'src/Guide/main.js'}},{text:'ok'},async()=>({kind:'accept'}));
+      await hit;
+      hot.push(+(performance.now()-start).toFixed(2));
+      assert.equal(reminder.additionalContexts?.length,1);
+      assert.match(JSON.stringify(reminder.additionalContexts),/Guide/);
+      assert.ok(reads>0 && reads<=3);
+    }
     fs.readFileSync = original;
     syncBuiltinESMExports();
-    console.log(JSON.stringify({ n, reads, ms: +ms.toFixed(2) }));
+    const percentile=p=>hot.toSorted((a,b)=>a-b)[Math.ceil(p*hot.length)-1];
+    console.log(JSON.stringify({n,reads:firstReads,ms:+ms.toFixed(2),
+      ...(hot.length?{hot,p50:percentile(.5),p95:percentile(.95),p99:percentile(.99)}:{})}));
   }
 } finally {
   fs.readFileSync = original;

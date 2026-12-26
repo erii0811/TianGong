@@ -1,0 +1,282 @@
+{
+  "scope": "isolated-windows-rehearsal",
+  "production": false,
+  "release": false,
+  "build": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b",
+  "start": "2026-12-26T12:02:46.863Z",
+  "end": "2026-12-26T12:12:01.110Z",
+  "wallMs": 554247,
+  "durationsMs": {
+    "desktop": 223526,
+    "rehearsal": 682,
+    "entry-retry": 73835,
+    "seed": 14741,
+    "native": 55747,
+    "delivery": 15594,
+    "ui": 30688,
+    "check": 91088,
+    "faults": 72427,
+    "phase4": 2512,
+    "negative": 22223,
+    "storage": 10510
+  },
+  "checks": {
+    "passed": 469,
+    "fail": 0,
+    "skipped": 0,
+    "todo": 0,
+    "cancelled": 0,
+    "locales": 867,
+    "upstream": 14,
+    "allRound6CasesRetained": true,
+    "added": [
+      "4a4e02b9fedb84be3c3d2361981e0c2a8212e85453188605ee0447249ae0d668",
+      "be14bd8fa7cc0d0b4d66f7f716c3993dd723d5ec4b115f5b670590cecf770400",
+      "d4d376fe9a8241dbc5e5b0ac1c38e009f1dd5136041b397a96818aa3b493a8d2"
+    ]
+  },
+  "matrix": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 469,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b",
+    "revisions": [
+      5,
+      7
+    ]
+  },
+  "ui": [
+    {
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "resourceUI": {
+        "resourceUI": true,
+        "checkpointUI": false
+      },
+      "root": {
+        "rootResumed": true,
+        "identityMatched": true
+      },
+      "dispatchErrors": [],
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "restored": false,
+      "handoff": {
+        "accepted": 0,
+        "localOnly": 1,
+        "unfinished": 1,
+        "inventory": "absent"
+      },
+      "steps": [
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "usage": {
+        "tokens": 15150,
+        "coldMs": 93.86,
+        "hotMs": 4.58,
+        "hotMisses": 0
+      }
+    },
+    {
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "resourceUI": {
+        "resourceUI": true,
+        "checkpointUI": true
+      },
+      "root": {
+        "rootResumed": true,
+        "identityMatched": true
+      },
+      "dispatchErrors": [],
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "restored": true,
+      "handoff": {
+        "accepted": 0,
+        "localOnly": 1,
+        "unfinished": 1,
+        "inventory": "absent"
+      },
+      "steps": [
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "usage": {
+        "tokens": 15150,
+        "coldMs": 91.26,
+        "hotMs": 7.53,
+        "hotMisses": 0
+      }
+    }
+  ],
+  "storage": {
+    "signature": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b",
+    "cycles": 20,
+    "storageDomain": true,
+    "restarts": 3,
+    "stages": [
+      {
+        "stage": 0,
+        "backend": "storageDomain",
+        "pinned": true,
+        "unchanged": true,
+        "host": "7f160987d13e011be55bfbc97fd1292bb7940e10aaa9f88216a87da681e0d8d7"
+      },
+      {
+        "stage": 1,
+        "backend": "storageDomain",
+        "pinned": true,
+        "unchanged": true,
+        "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48"
+      },
+      {
+        "stage": 2,
+        "backend": "storageDomain",
+        "pinned": true,
+        "unchanged": true,
+        "host": "7f160987d13e011be55bfbc97fd1292bb7940e10aaa9f88216a87da681e0d8d7"
+      },
+      {
+        "stage": 3,
+        "backend": "storageDomain",
+        "pinned": true,
+        "unchanged": true,
+        "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48"
+      }
+    ]
+  },
+  "delivery": [
+    {
+      "commits": 0
+    },
+    {
+      "commits": 1
+    },
+    {
+      "commits": 1
+    },
+    {
+      "transfer": true,
+      "generation": 3,
+      "duplicates": 0,
+      "masked": true
+    },
+    {
+      "reconnected": true,
+      "closed": true
+    },
+    {
+      "closedRestart": true,
+      "reopened": true
+    },
+    {
+      "signature": "1a65ad58624445ebc5ec79c5716145d4dfd1e0a2bfe7ee849e6f39a6b0a59c6b",
+      "nativeApproval": true,
+      "answerer": "scripted",
+      "human": false
+    }
+  ],
+  "firstEntryAttempt": "failed-unconfirmed-launch",
+  "legacy": {
+    "rollback": true,
+    "reupgrade": true,
+    "backend": "json-file",
+    "receipts": 2,
+    "memories": 3,
+    "settings": true,
+    "checkpoint": true,
+    "interruptedBeforeStart": true,
+    "interruptedAfterStart": true,
+    "automaticReplay": false,
+    "explicitTakeover": true,
+    "host": "fixture",
+    "cleaned": true
+  },
+  "hostFaults": {
+    "controls": 1,
+    "interruptions": 4,
+    "recovered": 2,
+    "uncertain": 2
+  },
+  "faults": {
+    "controls": 12,
+    "injections": 48,
+    "recover": 19,
+    "uncertain": 14,
+    "reject": 15
+  },
+  "desktop": {
+    "cycles": 20,
+    "primaryExitMs": [
+      175914,
+      20211,
+      19013
+    ],
+    "gpuDelayMs": [
+      [
+        22
+      ],
+      [
+        21
+      ],
+      [
+        22
+      ]
+    ]
+  }
+}

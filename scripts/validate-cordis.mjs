@@ -17,6 +17,8 @@ function assertOffline({ provider, model }) {
 // 只提供可重放的文本响应，不读取请求内容，也不连接模型服务。
 let waiting = false;
 let comparing = false;
+let testing = false;
+const positive = process.env.TG_VALIDATION_PROOF === '1';
 const offlineAdapter = {
   providerInfo: id => ({ id, name: id }),
   providerRetryPolicy: () => undefined,
@@ -45,18 +47,23 @@ const offlineAdapter = {
     }
     const hasResult = options.messages?.some(m => m.role === 'tool' || m.content?.some?.(b => b.type === 'tool-result'));
     if (!hasResult) {
-      const id = 'tg-read-' + randomUUID();
-      const args = JSON.stringify({ file_path: 'fixture.js' });
+      const id = (testing ? 'tg-test-' : 'tg-read-') + randomUUID();
+      const name = testing ? 'pwsh' : 'read';
+      const args = JSON.stringify(testing
+        ? {description:'固定离线夹具',command:'node --test --test-isolation=none fixture.test.mjs'}
+        : { file_path: 'fixture.js' });
       yield { type: 'block-start', index: 0, blockType: 'tool-call' };
-      yield { type: 'tool-call-delta', index: 0, id, name: 'read', argumentsDelta: args };
-      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'read', arguments: args } };
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } };
       yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
       yield { type: 'finish', reason: { kind: 'tool-calls' } };
       return;
     }
     const tool = options.messages.filter(m => m.role === 'tool' || m.content?.some?.(b => b.type === 'tool-result')).at(-1);
-    const text = !tool?.isError && !tool?.error && !tool?.content?.some?.(b => b.isError || b.type === 'error')
-      && JSON.stringify(tool).includes('tg-read-') && JSON.stringify(tool).includes('export const sample = 1;') ? 'TG_OFFLINE_OK' : 'TG_READ_MISSING';
+    const text = testing ? 'TG_TEST_FINISHED'
+      : !tool?.isError && !tool?.error && !tool?.content?.some?.(b => b.isError || b.type === 'error')
+        && JSON.stringify(tool).includes('tg-read-') && JSON.stringify(tool).includes('export const sample = 1;')
+        ? (positive && !comparing ? 'TG_REVIEW_PASS' : 'TG_OFFLINE_OK') : 'TG_READ_MISSING';
     for (const chunk of [
       { type: 'block-start', index: 0, blockType: 'text' },
       { type: 'text-delta', index: 0, text },
@@ -70,7 +77,7 @@ const offlineAdapter = {
   },
 };
 
-export function readObservation() {
+export function readObservation(expected = 'TG_OFFLINE_OK') {
   const tools = [];
   let requests = 0, tokens = 0, result = '', callId, read = false, completed = false, results = 0;
   const observe = ({type, data}) => {
@@ -83,12 +90,12 @@ export function readObservation() {
     } else if (type === 'assistant/message') {
       requests++;
       tokens += data.usage?.totalTokens ?? ((data.usage?.inputTokens ?? 0) + (data.usage?.outputTokens ?? 0));
-      result = data.message.content.some(b => b.type === 'text' && b.text === 'TG_OFFLINE_OK')
-        ? 'TG_OFFLINE_OK' : 'TG_READ_MISSING';
+      result = data.message.content.some(b => b.type === 'text' && b.text === expected)
+        ? expected : 'TG_READ_MISSING';
     } else if (type === 'turn/end') completed = data.reason.kind === 'completed';
   };
   const summary = () => ({tools, requests, tokens, result,
-    success: completed && results === 1 && read && tools.length === 1 && requests === 2 && tokens === 30 && result === 'TG_OFFLINE_OK' });
+    success: completed && results === 1 && read && tools.length === 1 && requests === 2 && tokens === 30 && result === expected });
   return {observe,summary};
 }
 
@@ -191,9 +198,14 @@ export function apply(ctx) {
           unregister = ctx.get('llm').registerAdapter([route.provider], offlineAdapter);
         }
         phase = 'parent';
-        handle = await ctx.agents.create({ sessionId: 'session-tgcheck-' + (team ? key : randomUUID()), meta: { cwd: work, agentPreset: 'standard' },
-          ...(team ? { agentOptions: route } : {}),
-          setup: async target => { await ctx.agentPresets.mount(target, 'standard'); } });
+        const rootRun = process.env.TG_VALIDATION_ROOT || key;
+        if (!/^[a-f0-9-]{36}$/.test(rootRun)) throw Error('root');
+        const sessionId = 'session-tgcheck-' + (team ? rootRun : randomUUID());
+        const setup = async target => { await ctx.agentPresets.mount(target, 'standard'); };
+        handle = team && rootRun !== key
+          ? await ctx.agents.resume({resumeSessionId:sessionId,agentOptions:route,setup})
+          : await ctx.agents.create({sessionId,meta:{cwd:work,agentPreset:'standard'},...(team?{agentOptions:route}:{}),setup});
+        if (handle.agent.id!==sessionId) throw Error('wrong-root');
         data.created = true;
         const agent = handle.agent;
         phase = 'prompt';
@@ -241,7 +253,7 @@ export function apply(ctx) {
             // C 组同样核对 DSH 原生日志里的读操作及完成事件。只在独立夹具内持有计数。
             offRead = ctx.on('session/event', (session, event) => {
               if (session.id === agent.id || !/^[a-f0-9-]{36}$/.test(session.id)) return;
-              if (!observations.has(session.id)) observations.set(session.id,readObservation());
+              if (!observations.has(session.id)) observations.set(session.id,readObservation(positive?'TG_REVIEW_PASS':'TG_OFFLINE_OK'));
               const record = observations.get(session.id);
               record.observe(event);
               if (event.type === 'turn/end' && record.summary().success) {
@@ -270,6 +282,58 @@ export function apply(ctx) {
         const { result } = batch.results[0];
         done.passed = !result.isError && result.value?.exitCode === 0 && result.value?.kind === 'foreground'
           && /(?:ℹ|#) pass 1/.test(result.value.stdout.text);
+        if (process.env.TG_VALIDATION_COMPARE === '1') {
+          // 只核本次合成子项。直接工具调用与代理回合分开计数，不输出路径、会话号或正文。
+          const persistence = ctx.get('sessionPersistence');
+          const target = [...observations].find(([,entry]) => entry.summary().success)?.[0];
+          const facts = done.facts = { persistence: !!persistence, child: false, paired: false,
+            numbered: false, meta: false, directLogged: false };
+          try {
+            const signal = AbortSignal.timeout(3000);
+            if (persistence && target) {
+              const handle = await persistence.open(target,'read',{signal});
+              try {
+                const {events} = await handle.read(0,128,{signal});
+                const probe = readObservation(positive?'TG_REVIEW_PASS':'TG_OFFLINE_OK');
+                for (const e of events) probe.observe(e);
+                facts.child = handle.id === target;
+                facts.paired = probe.summary().success;
+                const row = events.find(e=>e.type==='tool/result')?.data;
+                facts.numbered = row?.message?.content?.[0]?.text?.includes('1: export const sample = 1;') === true;
+                facts.meta = Array.isArray(row?.meta?.lines);
+              } finally { await handle.close(); }
+            }
+            const own = await parent.agent.session.readEvents();
+            facts.directLogged = own.some(e => e.type === 'tool/call' && e.data.name === 'pwsh');
+          } catch { facts.unavailable = true; }
+          // A separate real agent turn is required for a durable test receipt.
+          if (positive) {
+            const signal=AbortSignal.any([shutdown.signal,AbortSignal.timeout(10000)]);
+            const tester=await ctx.agents.create({sessionId:'session-tgtest-'+key,signal,
+              meta:{cwd:work,agentPreset:'standard'},agentOptions:{...route,reasoningEffort:'low'},
+              setup:async target=>{await ctx.agentPresets.mount(target,'standard');}});
+            const cancel=()=>tester.agent.cancel({kind:'hook',reason:'validation-stop'});
+            signal.addEventListener('abort',cancel,{once:true});
+            try {
+              testing=true;
+              assertOffline(tester.agent.model.current());
+              checkFiles();
+              tester.agent.followup({id:randomUUID(),role:'user',content:[{type:'text',text:'执行隔离测试'}],
+                source:{kind:'tg-validation',form:'notice',summary:'隔离测试'}});
+              await tester.agent.whenIdle();
+              signal.throwIfAborted();
+              const events=await tester.agent.session.readEvents();
+              const calls=events.filter(e=>e.type==='tool/call');
+              facts.loggedTest=calls.length===1 && calls[0].data.name==='pwsh'
+                && events.some(e=>e.type==='tool/result' && e.data.message.source?.callId===calls[0].data.callId
+                  && e.data.message.isError===false);
+            } finally {
+              testing=false;
+              signal.removeEventListener('abort',cancel);
+              await tester.dispose();
+            }
+          }
+        }
       } finally { writeFileSync(join(home, key + '.retested'), JSON.stringify(done), { flag: 'wx' }); }
     }
     let retest;

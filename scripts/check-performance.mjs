@@ -45,8 +45,9 @@ assert.ok(disk.slice(0,4).every(x=>x.bytes === 0 && x.writes === 0));
 assert.equal(disk[2].reads,1);
 assert.equal(disk[1].reads,0);
 assert.deepEqual(memory.map(x=>x.n), [0,10,100,1000]);
-for (const x of memory) assert.ok(x.reads <= (x.n ? x.n + 2 : 0));
-const guards = { stage2:[], previous:[] };
+for (const x of memory) assert.ok(x.reads <= (x.n ? 3 : 0));
+assert.equal(memory.at(-1).hot.length,31);
+const guards = { stage2:[], previous:[], common:[] };
 for (let i=0;i<3;i++) {
   const both = [['stage2',old],['previous',same]];
   for (const [key, dir] of i%2 ? both.reverse() : both) {
@@ -56,15 +57,20 @@ for (let i=0;i<3;i++) {
     assert.equal(data.classifierChecks.diagnostics,560);
     assert.equal(data.rounds,31);
     assert.ok(data.before.length === 31 && data.after.length === 31 && Number.isFinite(data.reductionPercent));
-    if (key === 'stage2') {
-      assert.equal(data.equivalent,false,'第二阶段须为此前旧策略');
-      assert.equal(data.classifierChecks.differences,1851,'旧策略对照差异发生变化，需复核');
-    } else {
-      assert.equal(data.equivalent,true);
-      assert.equal(data.classifierChecks.differences,0);
-    }
+    // Both references predate removal of marker-based bypass and denial of unknown Git scopes.
+    assert.equal(data.equivalent,false);
+    assert.equal(data.commonOnly,false);
+    assert.equal(data.denials,264);
+    assert.equal(data.asks,24);
+    assert.equal(data.classifierChecks.differences,key==='stage2'?2867:2697,'策略差异变化，需逐类复核');
     guards[key].push(data);
   }
+  // Separately time only the unchanged 20 calls per session. The benchmark asserts deep equality
+  // of every pre/post result for this subset. The full policy workloads above remain mandatory.
+  const common=JSON.parse(run('bench-guards',[resolve(same),'96','31',root,'--common']));
+  assert.ok(common.commonOnly && common.tools===1920 && common.rounds===31 && common.denials===0 && common.asks===0);
+  assert.equal(common.classifierChecks.differences,2697);
+  guards.common.push(common);
 }
 const median = rows => rows.map(x=>x.reductionPercent).toSorted((a,b)=>a-b)[1];
 assert.deepEqual(sign(),version,'测量期间版本变化');
@@ -73,7 +79,9 @@ const trend = {
   stage2AllBatchesOver80:guards.stage2.every(x=>x.reductionPercent >= 80),
   stage2Equivalent:guards.stage2.every(x=>x.equivalent && x.classifierChecks.differences === 0),
   previousEquivalent:guards.previous.every(x=>x.equivalent && x.classifierChecks.differences === 0),
-  reviewRegression:median(guards.previous) < 0,
+  commonMedianPercent:median(guards.common),
+  memoryOverBudget:memory.at(-1).p95>20,
+  reviewRegression:median(guards.previous) < 0 || median(guards.common) < 0,
 };
 console.log(JSON.stringify({version, node:process.version, platform:process.platform, usage, disk, memory, guards, trend},null,2));
-if (trend.reviewRegression) process.exitCode=2;
+if (trend.reviewRegression || trend.memoryOverBudget) process.exitCode=2;

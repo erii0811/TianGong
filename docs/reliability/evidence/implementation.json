@@ -1,0 +1,688 @@
+{
+  "dateLocal": "2026-12-25",
+  "base": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+  "source": "isolated-copy",
+  "testPackage": {
+    "filename": "erii0811-tiangong-dsh-0.2.0-alpha.1.tgz",
+    "bytes": 986906,
+    "sha256": "5b07dba32c219d0c9c7f6a09a87b62da02753ee2380155f212b1d2969d138b90",
+    "verifiedFiles": 106,
+    "published": false
+  },
+  "node": "v24.15.0",
+  "desktop": "0.3.0-rc.1",
+  "profile": "tgstage7",
+  "route": "tg-test/offline",
+  "livePaidModels": false,
+  "sha256": {
+    "host": "1f16dddf59e4775f37d1db3a19a41896f1310c1be13b437748b313e2a14c2fda",
+    "client": "afdd3fde6aeed6b34f347c577f647c4107d012584d9654f0db91eeebdbb267a5"
+  },
+  "matrix": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 434,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "8e258371f6c158a776d1ce74ba98f3a9435becef407aa853f3b7f6ec5a1a0bb8",
+    "revisions": [
+      57,
+      59
+    ]
+  },
+  "checks": {
+    "tests": 434,
+    "suites": 58,
+    "pass": 434,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "duration_ms": 23937.8549,
+    "upstreamVerified": 14,
+    "locales": 846
+  },
+  "strongPositive": {
+    "rootResumed": true,
+    "identityMatched": true,
+    "scopes": 1,
+    "availableScopes": 1,
+    "pause": {
+      "paused": true,
+      "reassigned": true,
+      "sameTask": true
+    },
+    "evidence": {
+      "persistence": true,
+      "child": true,
+      "paired": true,
+      "numbered": true,
+      "meta": true,
+      "directLogged": false,
+      "loggedTest": true
+    },
+    "proof": {
+      "review": null,
+      "read": 1,
+      "eligible": true,
+      "release": false
+    },
+    "accepted": true,
+    "distinctActors": true,
+    "passed": 1,
+    "expiredOnReopen": true,
+    "skills": {
+      "available": true,
+      "mounted": true,
+      "clean": true
+    },
+    "project": [
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ],
+      [
+        "freeze",
+        "paused"
+      ],
+      [
+        "restore",
+        "running"
+      ],
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ]
+    ],
+    "handoff": [
+      {
+        "accepted": 1,
+        "localOnly": 0,
+        "unfinished": 0,
+        "inventory": "absent"
+      },
+      {
+        "accepted": 0,
+        "localOnly": 1,
+        "unfinished": 1,
+        "inventory": "absent"
+      }
+    ],
+    "revision": 55,
+    "cache": {
+      "cold": {
+        "elapsedMs": 147.18,
+        "cacheHits": 0,
+        "cacheMisses": 1131,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010
+      },
+      "hot": {
+        "elapsedMs": 6.13,
+        "cacheHits": 1131,
+        "cacheMisses": 0,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010
+      },
+      "sampleTokens": 15150
+    },
+    "storage": "storageDomain"
+  },
+  "uiAndRestart": [
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "scopes": 1,
+      "availableScopes": 2,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 57,
+      "cache": {
+        "cold": {
+          "elapsedMs": 135.15,
+          "cacheHits": 1132,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "hot": {
+          "elapsedMs": 5.67,
+          "cacheHits": 1135,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    },
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "scopes": 1,
+      "availableScopes": 2,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "restored": true,
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 59,
+      "cache": {
+        "cold": {
+          "elapsedMs": 158.4,
+          "cacheHits": 1136,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "hot": {
+          "elapsedMs": 5.76,
+          "cacheHits": 1139,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    }
+  ],
+  "rollback": {
+    "rollback": true,
+    "reupgrade": true,
+    "backend": "json-file",
+    "receipts": 2,
+    "memories": 3,
+    "settings": true,
+    "checkpoint": true,
+    "interruptedBeforeStart": true,
+    "interruptedAfterStart": true,
+    "automaticReplay": false,
+    "explicitTakeover": true,
+    "host": "fixture",
+    "cleaned": true
+  },
+  "releaseApproved": false,
+  "performance": {
+    "trend": {
+      "stage2MedianPercent": 84.24879600122523,
+      "previousMedianPercent": 13.121662399816303,
+      "stage2AllBatchesOver80": true,
+      "stage2Equivalent": false,
+      "previousEquivalent": false,
+      "commonMedianPercent": 11.201639677484664,
+      "memoryOverBudget": false,
+      "reviewRegression": false
+    },
+    "version": {
+      "signature": "8e258371f6c158a776d1ce74ba98f3a9435becef407aa853f3b7f6ec5a1a0bb8",
+      "stage2": "d70da4577ac90fe524a3b18b8a5097fde77fc03415c2e41068906021acb70bc8",
+      "previous": "16fbc835c4010fdb5df1bfd1920d29f5aacaa3c32cc9bd1891445ae9963c0385",
+      "source": "089c600d75651e0ca62660f1b4f89d2a283b727e6372c9f4764db6427088b949"
+    },
+    "memory": [
+      {
+        "n": 0,
+        "reads": 0,
+        "ms": 2.99
+      },
+      {
+        "n": 10,
+        "reads": 3,
+        "ms": 11.9
+      },
+      {
+        "n": 100,
+        "reads": 3,
+        "ms": 6.52
+      },
+      {
+        "n": 1000,
+        "reads": 3,
+        "ms": 8.06,
+        "hot": [
+          6.83,
+          6.58,
+          6.98,
+          6.42,
+          6.77,
+          6.53,
+          5.83,
+          6.29,
+          6.32,
+          7.71,
+          6.9,
+          6.93,
+          6.21,
+          6.53,
+          6.17,
+          5.94,
+          6.02,
+          6.14,
+          6.11,
+          6.5,
+          5.68,
+          6.32,
+          6.84,
+          5.99,
+          7.06,
+          6.79,
+          6.18,
+          5.84,
+          6.3,
+          8.01,
+          6.3
+        ],
+        "p50": 6.32,
+        "p95": 7.71,
+        "p99": 8.01
+      }
+    ],
+    "usage1000": [
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "cold",
+        "lists": 1,
+        "checks": 1000,
+        "reads": 1000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 14.63,
+        "cpuMs": 31,
+        "tokens": 1600000
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "hot",
+        "lists": 0,
+        "checks": 0,
+        "reads": 0,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 4.22,
+        "cpuMs": 0,
+        "tokens": 1600000
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "one",
+        "lists": 0,
+        "checks": 1,
+        "reads": 1,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 3.21,
+        "cpuMs": 0,
+        "tokens": 1600001
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "refresh",
+        "lists": 1,
+        "checks": 1000,
+        "reads": 1000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 8.54,
+        "cpuMs": 16,
+        "tokens": 1600001
+      }
+    ],
+    "guards": {
+      "stage2": [
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 59.744,
+            "p95": 68.116,
+            "p99": 69.672
+          },
+          "afterMs": {
+            "p50": 9.736,
+            "p95": 12.046,
+            "p99": 12.981
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 61.767,
+            "p95": 69.526,
+            "p99": 73.225
+          },
+          "afterMs": {
+            "p50": 9.298,
+            "p95": 11.032,
+            "p99": 13.581
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 61.379,
+            "p95": 73.182,
+            "p99": 75.452
+          },
+          "afterMs": {
+            "p50": 9.668,
+            "p95": 12.422,
+            "p99": 13.037
+          }
+        }
+      ],
+      "previous": [
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 11.501,
+            "p95": 16.706,
+            "p99": 20.219
+          },
+          "afterMs": {
+            "p50": 9.983,
+            "p95": 14.196,
+            "p99": 14.62
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 11.367,
+            "p95": 16.717,
+            "p99": 18.29
+          },
+          "afterMs": {
+            "p50": 9.875,
+            "p95": 12.597,
+            "p99": 12.6
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 10.957,
+            "p95": 14.615,
+            "p99": 16.234
+          },
+          "afterMs": {
+            "p50": 9.827,
+            "p95": 12.701,
+            "p99": 12.925
+          }
+        }
+      ],
+      "common": [
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 5.993,
+            "p95": 8.422,
+            "p99": 8.516
+          },
+          "afterMs": {
+            "p50": 4.784,
+            "p95": 8.42,
+            "p99": 9.808
+          }
+        },
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 5.904,
+            "p95": 8.018,
+            "p99": 8.512
+          },
+          "afterMs": {
+            "p50": 5.242,
+            "p95": 6.989,
+            "p99": 8.886
+          }
+        },
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 6.141,
+            "p95": 8.72,
+            "p99": 9.767
+          },
+          "afterMs": {
+            "p50": 5.718,
+            "p95": 7.647,
+            "p99": 13.294
+          }
+        }
+      ]
+    },
+    "guardNotes": "Identical results checked on the common 20-call scenario per session only. Mixed batches include new rejection rules. Times are milliseconds per batch."
+  },
+  "earlierRuns": [
+    {
+      "phase": "before reading fewer memory bodies and moving the environment check after the directory check",
+      "signature": "b9b618bc76ea159366579f3c052bba5ad044fe508e9f98b7fb23da8e1189ad32",
+      "previousMedianPercent": -81.06078,
+      "commonMedianPercent": 16.4275,
+      "firstReminder1000": {
+        "ms": 726.71,
+        "reads": 1002
+      },
+      "exit": 2
+    }
+  ],
+  "faultCampaign": {
+    "defined": 48,
+    "independentlySigned": 0,
+    "coverage": "partial, see IMPLEMENTATION-RESULTS.md"
+  }
+}

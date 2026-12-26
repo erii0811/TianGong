@@ -87,7 +87,7 @@ function useResource(connection, channel, method, t, onMemoriesMutated, target) 
       request.current = null;
       writing.current = false;
     };
-  }, [connection, method, target.workspaceId]);
+  }, [connection, method, target.workspaceId, target.workspaceRoot, target.scopeKey]);
   return { data, message, busy, run, locked: busy || data?.readOnly === true, t };
 }
 
@@ -124,11 +124,68 @@ function GuardAudit({ data, run, locked, t }) {
       hint([x.hook, x.target, x.reason].filter(Boolean).join(' · '))))));
 }
 
-function MemoryReview({ data, run, locked, t }) {
+function SkillLibrary({ connection, t, workspaceId, workspaceRoot }) {
+  const [scopeKey,setScopeKey] = React.useState('');
+  const { data, run, locked, message } = useResource(connection, RPC_CHANNELS.engineering,
+    'skills.overview', t, null, {workspaceId,workspaceRoot,scopeKey:scopeKey||undefined});
+  const [form,setForm] = React.useState(null);
+  const [permission,setPermission] = React.useState('');
+  const change = k => value => setForm(prev=>({...prev,[k]:value}));
+  const start = (v={},mode='source') => {
+    setPermission('');
+    setForm({name:v.name??'',source:v.source??'local',license:v.license??'',description:v.description??'',
+      tools:v.tools?.join(', ')??'',body:v.body??'',mode,conflictId:mode==='resolve'?v.id:undefined});
+  };
+  const save = async () => {
+    if (await run('skills.draft',{...form,description:form.description||form.name,revision:form.revision||undefined,
+      tools:splitList(form.tools)})) setForm(null);
+  };
+  const decide = (v,action) => h(Confirm,{key:action,t,label:t('asset.'+action),
+    disabled:locked || (action==='publish' || action==='rollback') && (!data.nativeAvailable
+      || (v.permissionsChanged || action==='rollback') && permission!==v.id),
+    confirm: async () => {
+      await run('skills.decide',{id:v.id,action,confirmed:true,confirmPermissions:permission===v.id,selectedKey:data.target});
+      setPermission('');
+    }});
+  return card(row(heading(t('asset.title')),button(t('asset.new'),()=>start(),!data||locked||!!form),
+      button(t('work.reload'),()=>run(),locked)),
+    hint(t('asset.boundary')),message?hint(message):null,
+    data?.scopes?.length ? row(select(t('asset.target'),data.activeScope||'',
+      [['',t('asset.choose')],...data.scopes.map(x=>[x.key,x.label])],
+      value=>{if(!locked){setPermission('');setScopeKey(value);}})) : null,
+    data&&!data.nativeAvailable?hint(t('asset.unavailable')):null,
+    form ? h('div',{className:'tg-dsh-workStack'},
+      ...['name','description','source','license','revision','tools','body'].map(k=>
+        h(React.Fragment,{key:k},field(t('asset.'+k),form[k],change(k),k==='body'))),
+      row(button(t('asset.draft'),save,locked||!form.name.trim()||!form.license.trim()||!form.body.trim(),'Primary'),
+        button(t('work.cancel'),()=>setForm(null),locked))) : null,
+    ...(data?.versions??[]).map(v=>h('article',{className:'tg-dsh-workItem',key:v.id},
+      row(h('strong',null,v.name),badge(t('asset.status.'+v.status)),badge(v.revision)),
+      v.mountedIn ? hint(t('asset.target')+' '+v.mountedIn) : null,
+      hint([v.description,v.source,v.license,v.tools.join(', ')].filter(Boolean).join(' · ')),
+      v.body ? h('details',null,h('summary',null,t('asset.body')),h('p',{className:'tg-dsh-workText'},v.body)):null,
+      v.conflicts.length ? hint(t('asset.conflict')+' · '+v.conflicts.join(', ')):null,
+      v.preview ? h('details',null,h('summary',null,t('asset.diff')),
+        ...['base','local','remote'].map(k=>h('p',{key:k,className:'tg-dsh-workText'},t('asset.'+k)+' · '+v.preview[k]))) : null,
+      v.rollbackId ? hint(t('asset.rollback')+' · '+(data.versions.find(x=>x.id===v.rollbackId)?.revision??'—')) : null,
+      (v.permissionsChanged && (v.status==='draft'||v.current) || v.rollbackId) ? h('label',null,
+        h('input',{type:'checkbox',checked:permission===v.id,onChange:e=>setPermission(e.target.checked?v.id:'')}),
+        t('asset.permissions')) : null,
+      row(v.status==='draft'||v.current&&v.status==='inactive'?decide(v,'publish'):null,
+        ['draft','conflict'].includes(v.status)?decide(v,'reject'):null,
+        v.status==='active'||v.interrupted?decide(v,'disable'):null,
+        v.rollbackId?decide(v,'rollback'):null,
+        v.status==='active'?button(t('asset.local'),()=>start(v,'local'),!!form||locked):null,
+        v.status==='active'?button(t('asset.remote'),()=>start(v),!!form||locked):null,
+        v.conflicts.includes('overlap')?button(t('asset.resolve'),()=>start(v,'resolve'),!!form||locked):null))));
+}
+
+function MemoryReview({ data, run, locked, t, connection }) {
   const [draft, setDraft] = React.useState(null);
+  const [library,showLibrary] = React.useState(false);
   const stats = data.stats ?? {};
   const submit = async () => {
-    if (await run('review.propose', draft)) setDraft(null);
+    if (await run(draft.fingerprint?'review.evolve':'review.propose', draft)) setDraft(null);
   };
   const issueDraft = item => ({
     kind: 'correction', title: item.title, scope: item.scope, key: item.key, expectedHash: item.contentHash,
@@ -137,18 +194,34 @@ function MemoryReview({ data, run, locked, t }) {
   const set = key => value => setDraft(prev => ({ ...prev, [key]: value }));
   return h(React.Fragment, null,
     card(row(heading(t('review.health')),
+      button(t('asset.title'),()=>showLibrary(!library),!data.workspaceId),
       button(t('review.create'), () => setDraft({ kind: 'experience', workspaceRoot: data.workspaceRoot,
         scope: 'project', title: '', body: '', source: '', reason: '' }), locked || Boolean(draft), 'Primary')),
     hint(t('review.description')),
     row(...['active', 'disabled', 'stale', 'duplicate', 'unused', 'pending'].map(key =>
       badge(t('review.' + key) + ' ' + (stats[key] ?? 0))))),
+    library ? h(SkillLibrary,{connection,t,workspaceId:data.workspaceId,workspaceRoot:data.workspaceRoot}) : null,
+    data.evolution ? card(heading(t('evolution.title')),
+      hint(t('evolution.stats',data.evolution.stats)),
+      ...data.evolution.groups.slice(0,20).map(group=>{
+        const {fingerprint,eligible,shared,globalEligible}=group;
+        const act=shared?'revoke':'grant';
+        return row(h('code',{key:fingerprint},fingerprint.slice(0,10)),
+          badge(t('evolution.group',{n:group.tasks,r:group.recurrences})),
+          button(t('evolution.correct'),()=>run('review.feedback',{fingerprint,action:'correct',workspaceRoot:data.workspaceRoot}),locked),
+          eligible?button(t('evolution.draft'),()=>setDraft({kind:'experience',scope:'project',globalEligible,fingerprint,
+            workspaceRoot:data.workspaceRoot,title:'',body:''}),locked||!!draft):null,
+          eligible||shared?h(Confirm,{t,label:t('evolution.'+act),disabled:locked,
+            confirm:()=>run('review.share',{fingerprint,action:act,workspaceRoot:data.workspaceRoot,confirmed:true})}):null);
+      }).map((element,i)=>h(React.Fragment,{key:data.evolution.groups[i].fingerprint},element))) : null,
     draft ? card(heading(t('review.' + draft.kind)),
       draft.kind === 'experience'
         ? row(field(t('work.title'), draft.title, set('title')),
-          select(t('review.scope'), draft.scope, ['project', 'global'].map(x => [x, t('review.' + x)]), set('scope')))
+          select(t('review.scope'), draft.scope, (draft.fingerprint&&!draft.globalEligible?['project']:['project', 'global']).map(x => [x, t('review.' + x)]), set('scope')))
         : h('strong', null, draft.title),
       field(t('review.body'), draft.body, set('body'), true),
-      row(field(t('review.reason'), draft.reason, set('reason')), field(t('review.source'), draft.source, set('source'))),
+      draft.fingerprint ? hint(t('evolution.draft')+' · '+draft.fingerprint.slice(0,10)) :
+        row(field(t('review.reason'), draft.reason, set('reason')), field(t('review.source'), draft.source, set('source'))),
       row(button(t('review.submit'), submit, locked || !draft.title.trim() || !draft.body.trim(), 'Primary'),
         button(t('work.cancel'), () => setDraft(null), locked))) : null,
     card(heading(t('review.proposals')), !data.proposals?.length ? hint(t('review.noProposals')) : null,
@@ -156,7 +229,8 @@ function MemoryReview({ data, run, locked, t }) {
         row(h('strong', null, p.title), badge(t('review.' + p.status)), badge(t('review.' + p.scope)), date(p.createdMs)),
         p.previousBody ? hint(t('review.before') + ' · ' + p.previousBody) : null,
         h('p', { className: 'tg-dsh-workText' }, p.body), hint([p.source, p.reason].filter(Boolean).join(' · ')),
-        p.interrupted ? hint(t('review.interrupted')) : row(...(p.status === 'pending' ? ['approve', 'reject'] : p.status === 'approved' ? ['undo'] : []).map(action =>
+        p.sourceInvalid?hint(t('evolution.invalid')):null,
+        p.interrupted&&!p.canReconcile ? hint(t('review.interrupted')) : row(...(p.interrupted?['reconcile']:p.status === 'pending' ? p.sourceInvalid?['reject']:['approve', 'reject'] : p.status === 'approved' ? ['undo'] : []).map(action =>
           h(Confirm, { key: action, t, disabled: locked, label: t('review.' + action),
             confirm: () => run('review.decide', { id: p.id, action, confirmed: true, workspaceRoot: data.workspaceRoot }) })))))),
     card(heading(t('review.issues')), !data.issues?.length ? hint(t('review.noIssues')) : null,
@@ -234,11 +308,13 @@ function Engineering({ data, run, locked, t, connection }) {
   };
   const start = () => setDraft({
     workspaceRoot: data.workspaceRoot, revision: data.revision, title: data.title,
-    tasks: data.tasks.map(({ id, title, dependsOn, files, acceptance, command }) =>
-      ({ id, title, dependsOn: dependsOn.join(', '), files: files.join(', '), acceptance, command })),
+    tasks: data.tasks.map(({ id, title, dependsOn, files, acceptance, command, resources, liveRequired }) =>
+      ({ id, title, dependsOn: dependsOn.join(', '), files: files.join(', '), acceptance, command,
+        resources:resources?.join(', ')??'', liveRequired:!!liveRequired })),
   });
   const save = async () => {
-    const tasks = draft.tasks.map(item => ({ ...item, files: splitList(item.files), dependsOn: splitList(item.dependsOn) }));
+    const tasks = draft.tasks.map(item => ({ ...item, files: splitList(item.files), dependsOn: splitList(item.dependsOn),
+      resources:splitList(item.resources??'') }));
     if (await run('engineering.save', { ...draft, tasks })) setDraft(null);
   };
   const list = (title, entries) => card(heading(title), !entries.length ? hint(t('engineering.empty')) : null,
@@ -265,8 +341,11 @@ function Engineering({ data, run, locked, t, connection }) {
           row(field(t('engineering.id'), task.id, change('id')), field(t('work.title'), task.title, change('title')),
             field(t('engineering.dependsOn'), task.dependsOn, change('dependsOn'))),
           row(field(t('engineering.files'), task.files, change('files')),
+            field(t('engineering.resources'), task.resources, change('resources')),
             field(t('engineering.command'), task.command, change('command'))),
           field(t('engineering.acceptance'), task.acceptance, change('acceptance')),
+          h('label',null,h('input',{type:'checkbox',checked:!!task.liveRequired,onChange:e=>change('liveRequired')(e.target.checked)}),
+            t('engineering.liveRequired')),
           button(t('engineering.remove'), () => setDraft({ ...draft, tasks: draft.tasks.filter((_, j) => i !== j) }), locked));
       }),
       row(button(t('engineering.add'), () => setDraft({ ...draft, tasks: [...draft.tasks, {
@@ -284,6 +363,19 @@ function Engineering({ data, run, locked, t, connection }) {
             confirm: () => run('engineering.verify', { taskId: task.id, receiptId: task.receiptId,
               revision: data.revision, workspaceRoot: data.workspaceRoot }) }) : null),
         hint(task.acceptance), row(h('code', null, task.command), ...task.files.map(badge)),
+        task.resources?.length ? hint(t('engineering.resources')+' · '+task.resources.join(', ')) : null,
+        data.workspaceId ? row(button(t('evidence.check'),()=>run('engineering.audit',
+          {taskId:task.id,revision:data.revision,workspaceRoot:data.workspaceRoot}),locked),
+          task.delivery?.eligible && !task.delivery.accepted ? h(Confirm,{t,disabled:locked,label:t('evidence.accept'),
+            confirm:()=>run('engineering.audit',{workspaceRoot:data.workspaceRoot,taskId:task.id,revision:data.revision,
+              confirmed:true,accept:true,contract:task.delivery.contract})}) : null,
+          task.delivery ? badge(t('evidence.'+(task.delivery.stale?'stale':task.delivery.accepted?'accepted':
+            task.delivery.eligible?'ready':'missing'))) : null) : null,
+        task.delivery?.live ? hint(t('evidence.live.'+task.delivery.live.status)
+          +(task.delivery.live.request?' · '+task.delivery.live.request.slice(0,16):'')
+          +(task.delivery.live.issuer?' · '+task.delivery.live.issuer:'')) : null,
+        task.delivery ? hint([...task.delivery.reasons.map(r=>t('evidence.'+r)),
+          ...(task.delivery.coverage??[]).map(f=>task.files[f.index]+' '+f.covered+'/'+(f.total??'?'))].join(' · ')) : null,
         task.dependsOn?.length ? hint(t('engineering.dependsOn') + ' · ' + task.dependsOn.join(', ')) : null,
         task.sharedWith?.length ? hint(t('engineering.shared') + ' · ' + task.sharedWith.join(', ')) : null,
         task.snapshotUnavailable ? hint(t('engineering.unavailable')) : null,

@@ -30,14 +30,15 @@ test('按需生成危险操作片段，原始命令、读取路径和 SQL 不得
     { name: 'pwsh', arguments: { command: 'git push -f origin; echo "' + secret + '"' } },
   ]) {
     user('请继续 #allow-danger');
-    assert.deepEqual(await pre(exec), { kind: 'allow' });
-    assert.equal(audit.at(-1).action, 'allow');
-    user('> #allow-danger');
     const hit = classifyDangerousToolCall(exec);
+    const expected = hit.category === 'dangerous_git' ? 'ask' : 'deny';
+    assert.equal((await pre(exec)).kind, expected);
+    assert.equal(audit.at(-1).action, expected);
+    user('> #allow-danger');
     const decision = await pre(exec);
     assert.deepEqual(Object.keys(hit).sort(), ['category', 'ruleId', 'snippet', 'summary']);
     assert.ok(hit.snippet && decision.reason.includes(hit.snippet));
-    assert.equal(decision.kind, hit.category === 'dangerous_git' ? 'ask' : 'deny');
+    assert.equal(decision.kind, 'deny');
     assert.doesNotMatch(JSON.stringify([hit, decision, audit]), /9a8b7c6d|\u202e/);
   }
 });

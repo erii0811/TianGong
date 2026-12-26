@@ -24,7 +24,7 @@ function route(methods, isDisposed) {
   };
 }
 
-export function installWorkbenchRpc(ctx, { audit, engineering, review, isDisposed }) {
+export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, isDisposed }) {
   const guards = Object.fromEntries([
     [GUARD_RPC_METHODS.auditList, p => ({ ...audit.list(p), backend: audit.backend, readOnly: audit.readOnly })],
     [GUARD_RPC_METHODS.auditClear, p => {
@@ -39,6 +39,15 @@ export function installWorkbenchRpc(ctx, { audit, engineering, review, isDispose
     return run(payload);
   }]));
   const workbench = {
+    'skills.overview': (p,signal) => skills.overview(p,signal),
+    'skills.draft': (p,signal) => skills.draft(p,signal),
+    'skills.decide': (p,signal) => skills.decide({...p,viaRpc:true},signal),
+    'engineering.audit': (p,signal) => engineering.audit(p,signal),
+    'engineering.previewException': (p,signal) => engineering.previewException(p,signal),
+    'engineering.armException': (p,signal) => engineering.armException(p,signal),
+    'review.feedback': (p,signal) => review.feedback(p,signal),
+    'review.evolve': (p,signal) => review.evolve(p,signal),
+    'review.share': (p,signal) => review.share(p,signal),
     'engineering.resources': (p, signal) => engineering.resources(p, signal),
     'engineering.coordinate': (p, signal) => engineering.coordinate(p, signal),
     'engineering.overview': (p, signal) => engineering.overview(p, signal),

@@ -1,0 +1,50 @@
+{
+  "scope": "isolated-windows-owner-regression",
+  "decision": "deferred",
+  "candidate": {
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "version": "0.2.0-alpha.2",
+    "build": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b"
+  },
+  "production": {
+    "registered": false,
+    "machineSigned": false,
+    "signatures": 0,
+    "consumed": false,
+    "released": false
+  },
+  "successfulAttemptsMs": {
+    "check": 94618,
+    "positive": 71991,
+    "guard": 100247,
+    "faults": 75242,
+    "desktop": 224261,
+    "seed": 14768,
+    "negative": 22651,
+    "native": 52495,
+    "ui": 30303
+  },
+  "evidence": {
+    "acl.json": "de9119fe355fbad3517dca25c5cce281f6b8b1c6ae949f8046a4293a2cc58ce6",
+    "candidate.json": "6013e061d7d0203f89300f0dfd0262b4e1ec14915cb53888bf74f23f260aea74",
+    "checks.json": "042d7cfdb7ede3ac3b20fcefebe294682b63197e4acce9e0023d5fe79d38d697",
+    "deployment.json": "99fc8c4760e027a2c1c712c1298f7ffbe186de256cbfe3560df256927c3212c8",
+    "desktop.json": "5f6a499c6a6106c0bdcc766a375ff192b9a8b87aa67c35a5bc16247272308a18",
+    "faults.json": "ffea49c99188be9c60ffdf2eef2ba35275e744ac84d0b551cd806defbcc33f16",
+    "guard.json": "28d74d7ffc4999528242fdeeae27591e4090dfbd9036f88f5a0ba3ae9d07dfc4",
+    "interrupted.json": "3d1fcea1e19b23bc33694f6aa90699dc712704453c87851fffcff390156c2381",
+    "inventory-after.json": "55e9ac13f051658c5e5589344fcc535ab1cbdcdf681534228fb6910b4ffd96bd",
+    "inventory.json": "55e9ac13f051658c5e5589344fcc535ab1cbdcdf681534228fb6910b4ffd96bd",
+    "matrix.json": "4b7a8c5495b46f01dce33ba4a21b1ce6ae9e4da694fc50cd01684fa655f8f929",
+    "native-first.json": "60538691ab1c76ea59d167900722b0bc2f7fea60b24823f2ff6409c916da9dec",
+    "native-repeat.json": "156d81966d9e86b86e68d99004642344b04ca40d7d0db3654d84ff7686bc5d90",
+    "native.json": "94da48d8d4b67c97ddebfbfd21cf68050115dacd1bf5b61216cf2e7550acfffe",
+    "negative.json": "1bd5d95855542e1fd80aa6319b4ec3a0a9f0ebdd46a9a4aac5ac5ac499b1c867",
+    "positive.json": "59a139aea3256f3a59e9bc139a99924f1c4ca8421b7865599ac9f377628dfdc7",
+    "rehearsal.json": "4653818a16bfb473e0470b75192cdec994c0d45be43ba56ec9403fbb58efc4d9",
+    "ui.json": "1d2ea231b7a2bee2fc387da896aaee333e1d57436fc5edf6399d76cd5aaa161f",
+    "verify-only.json": "6a9bc8a4bf8825dfb1d46528e64b8ef2f0b87793af1fb22671c7c828cd1b4cd3"
+  }
+}

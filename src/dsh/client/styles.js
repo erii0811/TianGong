@@ -3268,7 +3268,7 @@ let activeMountCount = 0;
  * 向 document.head 注入天工样式（引用计数，重复挂载不泄露）。
  * @returns {() => void}
  */
-export function installTiangongStyles() {
+export function installTiangongStyles(onChange) {
   if (typeof document === 'undefined' || !document.head) {
     return () => {};
   }
@@ -3291,6 +3291,11 @@ export function installTiangongStyles() {
     activeMountCount = Math.max(activeMountCount, 0) + 1;
   }
 
+  // Only report ownership of this plugin's style node. Never expose a DOM handle.
+  const report = () => {
+    try { onChange?.({mounts:activeMountCount,connected:styleEl.isConnected===true}); } catch {}
+  };
+  report();
   let disposed = false;
   return () => {
     if (disposed) return;
@@ -3302,5 +3307,6 @@ export function installTiangongStyles() {
         current.remove();
       }
     }
+    report();
   };
 }

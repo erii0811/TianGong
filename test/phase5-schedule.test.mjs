@@ -18,6 +18,19 @@ const history = (id, extra) => ({
 const selected = result => result.items.filter(item => item.selected).map(item => item.id);
 const first = (options, extra) => schedule([task('a', extra)], options).items[0];
 
+test('F09 目录交叠、读写范围和共享资源保守互斥，分段相邻与只读可并行', () => {
+  const busy = extra => ({ ...manual, active: [task('other', extra)] });
+  assert.equal(first(busy({ files: ['SRC'] })).reason, 'conflict');
+  assert.equal(first(busy({ files: ['src/a.js/deep'] })).reason, 'conflict');
+  assert.equal(first(busy({ files: ['src/ab.js'] })).selected, true);
+  assert.equal(first(busy({ readFiles: ['src/A.js'] })).reason, 'conflict');
+  assert.equal(first(busy({ files: ['src/A.js'], role: 'review' }), { role: 'review' }).selected, true);
+  for (const resource of ['port:8000', 'profile:test', 'git:index']) {
+    assert.equal(first(busy({ resources: [resource] }), { resources: [resource] }).reason, 'conflict');
+  }
+  assert.equal(first(manual, { resources: [''] }).reason, 'scope');
+});
+
 test('A16 直接接收 evaluate 结果，保留验收依赖且不修改输入，不依据标题自行派工', () => {
   const input = { command: 'node --test test/phase5-schedule.test.mjs', acceptance: '通过专项测试' };
   const { tasks } = evaluate(fileURLToPath(new URL('../', import.meta.url)), { runs: [], accepted: {}, tasks: [

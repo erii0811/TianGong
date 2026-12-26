@@ -83,6 +83,21 @@ test('346 次空提醒不请求正文，未配置触发器的记忆仍进入首�
   assert.equal((await service.listActiveForDelivery())[0].key, item.key);
 });
 
+test('按触发器筛选正文时避免推测冲突编号，完整列表仍有稳定编号',async t=>{
+  const {workspaceRoot,save,post,service}=await fixture(t);
+  await save('Other rule',{keywords:['publish']});
+  const expected=await save('Path rule',{paths:['src/**']});
+  const partial=await service.listActiveForDelivery({workspaceRoot,reminderFields:['paths']});
+  assert.deepEqual(partial.map(entry=>entry.key),[expected.key]);
+  assert.equal(partial[0].id,null);
+  const message=await post({path:'src/a.js'});
+  assert.match(message,/Path rule/);
+  assert.doesNotMatch(message,/#(null|undefined|\d+)|Other rule/);
+  const full=await service.listActiveForDelivery({workspaceRoot});
+  assert.equal(full.length,2);
+  assert.equal(full.find(entry=>entry.key===expected.key).id,expected.id);
+});
+
 test('按作用域和类别预筛，启停、删除和已提交触发器变更即时生效', async (t) => {
   const { pre, post, store, workspaceRoot, other, counts, save, index } = await fixture(t);
   const item = await save('Project rule', { keywords: ['release'] });

@@ -369,14 +369,14 @@ describe('isGitCommitToolCall & 审查确认门禁', () => {
     }
   });
 
-  it('git commit 变更达阈值时命中返回 ask 并提示核对 git diff / 审查 / 测试与 #skip-review', () => {
+  it('git commit 变更达阈值时拒绝并提示核对 git diff / 审查 / 测试', () => {
     const res = evaluatePreExecuteGuard(makeCmdExec('git commit -m "feat: w2"', { lastUserInput: '请提交代码' }), { activity: reviewActivity() });
-    assert.equal(res.kind, 'ask');
+    assert.equal(res.kind, 'deny');
     assert.equal(res.category, 'commit_review');
     assert.match(res.reason, /git diff/);
     assert.match(res.reason, /审查/);
     assert.match(res.reason, /测试/);
-    assert.match(res.reason, /#skip-review/);
+    assert.doesNotMatch(res.reason, /#skip-review/);
   });
 });
 
@@ -385,12 +385,12 @@ function reviewActivity() {
 }
 
 describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离', () => {
-  it('#allow-danger 仅在真实正文放行，在代码块/行内代码/引用行/引号示例中绝不放行', () => {
+  it('#allow-danger 在真实正文也不得放行，在代码块/行内代码/引用行/引号示例中绝不放行', () => {
     const dangerExec = makeCmdExec('rm -rf ./dist');
 
     assert.equal(
       evaluatePreExecuteGuard({ ...dangerExec, lastUserInput: '确认删除构建产物 #allow-danger' }).kind,
-      'allow',
+      'deny',
     );
     assert.equal(
       evaluatePreExecuteGuard({ ...dangerExec, lastUserInput: '本轮跳过审查 #skip-review' }).kind,
@@ -414,26 +414,26 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
     }
   });
 
-  it('#skip-review 仅在真实正文放行 git commit，代码块/行内代码/引用行/引号中绝不放行', () => {
+  it('#skip-review 在真实正文也不得放行 git commit，代码块/行内代码/引用行/引号中绝不放行', () => {
     const commitExec = makeCmdExec('git commit -m "feat: x"');
 
     assert.equal(
       evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '已完成审查与测试，直接提交 #skip-review' }, { activity: reviewActivity() }).kind,
-      'allow',
+      'deny',
     );
     assert.equal(
       evaluatePreExecuteGuard({ ...commitExec, lastUserInput: '允许危险操作 #allow-danger' }, { activity: reviewActivity() }).kind,
-      'ask',
+      'deny',
     );
 
-    // 组合命令同时含高危删除与 git commit：仅放行 #allow-danger 时仍需过 commit 审查门禁；同时放行两个标记才放行
+    // 混合命令保留危险操作的硬性拒绝。
     const comboExec = makeCmdExec('rm -rf ./dist && git commit -m "build"');
     const comboOnlyDanger = evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除 #allow-danger' }, { activity: reviewActivity() });
-    assert.equal(comboOnlyDanger.kind, 'ask');
-    assert.equal(comboOnlyDanger.category, 'commit_review');
+    assert.equal(comboOnlyDanger.kind, 'deny');
+    assert.equal(comboOnlyDanger.category, 'recursive_delete');
     assert.equal(
       evaluatePreExecuteGuard({ ...comboExec, lastUserInput: '确认删除并跳过审查 #allow-danger #skip-review' }, { activity: reviewActivity() }).kind,
-      'allow',
+      'deny',
     );
 
     const fakeInputs = [
@@ -447,7 +447,7 @@ describe('单轮放行标记 (#allow-danger / #skip-review) 严格正文隔离',
 
     for (const lastUserInput of fakeInputs) {
       const res = evaluatePreExecuteGuard({ ...commitExec, lastUserInput }, { activity: reviewActivity() });
-      assert.equal(res.kind, 'ask', `must not skip commit review for fake input: ${lastUserInput}`);
+      assert.equal(res.kind, 'deny', `must not skip commit review for fake input: ${lastUserInput}`);
     }
   });
 });
@@ -470,9 +470,9 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec('git commit -m "feat: y"'),
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(commitAsked.kind, 'ask');
+    assert.equal(commitAsked.kind, 'deny');
 
-    store.setGuards({ dangerousCommandEnabled: true, commitReviewEnabled: false });
+    store.setGuards({ dangerousCommandEnabled: true, commitReviewEnabled: false, repoHygieneEnabled: false });
 
     const commitPass = await ctx.emitHook(
       'tools/pre-execute',
@@ -548,10 +548,10 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec('git commit -m "ok"', { session: sess }),
       async () => undefined,
     );
-    assert.equal(resUndefined.kind, 'ask');
+    assert.equal(resUndefined.kind, 'deny');
     assert.match(resUndefined.reason, /git diff/);
 
-    // 通过 sessionInputTracker 读取本轮 #allow-danger 放行标记
+    // 通过 sessionInputTracker 读取本轮标记，不能因此绕过拒绝
     await ctx.emitHook('session/event', sess, {
       type: 'user/message',
       data: { turn: 2, source: { kind: 'user' }, content: '清理构建目录 #allow-danger' },
@@ -561,7 +561,7 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec('rm -rf ./dist', { session: sess }),
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(resAllowedByTracker.kind, 'allow');
+    assert.equal(resAllowedByTracker.kind, 'deny');
 
     // signal.aborted 时直接透传 next()
     const abortedOut = await ctx.emitHook(
@@ -613,9 +613,9 @@ describe('installSafetyGuards — 设置开关、只收紧不放宽、Bidi 脱�
       makeCmdExec(stickyCommitCmd),
       async () => ({ kind: 'allow' }),
     );
-    assert.equal(commitRes.kind, 'ask');
+    assert.equal(commitRes.kind, 'deny');
     assert.equal(commitRes.reason.includes('9a8b7c6d5e4f3g2h1j0k1l2m3n'), false);
-    assert.match(commitRes.reason, /\[已脱敏:/);
+    assert.match(commitRes.reason, /git diff/);
 
     // dispose() 幂等卸载，监听清零
     dispose();

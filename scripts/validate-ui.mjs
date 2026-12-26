@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 
 export async function verifyUI(url, lab, profile, restored = false, dispatchTask = '') {
   const { chromium } = createRequire(join(lab, 'browser', 'test.cjs'))('playwright-core');
-  const browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu'] });
+  const browser = await chromium.launch({ channel: 'msedge', headless: true });
   try {
     const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1360, height: 900 } });
     page.setDefaultTimeout(8000);
@@ -85,8 +85,8 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           await proposal.getByText('已' + action, { exact: true }).waitFor();
         }
         const engineering = await show('engineering', '编辑蓝图');
-        if (restored) await engineering.getByText('已验收', { exact: true }).first().waitFor();
-        if (await engineering.getByText('已验收', { exact: true }).count()) {
+        if (restored) await engineering.getByText('本地测试已验收', { exact: true }).first().waitFor();
+        if (await engineering.getByText('本地测试已验收', { exact: true }).count()) {
           await page.screenshot({ path: join(lab, profile + '-evidence.png') });
           await engineering.getByText('提炼经验', { exact: true }).first().click();
           await engineering.getByLabel('建议正文').fill('确认回执绑定对应的文件版本。');

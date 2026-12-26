@@ -1,0 +1,497 @@
+{
+  "dateLocal": "2026-12-25",
+  "source": "isolated-copy",
+  "profile": "tgstage7",
+  "livePaidModels": 0,
+  "sha256": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+    "version": "0.2.0-alpha.1",
+    "build": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43"
+  },
+  "checks": {
+    "tests": 466,
+    "pass": 466,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "upstreamVerified": 14,
+    "packageVerified": true,
+    "locales": 867,
+    "durationMs": 112881.8808,
+    "sessionBenchmarkMs": {
+      "cold": 273.67,
+      "warm": 17.59,
+      "delta": 24.1
+    }
+  },
+  "finalSignatureExperiment": {
+    "config": {
+      "workspace": "af99fefe57cdfa7aa839c7c6c8783b0b46d848f7928d4c8fad96fb7ac7ae203d",
+      "task": "698454847374ef0548c4cc949e267795cd1841a5a71099e6e9bdb71ab3ee7f69",
+      "scope": "host",
+      "principal": "7b09da530f142c175f27bf7e014d0d01626dd3c00c454fdf4e41c967b51f8ba2",
+      "suite": "e6bfb009ade52b2e7e8f7c093fa2d71e3783a774e18f99fd354139f317160bcf",
+      "version": "0.3.0-rc.1",
+      "publicKey": "MCowBQYDK2VwAyEALiGt6SwrCRq/uydHxgQOAOPNIsXczCRnqpjzSHz0y5s=",
+      "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+      "artifact": "ead9c6612b5ad0da90ca3e8427df1cfcda5227700e07c5d53f358f1035670abf"
+    },
+    "request": {
+      "profile": "tiangong.dsh.live.v2",
+      "subject": "55189c3e1c25bfb47fbe7ed3e2963419b3c31788b625a928ef1cd54d732b0aa4",
+      "nonce": "e1751b415affbceb7d96e6a074b6397bec0102d1bc3135d7684d073e9269923b",
+      "issuer": "650a97a7e908b7b7671dbec544a1ce6bf2a3e3a19f0524eee56a23da9b512b3f",
+      "principal": "7b09da530f142c175f27bf7e014d0d01626dd3c00c454fdf4e41c967b51f8ba2",
+      "workspace": "af99fefe57cdfa7aa839c7c6c8783b0b46d848f7928d4c8fad96fb7ac7ae203d",
+      "task": "698454847374ef0548c4cc949e267795cd1841a5a71099e6e9bdb71ab3ee7f69",
+      "candidate": "33e5c9b67f3c52b6cde035d420f6b2caa70e94b2b21e4c1dbc8411066d5b4ca2",
+      "sources": "380584bc426d2cadcd6eb283e4e365aaeb4bd1151bda9da45243fdc1083dccc8",
+      "generation": 79,
+      "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+      "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+      "version": "0.3.0-rc.1",
+      "scope": "host",
+      "suite": "e6bfb009ade52b2e7e8f7c093fa2d71e3783a774e18f99fd354139f317160bcf",
+      "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+      "artifact": "ead9c6612b5ad0da90ca3e8427df1cfcda5227700e07c5d53f358f1035670abf",
+      "gpuMode": null,
+      "issuedAt": 1798189865236,
+      "expiresAt": 1798193465236
+    },
+    "envelope": {
+      "statement": {
+        "profile": "tiangong.dsh.live.v2",
+        "request": "c33dceae31af30ad3c96c929f6ffd24ea88be5a22a1f46dd4a0bab9cb72ffad4",
+        "environment": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+        "run": "b5ee0d0b5590eba8a780b281610e66b3e614ca5041f622dc3b41ac6c27afe02b",
+        "start": 1798189865453,
+        "end": 1798189925467,
+        "checks": [
+          [
+            "entry",
+            "pass",
+            "aa8a63e8b7a1da4567ff84ef0c472a412c458083ea61855157da3e9987ee3b3e"
+          ],
+          [
+            "restart",
+            "pass",
+            "061b68c4f1895d40039728dec9c01b1f9e99882daf5f838b8be203e86be19276"
+          ],
+          [
+            "failure",
+            "pass",
+            "e798c371d7bb80a4d888c3833c3e5e28330e6301e34b8758cf2803127a2e62e2"
+          ],
+          [
+            "cleanup",
+            "pass",
+            "10d9ad16ff01ab8e572bbd10f035ca8188b6fa7350f4190921fce8610c26aa27"
+          ]
+        ],
+        "exit": null
+      },
+      "signature": "7T/d47auoSxQ2EH6HomPqoz/we4YNjvbZk2fJP6aER2CvkI741gcrOxTEx4WXlWizO8iPdeB4/luQDySlMOkCg=="
+    },
+    "independentlyReverified": true,
+    "liveVerified": {
+      "issuer": "650a97a7e908b7b7671dbec544a1ce6bf2a3e3a19f0524eee56a23da9b512b3f",
+      "scope": "host",
+      "run": "b5ee0d0b5590eba8a780b281610e66b3e614ca5041f622dc3b41ac6c27afe02b",
+      "checks": [
+        [
+          "entry",
+          "pass",
+          "aa8a63e8b7a1da4567ff84ef0c472a412c458083ea61855157da3e9987ee3b3e"
+        ],
+        [
+          "restart",
+          "pass",
+          "061b68c4f1895d40039728dec9c01b1f9e99882daf5f838b8be203e86be19276"
+        ],
+        [
+          "failure",
+          "pass",
+          "e798c371d7bb80a4d888c3833c3e5e28330e6301e34b8758cf2803127a2e62e2"
+        ],
+        [
+          "cleanup",
+          "pass",
+          "10d9ad16ff01ab8e572bbd10f035ca8188b6fa7350f4190921fce8610c26aa27"
+        ]
+      ],
+      "receipt": "f6fc9b0177354b3b2196a2d0f5ec8352e1a6b13d13d882d142fa65cf48a1ba08",
+      "key": "ephemeral"
+    },
+    "withdrawal": {
+      "revocationChecked": true
+    },
+    "pendingBeforeIssue": {
+      "livePending": "pending",
+      "blocked": true
+    },
+    "nativeFaults": {
+      "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+      "hostBuild": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+      "level": "desktop-bundled-host",
+      "gui": false,
+      "provider": "offline",
+      "approval": "scripted",
+      "rows": [
+        {
+          "boundary": "control",
+          "kind": "control",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "before": {
+            "state": "committed",
+            "generation": 3,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": false,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 12761
+        },
+        {
+          "boundary": "B08",
+          "kind": "uncertain",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "registered-before-create-return",
+          "before": {
+            "state": "issued",
+            "generation": 2,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 0,
+            "persisted": false,
+            "materialized": false
+          },
+          "generation": 2,
+          "state": "issued",
+          "effect": "uncertain",
+          "replays": 2,
+          "commits": 1,
+          "creates": 1,
+          "resumes": 0,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 11489
+        },
+        {
+          "boundary": "B08-flush",
+          "kind": "recover",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "registered-before-create-return",
+          "before": {
+            "state": "issued",
+            "generation": 2,
+            "sessions": 3,
+            "materializedAtRegistration": true
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 12454
+        },
+        {
+          "boundary": "B09",
+          "kind": "recover",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "transport": "ECONNRESET",
+          "barrier": "committed-before-http-headers",
+          "before": {
+            "state": "committed",
+            "generation": 3,
+            "sessions": 3,
+            "materializedAtRegistration": false
+          },
+          "interrupted": true,
+          "lookup": {
+            "listed": 1,
+            "persisted": true,
+            "materialized": true
+          },
+          "generation": 3,
+          "state": "committed",
+          "signedAck": true,
+          "replays": 2,
+          "childReads": 1,
+          "commits": 1,
+          "outcome": {
+            "closed": true,
+            "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+            "spent": 1536,
+            "budget": {
+              "reserve": 3200,
+              "committed": 1536,
+              "available": 27264
+            },
+            "childReads": 1
+          },
+          "creates": 1,
+          "resumes": 1,
+          "oldAttempts": 2,
+          "forbiddenWrites": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 11919
+        },
+        {
+          "boundary": "B04",
+          "kind": "uncertain",
+          "status": "PASS",
+          "baselineWrites": 1,
+          "approval": {
+            "asked": 19,
+            "decided": 20
+          },
+          "interrupted": true,
+          "barrier": "spent-before-tool-body",
+          "commits": 0,
+          "spent": true,
+          "effect": "uncertain",
+          "unresolved": 2,
+          "repeatedApprovals": 0,
+          "signedLedger": true,
+          "cleaned": true,
+          "elapsedMs": 10922
+        }
+      ],
+      "runtime": {
+        "node": "v24.22.3",
+        "dsh": "0.3.0-rc.1"
+      },
+      "stable": true,
+      "nonce": "a358d22b61e8a904a0f57401bb6efed2e016cf2bc69b0a3073cd9b03cb9057c0",
+      "ok": true,
+      "summary": {
+        "controls": 1,
+        "interruptions": 4,
+        "recovered": 2,
+        "uncertain": 2
+      }
+    }
+  },
+  "pack": [
+    {
+      "action": "start",
+      "persisted": true,
+      "commit": true,
+      "published": false,
+      "masked": true,
+      "denied": true,
+      "duplicate": true,
+      "same": true,
+      "approval": true,
+      "idle": true,
+      "jobs": true
+    },
+    {
+      "action": "baseline",
+      "wrote": true,
+      "conflict": false,
+      "noTicket": false
+    },
+    {
+      "action": "reject",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "rejected",
+      "success": false,
+      "denied": true
+    },
+    {
+      "commits": 0
+    },
+    {
+      "action": "permit",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "allowed-once",
+      "success": true,
+      "denied": false
+    },
+    {
+      "commits": 1
+    },
+    {
+      "action": "reuse",
+      "asked": 0,
+      "logged": false,
+      "decisions": 0,
+      "success": false,
+      "denied": true
+    },
+    {
+      "commits": 1
+    },
+    {
+      "action": "receipt",
+      "valid": true,
+      "call": 33,
+      "result": 38
+    },
+    {
+      "phase": "paused",
+      "enabled": true
+    },
+    {
+      "action": "old",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "transfer": true,
+      "generation": 3,
+      "duplicates": 0,
+      "masked": true
+    },
+    {
+      "action": "restart",
+      "restored": true
+    },
+    {
+      "action": "stale",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "action": "child",
+      "ready": true
+    },
+    {
+      "child": "returned"
+    },
+    {
+      "action": "readback",
+      "reads": 1
+    },
+    {
+      "reconnected": true,
+      "closed": true
+    },
+    {
+      "closedRestart": true,
+      "reopened": true
+    },
+    {
+      "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+      "nativeApproval": true,
+      "answerer": "scripted",
+      "human": false
+    }
+  ],
+  "storageCycles": {
+    "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+    "cycles": 20,
+    "storageDomain": true,
+    "restarts": 3
+  },
+  "productionPermissionAudit": false,
+  "managedDeploymentActivated": false,
+  "productionDesktopSigned": false,
+  "productionSignatures": 0,
+  "releaseApproved": false,
+  "status": "blocked",
+  "matrix": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 466,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+    "revisions": [
+      117,
+      119
+    ]
+  },
+  "uiAndRestart": [
+    {
+      "linkedReview": true,
+      "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+      "checkpointRevision": 117,
+      "restored": false
+    },
+    {
+      "linkedReview": true,
+      "signature": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43",
+      "checkpointRevision": 119,
+      "restored": true
+    }
+  ]
+}

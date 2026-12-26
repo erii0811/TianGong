@@ -1,0 +1,696 @@
+{
+  "dateLocal": "2026-12-25",
+  "base": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+  "reference": "5c34ffcd25d0c421faaae6cb16c7a2212faa1929",
+  "version": {
+    "signature": "5151b56258e8da84bdf5cac00f1df749832b9a262814eabc651d0b55e06dc39a",
+    "stage2": "d70da4577ac90fe524a3b18b8a5097fde77fc03415c2e41068906021acb70bc8",
+    "previous": "16fbc835c4010fdb5df1bfd1920d29f5aacaa3c32cc9bd1891445ae9963c0385",
+    "source": "98ffd68317e1c72b91c4f9c71fcdc012e6a61ebcd6848b237be511a454716668"
+  },
+  "sha256": {
+    "host": "7f160987d13e011be55bfbc97fd1292bb7940e10aaa9f88216a87da681e0d8d7",
+    "client": "6bdbfdcc9d45ee2ed8bb7c63437392be6548b1d23fc56ee2597cd6025a441f31"
+  },
+  "check": {
+    "passed": 375,
+    "suites": 58,
+    "skipped": 0,
+    "failed": 0,
+    "durationMs": 10043.3846,
+    "alignedLocaleKeys": 764,
+    "upstreamVerbatim": 14,
+    "rows": 106,
+    "linkedTests": 200
+  },
+  "changedRows": {
+    "direct": [
+      "U01",
+      "U02",
+      "U06",
+      "U09",
+      "U13",
+      "A05",
+      "A22",
+      "Q12",
+      "Q17",
+      "Q18",
+      "D07",
+      "P01",
+      "P06",
+      "P09",
+      "X07",
+      "X08"
+    ],
+    "dependency": [
+      "U05",
+      "U07",
+      "U08",
+      "U11",
+      "U12",
+      "M01",
+      "M03",
+      "M05",
+      "M07",
+      "M08",
+      "M09",
+      "M11",
+      "M13",
+      "M14",
+      "M16",
+      "A01",
+      "A11",
+      "A13",
+      "A14",
+      "A15",
+      "A17",
+      "A18",
+      "A19",
+      "A21",
+      "Q01",
+      "Q06",
+      "Q07",
+      "Q09",
+      "Q11",
+      "Q13",
+      "Q14",
+      "Q15",
+      "Q19",
+      "Q20",
+      "D01",
+      "D02",
+      "D03",
+      "D08",
+      "D09",
+      "P04",
+      "X05",
+      "X06",
+      "X09",
+      "X10",
+      "X12"
+    ]
+  },
+  "probeBackend": "createGuardAuditStore memoryOnly, no tool execution",
+  "probe": [
+    "emptyIndexHasUntrackedBOM deny",
+    "normal allow chainBOM allow",
+    "stagedBOM deny deny",
+    "actual-rule true",
+    "silencedBOM allow",
+    "repeatReview ask ask allow reviewed false",
+    "preReview ask",
+    "completedNoReadEvents true allow",
+    "sameTurn allow allow",
+    "nextTurn ask",
+    "listeners 0"
+  ],
+  "rollback": {
+    "rollback": true,
+    "reupgrade": true,
+    "backend": "json-file",
+    "receipts": 2,
+    "memories": 3,
+    "settings": true,
+    "checkpoint": true,
+    "interruptedBeforeStart": true,
+    "interruptedAfterStart": true,
+    "automaticReplay": false,
+    "explicitTakeover": true,
+    "host": "fixture",
+    "cleaned": true
+  },
+  "hostPairs": {
+    "fullAcceptance": false,
+    "stage7UiFailure": "validate-host.mjs:181 sample.scopes equality failed",
+    "diagnosticOnly": {"profile":"tgstage7","ui":true,"tabs":7,"pageErrors":0,"indexHit":true,"expectedScopes":1,"observedScopes":2,"method":"read-only copy of engineering.resources response in separate failed run"},
+    "rows": [
+      {
+        "profile": "tgstage7",
+        "ui": false,
+        "search": "active",
+        "hotErrors": 0,
+        "hotMisses": 0,
+        "hotHits": 1027,
+        "coldMs": 114.38,
+        "hotMs": 6.75,
+        "fixtureTokens": 15150,
+        "totalTokens": 15450,
+        "rpcCount": 45,
+        "hostNode": "24.22.3",
+        "backend": "storageDomain",
+        "signatureMatches": true,
+        "revision": 6,
+        "previousCheckpointMatched": null,
+        "linkedReview": false,
+        "scopes": 1,
+        "child": "returned",
+        "paused": true,
+        "sameTask": true,
+        "reassigned": true,
+        "readFixture": true,
+        "postDispatchTest": true,
+        "nativeComplete": true,
+        "epoch": 21,
+        "execution": {
+          "created": true,
+          "protocol": true,
+          "decision": "deny",
+          "success": true,
+          "exit": 0,
+          "foreground": true,
+          "summary": true,
+          "team": {
+            "enabled": true,
+            "spawn": true,
+            "model": "tg-test/offline"
+          },
+          "comparison": {
+            "single": {
+              "elapsedMs": 225.1347999999998,
+              "tools": [
+                "read"
+              ],
+              "requests": 2,
+              "tokens": 30,
+              "result": "TG_OFFLINE_OK",
+              "success": true
+            },
+            "team": {
+              "elapsedMs": 71.57870000000003,
+              "tools": [
+                "read"
+              ],
+              "requests": 2,
+              "tokens": 30,
+              "result": "TG_OFFLINE_OK",
+              "success": true
+            }
+          }
+        },
+        "enhanced": {
+          "observation": {
+            "tools": [
+              "read"
+            ],
+            "requests": 2,
+            "tokens": 30,
+            "result": "TG_OFFLINE_OK",
+            "success": true
+          },
+          "elapsedMs": 198,
+          "tokens": 30,
+          "tools": 1,
+          "requests": 2,
+          "success": true
+        }
+      },
+      {
+        "profile": "tgstage7",
+        "ui": false,
+        "search": "active",
+        "hotErrors": 0,
+        "hotMisses": 0,
+        "hotHits": 1032,
+        "coldMs": 110.48,
+        "hotMs": 5.71,
+        "fixtureTokens": 15150,
+        "totalTokens": 15540,
+        "rpcCount": 45,
+        "hostNode": "24.22.3",
+        "backend": "storageDomain",
+        "signatureMatches": true,
+        "revision": 8,
+        "previousCheckpointMatched": true,
+        "linkedReview": false,
+        "scopes": 1,
+        "child": "returned",
+        "paused": true,
+        "sameTask": true,
+        "reassigned": true,
+        "readFixture": true,
+        "postDispatchTest": true,
+        "nativeComplete": true,
+        "epoch": 31,
+        "execution": {
+          "created": true,
+          "protocol": true,
+          "decision": "deny",
+          "success": true,
+          "exit": 0,
+          "foreground": true,
+          "summary": true,
+          "team": {
+            "enabled": true,
+            "spawn": true,
+            "model": "tg-test/offline"
+          },
+          "comparison": {
+            "single": {
+              "elapsedMs": 245.61889999999994,
+              "tools": [
+                "read"
+              ],
+              "requests": 2,
+              "tokens": 30,
+              "result": "TG_OFFLINE_OK",
+              "success": true
+            },
+            "team": {
+              "elapsedMs": 74.38500000000022,
+              "tools": [
+                "read"
+              ],
+              "requests": 2,
+              "tokens": 30,
+              "result": "TG_OFFLINE_OK",
+              "success": true
+            }
+          }
+        },
+        "enhanced": {
+          "observation": {
+            "tools": [
+              "read"
+            ],
+            "requests": 2,
+            "tokens": 30,
+            "result": "TG_OFFLINE_OK",
+            "success": true
+          },
+          "elapsedMs": 183,
+          "tokens": 30,
+          "tools": 1,
+          "requests": 2,
+          "success": true
+        }
+      },
+      {
+        "profile": "tgstage5",
+        "ui": {
+          "errors": [],
+          "tabs": 7,
+          "indexHit": true
+        },
+        "search": "active",
+        "hotErrors": 0,
+        "hotMisses": 0,
+        "hotHits": 1037,
+        "coldMs": 79.87,
+        "hotMs": 8.87,
+        "fixtureTokens": 15150,
+        "totalTokens": 15630,
+        "rpcCount": 38,
+        "hostNode": "24.22.3",
+        "backend": "storageDomain",
+        "signatureMatches": true,
+        "revision": 11,
+        "previousCheckpointMatched": null,
+        "linkedReview": false,
+        "child": "returned",
+        "readFixture": true,
+        "postDispatchTest": true,
+        "nativeComplete": true,
+        "epoch": 37,
+        "execution": {
+          "created": true,
+          "protocol": true,
+          "decision": "deny",
+          "success": true,
+          "exit": 0,
+          "foreground": true,
+          "summary": true,
+          "team": {
+            "enabled": true,
+            "spawn": true,
+            "model": "tg-test/offline"
+          }
+        }
+      },
+      {
+        "profile": "tgstage5",
+        "ui": {
+          "errors": [],
+          "tabs": 7,
+          "indexHit": true
+        },
+        "search": "active",
+        "hotErrors": 0,
+        "hotMisses": 0,
+        "hotHits": 1039,
+        "coldMs": 43.55,
+        "hotMs": 3.62,
+        "fixtureTokens": 15150,
+        "totalTokens": 15660,
+        "rpcCount": 38,
+        "hostNode": "24.22.3",
+        "backend": "storageDomain",
+        "signatureMatches": true,
+        "revision": 13,
+        "previousCheckpointMatched": true,
+        "linkedReview": true,
+        "child": "returned",
+        "readFixture": true,
+        "postDispatchTest": true,
+        "nativeComplete": true,
+        "epoch": 43,
+        "execution": {
+          "created": true,
+          "protocol": true,
+          "decision": "deny",
+          "success": true,
+          "exit": 0,
+          "foreground": true,
+          "summary": true,
+          "team": {
+            "enabled": true,
+            "spawn": true,
+            "model": "tg-test/offline"
+          }
+        }
+      }
+    ]
+  },
+  "latencyMs": {
+    "preOnlyP50P95P99": [
+      {
+        "name": "read",
+        "w": 100,
+        "n": 1000,
+        "decisions": {
+          "allow": 1000
+        },
+        "percentiles": [
+          0.0018,
+          0.0045,
+          0.0118
+        ]
+      },
+      {
+        "name": "pwsh",
+        "w": 4,
+        "n": 100,
+        "decisions": {
+          "allow": 100
+        },
+        "percentiles": [
+          252.8971,
+          284.2774,
+          327.0956
+        ]
+      }
+    ],
+    "batchesVsStage4": [
+      {
+        "sessions": 96,
+        "rounds": 31,
+        "warmups": 3,
+        "tools": 2304,
+        "asks": 24,
+        "denials": 72,
+        "notices": 192,
+        "classifierChecks": {
+          "commands": 3600,
+          "diagnostics": 560,
+          "differences": 0
+        },
+        "equivalent": true,
+        "baselineMs": 10.941300000000012,
+        "candidateMs": 9.647600000000011,
+        "reductionPercent": 11.82400628810104,
+        "after": [
+          13.2752,
+          10.8753,
+          12.1839,
+          10.8357,
+          9.6476,
+          9.4133,
+          11.3008,
+          9.8345,
+          10.3694,
+          9.7144,
+          10.7965,
+          8.8037,
+          8.9969,
+          10.1039,
+          8.5024,
+          8.6695,
+          9.1588,
+          8.2804,
+          11.1087,
+          8.9762,
+          11.1837,
+          8.3779,
+          7.9278,
+          11.1034,
+          10.1838,
+          13.0756,
+          8.1186,
+          8.2688,
+          9.2703,
+          7.9209,
+          9.4144
+        ]
+      },
+      {
+        "sessions": 96,
+        "rounds": 31,
+        "warmups": 3,
+        "tools": 2304,
+        "asks": 24,
+        "denials": 72,
+        "notices": 192,
+        "classifierChecks": {
+          "commands": 3600,
+          "diagnostics": 560,
+          "differences": 0
+        },
+        "equivalent": true,
+        "baselineMs": 11.205300000000022,
+        "candidateMs": 9.460199999999986,
+        "reductionPercent": 15.573880217397418,
+        "after": [
+          12.0187,
+          11.9864,
+          13.5026,
+          11.0259,
+          9.4602,
+          11.0072,
+          10.7855,
+          9.7826,
+          11.4539,
+          9.5543,
+          10.3936,
+          8.4738,
+          8.5777,
+          10.0325,
+          8.5511,
+          8.8285,
+          10.8373,
+          8.1393,
+          8.7251,
+          11.5337,
+          8.1562,
+          11.1529,
+          7.8846,
+          9.7708,
+          8.5049,
+          8.7736,
+          7.9233,
+          8.0633,
+          8.0037,
+          7.869,
+          8.0278
+        ]
+      },
+      {
+        "sessions": 96,
+        "rounds": 31,
+        "warmups": 3,
+        "tools": 2304,
+        "asks": 24,
+        "denials": 72,
+        "notices": 192,
+        "classifierChecks": {
+          "commands": 3600,
+          "diagnostics": 560,
+          "differences": 0
+        },
+        "equivalent": true,
+        "baselineMs": 11.054099999999949,
+        "candidateMs": 9.35069999999996,
+        "reductionPercent": 15.409667001384065,
+        "after": [
+          12.5784,
+          12.6208,
+          11.9483,
+          10.3857,
+          11.2217,
+          12.0932,
+          9.3361,
+          12.7801,
+          8.9034,
+          9.0464,
+          10.1263,
+          9.2654,
+          9.3507,
+          9.9331,
+          9.492,
+          9.3935,
+          11.5272,
+          8.5516,
+          11.5333,
+          8.5153,
+          8.251,
+          10.9388,
+          7.7709,
+          10.3038,
+          8.7604,
+          8.3648,
+          7.7516,
+          7.6439,
+          8.2256,
+          7.7899,
+          8.0215
+        ]
+      }
+    ],
+    "firstReminder": [
+      {
+        "n": 0,
+        "reads": 0,
+        "ms": 3.04
+      },
+      {
+        "n": 10,
+        "reads": 12,
+        "ms": 15.31
+      },
+      {
+        "n": 100,
+        "reads": 102,
+        "ms": 111.17
+      },
+      {
+        "n": 1000,
+        "reads": 1002,
+        "ms": 701.16
+      }
+    ],
+    "usage": [
+      {
+        "size": 10000,
+        "native": true,
+        "mode": "cold",
+        "lists": 1,
+        "checks": 10000,
+        "reads": 10000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 89.13,
+        "cpuMs": 109,
+        "tokens": 16000000
+      },
+      {
+        "size": 10000,
+        "native": true,
+        "mode": "hot",
+        "lists": 0,
+        "checks": 0,
+        "reads": 0,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 19.2,
+        "cpuMs": 16,
+        "tokens": 16000000
+      },
+      {
+        "size": 10000,
+        "native": true,
+        "mode": "one",
+        "lists": 0,
+        "checks": 1,
+        "reads": 1,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 19.13,
+        "cpuMs": 47,
+        "tokens": 16000001
+      },
+      {
+        "size": 10000,
+        "native": true,
+        "mode": "refresh",
+        "lists": 1,
+        "checks": 10000,
+        "reads": 10000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 76.94,
+        "cpuMs": 125,
+        "tokens": 16000001
+      }
+    ],
+    "disk": [
+      {
+        "mode": "cold",
+        "size": 1000,
+        "bytes": 0,
+        "writes": 0,
+        "checks": 1000,
+        "reads": 1000,
+        "rows": 0,
+        "ms": 117.39,
+        "cpuMs": 156,
+        "peakRSSKiB": 69572
+      },
+      {
+        "mode": "hot",
+        "size": 1000,
+        "bytes": 0,
+        "writes": 0,
+        "checks": 1000,
+        "reads": 0,
+        "rows": 0,
+        "ms": 12.26,
+        "cpuMs": 16,
+        "peakRSSKiB": 69748
+      },
+      {
+        "mode": "one",
+        "size": 1000,
+        "bytes": 0,
+        "writes": 0,
+        "checks": 1000,
+        "reads": 1,
+        "rows": 0,
+        "ms": 11.02,
+        "cpuMs": 0,
+        "peakRSSKiB": 76388
+      },
+      {
+        "mode": "refresh",
+        "size": 1000,
+        "bytes": 0,
+        "writes": 0,
+        "checks": 1000,
+        "reads": 1000,
+        "rows": 0,
+        "ms": 96.77,
+        "cpuMs": 312,
+        "peakRSSKiB": 81356
+      },
+      {
+        "mode": "settings",
+        "size": 1000,
+        "bytes": 1396,
+        "writes": 1,
+        "checks": 0,
+        "reads": 0,
+        "rows": 0,
+        "ms": 5.14,
+        "cpuMs": 47,
+        "peakRSSKiB": 85028
+      }
+    ]
+  }
+}

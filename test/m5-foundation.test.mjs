@@ -169,7 +169,7 @@ function createMockGuardStorageDomain({ failPut = false } = {}) {
 describe('M5 W0-S2 Constants & Settings Schema', () => {
   it('freezes M5 constants and aligns PLUGIN_VERSION with package.json', () => {
     const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(PLUGIN_VERSION, '0.2.0-alpha.1');
+    assert.equal(PLUGIN_VERSION, '0.2.0-alpha.2');
     assert.equal(PLUGIN_VERSION, pkg.version);
 
     assert.equal(RPC_CHANNELS.guards, '/guards');
@@ -2165,7 +2165,11 @@ describe('M5 W0-S2 Guard Audit Store (domain, JSON fallback, redaction, ring, si
         action: 'deny',
       });
       assert.equal(rec.sessionId, '', `sessionId must be empty for ${item.name}`);
-      assert.equal(rec.id.includes(item.needle), false, `id leaked ${item.name}`);
+      // A replacement UUID can contain a short hexadecimal sample (e.g. "ab12").
+      // Require a fresh v4 ID, including for samples too short for substring checks.
+      assert.match(rec.id, /^[a-f0-9]{8}-(?:[a-f0-9]{4}-)4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/, item.name);
+      assert.notEqual(rec.id, item.payload, item.name);
+      if (!/^[0-9a-f]{1,8}$/i.test(item.needle)) assert.equal(rec.id.includes(item.needle), false, `id leaked ${item.name}`);
       for (const field of ['rule', 'target', 'reason']) {
         assert.equal(rec[field].includes(item.needle), false, `${field} leaked ${item.name}`);
         assert.equal(rec[field].includes('[已脱敏:'), true, `${field} missing redaction marker for ${item.name}`);

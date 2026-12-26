@@ -1,0 +1,50 @@
+{
+  "kind": "unsigned-lab-inventory",
+  "verified": false,
+  "release": false,
+  "candidate": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+    "version": "0.2.0-alpha.1",
+    "build": "5b3d408c94f52dbe1e26dd5aee3b34c09082586376ed62e44f26ec0b076e089f"
+  },
+  "tests": 463,
+  "locales": 867,
+  "lab": {
+    "os": "win32",
+    "arch": "x64",
+    "node": "v24.15.0",
+    "dsh": "0.3.0-rc.1",
+    "electron": "44.11.5",
+    "chromium": "152.0.7977.169",
+    "dshCommit": "644b8bfaad077cfdef8e12e9a99185faddc444bc",
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1"
+  },
+  "components": {
+    "verify-desktop-exit.ps1": "34508332291cad9657f19ac04aeaa3e387cbef23470c6722067ed6c17683c418",
+    "stage-desktop-entry.ps1": "4236eb7ca6cb68c6f5263e05725940f34123ac730d80bcf8ba0033bb394259cc",
+    "export-release-observations.ps1": "409d4055cf62493f186758b1a85d919c32ede75df49d45918f99210da1e00f0b",
+    "desktop-deployment.mjs": "95a530ddd8b3ac81e7ac98381f4757a5dad4098ed1eae92de2e70df9b18a0a92",
+    "desktop-lifecycle.mjs": "2cf758a0348472423e111853e0e1267f18ab87b8779b526bd3f62a5ac2692dd3",
+    "probe-desktop-host.mjs": "760b3705f378c8c4ff666f542c9d857e49e9e769919b4f9ecd4fe6e7f034f3fe",
+    "probe-desktop.mjs": "d8f0840d8b0f42fe04a98595a804bc98ed6e357fb52d52527d72e37c338873a2",
+    "release-attestation.mjs": "57c4faf7581a40e1d35aa6c88545f41bb953a55bb9d3048885b8094396250085",
+    "issue-live.mjs": "8329d7db8f39608524ab6b4f8afe46c9a59162328a8fa3c2039767a23ccb23a1",
+    "live-observer.mjs": "03432e5d2426768f66d93a2b3293ac761fe92d76d542e580f03371338d70fb32",
+    "desktop-faults.mjs": "c77c9f0ec71326f4418c9e78d2477f91a21e0a7dc9675a90aa4d570fc6ff09e8",
+    "probe-faults.mjs": "734fdefa4d9a18e253a29dfd3f3ae4f3f134a232ac877b67f45c82a2eaea8b6c",
+    "verify-faults.mjs": "c7d7e4f7f713e09de2fa0216e3a646ef7c4965adbcb321443f28b01ddc14f7ac",
+    "check-acceptance.mjs": "afadc86f2109312f4daba346a4ce90f68ae8af148a420374a6e7eb97456d9fba",
+    "rehearse-signing.mjs": "cd5bb35c1fce1c1bf0d3fad02cd07d5baccda0f5d85467f948eaf6b65589f704"
+  },
+  "environment": "63d63406bd692cb6c4934a60a5e76608044dcd9670fb43c78c87a03dd2a5da60",
+  "approvedMode": "skip-dx12-info",
+  "missing": [
+    "confirmed managed deployment coverage",
+    "independent production identities, keys, clock and ACL evidence",
+    "fresh independent v2 run, double signatures and consumption",
+    "owner authorization to publish"
+  ]
+}

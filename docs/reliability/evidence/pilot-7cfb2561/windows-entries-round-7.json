@@ -1,0 +1,369 @@
+{
+  "scope": "Windows-isolated-lab",
+  "production": false,
+  "release": false,
+  "inventory": {
+    "scope": "local-named-entries-only",
+    "folders": {
+      "DesktopDirectory": {
+        "examined": true,
+        "links": [
+          {
+            "target": true,
+            "arguments": false,
+            "workingDirectory": true,
+            "pinned": false
+          }
+        ]
+      },
+      "CommonDesktopDirectory": {
+        "examined": true,
+        "links": []
+      },
+      "Programs": {
+        "examined": true,
+        "links": [
+          {
+            "target": true,
+            "arguments": false,
+            "workingDirectory": true,
+            "pinned": false
+          }
+        ]
+      },
+      "CommonPrograms": {
+        "examined": true,
+        "links": []
+      },
+      "Startup": {
+        "examined": true,
+        "links": []
+      },
+      "CommonStartup": {
+        "examined": true,
+        "links": []
+      }
+    },
+    "runNamed": {
+      "HKCU": 0,
+      "HKLM": 0
+    },
+    "protocol": {
+      "registered": true,
+      "directDefault": true,
+      "directManaged": false
+    },
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "exhaustive": false,
+    "activated": false,
+    "release": false
+  },
+  "inventorySameAfter": true,
+  "shortcut": {
+    "shortcut": true,
+    "created": false,
+    "gpuMode": "skip-dx12-info",
+    "environment": "2d07cfbbdf4984bdd21b7ff064f70c378f725f5efd990650aef7d6694d87186a",
+    "digest": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+    "pinned": true,
+    "activated": false,
+    "release": false
+  },
+  "acl": {
+    "ok": true,
+    "scope": "windows-acl-temporary-sample",
+    "limitation": "The same identity can change the sample ACL. Production isolation is unverified.",
+    "baselineReadWrite": true,
+    "readDenied": true,
+    "writeDenied": true,
+    "contentUnchanged": true,
+    "restoredReadWrite": true,
+    "cleaned": true,
+    "failedStage": null
+  },
+  "negative": {
+    "challenge": "da5319a0d182f180e5048af9487fa4cc0114cd10636d21a96bb19000dfb46ca9",
+    "signature": "7cfb25619659a9a693b42b49e953961df86e0ecd2e03c632b6b6182d74934ba7",
+    "entryTest": {
+      "routes": [
+        {
+          "route": "unmanaged-owner",
+          "launchUtcMs": 1798286146304,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798286162385,
+          "gpuDelayMs": 22,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": false,
+          "workspaceReady": true,
+          "profileIsolated": true
+        }
+      ],
+      "entrySHA256": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+      "secondLaunchSingleOwner": true,
+      "repeat": {
+        "exitCode": 0,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "ownerManaged": false,
+        "activationObserved": false
+      },
+      "logonObserved": false,
+      "realUpdaterObserved": false,
+      "complete": true,
+      "production": false,
+      "release": false
+    },
+    "observations": [
+      {
+        "step": "host",
+        "count": 0
+      },
+      {
+        "step": "client",
+        "count": 0
+      },
+      {
+        "step": "mounted",
+        "count": 10,
+        "panelErrors": 0,
+        "themes": [
+          "light",
+          "dark"
+        ],
+        "style": 1,
+        "drains": 0,
+        "errors": 0,
+        "tools": 10,
+        "projection": true
+      },
+      {
+        "step": "done",
+        "count": 0
+      }
+    ],
+    "launcher": {
+      "signature": "7cfb25619659a9a693b42b49e953961df86e0ecd2e03c632b6b6182d74934ba7",
+      "cycles": 0,
+      "gpuMode": "default",
+      "desktop": true,
+      "crashRestart": false,
+      "disabledRestart": false,
+      "clean": true,
+      "challenge": "da5319a0d182f180e5048af9487fa4cc0114cd10636d21a96bb19000dfb46ca9",
+      "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+      "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+      "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+      "environment": "2d07cfbbdf4984bdd21b7ff064f70c378f725f5efd990650aef7d6694d87186a",
+      "preexisting": 0,
+      "remaining": 0
+    }
+  },
+  "positive": {
+    "challenge": "da5319a0d182f180e5048af9487fa4cc0114cd10636d21a96bb19000dfb46ca9",
+    "signature": "7cfb25619659a9a693b42b49e953961df86e0ecd2e03c632b6b6182d74934ba7",
+    "entryTest": {
+      "routes": [
+        {
+          "route": "managed",
+          "launchUtcMs": 1798286167831,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798286184642,
+          "gpuDelayMs": 21,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "managed-restart",
+          "launchUtcMs": 1798286186443,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798286201048,
+          "gpuDelayMs": 20,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "startup-copy",
+          "launchUtcMs": 1798286202831,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798286218151,
+          "gpuDelayMs": 19,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "updated-argument",
+          "launchUtcMs": 1798286219921,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798286234997,
+          "gpuDelayMs": 20,
+          "updatedParameter": true,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        }
+      ],
+      "entrySHA256": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+      "secondLaunchSingleOwner": true,
+      "repeat": {
+        "exitCode": 0,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "ownerManaged": true,
+        "activationObserved": false
+      },
+      "logonObserved": false,
+      "realUpdaterObserved": false,
+      "complete": true,
+      "production": false,
+      "release": false
+    },
+    "observations": [
+      {
+        "step": "host",
+        "count": 0
+      },
+      {
+        "step": "client",
+        "count": 0
+      },
+      {
+        "step": "mounted",
+        "count": 10,
+        "panelErrors": 0,
+        "themes": [
+          "light",
+          "dark"
+        ],
+        "style": 1,
+        "drains": 0,
+        "errors": 0,
+        "tools": 10,
+        "projection": true
+      },
+      {
+        "step": "done",
+        "count": 0
+      },
+      {
+        "step": "host",
+        "count": 0
+      },
+      {
+        "step": "client",
+        "count": 0
+      },
+      {
+        "step": "mounted",
+        "count": 10,
+        "panelErrors": 0,
+        "themes": [
+          "light",
+          "dark"
+        ],
+        "style": 1,
+        "drains": 0,
+        "errors": 0,
+        "tools": 10,
+        "projection": true
+      },
+      {
+        "step": "done",
+        "count": 0
+      },
+      {
+        "step": "host",
+        "count": 0
+      },
+      {
+        "step": "client",
+        "count": 0
+      },
+      {
+        "step": "mounted",
+        "count": 10,
+        "panelErrors": 0,
+        "themes": [
+          "light",
+          "dark"
+        ],
+        "style": 1,
+        "drains": 0,
+        "errors": 0,
+        "tools": 10,
+        "projection": true
+      },
+      {
+        "step": "done",
+        "count": 0
+      },
+      {
+        "step": "host",
+        "count": 0
+      },
+      {
+        "step": "client",
+        "count": 0
+      },
+      {
+        "step": "mounted",
+        "count": 10,
+        "panelErrors": 0,
+        "themes": [
+          "light",
+          "dark"
+        ],
+        "style": 1,
+        "drains": 0,
+        "errors": 0,
+        "tools": 10,
+        "projection": true
+      },
+      {
+        "step": "done",
+        "count": 0
+      }
+    ],
+    "launcher": {
+      "signature": "7cfb25619659a9a693b42b49e953961df86e0ecd2e03c632b6b6182d74934ba7",
+      "cycles": 0,
+      "gpuMode": "skip-dx12-info",
+      "desktop": true,
+      "crashRestart": false,
+      "disabledRestart": false,
+      "clean": true,
+      "challenge": "da5319a0d182f180e5048af9487fa4cc0114cd10636d21a96bb19000dfb46ca9",
+      "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+      "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+      "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+      "environment": "2d07cfbbdf4984bdd21b7ff064f70c378f725f5efd990650aef7d6694d87186a",
+      "preexisting": 0,
+      "remaining": 0
+    }
+  },
+  "realLogon": false,
+  "realInstaller": false,
+  "activationObserved": false,
+  "alternatives": {
+    "desktop": "default-link",
+    "startMenu": "default-link",
+    "protocol": "default-command",
+    "crashRecovery": "not-observed"
+  },
+  "systemEnforcementVerified": false
+}

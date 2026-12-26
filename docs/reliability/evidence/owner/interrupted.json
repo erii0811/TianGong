@@ -1,0 +1,30 @@
+{
+  "build": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+  "route": "startup-copy",
+  "accepted": false,
+  "observed": [
+    "host",
+    "client",
+    "mounted",
+    "done",
+    "host",
+    "client",
+    "mounted",
+    "done",
+    "host",
+    "client",
+    "shutdown"
+  ],
+  "events": [
+    "started",
+    "workspace-ready",
+    "started",
+    "workspace-ready",
+    "started",
+    "workspace-ready",
+    "quit-requested"
+  ],
+  "afterReadyMs": 7863,
+  "sourceKnown": false,
+  "detached": true
+}

@@ -1,0 +1,1 @@
+{"ok":true,"scope":"windows-acl-temporary-sample","limitation":"The same identity can change the sample ACL. Production isolation is unverified.","baselineReadWrite":true,"readDenied":true,"writeDenied":true,"contentUnchanged":true,"restoredReadWrite":true,"cleaned":true,"failedStage":null}

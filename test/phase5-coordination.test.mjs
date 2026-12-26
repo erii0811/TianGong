@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
 import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { workspaceLedger } from '../src/dsh/engineering/ledger.mjs';
 
 const task = { id: 'one', title: '调整导出值', files: ['source.js'], dependsOn: [],
   command: 'node --test entry.test.mjs', acceptance: '核对导出值' };
@@ -130,8 +131,344 @@ async function fixture(t) {
     return (await service.overview()).tasks[0].receiptId;
   }
   return { service, root, lead, store, hooks, removed, ctx, activations, native, updates, hold,
-    view, request, act, tool, change, receipt };
+    view, request, act, tool, change, receipt, dshHome };
 }
+
+test('F08 指派应答前首个工具等待，取消不穿透，确认后仍须受原生保护',async t=>{
+  const h=await fixture(t);
+  const gate=h.hold(h.ctx.agentTeams,'updateTask');
+  await h.act('dispatch',{role:'review'});
+  await gate.entered;
+  const agent=h.activations[0].agent;
+  assert.ok(h.tool('read'));
+  const pre=h.hooks.get('tools/pre-execute');
+  const controller=new AbortController();
+  const stopped=pre({agent,signal:controller.signal},()=>assert.fail('cancelled'));
+  controller.abort();
+  assert.deepEqual(await stopped,{kind:'cancel'});
+  let allowed=false;
+  const pending=pre({agent},()=>{allowed=true;return {kind:'allow'};});
+  await turn();
+  assert.equal(allowed,false);
+  gate.resume();
+  assert.deepEqual(await pending,{kind:'allow'});
+  assert.equal(h.tool('read'),undefined);
+  assert.ok(h.tool('edit'));
+});
+
+test('F08 并发同键只发一次，重试返回原记录，参数替换拒绝', async t => {
+  const h = await fixture(t);
+  const input = h.request(await h.view(), 'dispatch', { requestId: 'one-retry' });
+  const replies = await Promise.all([h.service.coordinate(input), h.service.coordinate(input)]);
+  await turn();
+  assert.equal(h.activations.length, 1);
+  assert.equal(h.native.size, 1);
+  assert.equal(replies[0].records[0].child, replies[1].records[0].child);
+  const replay = await h.service.coordinate(input);
+  assert.equal(replay.records[0].child, h.activations[0].agent.id);
+  await assert.rejects(h.service.coordinate({ ...input, role: 'implement' }), error('conflict'));
+});
+
+test('F08 两个工程服务复用同一签名账本，重复请求只能有一次原生副作用', async t => {
+  const h = await fixture(t);
+  const second = createEngineeringService({ ...h.ctx, on: () => () => {}, tools: { guard: () => () => {} } },
+    { store: h.store, dshHome: h.dshHome, defaultWorkspaceRoot: h.root });
+  t.after(() => second.dispose());
+  const input = h.request(await h.view(), 'dispatch', { requestId: 'two-hosts' });
+  const views = await Promise.all([h.service.coordinate(input), second.coordinate(input)]);
+  await turn();
+  assert.equal(views[0].records[0].child, views[1].records[0].child);
+  assert.equal(h.activations.length, 1);
+  assert.equal(h.native.size, 1);
+  assert.equal((await second.coordinate(input)).records[0].child, h.activations[0].agent.id);
+});
+
+test('F09 首批串行，两个验收窗口后独立任务可以同时持有写范围', async t => {
+  const h = await fixture(t);
+  const tasks = [task, ...['two', 'three', 'four'].map(id => {
+    const file = id + '.js';
+    writeFileSync(join(h.root, file), 'export const n = 1;');
+    return { ...task, id, files: [file] };
+  })];
+  await h.service.save({ ...plan, revision: 1, tasks });
+  const pair = { taskId: undefined, requested: ['three', 'four'], role: 'implement' };
+  await assert.rejects(h.act('dispatch', pair), error('not-selected'));
+  for (const taskId of ['one', 'two']) {
+    await h.act('dispatch', { taskId });
+    h.activations.at(-1).finish({ stopReason: 'completed' });
+    await turn();
+    const receiptId = await h.receipt();
+    await h.service.verify({ revision: (await h.view()).revision, taskId, receiptId });
+  }
+  await h.act('dispatch', pair);
+  const active = (await h.view()).records.filter(r => r.status === 'running');
+  assert.deepEqual(active.map(r => r.id), ['three', 'four']);
+  for (const record of active) {
+    const agent = h.activations.find(job => job.agent.id === record.child).agent;
+    assert.equal(h.tool('edit', record.files[0], { agent }), undefined);
+    assert.ok(h.tool('edit', 'source.js', { agent }));
+  }
+});
+
+test('F11 任务断点不允许改用另一根恢复', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch');
+  await h.act('pause');
+  const other = { ...h.lead, id: 'other', session: { ...h.lead.session, id: 'other' } };
+  h.ctx.agents.list = () => [h.lead, other];
+  h.ctx.subagents.rootOf = agent => agent;
+  const preview = await h.view();
+  assert.equal(preview.lead, undefined);
+  await assert.rejects(h.act('resume', { lead: preview.hosts[1].key, model: 'local/small' }), error('conflict'));
+  assert.equal(h.activations.length, 1);
+});
+
+test('F10 暂停恢复换代不重置同轮尝试上限，只有明确收工开新轮才重新计次', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch');
+  for (let i = 1; i <= 2; ++i) {
+    const stopped = await h.act('freeze');
+    assert.equal(stopped.records[0].attempt, i);
+    await h.act('restore');
+    if (i === 1) await h.act('resume');
+  }
+  await assert.rejects(h.act('resume'), error('retry-limit'));
+  await h.act('finish');
+  await h.act('reopen');
+  const next = await h.act('resume');
+  assert.equal(next.records[0].attempt, 1);
+  assert.equal(h.activations.length, 3);
+});
+
+test('F12 同会话号重建根或宿主替换实际子模型，拒绝旧会话占用', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch', { role: 'implement' });
+  const child = h.activations[0].agent;
+  child.model = { current: () => ({ ...route, provider: 'other' }) };
+  assert.ok(h.tool('edit'));
+  child.model.current = () => route;
+  assert.equal(h.tool('edit'), undefined);
+  h.lead.session.header.createdAt = Date.now();
+  assert.ok(h.tool('edit'));
+  await assert.rejects(h.act('pause'), error('conflict'));
+});
+
+test('F08 原生创建成功后响应丢失，保留未知占用与预留，重试不会创建副本', async t => {
+  const h = await fixture(t);
+  const create = h.ctx.agentTeams.createTask;
+  h.ctx.agentTeams.createTask = async (...args) => { await create(...args); throw new Error('lost'); };
+  const input = h.request(await h.view(), 'dispatch', { requestId: 'lost' });
+  await h.service.coordinate(input);
+  await turn();
+  const replay = await h.service.coordinate(input);
+  const record = replay.records[0];
+  assert.equal(record.status, 'uncertain');
+  assert.equal(replay.orchestration.budget.committed, record.reserve);
+  assert.equal(replay.spent, record.reserve);
+  assert.equal(h.native.size, 1);
+  assert.equal(h.activations.length, 0);
+  h.ctx.subagents.listDescendants = async () => [];
+  await assert.rejects(h.act('takeover'), error('conflict'));
+  await assert.rejects(h.act('dispatch'), error('not-selected'));
+  const pending = (await h.act('finish')).orchestration;
+  assert.equal(pending.phase, 'pending');
+  assert.deepEqual(pending.report.unknown, [record.child]);
+  await assert.rejects(h.act('reopen'), error('conflict'));
+});
+
+test('F10 收工保底不可派发，路由切换立即失效，重复用量仅结算一次，超用如实记录', async t => {
+  const h = await fixture(t);
+  const estimate = (await h.view()).selection.items[0].estimatedTokens;
+  await h.act('checkpoint', { tokenBudget: estimate });
+  await assert.rejects(h.act('dispatch'), error('not-selected'));
+  await h.act('checkpoint', { tokenBudget: 3000 });
+  await h.act('dispatch');
+  const job = h.activations[0];
+  h.lead.model.current = () => ({ ...route, provider: 'other' });
+  assert.ok(h.tool('read'));
+  const event = (requestId, step, inputTokens) => h.hooks.get('session/event')(job.agent.session,
+    { type: 'assistant/message', time: Date.now(), data: { turn: 0, step, requestId, usage: { inputTokens } } });
+  event('request-a', 0, 100);
+  event('request-a', 1, 100);
+  event('request-b', 2, 4000);
+  await turn();
+  const after = await h.view();
+  assert.equal(after.spent, 4100);
+  assert.equal(after.records[0].requests, 2);
+  assert.deepEqual(after.orchestration.budget, { reserve: 300, committed: 0, available: -1400 });
+  assert.equal(after.selection.availableSlots, 0);
+  assert.equal((await h.act('finish')).orchestration.phase, 'closed');
+});
+
+test('F11/F12 执行中编辑排空后才有断点，冻结中及同根新代拒绝旧请求', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch', { role: 'implement' });
+  const exec = { name: 'edit', agent: h.activations[0].agent, arguments: { file_path: 'source.js' } };
+  const waiting = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let writes = 0;
+  const pending = h.hooks.get('tools/execute')(exec, async () => {
+    entered.resolve();
+    await waiting.promise;
+    writes++;
+    h.change(2);
+    return { isError: false };
+  });
+  await entered.promise;
+  const freezing = h.act('freeze');
+  try {
+    await turn();
+    const interim = (await h.view()).orchestration;
+    assert.equal(interim.phase, 'pausing');
+    assert.equal(interim.checkpoint, null);
+    await assert.rejects(h.act('restore'), error('conflict'));
+    await assert.rejects(h.hooks.get('tools/execute')(exec, async () => ++writes), error('conflict'));
+  } finally { waiting.resolve(); }
+  await pending;
+  const paused = (await freezing).orchestration;
+  assert.equal(paused.phase, 'paused');
+  assert.deepEqual(paused.checkpoint.drift, []);
+  await assert.rejects(h.act('checkpoint'), error('conflict'));
+  await assert.rejects(h.act('dispatch'), error('conflict'));
+  await assert.rejects(h.service.save({ ...plan, revision: 1 }), error('conflict'));
+  h.change(3);
+  assert.deepEqual((await h.view()).orchestration.checkpoint.drift, ['one']);
+  await assert.rejects(h.act('restore'), error('conflict'));
+  h.change(2);
+  const restored = (await h.act('restore')).orchestration;
+  assert.equal(restored.phase, 'running');
+  assert.equal(restored.owner, paused.owner);
+  assert.equal(restored.generation, paused.generation + 1);
+  await assert.rejects(h.act('resume', { generation: paused.generation }), error('conflict'));
+  await h.act('resume', { role: 'implement' });
+  await assert.rejects(h.hooks.get('tools/execute')(exec, async () => ++writes), error('conflict'));
+  assert.equal(h.tool('edit'), undefined);
+  assert.equal(writes, 1);
+});
+
+test('F11/F13 重载后仍绑定原根、路由与原生任务版本，无安全交接服务时拒绝换根', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch');
+  const frozen = await h.act('freeze');
+  await h.service.dispose();
+  const service = createEngineeringService(h.ctx, { store: h.store, dshHome: h.dshHome, defaultWorkspaceRoot: h.root });
+  t.after(() => service.dispose());
+  const prior = await service.coordinate({});
+  assert.equal(prior.orchestration.checkpoint.id, frozen.orchestration.checkpoint.id);
+  assert.equal(prior.orchestration.transfer.enabled, false);
+  for (const action of ['transfer', 'ackTransfer']) {
+    await assert.rejects(service.coordinate(h.request(prior, action)), error('host-unavailable'));
+  }
+  const restore = h.request(prior, 'restore');
+  const native = [...h.native.values()][0];
+  native.revision++;
+  await assert.rejects(service.coordinate(restore), error('conflict'));
+  native.revision--;
+  h.lead.model.current = () => ({ ...route, model: 'changed' });
+  await assert.rejects(service.coordinate(restore), error('conflict'));
+  h.lead.model.current = () => route;
+  const restored = await service.coordinate(restore);
+  assert.equal(restored.orchestration.generation, 2);
+  assert.equal(h.activations.length, 1);
+  const expired = { agent: h.activations[0].agent, name: 'edit', arguments: { file_path: 'source.js' } };
+  await assert.rejects(h.hooks.get('tools/execute')(expired, () => assert.fail('旧子会话重新获权')), error('conflict'));
+});
+
+test('F14 收工清点与真实验收分开，不干预外部作业，明确开新轮次才可继续', async t => {
+  const h = await fixture(t);
+  h.ctx.jobs = {
+    list: () => [{ id: 'other', owner: 'lead', kind: 'pwsh', status: 'running', label: 'private' }],
+    kill: () => assert.fail('不应结束外部作业'),
+  };
+  await h.act('dispatch');
+  h.activations[0].finish({ stopReason: 'completed' });
+  await turn();
+  const closed = (await h.act('finish')).orchestration;
+  assert.equal(closed.phase, 'closed');
+  assert.deepEqual(closed.report.done, []);
+  assert.deepEqual(closed.report.returned, ['one']);
+  assert.deepEqual(closed.report.unfinished, ['one']);
+  assert.equal(closed.report.jobs[0].managed, false);
+  assert.ok(!JSON.stringify(closed).includes('private'));
+  assert.equal((await h.view()).orchestration.report.at, closed.report.at);
+  await assert.rejects(h.act('dispatch'), error('conflict'));
+  await assert.rejects(h.act('restore'), error('conflict'));
+  const next = (await h.act('reopen')).orchestration;
+  assert.equal(next.phase, 'ready');
+  assert.equal(next.generation, closed.generation + 1);
+  assert.equal(h.activations.length, 1);
+});
+
+test('F11 原根断点同时核对分支与索引，恢复失败不丢原断点', async t => {
+  const h = await fixture(t);
+  const git = join(h.root, '.git');
+  mkdirSync(git);
+  const write = (name, value) => writeFileSync(join(git, name), value);
+  write('HEAD', 'ref: refs/heads/main\n');
+  write('index', 'index-before');
+  const paused = (await h.act('freeze')).orchestration;
+  write('HEAD', 'ref: refs/heads/other\n');
+  await assert.rejects(h.act('restore'), error('conflict'));
+  write('HEAD', 'ref: refs/heads/main\n');
+  write('index', 'index-after');
+  await assert.rejects(h.act('restore'), error('conflict'));
+  assert.equal((await h.view()).orchestration.checkpoint.id, paused.checkpoint.id);
+  write('index', 'index-before');
+  assert.equal((await h.act('restore')).orchestration.generation, 2);
+});
+
+test('F12 指派应答丢失不能放开，原生成员确认终止后可接管，旧写始终被拒', async t => {
+  const h = await fixture(t);
+  const assign = h.ctx.agentTeams.updateTask;
+  h.ctx.agentTeams.updateTask = async (...args) => { await assign(...args); throw Error('response lost'); };
+  await h.act('dispatch', { role: 'implement' });
+  const row = (await h.view()).records[0];
+  assert.equal(row.status, 'uncertain');
+  assert.equal(row.committed, row.reserve);
+  const child = { id: row.child, parentId: h.lead.id, activity: 'running' };
+  h.ctx.subagents.listDescendants = async () => [child];
+  await assert.rejects(h.act('takeover'), error('conflict'));
+  h.ctx.agentTeams.updateTask = assign;
+  child.activity = 'inactive';
+  await h.act('takeover');
+  assert.equal(h.native.get(row.native).ownerId, h.lead.id);
+  const exec = { name: 'edit', agent: h.activations[0].agent, arguments: { file_path: 'source.js' } };
+  await assert.rejects(h.hooks.get('tools/execute')(exec, () => assert.fail('接管后不得写入')), error('conflict'));
+});
+
+test('F12 重启前写下控制意图，接管仍须查到原子项已停止',async t=>{
+  const h=await fixture(t);
+  await h.act('dispatch');
+  await h.act('pause');
+  const record=(await h.view()).records[0];
+  const disk=workspaceLedger(h.dshHome,h.root);
+  disk.update(d=>{d.coordination.records[0].control={token:'interrupted',action:'pause'};});
+  const child={id:record.child,parentId:h.lead.id,activity:'running'};
+  h.ctx.subagents.listDescendants=async()=>[child];
+  await assert.rejects(h.act('takeover'),error('conflict'));
+  child.activity='inactive';
+  await h.act('takeover');
+  assert.equal(disk.read().coordination.records[0].control,undefined);
+  assert.equal(h.native.get(record.native).ownerId,h.lead.id);
+});
+
+test('F14 控制意图未回读时收工只记待核，确认后再次清点即可封存', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch');
+  const gate = h.hold(h.ctx.agentTeams, 'updateTask');
+  const pausing = h.act('pause');
+  await gate.entered;
+  try {
+    const pending = (await h.act('finish')).orchestration;
+    assert.equal(pending.phase, 'pending');
+    assert.deepEqual(pending.report.unknown, [h.activations[0].agent.id]);
+    await assert.rejects(h.act('takeover'), error('conflict'));
+  } finally { gate.resume(); }
+  await pausing;
+  const closed = (await h.act('finish')).orchestration;
+  assert.equal(closed.phase, 'closed');
+  assert.deepEqual(closed.report.unknown, []);
+});
 
 test('A17 只读、取消、未确认、模型未获准和团队未开启时均不发布', async t => {
   const h = await fixture(t);
@@ -327,7 +664,8 @@ test('A17 活动中卸载会终止句柄并逆序卸载监听器，重新调用�
   assert.ok(h.removed.indexOf('session/event') < h.removed.indexOf('guard'));
   await assert.rejects(h.view(), error('cancelled'));
   await h.service.dispose();
-  assert.equal(h.removed.length, 4);
+  assert.ok(h.removed.indexOf('tools/pre-execute') < h.removed.indexOf('guard'));
+  assert.equal(h.removed.length, 5);
 });
 
 test('批量确认只对相同选中集有效，文件或配置变化使旧的单项确认失效', async t => {

@@ -582,6 +582,12 @@ function TiangongMainView({
     settingsController.ensureLoaded();
   }, [settingsController]);
 
+  // Only report committed main views. Never include session or workspace data.
+  React.useEffect(() => {
+    ctx.emit?.('tiangong-dsh/panel', true);
+    return () => { ctx.emit?.('tiangong-dsh/panel', false); };
+  }, [ctx]);
+
   const tabs = [
     { id: 'usage', label: t('tabs.usage') },
     { id: 'memory', label: t('tabs.memory') },
@@ -863,7 +869,7 @@ export function apply(ctx) {
       disposers.push(() => localeStore.dispose());
 
       disposers.push(registerTiangongLocale(ctx));
-      disposers.push(installTiangongStyles());
+      disposers.push(installTiangongStyles(state => ctx.emit?.('tiangong-dsh/styles',state)));
 
       const t = createTranslator(ctx);
 

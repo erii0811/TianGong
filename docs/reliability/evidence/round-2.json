@@ -1,0 +1,1026 @@
+{
+  "dateLocal": "2026-12-25",
+  "base": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+  "source": "isolated-copy",
+  "node": "v24.15.0",
+  "desktop": "0.3.0-rc.1",
+  "profile": "tgstage7",
+  "route": "tg-test/offline",
+  "livePaidModels": false,
+  "sha256": {
+    "host": "1554b99e7bee91e2ed955b4a893cd09412b62ca23ef3b018c95ad9352bd92c22",
+    "client": "9481d6e18db6a1badaaeecb79f67801b0923d0160a96d633a9dc3c3f26132226"
+  },
+  "matrix": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 440,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+    "revisions": [
+      71,
+      73
+    ]
+  },
+  "checks": {
+    "tests": 440,
+    "suites": 58,
+    "pass": 440,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "duration_ms": 24767.6882,
+    "upstreamVerified": 14,
+    "locales": 855
+  },
+  "strongPositive": {
+    "rootResumed": true,
+    "identityMatched": true,
+    "scopes": 1,
+    "availableScopes": 1,
+    "pause": {
+      "paused": true,
+      "reassigned": true,
+      "sameTask": true
+    },
+    "evidence": {
+      "persistence": true,
+      "child": true,
+      "paired": true,
+      "numbered": true,
+      "meta": true,
+      "directLogged": false,
+      "loggedTest": true
+    },
+    "proof": {
+      "review": null,
+      "read": 1,
+      "eligible": true,
+      "release": false
+    },
+    "accepted": true,
+    "distinctActors": true,
+    "passed": 1,
+    "expiredOnReopen": true,
+    "skills": {
+      "available": true,
+      "mounted": true,
+      "clean": true
+    },
+    "project": [
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ],
+      [
+        "freeze",
+        "paused"
+      ],
+      [
+        "restore",
+        "running"
+      ],
+      [
+        "finish",
+        "closed"
+      ],
+      [
+        "reopen",
+        "ready"
+      ]
+    ],
+    "handoff": [
+      {
+        "accepted": 1,
+        "localOnly": 0,
+        "unfinished": 0,
+        "inventory": "absent"
+      },
+      {
+        "accepted": 0,
+        "localOnly": 1,
+        "unfinished": 1,
+        "inventory": "absent"
+      }
+    ],
+    "revision": 69,
+    "cache": {
+      "cold": {
+        "elapsedMs": 282.85,
+        "cacheHits": 0,
+        "cacheMisses": 1157,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010
+      },
+      "hot": {
+        "elapsedMs": 4.71,
+        "cacheHits": 1157,
+        "cacheMisses": 0,
+        "cacheErrors": 0,
+        "cacheSource": "sessionProjectionCache",
+        "fallbackSessions": 1010
+      },
+      "sampleTokens": 15150
+    },
+    "storage": "storageDomain"
+  },
+  "uiAndRestart": [
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "scopes": 1,
+      "availableScopes": 2,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 71,
+      "cache": {
+        "cold": {
+          "elapsedMs": 113.31,
+          "cacheHits": 1158,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "hot": {
+          "elapsedMs": 3.67,
+          "cacheHits": 1161,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    },
+    {
+      "rootResumed": true,
+      "identityMatched": true,
+      "scopes": 1,
+      "availableScopes": 2,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "restored": true,
+      "pause": {
+        "paused": true,
+        "reassigned": true,
+        "sameTask": true
+      },
+      "evidence": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false
+      },
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "skills": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "project": [
+        [
+          "freeze",
+          "paused"
+        ],
+        [
+          "restore",
+          "running"
+        ],
+        [
+          "finish",
+          "closed"
+        ],
+        [
+          "reopen",
+          "ready"
+        ]
+      ],
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "revision": 73,
+      "cache": {
+        "cold": {
+          "elapsedMs": 119.54,
+          "cacheHits": 1162,
+          "cacheMisses": 3,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "hot": {
+          "elapsedMs": 3.79,
+          "cacheHits": 1165,
+          "cacheMisses": 0,
+          "cacheErrors": 0,
+          "cacheSource": "sessionProjectionCache",
+          "fallbackSessions": 1010
+        },
+        "sampleTokens": 15150
+      },
+      "storage": "storageDomain"
+    }
+  ],
+  "rollback": {
+    "rollback": true,
+    "reupgrade": true,
+    "backend": "json-file",
+    "receipts": 2,
+    "memories": 3,
+    "settings": true,
+    "checkpoint": true,
+    "interruptedBeforeStart": true,
+    "interruptedAfterStart": true,
+    "automaticReplay": false,
+    "explicitTakeover": true,
+    "host": "fixture",
+    "cleaned": true
+  },
+  "releaseApproved": false,
+  "performance": {
+    "trend": {
+      "stage2MedianPercent": 83.63966528428767,
+      "previousMedianPercent": 10.164012709607684,
+      "stage2AllBatchesOver80": true,
+      "stage2Equivalent": false,
+      "previousEquivalent": false,
+      "commonMedianPercent": 17.826064917290417,
+      "memoryOverBudget": false,
+      "reviewRegression": false
+    },
+    "version": {
+      "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+      "stage2": "d70da4577ac90fe524a3b18b8a5097fde77fc03415c2e41068906021acb70bc8",
+      "previous": "16fbc835c4010fdb5df1bfd1920d29f5aacaa3c32cc9bd1891445ae9963c0385",
+      "source": "4744bae994567c589264b54cba0e5c2de288dcde435f82ad4875c51b29728922"
+    },
+    "memory": [
+      {
+        "n": 0,
+        "reads": 0,
+        "ms": 3.12
+      },
+      {
+        "n": 10,
+        "reads": 3,
+        "ms": 12.3
+      },
+      {
+        "n": 100,
+        "reads": 3,
+        "ms": 9
+      },
+      {
+        "n": 1000,
+        "reads": 3,
+        "ms": 10.67,
+        "hot": [
+          10.08,
+          9.24,
+          9.41,
+          19.05,
+          9.5,
+          8.68,
+          11.26,
+          9.63,
+          8.32,
+          10.04,
+          9.31,
+          8.64,
+          8.94,
+          9.18,
+          11.46,
+          10.21,
+          8.73,
+          9.15,
+          9.02,
+          8.6,
+          9.56,
+          8.34,
+          10.19,
+          8.94,
+          9.91,
+          8.81,
+          8.42,
+          7.81,
+          8.02,
+          8.89,
+          8.67
+        ],
+        "p50": 9.15,
+        "p95": 11.46,
+        "p99": 19.05
+      }
+    ],
+    "usage1000": [
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "cold",
+        "lists": 1,
+        "checks": 1000,
+        "reads": 1000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 15.15,
+        "cpuMs": 32,
+        "tokens": 1600000
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "hot",
+        "lists": 0,
+        "checks": 0,
+        "reads": 0,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 4.39,
+        "cpuMs": 0,
+        "tokens": 1600000
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "one",
+        "lists": 0,
+        "checks": 1,
+        "reads": 1,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 3.93,
+        "cpuMs": 31,
+        "tokens": 1600001
+      },
+      {
+        "size": 1000,
+        "native": true,
+        "mode": "refresh",
+        "lists": 1,
+        "checks": 1000,
+        "reads": 1000,
+        "writes": 0,
+        "bytes": 0,
+        "ms": 8.91,
+        "cpuMs": 0,
+        "tokens": 1600001
+      }
+    ],
+    "guards": {
+      "stage2": [
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 62.511,
+            "p95": 68.936,
+            "p99": 70.595
+          },
+          "afterMs": {
+            "p50": 9.557,
+            "p95": 12.851,
+            "p99": 13.409
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 61.126,
+            "p95": 68.771,
+            "p99": 69.246
+          },
+          "afterMs": {
+            "p50": 10,
+            "p95": 13.112,
+            "p99": 14.04
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2867
+          },
+          "beforeMs": {
+            "p50": 61.979,
+            "p95": 68.054,
+            "p99": 71.917
+          },
+          "afterMs": {
+            "p50": 10.38,
+            "p95": 13.394,
+            "p99": 13.845
+          }
+        }
+      ],
+      "previous": [
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 10.889,
+            "p95": 14.353,
+            "p99": 16.929
+          },
+          "afterMs": {
+            "p50": 9.783,
+            "p95": 14.071,
+            "p99": 14.29
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 10.692,
+            "p95": 14.651,
+            "p99": 17.608
+          },
+          "afterMs": {
+            "p50": 10.139,
+            "p95": 12.68,
+            "p99": 13.246
+          }
+        },
+        {
+          "tools": 2304,
+          "rounds": 31,
+          "asks": 24,
+          "denials": 264,
+          "outputsMatched": false,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 11.309,
+            "p95": 15.404,
+            "p99": 15.592
+          },
+          "afterMs": {
+            "p50": 9.48,
+            "p95": 14.004,
+            "p99": 16.232
+          }
+        }
+      ],
+      "common": [
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 6.079,
+            "p95": 8.431,
+            "p99": 9.85
+          },
+          "afterMs": {
+            "p50": 5.022,
+            "p95": 8.747,
+            "p99": 10.402
+          }
+        },
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 5.918,
+            "p95": 9.266,
+            "p99": 10.229
+          },
+          "afterMs": {
+            "p50": 4.863,
+            "p95": 7.677,
+            "p99": 10.671
+          }
+        },
+        {
+          "tools": 1920,
+          "rounds": 31,
+          "asks": 0,
+          "denials": 0,
+          "outputsMatched": true,
+          "classifierChecks": {
+            "commands": 3600,
+            "diagnostics": 560,
+            "differences": 2697
+          },
+          "beforeMs": {
+            "p50": 6.36,
+            "p95": 8.55,
+            "p99": 8.978
+          },
+          "afterMs": {
+            "p50": 5.131,
+            "p95": 7.693,
+            "p99": 10.668
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "files": {
+      "check-new.log": "a21a3593603980aecf3e7780b0abb8902dd22e18696939d3446aa478d3766874",
+      "faults.json": "b617291e104b65cb4cf6f07d7d2a08f11e88b21ae3cc7b602965778277e1e8b8",
+      "report-new.log": "489f43d4eb0f2331e51d516f47bcd9f5973b460446bb94736f3f0251a8ffc7a7",
+      "index-bench.log": "a2e6c3e9b82e71f2509412a95709bd45f39f2cf358bc33d109e1b4c45e486173",
+      "cycle.log": "4ca7273ebf77f842d450a76ad21feed7a01f7b9951eb3707c65ffab40f94c6ce",
+      "rollback-new.log": "fb5e0d8892bb18bcab35aa36ed5594732a9d70a6d11e2f8dccdac8747de8f96a",
+      "perf-new.log": "f550a5a4c1238ad54fca33670ab8c10b0c5888793e818c52eb21d6a48592e460",
+      "round2-native.log": "9b1ffdaac0a996102ad117180e7286b17f855e4484c2c03cf69be540cafb7d4c",
+      "packed-native.log": "9b1ffdaac0a996102ad117180e7286b17f855e4484c2c03cf69be540cafb7d4c",
+      "positive.log": "1507640ec881bbbe9a6f2162d30907ef2ddd8aa31503633bbb1ef0a4b88a4111",
+      "new1.log": "c85329a076dd3cb12d545e616a37201053ecb8e5acdd66f5f70dfcd6d21ff931",
+      "new2.log": "741c73e9e48891bb948cfd8a54705bc9afe1a4ba2155dd224c10d555538449ba"
+    },
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+    "profile": "tgstage8",
+    "approvalAndTransfer": [
+      {
+        "action": "start",
+        "persisted": true,
+        "commit": true,
+        "published": false,
+        "masked": true,
+        "denied": true,
+        "duplicate": true,
+        "same": true,
+        "approval": true,
+        "idle": true,
+        "jobs": true
+      },
+      {
+        "action": "baseline",
+        "wrote": true,
+        "conflict": false,
+        "noTicket": false
+      },
+      {
+        "action": "reject",
+        "asked": 1,
+        "logged": true,
+        "decisions": 1,
+        "decision": "rejected",
+        "success": false,
+        "denied": true
+      },
+      {
+        "commits": 0
+      },
+      {
+        "action": "permit",
+        "asked": 1,
+        "logged": true,
+        "decisions": 1,
+        "decision": "allowed-once",
+        "success": true,
+        "denied": false
+      },
+      {
+        "commits": 1
+      },
+      {
+        "action": "reuse",
+        "asked": 0,
+        "logged": false,
+        "decisions": 0,
+        "success": false,
+        "denied": true
+      },
+      {
+        "commits": 1
+      },
+      {
+        "action": "receipt",
+        "valid": true,
+        "call": 33,
+        "result": 38
+      },
+      {
+        "phase": "paused",
+        "enabled": true
+      },
+      {
+        "action": "old",
+        "denied": true,
+        "unchanged": true
+      },
+      {
+        "transfer": true,
+        "generation": 3,
+        "duplicates": 0,
+        "masked": true
+      },
+      {
+        "action": "restart",
+        "restored": true
+      },
+      {
+        "action": "stale",
+        "denied": true,
+        "unchanged": true
+      },
+      {
+        "action": "child",
+        "ready": true
+      },
+      {
+        "child": "returned"
+      },
+      {
+        "action": "readback",
+        "reads": 1
+      },
+      {
+        "reconnected": true,
+        "closed": true
+      },
+      {
+        "closedRestart": true,
+        "reopened": true
+      },
+      {
+        "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+        "nativeApproval": true,
+        "answerer": "scripted",
+        "human": false
+      }
+    ],
+    "unpackedResultsMatch": true,
+    "lifecycle": {
+      "stages": [
+        {
+          "stage": 0,
+          "backend": "storageDomain",
+          "pinned": true,
+          "unchanged": true,
+          "host": "2e491d99e0d0fb974db574d94a5fa1ae56436c2c5b3738f84fc266b4824bc8c7"
+        },
+        {
+          "stage": 1,
+          "backend": "storageDomain",
+          "pinned": true,
+          "unchanged": true,
+          "host": "1554b99e7bee91e2ed955b4a893cd09412b62ca23ef3b018c95ad9352bd92c22"
+        },
+        {
+          "stage": 2,
+          "backend": "storageDomain",
+          "pinned": true,
+          "unchanged": true,
+          "host": "2e491d99e0d0fb974db574d94a5fa1ae56436c2c5b3738f84fc266b4824bc8c7"
+        },
+        {
+          "stage": 3,
+          "backend": "storageDomain",
+          "pinned": true,
+          "unchanged": true,
+          "host": "1554b99e7bee91e2ed955b4a893cd09412b62ca23ef3b018c95ad9352bd92c22"
+        }
+      ],
+      "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+      "cycles": 20,
+      "storageDomain": true,
+      "restarts": 3,
+      "tools": [
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0,
+        10,
+        0
+      ]
+    }
+  },
+  "staged": {
+    "signature": "171bf78b6b56c75de8c53b416dc245497e5d6bff002ae31238f1417af135644e",
+    "prior": "3718f004475ac99fa6a5d4f51b41cad7ce965a151958c7f38966f20a1593523f",
+    "results": [
+      {
+        "size": 0,
+        "cold": {
+          "current": {
+            "ms": 104.65050000000002,
+            "cpu": 16000,
+            "rss": 64180224
+          },
+          "previous": {
+            "ms": 273.93690000000004,
+            "cpu": 0,
+            "rss": 61849600
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 110.05,
+          "p95": 118.88,
+          "p99": 122.12,
+          "nodeCpuUs": 172000,
+          "peakRss": 62427136
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 268.73,
+          "p95": 282.48,
+          "p99": 294.97,
+          "nodeCpuUs": 500000,
+          "peakRss": 62443520
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 1,
+        "cold": {
+          "current": {
+            "ms": 222.1232,
+            "cpu": 31000,
+            "rss": 62758912
+          },
+          "previous": {
+            "ms": 280.42479999999887,
+            "cpu": 15000,
+            "rss": 62758912
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 221.46,
+          "p95": 243.93,
+          "p99": 245.52,
+          "nodeCpuUs": 579000,
+          "peakRss": 63254528
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 277.47,
+          "p95": 292.16,
+          "p99": 292.88,
+          "nodeCpuUs": 562000,
+          "peakRss": 63090688
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 100,
+        "cold": {
+          "current": {
+            "ms": 288.19520000000193,
+            "cpu": 32000,
+            "rss": 63119360
+          },
+          "previous": {
+            "ms": 300.79320000000007,
+            "cpu": 15000,
+            "rss": 63221760
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 276,
+          "p95": 372.44,
+          "p99": 429.14,
+          "nodeCpuUs": 626000,
+          "peakRss": 69795840
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 309.66,
+          "p95": 334.34,
+          "p99": 337.86,
+          "nodeCpuUs": 796000,
+          "peakRss": 69795840
+        },
+        "indexUnchanged": true
+      },
+      {
+        "size": 1000,
+        "cold": {
+          "current": {
+            "ms": 700.2088000000003,
+            "cpu": 140000,
+            "rss": 70385664
+          },
+          "previous": {
+            "ms": 495.5893999999971,
+            "cpu": 63000,
+            "rss": 70561792
+          }
+        },
+        "current": {
+          "samples": 24,
+          "p50": 502.21,
+          "p95": 535.03,
+          "p99": 644.34,
+          "nodeCpuUs": 1046000,
+          "peakRss": 114221056
+        },
+        "previous": {
+          "samples": 24,
+          "p50": 465.8,
+          "p95": 518.1,
+          "p99": 541.73,
+          "nodeCpuUs": 1360000,
+          "peakRss": 114401280
+        },
+        "indexUnchanged": true
+      }
+    ],
+    "withinBudget": true
+  },
+  "package": {
+    "name": "erii0811-tiangong-dsh-0.2.0-alpha.1.tgz",
+    "sha256": "0016a070e8c9dfd9ebcba06067277ef93d8891f0c53c488032697224281189fe",
+    "bytes": 1004834,
+    "verifiedFiles": 107
+  }
+}

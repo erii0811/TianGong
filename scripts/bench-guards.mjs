@@ -15,6 +15,9 @@ const reference = resolve(process.argv[2] || resolve(root, '../stage2'));
 const sessions = Number(process.argv[3] || 96);
 const rounds = Number(process.argv[4] || 9);
 const candidateDir = resolve(process.argv[5] || root);
+const commonOnly = process.argv[6] === '--common';
+const strict = code => typeof code.safety.recheckCommit === 'function';
+const equivalent = (a,b) => a.modern===b.modern && strict(a)===strict(b);
 const warmups = 3;
 assert.ok(Number.isSafeInteger(sessions) && sessions > 0 && Number.isSafeInteger(rounds) && rounds > 0);
 
@@ -41,7 +44,21 @@ function compareClassifiers(a, b) {
         for (const fn of ['classifyDangerousToolCall', 'isGitCommitToolCall', 'evaluatePreExecuteGuard']) {
           const left = a.safety[fn](exec, options);
           const right = b.safety[fn](exec, options);
-          if (fn === 'evaluatePreExecuteGuard' && a.modern !== b.modern) {
+          if (fn==='evaluatePreExecuteGuard' && strict(a)!==strict(b)) {
+            if (!isDeepStrictEqual(left,right)) {
+              differences++;
+              const [old,current] = strict(b)?[left,right]:[right,left];
+              const danger=b.safety.classifyDangerousToolCall(exec);
+              if (danger) {
+                assert.equal(current.category,danger.category);
+                assert.equal(current.kind,danger.category==='dangerous_git'?'ask':'deny');
+                if (old.kind==='deny') assert.equal(current.kind,'deny');
+              } else {
+                assert.equal(old.category,'commit_review');
+                assert.equal(current.kind,'allow');
+              }
+            }
+          } else if (fn === 'evaluatePreExecuteGuard' && a.modern !== b.modern) {
             if (!isDeepStrictEqual(left, right)) {
               differences++;
               const [old, current] = a.modern ? [right, left] : [left, right];
@@ -124,6 +141,7 @@ function fixture(i) {
   pwsh('git diff --check');
   tool('read', { file_path: 'README.md' });
   pwsh('git diff --stat');
+  if (commonOnly) return events;
   start(2, '核查清理步骤和提交前检查。');
   send('user/message', { source: { kind: 'other', form: 'notice' }, content: text('#allow-danger') });
   switch (i % 4) {
@@ -139,7 +157,8 @@ function fixture(i) {
   return events;
 }
 
-async function run(mount, modern) {
+async function run(mount, code) {
+  const {modern}=code;
   const hooks = await mount();
   try {
     const events = Array.from({ length: sessions }, (_, i) => fixture(i));
@@ -170,8 +189,14 @@ async function run(mount, modern) {
       ids.add(notice.id);
       return [decision, { ...post, additionalContexts: [prior, { ...notice, id: '<uuid>' }] }];
     });
-    assert.equal(asks, modern ? Math.floor(sessions / 4) : 2 * sessions);
-    assert.equal(denials, modern ? sessions - Math.floor(sessions / 4) : 0);
+    assert.equal(asks, commonOnly?0:modern ? Math.floor(sessions / 4) : 2 * sessions);
+    assert.equal(denials, commonOnly?0:modern ? (strict(code)?3:1)*sessions - Math.floor(sessions / 4) : 0);
+    if (!commonOnly && strict(code)) for (let i=0;i<sessions;i++) {
+      const last=outputs.slice(i*24+20,i*24+24).map(([d])=>d);
+      assert.deepEqual(last.map(d=>d.kind),[i%4===3?'ask':'deny','allow','deny','deny']);
+      assert.match(last[2].reason,/无法确定本次提交范围/);
+      assert.match(last[3].reason,/递归强删/);
+    }
     assert.equal(ids.size, 2 * sessions);
     return { ms, outputs, counts: { tools: results.length, asks, denials, notices: ids.size } };
   } finally {
@@ -188,9 +213,9 @@ const after = [];
 let counts;
 for (let i = 0; i < rounds + warmups; i++) {
   const [a, b] = i % 2 === 0
-    ? [await run(baseline, original.modern), await run(candidate, updated.modern)]
-    : [await run(candidate, updated.modern), await run(baseline, original.modern)].reverse();
-  if (original.modern === updated.modern) assert.deepEqual(b.outputs, a.outputs);
+    ? [await run(baseline, original), await run(candidate, updated)]
+    : [await run(candidate, updated), await run(baseline, original)].reverse();
+  if (commonOnly || equivalent(original, updated)) assert.deepEqual(b.outputs, a.outputs);
   else assert.deepEqual(b.outputs.map(pair => pair[1]), a.outputs.map(pair => pair[1]));
   counts = b.counts;
   if (i >= warmups) {
@@ -206,6 +231,6 @@ const baselineMs = median(before);
 const candidateMs = median(after);
 const classifierChecks = compareClassifiers(original, updated);
 console.log(JSON.stringify({
-  sessions, rounds, warmups, ...counts, classifierChecks, equivalent: original.modern === updated.modern, baselineMs, candidateMs,
+  sessions, rounds, warmups, ...counts, classifierChecks, equivalent: equivalent(original,updated), commonOnly, baselineMs, candidateMs,
   reductionPercent: 100 * (1 - candidateMs / baselineMs), before, after,
 }, null, 2));

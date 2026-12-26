@@ -1,0 +1,103 @@
+{
+  "scope": "pilot-only",
+  "production": false,
+  "release": false,
+  "earlierBuild": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "build": "4305ff0ec22c1d1396a4e3c943de0e0369767857a6aee4b89d0723006a438fb1",
+    "environment": "c9f9ae45b4dec000d1bd9d4244085814ac8aaa5fb6a864fc541ba2e52e3489e4",
+    "tests": 468,
+    "matrix": {
+      "rows": 106,
+      "counts": {
+        "契约": 48,
+        "实录": 4,
+        "实机": 20,
+        "替代": 26,
+        "受限": 5,
+        "可选": 3
+      },
+      "passed": 468,
+      "linkedTests": 200,
+      "profile": "tgstage7",
+      "signature": "4305ff0ec22c1d1396a4e3c943de0e0369767857a6aee4b89d0723006a438fb1",
+      "revisions": [
+        5,
+        7
+      ]
+    },
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "desktopClean": true,
+    "native": {
+      "controls": 1,
+      "interruptions": 4,
+      "recovered": 2,
+      "uncertain": 2
+    },
+    "disposition": "superseded-version-conflict"
+  },
+  "interruptedObserver": {
+    "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+    "host": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+    "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+    "version": "0.2.0-alpha.2",
+    "build": "7cfb25619659a9a693b42b49e953961df86e0ecd2e03c632b6b6182d74934ba7",
+    "environment": "2d07cfbbdf4984bdd21b7ff064f70c378f725f5efd990650aef7d6694d87186a",
+    "wrapperSHA256": "34508332291cad9657f19ac04aeaa3e387cbef23470c6722067ed6c17683c418",
+    "launcherLogSHA256": "1588adc6d1f36c5452406ddd6944ea975372dfb75b47134ac6ac3b1b5fa7f786",
+    "launcherOnly": [
+      {
+        "killMs": 175010,
+        "primaryKilled": true,
+        "finished": true,
+        "idle": true,
+        "protocolSame": true
+      },
+      {
+        "killMs": 19964,
+        "primaryKilled": true,
+        "finished": true,
+        "idle": true,
+        "protocolSame": true
+      },
+      {
+        "killMs": 18865,
+        "primaryKilled": true,
+        "finished": true,
+        "idle": true,
+        "protocolSame": true
+      }
+    ],
+    "observedError": "Int32 overflow converting a negative elapsed time",
+    "observedMilliseconds": -13442760038927.967,
+    "exactHandle": "undetermined",
+    "independentExitRecord": false,
+    "processesAfter": 0,
+    "usedForAcceptance": false,
+    "disposition": "retain-failure-and-repeat-with-new-build"
+  },
+  "rollbackProbe": {
+    "script": "verify-rollback.mjs",
+    "previous": "0.2.0-alpha.1",
+    "result": "baseline-223",
+    "reason": "phase-four fixture expected no coordinate method",
+    "accepted": false,
+    "matchingFixture": "phase-four",
+    "serviceSHA256": "7d544544f8fdf72cf17224996f66f7a93493fd3a87e046d2c5debe2f58512e7c",
+    "separateNativeTest": "validate-delivery.mjs"
+  },
+  "archivedPilotHashes": {
+    "candidate-round-7.json": "50fd7c8528280f08121635b0b62bef24e60da30cd3493ee9ff7ba8d32d2bc739",
+    "channels-round-7.json": "b0436f389e2e61194776b6ebfc489b465e8061ce3090a3e367634c5c3ba15a47",
+    "checks-round-7.json": "7df6a2b639ded0e843b87f5c2c15e11f2e3c69ed4cb3b8509bfdb524b8d2122f",
+    "deployment-round-7.json": "2d07cfbbdf4984bdd21b7ff064f70c378f725f5efd990650aef7d6694d87186a",
+    "faults-round-7.json": "70529a94a7b7a1adf6ce047a0325f9091f034511fb879bb27f928519271c29b9",
+    "windows-entries-round-7.json": "a8f9f2d2f2b61f5e73cf85ef90935f6a7282e13dda429e611c743c898c0459ec"
+  }
+}

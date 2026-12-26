@@ -1,0 +1,37 @@
+{
+  "failedPreparations": [
+    "workspace-registration-missing",
+    "synthetic-sessions-missing"
+  ],
+  "freshProfile": true,
+  "rows": [
+    {
+      "build": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+      "rootResumed": true,
+      "identityMatched": true,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "revision": 5,
+      "restored": false,
+      "fallback": 1010,
+      "tokens": 15150
+    },
+    {
+      "build": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+      "rootResumed": true,
+      "identityMatched": true,
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "revision": 7,
+      "restored": true,
+      "fallback": 1010,
+      "tokens": 15150
+    }
+  ]
+}

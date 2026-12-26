@@ -272,21 +272,32 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
     return { raw, normalized, projectDir };
   };
 
-  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false, memory = getMemorySettings(activeStore) } = {}) => {
+  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false, memory = getMemorySettings(activeStore), reminderFields } = {}) => {
     const wsInfo = resolveEffectiveWorkspace(workspaceRoot);
     const legacyMounted = Boolean(memory.mountLegacyTiangong);
     const legacyPathSetting = String(memory.legacyTiangongPath || '');
     const legacyPath = resolveLegacyMemoryDir(legacyPathSetting);
 
     const globalDir = resolveGlobalMemoryDir({ dshHome, create: false });
+    const readMeta = createMetaReader(activeStore, wsInfo.normalized || wsInfo.raw);
+    // Only native entries have reminder metadata. Filter before reading Markdown. Avoid
+    // assigning a display number from a partial list (unrelated entries can remap IDs).
+    let partial = false;
+    const select = reminderFields ? key => {
+      const meta=readMeta({key});
+      if (!meta?.disabled && reminderFields.some(field=>meta?.triggers?.[field]?.length)) return true;
+      partial=true;
+      return false;
+    } : null;
     const nativeProject = wsInfo.projectDir
-      ? sortSourceRecordsDeterministically(listRootMemories(wsInfo.projectDir, 'project'))
+      ? sortSourceRecordsDeterministically(listRootMemories(wsInfo.projectDir, 'project',select))
       : [];
-    const nativeGlobal = sortSourceRecordsDeterministically(listRootMemories(globalDir, 'global'));
+    const nativeGlobal = sortSourceRecordsDeterministically(listRootMemories(globalDir, 'global',select));
 
     let legacyProject = [];
     let legacyGlobal = [];
-    if (legacyMounted || forceIncludeLegacy) {
+    if (reminderFields && legacyMounted) partial=true;
+    if (!reminderFields && (legacyMounted || forceIncludeLegacy)) {
       const legacyAll = readLegacyMemories({
         legacyPath: legacyPathSetting,
         workspaceRoot: wsInfo.normalized || wsInfo.raw,
@@ -299,13 +310,12 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
     const orderedRaw = [...nativeProject, ...nativeGlobal, ...legacyProject, ...legacyGlobal];
     const rawByKey = new Map(orderedRaw.map((rec) => [rec.key, rec]));
     const assignedIds = assignDeterministicIds(orderedRaw);
-    const readMeta = createMetaReader(activeStore, wsInfo.normalized || wsInfo.raw);
 
     const items = orderedRaw.map((rec) => {
       const meta = readMeta(rec);
       return redactMemoryRecord({
         ...rec,
-        id: assignedIds.get(rec.key),
+        id: partial ? null : assignedIds.get(rec.key),
         pinned: !rec.readOnly && Boolean(meta?.pinned),
         disabled: !rec.readOnly && Boolean(meta?.disabled),
         triggers: !rec.readOnly && meta?.triggers
@@ -458,12 +468,12 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       }
     },
 
-    async listActiveForDelivery({ workspaceRoot } = {}) {
+    async listActiveForDelivery({ workspaceRoot, reminderFields } = {}) {
       await ensureReady();
       if (activeStore?.readOnly) return [];
       const memory = getMemorySettings(activeStore);
       if (memory.enabled === false) return [];
-      const loaded = loadAggregated(workspaceRoot, { memory });
+      const loaded = loadAggregated(workspaceRoot, { memory, reminderFields });
       return loaded.items
         .filter((item) => !item.disabled)
         .sort(compareMemoryDeliveryPriority)
@@ -576,7 +586,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       return { items, total: scored.length };
     },
 
-    async save(rawInput) {
+    async save(rawInput, { verifyWrite, prepareWrite, afterWrite } = {}) {
       await ensureReady();
       const input = validateSaveInput(rawInput);
 
@@ -652,7 +662,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
           origin: 'tiangong-dsh',
           createdMs: nowMs,
           updatedMs: nowMs,
-        });
+        }, { verifyWrite, prepareWrite, afterWrite });
 
         const createdMetaKey = resolveMemoryMetaKey(created.key, effectiveWs);
         if (createdMetaKey) {
@@ -676,7 +686,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       });
     },
 
-    async update(rawInput) {
+    async update(rawInput, { verifyWrite, prepareWrite, afterWrite } = {}) {
       await ensureReady();
       const { id, key, patch, expectedHash } = validateUpdateInput(rawInput);
 
@@ -735,7 +745,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
             target.scope,
             rawRecord,
             { ...contentPatch, updatedMs: nowMs },
-            { expectedHash },
+            { expectedHash, verifyWrite: () => verifyWrite?.(target), prepareWrite, afterWrite },
           );
         } else if (expectedHash && target.contentHash && target.contentHash !== expectedHash) {
           throw createMemoryError(MEMORY_ERROR_CODES.CONFLICT, 'Memory file hash mismatch.', {
@@ -764,7 +774,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       });
     },
 
-    async forget({ id, key, workspaceId, workspaceRoot, reason = '' } = {}, { expectedHash, verifyDeletion } = {}) {
+    async forget({ id, key, workspaceId, workspaceRoot, reason = '' } = {}, { expectedHash, verifyDeletion, afterDelete } = {}) {
       await ensureReady();
       const cleanKey = typeof key === 'string' && key.trim() ? stripControlAndBidi(key).trim() : '';
       const numId = parsePositiveId(id);
@@ -808,6 +818,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
         if (forgetMetaKey) {
           await activeStore.deleteMemoryMeta(forgetMetaKey);
         }
+        if (result.deleted) afterDelete?.();
 
         return {
           deleted: true,

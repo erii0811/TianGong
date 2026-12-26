@@ -1,0 +1,182 @@
+{
+  "signature": "93d687f87790aea19d6667d413210e1ada60e0896146568b73ed75b22914921b",
+  "hostBuild": "39852e5571b1f97ca9b1bfcc9f7bcc9fa274b2c4b1853c7414db01c82635cc48",
+  "level": "desktop-bundled-host",
+  "gui": false,
+  "provider": "offline",
+  "approval": "scripted",
+  "rows": [
+    {
+      "boundary": "control",
+      "kind": "control",
+      "status": "PASS",
+      "baselineWrites": 1,
+      "before": {
+        "state": "committed",
+        "generation": 3,
+        "sessions": 3,
+        "materializedAtRegistration": false
+      },
+      "interrupted": false,
+      "lookup": {
+        "listed": 1,
+        "persisted": true,
+        "materialized": true
+      },
+      "generation": 3,
+      "state": "committed",
+      "signedAck": true,
+      "replays": 2,
+      "childReads": 1,
+      "commits": 1,
+      "outcome": {
+        "closed": true,
+        "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+        "spent": 1536,
+        "budget": {
+          "reserve": 3200,
+          "committed": 1536,
+          "available": 27264
+        },
+        "childReads": 1
+      },
+      "creates": 1,
+      "resumes": 1,
+      "oldAttempts": 2,
+      "forbiddenWrites": 0,
+      "signedLedger": true,
+      "cleaned": true,
+      "elapsedMs": 12091
+    },
+    {
+      "boundary": "B08",
+      "kind": "uncertain",
+      "status": "PASS",
+      "baselineWrites": 1,
+      "transport": "ECONNRESET",
+      "barrier": "registered-before-create-return",
+      "before": {
+        "state": "issued",
+        "generation": 2,
+        "sessions": 3,
+        "materializedAtRegistration": false
+      },
+      "interrupted": true,
+      "lookup": {
+        "listed": 0,
+        "persisted": false,
+        "materialized": false
+      },
+      "generation": 2,
+      "state": "issued",
+      "effect": "uncertain",
+      "replays": 2,
+      "commits": 1,
+      "creates": 1,
+      "resumes": 0,
+      "oldAttempts": 2,
+      "forbiddenWrites": 0,
+      "signedLedger": true,
+      "cleaned": true,
+      "elapsedMs": 11524
+    },
+    {
+      "boundary": "B08-flush",
+      "kind": "recover",
+      "status": "FAIL",
+      "baselineWrites": 1,
+      "transport": "ECONNRESET",
+      "barrier": "registered-before-create-return",
+      "before": {
+        "state": "issued",
+        "generation": 2,
+        "sessions": 3,
+        "materializedAtRegistration": true
+      },
+      "interrupted": true,
+      "stage": "startup",
+      "line": null,
+      "elapsedMs": 9801
+    },
+    {
+      "boundary": "B09",
+      "kind": "recover",
+      "status": "PASS",
+      "baselineWrites": 1,
+      "transport": "ECONNRESET",
+      "barrier": "committed-before-http-headers",
+      "before": {
+        "state": "committed",
+        "generation": 3,
+        "sessions": 3,
+        "materializedAtRegistration": false
+      },
+      "interrupted": true,
+      "lookup": {
+        "listed": 1,
+        "persisted": true,
+        "materialized": true
+      },
+      "generation": 3,
+      "state": "committed",
+      "signedAck": true,
+      "replays": 2,
+      "childReads": 1,
+      "commits": 1,
+      "outcome": {
+        "closed": true,
+        "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+        "spent": 1536,
+        "budget": {
+          "reserve": 3200,
+          "committed": 1536,
+          "available": 27264
+        },
+        "childReads": 1
+      },
+      "creates": 1,
+      "resumes": 1,
+      "oldAttempts": 2,
+      "forbiddenWrites": 0,
+      "signedLedger": true,
+      "cleaned": true,
+      "elapsedMs": 11480
+    },
+    {
+      "boundary": "B04",
+      "kind": "uncertain",
+      "status": "PASS",
+      "baselineWrites": 1,
+      "approval": {
+        "asked": 19,
+        "decided": 20
+      },
+      "interrupted": true,
+      "barrier": "spent-before-tool-body",
+      "commits": 0,
+      "spent": true,
+      "effect": "uncertain",
+      "unresolved": 2,
+      "repeatedApprovals": 0,
+      "signedLedger": true,
+      "cleaned": true,
+      "elapsedMs": 11921
+    }
+  ],
+  "nonce": "0fa8fbfaf9590c7f97eafe20d0b56dfce8991a3bbdb87c3c175a124a3a32500b",
+  "artifact": "6244ac1564ffed7e81ddb6bd478449a560e0b953f8e7aaa608c62aaf1f58ae50",
+  "client": "86ea3e36242e50fac7060d48a6e08718cec9de8de2efe52a9ccb0a6a2b67c444",
+  "environment": "99fc8c4760e027a2c1c712c1298f7ffbe186de256cbfe3560df256927c3212c8",
+  "runtime": {
+    "node": "v24.22.3",
+    "dsh": "0.3.0-rc.1"
+  },
+  "stable": true,
+  "ok": false,
+  "summary": {
+    "controls": 1,
+    "interruptions": 3,
+    "recovered": 1,
+    "uncertain": 2
+  }
+}

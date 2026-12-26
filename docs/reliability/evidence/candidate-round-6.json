@@ -1,0 +1,55 @@
+{
+  "kind": "unsigned-lab-inventory",
+  "verified": false,
+  "release": false,
+  "candidate": {
+    "artifact": "09062592ef76de9b3c1ab3ab4f1b4aac8696fb82c5738216769880672ad83f78",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "2511a6d5631bb7a0ddb60deb00b8e01d62d3f3ce786a7799e92c85726c328912",
+    "version": "0.2.0-alpha.1",
+    "build": "44ed9927776a5980db44aaa285dc61167928692fe1572d91cb8967138a70ad43"
+  },
+  "tests": 466,
+  "locales": 867,
+  "lab": {
+    "os": "win32",
+    "arch": "x64",
+    "node": "v24.15.0",
+    "dsh": "0.3.0-rc.1",
+    "electron": "44.11.5",
+    "chromium": "152.0.7977.169",
+    "dshCommit": "644b8bfaad077cfdef8e12e9a99185faddc444bc",
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1"
+  },
+  "components": {
+    "verify-desktop-exit.ps1": "34508332291cad9657f19ac04aeaa3e387cbef23470c6722067ed6c17683c418",
+    "stage-desktop-entry.ps1": "c7de6d9caa3e4581b01aa674d8ba333801a4b884a2a3dcb5673848e8b1ee63cb",
+    "export-release-observations.ps1": "409d4055cf62493f186758b1a85d919c32ede75df49d45918f99210da1e00f0b",
+    "desktop-deployment.mjs": "95a530ddd8b3ac81e7ac98381f4757a5dad4098ed1eae92de2e70df9b18a0a92",
+    "desktop-lifecycle.mjs": "9a3dcf93a05f8a62119127eb9a432da015ddeba7a26ac218d430351560b28450",
+    "probe-desktop-host.mjs": "760b3705f378c8c4ff666f542c9d857e49e9e769919b4f9ecd4fe6e7f034f3fe",
+    "probe-desktop.mjs": "d8f0840d8b0f42fe04a98595a804bc98ed6e357fb52d52527d72e37c338873a2",
+    "release-attestation.mjs": "78dc6234b5bb198ed332492004e594e2c168e3a1fdf82eb6064668a2e39a0a43",
+    "issue-live.mjs": "8329d7db8f39608524ab6b4f8afe46c9a59162328a8fa3c2039767a23ccb23a1",
+    "live-observer.mjs": "03432e5d2426768f66d93a2b3293ac761fe92d76d542e580f03371338d70fb32",
+    "desktop-faults.mjs": "c77c9f0ec71326f4418c9e78d2477f91a21e0a7dc9675a90aa4d570fc6ff09e8",
+    "probe-faults.mjs": "734fdefa4d9a18e253a29dfd3f3ae4f3f134a232ac877b67f45c82a2eaea8b6c",
+    "verify-faults.mjs": "c7d7e4f7f713e09de2fa0216e3a646ef7c4965adbcb321443f28b01ddc14f7ac",
+    "check-acceptance.mjs": "edfca3051fd09210510544e12c306fe59aff2794e3a4b3b085803cca018f6306",
+    "rehearse-signing.mjs": "cd5bb35c1fce1c1bf0d3fad02cd07d5baccda0f5d85467f948eaf6b65589f704",
+    "inspect-windows-entries.ps1": "98dbd3fab94983f2460feaffc3200537d81c683dd1b767fbdd35b8a5a56cccbd",
+    "test-windows-isolation.ps1": "297622abe24ebd8afe75efd3eb1f19a85ef36b67495e9dc9e25ea4c581abbaac",
+    "test-desktop-entries.ps1": "75ad3ff43dd1224e4ff53c153b92ef90253b33499feb9d3e46753d70135ea633"
+  },
+  "environment": "16b86333955def0f274b55f16cb32138a7f4e7018986d60d9fbdb67a723d75ec",
+  "approvedMode": "skip-dx12-info",
+  "missing": [
+    "managed Windows logon, real installer relaunch and alternative entry enforcement",
+    "independent production people, services, ACL and signed Windows audit",
+    "registered fresh v3 run, two independent signatures and single consumption",
+    "explicit owner authorization to publish"
+  ],
+  "entrySHA256": "49c02c7ef9b7999ee86a2e7acf9bca604dd643ebff68e6e51ce9be1dcaa229b2",
+  "requiredProfile": "tiangong.dsh.release.v3"
+}

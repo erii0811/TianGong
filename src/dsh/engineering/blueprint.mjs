@@ -61,12 +61,18 @@ export function plan(root, payload) {
   const tasks = payload.tasks.map((item) => {
     const id = key(item?.id);
     const files = list(item.files, fileName);
+    const resources = list(item.resources ?? [], value => {
+      const name = text(value,96).toLowerCase();
+      if (!/^[\w.-]+:[\w./-]+$/.test(name) || name.includes('..')) reject();
+      return name;
+    });
     const command = testCommand(text(item.command ?? 'npm test', 256));
     totalFiles += files.length;
     if (!files.length || !command || totalFiles > 128) reject();
     for (const path of files) assertSafeMemoryPath(root, path);
     return { id, title: text(item.title, 160), acceptance: text(item.acceptance, 512),
-      dependsOn: list(item.dependsOn ?? [], key), command, files };
+      dependsOn: list(item.dependsOn ?? [], key), command, files,
+      ...(resources.length ? {resources}:{}), ...(item.liveRequired === true ? {liveRequired:true}:{}) };
   });
   const byId = new Map(tasks.map((item) => [item.id, item]));
   if (byId.size !== tasks.length) reject();
@@ -96,8 +102,10 @@ function npmRunner(raw) {
   try {
     const scripts = JSON.parse(raw.toString('utf8')).scripts;
     if (scripts.pretest || scripts.posttest || typeof scripts.test !== 'string') return false;
-    return /^(?:node --test(?: (?:[\w.-]+\/)*[\w.*-]+\.[cm]?js)*|vitest run|jest)$/.test(scripts.test)
-      && !scripts.test.includes('..') ? scripts.test : '';
+    // A limit on parallel files does not change discovery. The manifest itself remains fingerprinted.
+    const command = scripts.test.replace(/^node --test --test-concurrency=[1-9]\d? /,'node --test ');
+    return /^(?:node --test(?: (?:[\w.-]+\/)*[\w.*-]+\.[cm]?js)*|vitest run|jest)$/.test(command)
+      && !command.includes('..') ? command : '';
   } catch { return false; }
 }
 

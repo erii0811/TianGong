@@ -4,13 +4,14 @@
  */
 import assert from 'node:assert/strict';
 import { fingerprint } from './check-acceptance.mjs';
+import { fixtureObserver } from './live-observer.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstatSync, realpathSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, watch } from 'node:fs';
+import { lstatSync, realpathSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, watch, renameSync } from 'node:fs';
 import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const [profile, desktop] = process.argv.slice(2);
 assert.match(profile, /^tgstage[234567][a-z0-9]*$/);
@@ -32,9 +33,22 @@ const exercise = process.argv.includes('--exercise');
 const withTeam = /^tgstage[567]$/.test(profile) && exercise;
 const pauseProbe = withTeam && /^tgstage[67]$/.test(profile);
 const compare = withTeam && profile === 'tgstage7';
+const positive=process.argv.includes('--proof-positive');
+if (positive) assert.ok(compare);
+const verdict=positive?'TG_REVIEW_PASS':'TG_OFFLINE_OK';
 const run = randomUUID();
+const observer=process.argv.includes('--live-proof') && fixtureObserver({home,workspace,root,desktop,run,taskId:'entry-'+run.slice(0,8)});
+if (observer) assert.ok(positive);
 const resume = process.argv.find(arg => arg.startsWith('--resume='))?.slice(9);
 if (resume) assert.match(resume, /^[a-f0-9-]{36}$/);
+// Blueprints and their native Team owner must be restored together. Never create
+// a replacement owner when the old session cannot be resumed.
+const reconnect = process.argv.find(arg => arg.startsWith('--resume-root='))?.slice(14);
+assert.ok(!resume || !reconnect);
+const priorRoot = resume ? JSON.parse(readFileSync(join(isolated, resume + '.checkpoint'),'utf8')).rootRun ?? resume : reconnect;
+if (priorRoot) assert.match(priorRoot,/^[a-f0-9-]{36}$/);
+const rootRun = priorRoot || run;
+if (priorRoot) assert.ok(existsSync(join(isolated,priorRoot+'.checkpoint')));
 if (exercise) {
   assert.match(profile, /^tgstage[4567]$/);
   const source = join(workspace, 'fixture.js');
@@ -53,7 +67,9 @@ if (exercise) {
   copyFileSync(join(root, 'scripts', 'validate-cordis.mjs'), join(dir, 'index.mjs'));
   const plugin = join(dir, 'index.mjs').replaceAll('\\', '/');
   const patch = '- insert:\n    - id: tg-validation\n      name: ' + JSON.stringify(plugin) + '\n';
-  writeFileSync(join(isolated, run + '.yml'), patch, { flag: 'wx' });
+  const policy=observer?'- id: tiangong-dsh\n  config:\n    defaultWorkspaceRoot: '+JSON.stringify(workspace)
+    +'\n    liveAuthority: '+JSON.stringify(observer.config)+'\n':'';
+  writeFileSync(join(isolated, run + '.yml'), patch+policy, { flag: 'wx' });
 }
 const cli = join(desktop, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js');
 const host = spawn(join(desktop, 'DeepSeek Harness.exe'), [
@@ -62,7 +78,7 @@ const host = spawn(join(desktop, 'DeepSeek Harness.exe'), [
   ...(process.argv.includes('--index') ? ['--patch', join(isolated, 'index.yml')] : []), '--host', '127.0.0.1', '--port', '0', '--no-open',
 ], {
   cwd: workspace, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  env: { ...process.env, ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
+  env: { ...process.env, TG_VALIDATION_ROOT: rootRun, TG_VALIDATION_PROOF:positive?'1':'0', ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
 });
 const exit = once(host, 'exit');
 let log = '';
@@ -81,7 +97,8 @@ async function call(channel, method, payload = {}) {
   assert.equal(response.status, 200, method + ' HTTP ' + response.status);
   const data = await response.json();
   assert.equal(data.rpcId, rpcId);
-  assert.equal(data.result.ok, true, method + ' ' + data.result.error?.code + ' ' + data.result.error?.message);
+  if (!data.result.ok) console.error({method,code:String(data.result.error?.code).match(/^tiangong\/[a-z-]+$/)?.[0]??'unknown'});
+  assert.equal(data.result.ok, true, method);
   calls.push(method);
   return data.result.value;
 }
@@ -118,6 +135,12 @@ try {
   assert.equal(settings.storageBackend, 'storageDomain');
   const title = '隔离验收 ' + randomUUID();
   const input = { workspaceRoot: workspace };
+  // Only the synthetic registry in the isolated validation HOME may be read here.
+  if (compare && existsSync(join(home,'storages','workspace.json'))) {
+    const registry = JSON.parse(readFileSync(join(home,'storages','workspace.json'),'utf8').replace(/^\uFEFF/, ''));
+    const matches = Object.entries(registry.tables.workspaces).filter(([,value])=>!relative(value.path,workspace));
+    if (matches.length===1) input.workspaceId=matches[0][0];
+  }
   const saved = await call('memory', 'memory.save', {
     ...input, scope: 'project', memoryType: 'lesson', title, body: '只在隔离验收中使用的短文。',
   });
@@ -152,21 +175,22 @@ try {
     const taskId = 'entry-' + run.slice(0, 8);
     const next = await call('engineering', 'engineering.save', { ...input, revision: plan.revision,
       title: '入口测试', tasks: [{ id: taskId, title: '核对工程入口', files: ['fixture.js'],
+        ...(observer?{liveRequired:true}:{}),
         dependsOn: [], command: 'node --test --test-isolation=none fixture.test.mjs', acceptance: '测试需要真实执行并且零失败' }] });
     assert.equal(next.revision, plan.revision + 1);
     assert.equal(next.tasks[0].canVerify, false);
     assert.equal((await read('engineering.overview')).revision, next.revision);
     if (exercise) {
-      const observer = watch(isolated);
+      const watcher = watch(isolated);
       try {
         await new Promise((done, fail) => {
           const timer = setTimeout(() => fail(Error('Cordis 测试工具未返回')), compare ? 45000 : 20000);
-          observer.on('change', (event, path) => {
+          watcher.on('change', (event, path) => {
             if (path === run + '.result' && event === 'change') { clearTimeout(timer); done(); }
           });
           writeFileSync(join(isolated, run + '.request'), '', { flag: 'wx' });
         });
-      } finally { observer.close(); }
+      } finally { watcher.close(); }
       const raw = JSON.parse(readFileSync(join(isolated, run + '.result'), 'utf8'));
       console.log(JSON.stringify({ execution: raw }));
       assert.ok(raw.protocol);
@@ -177,7 +201,11 @@ try {
       if (withTeam) {
         assert.deepEqual(raw.team, { enabled: true, spawn: true, model: 'tg-test/offline' });
         if (pauseProbe) {
-          const sample = await call('engineering', 'engineering.resources', { ...input, graph:true });
+          // 页面可同时激活另一个根。核对本次试验实际创建的根，禁止合并其他根的工具集。
+          const lead = createHash('sha256').update('session-tgcheck-' + rootRun).digest('hex').slice(0,16);
+          const sample = await call('engineering', 'engineering.resources', { ...input, graph:true, lead });
+          if (!process.argv.includes('--ui')) assert.equal(sample.availableScopes, 1);
+          assert.ok(sample.availableScopes >= sample.scopes);
           assert.equal(sample.scopes, 1);
           assert.ok(sample.memory.rss > 0 && sample.memory.heapUsed > 0);
           assert.equal(sample.local.limited, false);
@@ -186,6 +214,8 @@ try {
         }
         const initial = await coordinate({});
         assert.equal(initial.hosts.length, 1);
+        assert.equal(initial.lead, createHash('sha256').update('session-tgcheck-' + rootRun).digest('hex').slice(0,16));
+        console.log(JSON.stringify({rootResumed:!!priorRoot,identityMatched:true}));
         assert.equal(initial.routes.includes(raw.team.model), true);
         const opts = { lead: initial.lead, model: raw.team.model, confirmed: true, revision: next.revision };
         const check = await coordinate({ ...opts, epoch: initial.epoch, action: 'checkpoint', mode: 'adaptive', tokenBudget: 100000 });
@@ -229,7 +259,7 @@ try {
         console.log(JSON.stringify({ child: dispatch?.status, native: !!dispatch?.native, tokenSample: dispatch?.tokens, reason: dispatch?.failure }));
         assert.equal(dispatch?.status, 'returned');
         assert.ok(dispatch.native && dispatch.role === 'review');
-        assert.equal(dispatch.report, 'TG_OFFLINE_OK');
+        assert.equal(dispatch.report,verdict);
         assert.equal(dispatch.tokens, 30);
         if (compare) {
           for (const group of [raw.comparison.single, raw.comparison.team]) {
@@ -243,7 +273,7 @@ try {
           assert.equal(dispatch.requests,2);
           assert.match(dispatch.child, /^[a-f0-9-]{36}$/);
           const observation = JSON.parse(readFileSync(join(isolated, run + '.' + dispatch.child + '.read'), 'utf8'));
-          assert.deepEqual(observation,{tools:['read'], requests:2, tokens:30, result:'TG_OFFLINE_OK', success:true});
+          assert.deepEqual(observation,{tools:['read'], requests:2, tokens:30, result:verdict, success:true});
           console.log(JSON.stringify({ enhanced:{ observation, elapsedMs:dispatch.at-dispatch.start, tokens:dispatch.tokens,
             tools:dispatch.tools, requests:dispatch.requests, success:observation.success } }));
         }
@@ -252,12 +282,15 @@ try {
         const until = Date.now() + 18000;
         const file = join(isolated, run + '.retested');
         while (!existsSync(file) && Date.now() < until) await new Promise(done => setTimeout(done, 100));
-        assert.equal(JSON.parse(readFileSync(file, 'utf8')).passed, true);
+        const retest = JSON.parse(readFileSync(file, 'utf8'));
+        assert.equal(retest.passed, true);
+        if (compare) console.log(JSON.stringify({ evidenceProbe: retest.facts }));
+        if (positive) assert.equal(retest.facts.loggedTest,true);
         console.log(JSON.stringify({ readFixture: true, postDispatchTest: true }));
       }
       const captured = await read('engineering.overview');
       assert.ok(captured.tasks[0].canVerify);
-      const verified = await call('engineering', 'engineering.verify', { ...input,
+      let verified = await call('engineering', 'engineering.verify', { ...input,
         revision: captured.revision, taskId, receiptId: captured.tasks[0].receiptId });
       assert.equal(verified.tasks[0].status, 'verified');
       if (withTeam) {
@@ -266,13 +299,96 @@ try {
         const finished = (await read('engineering.overview')).teams.some(t => t.status === 'completed' && t.id.endsWith('/' + dispatch.native));
         assert.ok(finished);
         console.log(JSON.stringify({ nativeComplete: finished, taskId, epoch: prior.epoch }));
+        if (positive) assert.ok(input.workspaceId);
+        if (compare && input.workspaceId) {
+          const auditInput={...input,taskId,revision:verified.revision};
+          let audit=await call('engineering','engineering.audit',auditInput);
+          if (observer) {
+            console.log(JSON.stringify({livePending:audit.live?.reason,blocked:!audit.eligible}));
+            assert.equal(audit.live?.reason,'pending');
+            assert.ok(!audit.eligible && !audit.accepted);
+            const receipt=await observer.issue(audit.live.request,signature);
+            audit=await call('engineering','engineering.audit',auditInput);
+            assert.ok(audit.live?.valid && audit.live.run===receipt.run && receipt.issuer===audit.live.issuer);
+            console.log(JSON.stringify({liveVerified:receipt}));
+          }
+          console.log(JSON.stringify({proof:{review:audit.review.reason,read:audit.review.files?.[0]?.covered,
+            test:audit.test.reason,eligible:audit.eligible,release:audit.release}}));
+          // The offline fixture reads a file but supplies no review verdict, and direct pwsh has no logged call.
+          assert.equal(audit.eligible,positive);
+          assert.equal(audit.release,false);
+          assert.equal(audit.review.files[0].covered,1);
+          if (positive) {
+            assert.ok(audit.review.valid && audit.test.valid && !audit.accepted);
+            assert.notEqual(audit.review.actor,audit.test.actor);
+            const granted=await call('engineering','engineering.audit',{...input,taskId,revision:verified.revision,
+              contract:audit.contract,accept:true,confirmed:true});
+            assert.ok(granted.accepted && !granted.release);
+            verified=await read('engineering.overview');
+            assert.equal(verified.tasks[0].delivery.accepted,true);
+            if(observer){
+              const path=join(home,'tiangong','live',audit.live.request.nonce+'.json');
+              renameSync(path,path+'.withdrawn');
+              const stale=(await read('engineering.overview')).tasks[0].delivery;
+              assert.ok(stale.stale && !stale.accepted && !stale.eligible);
+              renameSync(path+'.withdrawn',path);
+              assert.ok((await read('engineering.overview')).tasks[0].delivery.accepted);
+              console.log(JSON.stringify({revocationChecked:true}));
+            }
+            console.log(JSON.stringify({accepted:true,release:false,distinctActors:true,passed:granted.test.passed}));
+          } else {
+            assert.equal(audit.review.reason,'verdict');
+            assert.equal(audit.test.reason,'test-call');
+          }
+          const target={...input,agentId:'session-tgcheck-'+rootRun};
+          const skills = await call('engineering','skills.overview',target);
+          const {version}=await call('engineering','skills.draft',{...target,name:'fixture-'+run.slice(0,8),
+            license:'fixture-only',body:'检查本地夹具，不执行外部动作。'});
+          let mounted=false;
+          if (skills.nativeAvailable) {
+            await call('engineering','skills.decide',{...target,selectedKey:skills.target,action:'publish',confirmed:true,confirmPermissions:true,id:version.id});
+            const actual=await call('engineering','skills.overview',target);
+            mounted=actual.versions.some(v=>v.id===version.id && v.status==='active');
+            assert.ok(mounted);
+          }
+          const decision=await call('engineering','skills.overview',target);
+          await call('engineering','skills.decide',{...target,selectedKey:decision.target,action:mounted?'disable':'reject',confirmed:true,id:version.id});
+          const after=await call('engineering','skills.overview',target);
+          assert.ok(!after.versions.some(v=>v.id===version.id && v.status==='active'));
+          console.log(JSON.stringify({skillProbe:{available:skills.nativeAvailable,mounted,clean:true}}));
+          let view=await coordinate({});
+          const lifecycle=[];
+          const controls=['freeze','restore','finish','reopen'];
+          if (positive) controls.unshift('finish','reopen');
+          for(const action of controls) {
+            view=await coordinate({action,lead:view.lead,revision:view.revision,epoch:view.epoch,
+              generation:view.orchestration.generation,confirmed:true});
+            lifecycle.push(view.orchestration.phase);
+            if (action==='finish') {
+              const report=view.orchestration.report;
+              const current=positive && lifecycle.length===1;
+              assert.deepEqual(report.done,current?[taskId]:[]);
+              assert.deepEqual(report.unfinished,current?[]:[taskId]);
+              assert.deepEqual(report.localOnly,current?[]:[taskId]);
+              console.log(JSON.stringify({handoff:{accepted:report.done.length,localOnly:report.localOnly.length,
+                unfinished:report.unfinished.length,inventory:report.inventory.kind}}));
+            }
+            if (positive && action==='reopen') {
+              const old=(await read('engineering.overview')).tasks[0].delivery;
+              assert.ok(old.stale && !old.eligible && !old.accepted);
+              console.log(JSON.stringify({expiredOnReopen:true}));
+            }
+            console.log(JSON.stringify({projectControl:action,phase:view.orchestration.phase}));
+          }
+          assert.deepEqual(lifecycle,[...(positive?['closed','ready']:[]),'paused','running','closed','ready']);
+        }
       }
       const receiptId = verified.tasks[0].receiptId;
       const lesson = await call('engineering', 'review.propose', { ...input, kind: 'experience', taskId,
         title: '回执校验 ' + run, scope: 'project', body: '核对关联任务。', source: receiptId });
       assert.equal(lesson.proposal.source, taskId + ' · ' + receiptId);
       await call('engineering', 'review.decide', { ...input, action: 'reject', id: lesson.proposal.id, confirmed: true });
-      writeFileSync(join(isolated, run + '.checkpoint'), JSON.stringify({ taskId, receiptId, revision: verified.revision }), { flag: 'wx' });
+      writeFileSync(join(isolated, run + '.checkpoint'), JSON.stringify({ rootRun,taskId, receiptId, revision: verified.revision }), { flag: 'wx' });
       console.log(JSON.stringify({ checkpoint: run, revision: verified.revision }));
     }
     const decisions = await call('guards', 'guards.auditList');
@@ -307,6 +423,7 @@ try {
   console.log(JSON.stringify({ profile, signature, linkedReview, calls, status, search: search.reason || 'active' }));
 } catch (error) {
   // 只输出初始化错误的分类及状态，避免输出带登录参数的 URL。
+  if (observer) console.error({stage:error?.stack?.match(/(?:issue-live|live-observer)\.mjs:\d+/)?.[0],type:error?.name,exit:error?.status,cause:error.cause?.code});
   console.error({ logBytes: log.length, errors: log.split('\n').filter(l => /error|warn|failed/i.test(l)).length });
   console.error('隔离实机验收未通过', error?.stack?.match(/validate-(?:host|ui)\.mjs:\d+:\d+/)?.[0] ?? 'host');
   process.exitCode = 1;

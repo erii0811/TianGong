@@ -15,7 +15,7 @@ export function fingerprint() {
     'lib/index.js', 'lib/client.js'];
   for (const dir of ['src', 'test', 'scripts', 'locale']) {
     for (const item of readdirSync(join(root, dir), { recursive: true, withFileTypes: true })) {
-      if (item.isFile() && /\.(?:m?js|json)$/.test(item.name)) fixed.push(join(item.parentPath, item.name).slice(root.length).replaceAll('\\', '/'));
+      if (item.isFile() && /\.(?:m?js|json|ps1)$/.test(item.name)) fixed.push(join(item.parentPath, item.name).slice(root.length).replaceAll('\\', '/'));
     }
   }
   for (const name of fixed.sort()) hash.update(name).update('\0').update(readFileSync(join(root, name))).update('\0');
@@ -111,6 +111,16 @@ export function validateHost(log, signature, previous) {
       assert.deepEqual(resources.local, {nodes:2,edges:[['fixture.test.mjs','fixture.js']],limited:false});
     }
     if (receipt.profile === 'tgstage7') {
+      const facts=one('evidenceProbe').evidenceProbe;
+      assert.ok(facts.persistence && facts.child && facts.paired && facts.meta && facts.numbered && !facts.directLogged);
+      assert.equal(one('rootResumed').identityMatched,true);
+      if (previous) assert.equal(one('rootResumed').rootResumed,true);
+      assert.deepEqual(one('proof').proof,{review:'verdict',read:1,test:'test-call',eligible:false,release:false});
+      assert.deepEqual(one('skillProbe').skillProbe,{available:true,mounted:true,clean:true});
+      const handoff=one('handoff').handoff;
+      assert.ok(handoff.accepted===0 && handoff.localOnly===1 && handoff.unfinished===1 && handoff.inventory!=='unknown');
+      assert.deepEqual(result.filter(x=>x.projectControl).map(x=>[x.projectControl,x.phase]),
+        [['freeze','paused'],['restore','running'],['finish','closed'],['reopen','ready']]);
       const ui = one('dispatchUI').dispatchUI;
       assert.deepEqual(ui,{task:done.taskId,errors:[]});
       for (const group of [run.comparison.single, run.comparison.team]) {

@@ -1,0 +1,45 @@
+{
+  "kind": "unsigned-lab-inventory",
+  "verified": false,
+  "release": false,
+  "candidate": {
+    "artifact": "cd13f15d6aa121d1fc53f6236cf4769da045f950cffc3616df5f878ad1466aa6",
+    "host": "4a2257821b8752c3395c540e4a013f032e1ca58c8f786047de134c7daa23b8e3",
+    "client": "8a601e09672b02b75e01bb4892336c1776d1ba4623140728172e3a5589a5b6c6",
+    "version": "0.2.0-alpha.1",
+    "build": "86e140883aaf3b76befb9b1763559f4423146cca8a7886a8c7133ded411cd92a"
+  },
+  "tests": 458,
+  "locales": 867,
+  "lab": {
+    "os": "win32",
+    "arch": "x64",
+    "node": "v24.15.0",
+    "dsh": "0.3.0-rc.1",
+    "electron": "44.11.5",
+    "chromium": "152.0.7977.169",
+    "dshCommit": "644b8bfaad077cfdef8e12e9a99185faddc444bc",
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1"
+  },
+  "components": {
+    "verify-desktop-exit.ps1": "4bb558347725b5d1db9050833525dab8d80e86d4ae3734d31437fe6739d31813",
+    "desktop-lifecycle.mjs": "d530b2c221e59934c9341950d3012658cd8e6b88f67830a621a9522329547f90",
+    "probe-desktop-host.mjs": "0a2276b1a0c5476b317c5b1b831971b559f5189ddf3251065f6ffd9d5d220912",
+    "probe-desktop.mjs": "b92bb0c2bc10b685f4f48f5cdcf55d7a3e452af32bca44ce4c29bacb5622c184",
+    "release-attestation.mjs": "06f0a39d3b88f2a52ca5e1123481cd2be486f68da63c404a886edecce9ebf560",
+    "issue-live.mjs": "8329d7db8f39608524ab6b4f8afe46c9a59162328a8fa3c2039767a23ccb23a1",
+    "live-observer.mjs": "03432e5d2426768f66d93a2b3293ac761fe92d76d542e580f03371338d70fb32",
+    "desktop-faults.mjs": "cc1ac01aed5784cb731eb13f9520d72a162c84dd8ab666da898d60630dffbaf4",
+    "probe-faults.mjs": "734fdefa4d9a18e253a29dfd3f3ae4f3f134a232ac877b67f45c82a2eaea8b6c",
+    "verify-faults.mjs": "c7d7e4f7f713e09de2fa0216e3a646ef7c4965adbcb321443f28b01ddc14f7ac",
+    "check-acceptance.mjs": "afadc86f2109312f4daba346a4ce90f68ae8af148a420374a6e7eb97456d9fba"
+  },
+  "missing": [
+    "authorized deployment mode",
+    "independent build review and acceptance identities",
+    "controlled suite and environment policy",
+    "two independent production signatures on fresh observations",
+    "release authorization"
+  ]
+}
