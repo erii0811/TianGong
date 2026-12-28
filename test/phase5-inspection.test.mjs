@@ -1,3 +1,4 @@
+import { workspaceIdentity } from '../src/dsh/engineering/claims.mjs';
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -116,7 +117,7 @@ test('真实蓝图求值使局部依赖与测试辅助文件的旧回执失效�
   const data = plan(root, { title: '增量', tasks: [
     task('A'), task('B', ['page.js'], ['A']), task('C', ['solo.js']),
   ] });
-  const run = { id: 'receipt', at: Date.now(), command: data.tasks[0].command, passed: 1 };
+  const run = { id: 'receipt', workspace: workspaceIdentity(root), at: Date.now(), command: data.tasks[0].command, passed: 1 };
   const initial = evaluate(root, { ...data, runs: [], accepted: {} }, run.at);
   const previousInputs = ['solo.js', 'check.test.mjs'].map(file => digest(readFileSync(join(root, file))));
   const legacy = digest(JSON.stringify([data.tasks[2], previousInputs, [null, null, null, null], [], []]));

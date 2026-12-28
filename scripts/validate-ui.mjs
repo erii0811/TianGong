@@ -42,6 +42,23 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
         return true;
       }
       tabs.add('usage');
+      if (process.argv.includes('--resolve-gaps')) {
+        const tab = page.locator('.tg-dsh-usageTab');
+        await tab.getByRole('button',{name:'会话数',exact:true}).click();
+        await tab.getByLabel('近 90 天每日活跃会话热力图',{exact:true}).waitFor();
+        await tab.locator('.tg-dsh-heatCell[data-level="4"]').first().click();
+        await tab.locator('.tg-dsh-heatmapSelected').waitFor();
+        await tab.locator('.tg-dsh-directoryFilter').selectOption('unassigned');
+        await page.locator('.tg-dsh-usageTab[data-directory="unassigned"]').waitFor();
+        await tab.locator('.tg-dsh-heatCell[data-level="4"]').first().click();
+        await tab.locator('.tg-dsh-heatmapSelected').filter({hasText:'输入缓存命中'}).waitFor();
+        await tab.locator('.tg-dsh-heatmapCard').screenshot({path:join(lab,profile+'-session-count.png')});
+        await tab.locator('.tg-dsh-directoryFilter').selectOption('');
+        await page.locator('.tg-dsh-usageTab[data-directory="all"]').waitFor();
+        await tab.getByRole('button',{name:'Token',exact:true}).click();
+        await tab.getByLabel('近 90 天每日 Token 消耗热力图',{exact:true}).waitFor();
+        console.log(JSON.stringify({directorySwitch:true,metricSwitch:true}));
+      }
       await page.locator('#tg-dsh-tab-memory').click({ trial: true });
       await page.screenshot({ path: join(lab, profile + '-usage.png') });
       await page.getByText('记忆管理', { exact: true }).first().click();
@@ -85,6 +102,17 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           await proposal.getByText('已' + action, { exact: true }).waitFor();
         }
         const engineering = await show('engineering', '编辑蓝图');
+        if (process.argv.includes('--evolution')) {
+          const hints = engineering.locator('.tg-dsh-projectHints');
+          for (const label of ['检查任务恢复','已勾选 1/2','docs/DESIGN.md','npm run smoke:live']) {
+            await hints.getByText(label).waitFor();
+          }
+          for (const colorScheme of ['light','dark']) {
+            await page.emulateMedia({colorScheme});
+            await hints.screenshot({path:join(lab,profile+'-project-'+colorScheme+'.png')});
+          }
+          await page.emulateMedia({colorScheme:'light'});
+        }
         if (restored) await engineering.getByText('本地测试已验收', { exact: true }).first().waitFor();
         if (await engineering.getByText('本地测试已验收', { exact: true }).count()) {
           await page.screenshot({ path: join(lab, profile + '-evidence.png') });

@@ -6,7 +6,52 @@
 
 ## 中文简介
 
-### 当前版本能力（`0.2.0-alpha.2`）
+### 当前版本能力（`0.2.0-rc.1`）
+
+GitHub 预发布版，供隔离试用。首次打开用量页将重建本地摘要缓存，原会话日志保持不变。缺少工作区身份的旧工程回执需要重新验证。Windows 生产环境的登录、升级与双签尚待验收。
+
+#### 项目清单和个人规则
+
+在工作区创建 `.tiangong-dsh/task-board.md`，写入 `- [ ] 验证重启恢复` 和 `- [x] 确认入口`，重新打开工程页即可查看进度。支持只读回退到 `.tiangong/task-board.md`、`.tiangong/execution-board.md`。围栏内的示例会被忽略。修改原文件即可更新清单。勾选只表示计划进度，工程回执仍需单独核验。
+
+将下面的短语放在正常用户消息中，例如「请 /verify 这个修复」。这些短语在消息到达 DSH 的步骤钩子后生效。它们不会注册宿主命令，也不会自动运行项目脚本。
+
+| 消息片段 | 可以看到什么 |
+| --- | --- |
+| `/plan` | 看板进度和最多六个待办。成功压缩后的下一步也会提醒。写入后未勾选的事项会进入守卫审计，`#skip-plan` 可跳过本轮收尾提醒。 |
+| `/review`、`/review fast` | 独立或快速复核提示。产品和安全文件依次在 `.tiangong/`、`docs/`、根目录查找。设计文件依次查找 `.tiangong/design-system.md`、`DESIGN.md`、`docs/DESIGN.md`。每类只列首个安全文件。实际独立审查仍要从工程流程派发。 |
+| `/test-craft src/app.js`、`/verify` | 按路径匹配的分层测试建议、实机候选命令或项目内的验证技能。有本轮改动时，先查改动文件所在目录，再逐层向上，最多给出三个技能。 |
+| `/skill-craft audit`、`/ui-craft` | 抽查项目技能的元数据、重复说明、重复正文和本地文件链接，或提示界面检查事项。每份技能最多检查 24 个简单的相对文件链接，忽略代码围栏与外部网址。 |
+| `/repo-watch` | 只读列出已登记仓库的基线和跟踪路径。普通提示保持离线。仅单独发送下述 `check` 请求时才会访问 GitHub。 |
+| `/personal-audit`、个人规则体检 | 查看重复节名与正文、单文件体积、未索引长文档、仅指针项与疑似跨宿主约定。可用 `#skip-personal-audit` 跳过。 |
+
+在 `.tiangong-dsh/test-tiers.json` 写入例如 `{"version":1,"tiers":{"t3":{"entryPoints":["npm run smoke:live"]}}}`。仅填写项目已有且经审查的命令。也可在 `.tiangong/policy.json` 用 `testTiers` 指定项目内 JSON 相对路径，或沿用 `.tiangong/test-tiers.json`、`docs/test-tiers.json`。配置只提供线索。通过当前写入之后的合格前台调用，才可能满足本轮验证提醒。退出码、输出和执行上下文都会检查。任务验收和发布授权仍由各自的流程处理。
+
+将可跨项目使用的个人规则保存为 DSH 数据目录下的 `tiangong/personal/*.md`。使用 Markdown 节标题和可选的 `<!-- tg: keywords=ZQK -->` 设置触发词。首次提示只列索引，匹配时最多展开三节，环境档案仅提供位置。原生工具 `memory_search` 在全局或全部范围、未指定类型时也可返回只读命中。请勿把项目私密内容放在全局目录。单文件上限 64 KiB，凭据、链接和异常文件会被跳过。
+
+在设置中用「工程约定」控制项目提示，记忆与提醒开关控制个人规则提示。移走新增文件即可停止相应输入，无需迁移工程记录。
+
+在节标题下写入 `<!-- tg: hosts=dsh; paths=src/**/*.css; commands=npm run build; errors=build_error -->` 可按路径、命令或报错类别触发。工具执行后最多提醒两节，预执行被拒时不触发。保密内容请显式写入 `mode=pointer`，并选用可公开的标题。只读体检按单文件的 UTF-8 字节数列出 12、16、22 和 24 KiB 阈值，不估计模型的实际消耗。
+
+#### 比较参考仓库
+
+在工作区的 `.tiangong-dsh/repo-watch.json` 登记比较起点。例如下面的配置只跟踪 `src/` 下除 `src/ui/` 外的变更。
+
+```json
+{"schemaVersion":1,"repos":[{"repo":"jlxzl/TianGong","base_sha":"146907a97770057bbd7ef814e3af50e7dcbc9afc","tracked_paths":["src/"],"exclude_paths":["src/ui/"]}]}
+```
+
+- 离线比较时，在本地源码副本中运行 `node scripts/repo-watch-diff.mjs <参考仓库本地目录> jlxzl/TianGong <起点完整提交号> <终点完整提交号>`。检查输出后以无 BOM 的 UTF-8 保存为当前工作区的 `.tiangong-dsh/repo-watch-diff.json`。单独发送 `/repo-watch local jlxzl/TianGong@<起点完整提交号>...<终点完整提交号>`。两个提交号都要替换为小写的 40 位值。本地文件只用于统计，未验证来源。
+- 要查询公开仓库，单独发送 `/repo-watch check jlxzl/TianGong@146907a97770057bbd7ef814e3af50e7dcbc9afc...main`。这会把仓库名、基线和比较目标发给 GitHub。请求不带凭据，不发送本机路径和项目文件，拒绝重定向，超时 6.5 秒，响应上限 2 MiB。只有唯一匹配的登记项才可查询。
+- 两种方式都只报告提交方向和文件分类计数，最多统计 300 个文件，不会推进基线、更新代码或定时运行。不要把比较文件放入需要保密的仓库之外。
+
+#### 用量与工程恢复
+
+在「用量洞察」先按会话起始目录筛选，再看汇总、排行和模型分布。同名目录仍分别计算。目录标识只在本次服务生命周期内有效，失效时请重新选择。90 天热力图可切换 Token 和活跃会话，点选日期可查看当日计数。有输入样本才显示缓存命中率，连续两天都有样本才显示百分点变化。
+
+工程暂停时仅保存看板来源和计数，恢复时重新读取清单。原文件被替换、移走或只有标题变化时，请手动核对内容。复核会追踪可识别的本地模块依赖。旧回执失效后需重跑对应入口。守卫的实测提醒按本轮最近一次尝试判断，跨项目写入和零用例结果不能消除待验状态。
+
+#### 其他能力
 
 1. **双根目录 Markdown 记忆与智能召回（10 个工具之 5 个记忆工具）**
    - 新建记忆时可选择全局或任一可见的 DSH 工作区，包括没有活跃会话的项目。切换列表保留草稿的目标。项目移除或目录失效时，保存会停止并提示重新选择。
@@ -39,7 +84,17 @@
 
 **TianGong (`@erii0811/tiangong-dsh`)** is a native DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`) plugin combining dual-root Markdown memory recall, context/usage analytics, cross-session search, balance alerts, runtime safety guards, and workspace dev server management.
 
-### Release Highlights (`0.2.0-alpha.2`)
+### Release Highlights (`0.2.0-rc.1`)
+
+GitHub prerelease for isolated evaluation. Usage summaries are rebuilt from the original session records. Legacy engineering receipts without workspace identity require a fresh test. Windows sign-in, upgrade and independent production approval remain unverified.
+
+Open the engineering tab to see Markdown checkboxes from `.tiangong-dsh/task-board.md`, design references and candidate live checks from `.tiangong-dsh/test-tiers.json`. Use `/plan`, `/review fast`, `/verify` or `/test-craft src/app.js` inside an ordinary message for contextual hints. The plugin never executes a declared command automatically. Checklist progress cannot grant acceptance or release.
+
+Review references follow the project's product, design and security file priorities. After a successful edit, verification hints search the changed packages before their shared parents and show up to three skills. The path history stays within the current workspace, session and turn.
+
+Personal Markdown rules in `tiangong/personal` under the DSH data directory apply across projects. Match headings or add a comment such as `<!-- tg: keywords=ZQK -->`. The native `memory_search` tool includes these read-only results in untyped global searches. Environment sections provide pointers only. Use `/personal-audit` for a summary, `/skill-craft audit` to inspect local skill files and `/repo-watch` to list locally recorded repository baselines.
+
+Use the usage panel to filter by the session's initial directory and switch the heatmap between tokens and active sessions. Select a day for measured cache hits. Resuming an engineering task compares checklist counts without storing the task text. A standalone `/repo-watch local owner/name@BASE...HEAD` reads local comparison data for two full commit IDs. Only an explicit `/repo-watch check owner/name@BASE...main` requests a public GitHub comparison for a registered baseline. It sends the repository and revisions without credentials or local file contents. Neither operation updates the baseline.
 
 1. **Dual-Root Markdown Memory & Triggered Recall (5 `memory_*` Tools)**
    - Save a memory globally or choose any visible DSH workspace, including one with no active sessions. Switching the list keeps the draft destination fixed. If the workspace disappears or its directory becomes unavailable, saving stops until you select a valid destination.

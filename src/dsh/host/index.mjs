@@ -20,6 +20,8 @@ import { createEngineeringService } from '../engineering/service.mjs';
 import { createMemoryReview } from '../memory/review.mjs';
 import { createSkillService } from '../skills/service.mjs';
 import { installWorkbenchRpc } from '../rpc/workbench-rpc.mjs';
+import { installContext, overviewHints, scopedVerification } from '../context/hooks.mjs';
+import { withPersonalSearch } from '../context/personal.mjs';
 import { installSafetyGuards, recheckCommit } from '../guards/safety-guard.mjs';
 import { createSessionInputTracker } from '../guards/session-input.mjs';
 import { installMemoryPromptSection } from '../memory/injection.mjs';
@@ -387,7 +389,19 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     });
     review = createMemoryReview({ ctx, ...common, memoryService, checkSource: engineering.checkSource });
     skills = createSkillService({ctx,...common});
-    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering, review, skills, isDisposed: () => disposed }));
+    const toolMemory = withPersonalSearch(memoryService, dshHome, store);
+    const workbench = { ...engineering, async resources(payload,signal) {
+      const snapshot = await engineering.resources(payload,signal);
+      return { ...snapshot, comparison: {
+        version:'2.1.2', commit:'a55a86d6d624c6c08a59580cbed9ca31eb414276',
+        changed:['evolution-contract','tiangong-home','workspace-key'],
+      } };
+    }, async overview(payload, signal) {
+      const data = await engineering.overview(payload, signal);
+      if (!data.workspaceRoot || disposed || signal?.aborted) return data;
+      return { ...data, hints: overviewHints(data.workspaceRoot) };
+    }};
+    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering: workbench, review, skills, isDisposed: () => disposed }));
 
     disposers.push(
       installMemoryAndSettingsRpc(ctx, {
@@ -414,7 +428,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
           if (disposed) return () => {};
           const cleanup = installMemoryTools(tCtx, {
             store,
-            memoryService,
+            memoryService: toolMemory,
             defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
             onWorkspaceResolved: rememberWorkspaceRoot,
             fallbackCtx: ctx,
@@ -467,7 +481,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       disposers.push(
         installMemoryTools(ctx, {
           store,
-          memoryService,
+          memoryService: toolMemory,
           defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
           onWorkspaceResolved: rememberWorkspaceRoot,
           logger,
@@ -513,7 +527,9 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       }),
     );
 
-    disposers.push(installVerification(ctx, { store, auditStore, sessionInputTracker }));
+    const verificationTracker = scopedVerification(ctx, sessionInputTracker);
+    disposers.push(installContext(ctx, { store, dshHome, tracker: verificationTracker, audit: auditStore }));
+    disposers.push(installVerification(ctx, { store, auditStore, sessionInputTracker: verificationTracker }));
     disposers.push(
       installSafetyGuards(ctx, {
         reviewPolicy: engineering.reviewPolicy,

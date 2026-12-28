@@ -1,0 +1,583 @@
+{
+  "additionalChecks": {
+    "sourceTests": 54,
+    "sourceLog": "f1024e6afd0c4f78a6acfeffaf11a13bc3290a722aa65f8aa69743bcb533ac1c",
+    "compared": 28,
+    "equal": 26,
+    "desktopLog": "fa061e7125687578cfcb33c559a2b0a33583feb0267ebb064d686c10712c2d93",
+    "concurrentBuildAttempt": {
+      "passed": false,
+      "reason": "unexpected extra drain while lib was rebuilt",
+      "expected": 20,
+      "observed": 21,
+      "firstMismatch": {
+        "step": "mounted",
+        "drains": 6,
+        "expected": 5
+      },
+      "log": "22ea1f81793d23e9788ebb5b589e4c5cb1748c022e4391ff79ce0cb910e30f92"
+    }
+  },
+  "date": "2026-12-27",
+  "commit": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+  "baseline": {
+    "source": "17f98fd2fb1f2c2292bce342ebef7410ee3991ea3b5abd7754cb7884e3a22110",
+    "statusHash": "d80a7a7f204cbeda501638b917cdcb903828d5802496baa47099875c6cb252cb",
+    "snapshotFiles": 315,
+    "checkLogHashes": [
+      "27425063291912db77c7396e949492e1ca30382f36fea5c6a150de588d560cdb",
+      "96a3b6acc17267299aca30ceb4d47421e60a308f21c35245ac788555fd938291",
+      "ece9a4fdfb1396b9bbe83dd33e52ea6746ed4cecb148072841fdc3e89a6088a5"
+    ],
+    "passes": 472,
+    "wallMs": [
+      80031,
+      82966,
+      83195
+    ]
+  },
+  "checks": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 604,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "6f625618d74ae33519390f64f96041d9ca39213eb69d7c1b810750213cfb666c",
+    "revisions": [
+      16,
+      18
+    ]
+  },
+  "checkLogHashes": [
+    "8661a9da26f8dc60c025ad8f5be47d7d823c51eb2779858b4109bdde8b93a628",
+    "b6b61ec50ac7bdfdb614e30330bf78029b38553321a2434607e8dfcb4635b1ee"
+  ],
+  "wallMs": [
+    100610,
+    85489
+  ],
+  "probes": {
+    "historicalGroups": 106,
+    "missingHistoricalProbes": 1,
+    "addedGroups": 40,
+    "probes": 164,
+    "leafTests": 151,
+    "baseline": {
+      "pass": 124,
+      "missing-module": 40
+    }
+  },
+  "probeReports": [
+    "9e663f03bfcdfbd856763f467183d7a976cff6b3ffca7a026bdba41bb4dfa476",
+    "798e9f4f18e2c31c7b15dc158061e727f5c92502486d79ccd97d6a771a341326"
+  ],
+  "faults": {
+    "controls": 12,
+    "injections": 48,
+    "recover": 19,
+    "uncertain": 14,
+    "reject": 15
+  },
+  "environment": {
+    "node": "v24.15.0",
+    "os": "win32",
+    "arch": "x64"
+  },
+  "dsh": {
+    "node": "v24.22.3",
+    "dsh": "0.3.0-rc.1"
+  },
+  "model": "offline",
+  "approval": "scripted",
+  "sessions": [
+    {
+      "log": "cf1d7b1dcd350e21e296749653b0a989e27c25dad66b47b76552235c4496b5b3",
+      "hostNode": "24.22.3",
+      "dshServices": {
+        "connection": true,
+        "tools": true,
+        "systemPrompt": true,
+        "sessionProjections": true,
+        "sessionProjectionCache": true,
+        "storageDomain": true,
+        "sessions": true,
+        "agents": true,
+        "sessionQuery": true,
+        "deepseekAccount": true
+      },
+      "projection": 3,
+      "rpcMethods": [
+        "probe.status",
+        "settings.get",
+        "memory.save",
+        "memory.list",
+        "memory.forget",
+        "guards.auditList",
+        "guards.silenceSet",
+        "review.overview",
+        "review.propose",
+        "review.decide",
+        "engineering.overview",
+        "engineering.save",
+        "engineering.resources",
+        "engineering.coordinate",
+        "engineering.verify",
+        "engineering.audit",
+        "skills.overview",
+        "skills.draft",
+        "skills.decide",
+        "guards.auditClear",
+        "usage.overview",
+        "usage.search"
+      ],
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "search": "active",
+      "contextCheck": {
+        "search": true,
+        "pointer": true,
+        "initial": true
+      },
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "reassigned": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "restored": false,
+      "revision": 16,
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "tokens": 15150,
+      "firstReadMs": 102.02,
+      "secondReadMs": 8.4,
+      "cacheMisses": 0,
+      "cacheErrors": 0
+    },
+    {
+      "log": "7702b280899db404a074903f4850ff917335ffa7c58f5c3071920bd322b9bc2b",
+      "hostNode": "24.22.3",
+      "dshServices": {
+        "connection": true,
+        "tools": true,
+        "systemPrompt": true,
+        "sessionProjections": true,
+        "sessionProjectionCache": true,
+        "storageDomain": true,
+        "sessions": true,
+        "agents": true,
+        "sessionQuery": true,
+        "deepseekAccount": true
+      },
+      "projection": 3,
+      "rpcMethods": [
+        "probe.status",
+        "settings.get",
+        "memory.save",
+        "memory.list",
+        "memory.forget",
+        "guards.auditList",
+        "guards.silenceSet",
+        "review.overview",
+        "review.propose",
+        "review.decide",
+        "engineering.overview",
+        "engineering.save",
+        "engineering.resources",
+        "engineering.coordinate",
+        "engineering.verify",
+        "engineering.audit",
+        "skills.overview",
+        "skills.draft",
+        "skills.decide",
+        "guards.auditClear",
+        "usage.overview",
+        "usage.search"
+      ],
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "search": "active",
+      "contextCheck": {
+        "search": true,
+        "pointer": true,
+        "initial": true
+      },
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "reassigned": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "restored": true,
+      "revision": 18,
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      },
+      "tokens": 15150,
+      "firstReadMs": 107.98,
+      "secondReadMs": 7.83,
+      "cacheMisses": 0,
+      "cacheErrors": 0
+    },
+    {
+      "log": "6bd6b00c8f8f658a992cacf56a5346300bc149e282197e44670c4f84f828ad63",
+      "hostNode": "24.22.3",
+      "dshServices": {
+        "connection": true,
+        "tools": true,
+        "systemPrompt": true,
+        "sessionProjections": true,
+        "sessionProjectionCache": true,
+        "storageDomain": true,
+        "sessions": true,
+        "agents": true,
+        "sessionQuery": true,
+        "deepseekAccount": true
+      },
+      "projection": 3,
+      "rpcMethods": [
+        "probe.status",
+        "settings.get",
+        "memory.save",
+        "memory.list",
+        "memory.forget",
+        "guards.auditList",
+        "guards.silenceSet",
+        "review.overview",
+        "review.propose",
+        "review.decide",
+        "engineering.overview",
+        "engineering.save",
+        "engineering.resources",
+        "engineering.coordinate",
+        "engineering.verify",
+        "engineering.audit",
+        "skills.overview",
+        "skills.draft",
+        "skills.decide",
+        "guards.auditClear",
+        "usage.overview",
+        "usage.search"
+      ],
+      "browser": {
+        "errors": [],
+        "tabs": 7,
+        "indexHit": true
+      },
+      "search": "active",
+      "contextCheck": {
+        "search": true,
+        "pointer": true,
+        "initial": true
+      },
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "reassigned": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "restored": true,
+      "revision": 21,
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "tokens": 15150,
+      "firstReadMs": 156.19,
+      "secondReadMs": 9.16,
+      "cacheMisses": 0,
+      "cacheErrors": 0
+    }
+  ],
+  "liveObserver": {
+    "livePending": "pending",
+    "blocked": true,
+    "accepted": true,
+    "release": false,
+    "distinctActors": true,
+    "expiredOnReopen": true,
+    "revocationChecked": true,
+    "scope": "host",
+    "issuer": "ephemeral",
+    "rows": [
+      {
+        "boundary": "control",
+        "status": "PASS",
+        "cleaned": true
+      },
+      {
+        "boundary": "B08",
+        "status": "PASS",
+        "cleaned": true
+      },
+      {
+        "boundary": "B08-flush",
+        "status": "PASS",
+        "cleaned": true
+      },
+      {
+        "boundary": "B09",
+        "status": "PASS",
+        "cleaned": true
+      },
+      {
+        "boundary": "B04",
+        "status": "PASS",
+        "cleaned": true
+      }
+    ]
+  },
+  "delivery": [
+    {
+      "action": "start",
+      "persisted": true,
+      "commit": true,
+      "published": false,
+      "masked": true,
+      "denied": true,
+      "duplicate": true,
+      "same": true,
+      "approval": true,
+      "idle": true,
+      "jobs": true
+    },
+    {
+      "action": "baseline",
+      "wrote": true,
+      "conflict": false,
+      "noTicket": false
+    },
+    {
+      "action": "reject",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "rejected",
+      "success": false,
+      "denied": true
+    },
+    {
+      "commits": 0
+    },
+    {
+      "action": "permit",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "allowed-once",
+      "success": true,
+      "denied": false
+    },
+    {
+      "commits": 1
+    },
+    {
+      "action": "reuse",
+      "asked": 0,
+      "logged": false,
+      "decisions": 0,
+      "success": false,
+      "denied": true
+    },
+    {
+      "commits": 1
+    },
+    {
+      "action": "receipt",
+      "valid": true,
+      "call": 33,
+      "result": 38
+    },
+    {
+      "phase": "paused",
+      "enabled": true
+    },
+    {
+      "action": "old",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "transfer": true,
+      "generation": 3,
+      "duplicates": 0,
+      "masked": true
+    },
+    {
+      "action": "restart",
+      "restored": true
+    },
+    {
+      "action": "stale",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "action": "child",
+      "ready": true
+    },
+    {
+      "child": "returned"
+    },
+    {
+      "action": "readback",
+      "reads": 1
+    },
+    {
+      "reconnected": true,
+      "closed": true
+    },
+    {
+      "closedRestart": true,
+      "reopened": true
+    },
+    {
+      "signature": "6f625618d74ae33519390f64f96041d9ca39213eb69d7c1b810750213cfb666c",
+      "nativeApproval": true,
+      "answerer": "scripted",
+      "human": false
+    }
+  ],
+  "desktop": {
+    "signature": "6f625618d74ae33519390f64f96041d9ca39213eb69d7c1b810750213cfb666c",
+    "cycles": 20,
+    "gpuMode": "skip-dx12-info",
+    "desktop": true,
+    "crashRestart": true,
+    "disabledRestart": true,
+    "clean": true,
+    "preexisting": 0,
+    "remaining": 0
+  },
+  "cycles": [
+    {
+      "enabled": true,
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true,
+      "killMs": 173914,
+      "mounted": 21,
+      "disposed": 20,
+      "errors": 0
+    },
+    {
+      "enabled": true,
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true,
+      "killMs": 18048,
+      "mounted": 1,
+      "disposed": 1,
+      "errors": 0
+    },
+    {
+      "enabled": false,
+      "isolated": true,
+      "idle": true,
+      "protocolSame": true,
+      "killMs": 19662,
+      "mounted": 1,
+      "disposed": 1,
+      "errors": 0
+    }
+  ],
+  "settingsRead": [
+    true,
+    false,
+    true
+  ],
+  "locale": {
+    "english": true,
+    "errors": []
+  },
+  "uninstall": [
+    {
+      "profile": "tgstage7",
+      "channel": "probe",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7",
+      "channel": "settings",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7",
+      "channel": "engineering",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7",
+      "channel": "memory",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7pack",
+      "channel": "probe",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7pack",
+      "channel": "settings",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7pack",
+      "channel": "engineering",
+      "status": 404,
+      "hostStatus": 200
+    },
+    {
+      "profile": "tgstage7pack",
+      "channel": "memory",
+      "status": 404,
+      "hostStatus": 200
+    }
+  ],
+  "artifact": {
+    "packageName": "tiangong-dsh-0.2.0-alpha.2-evo-6f625618.tgz",
+    "files": 112,
+    "sha256": "0e2e7a295d2e345f5a3860f8b47ea53a9c8f5b9c3230ab7dffc043c50d5cd4ee",
+    "host": "83b4681bc0dd4bbdc7cffe31975a138f0664eb51a2d55a94c6ff853b2462f08e",
+    "client": "8cae1f8e503085372d66f30dfa25a5fe9bb0368aaa7243f72e2ffc7e5c1f06dc"
+  }
+}

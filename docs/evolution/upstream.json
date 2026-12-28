@@ -1,0 +1,1323 @@
+{
+  "candidate": "a55a86d6d624c6c08a59580cbed9ca31eb414276",
+  "baseline": "96a54ed1c03324a4bd69ae11f52d03c14b7328ea",
+  "reuseBaseline": "a0df6c9e2f495963f27ad99bb4b8b9146ef930fb",
+  "commitsApart": 17,
+  "files": 533,
+  "groups": 106,
+  "tests": 238,
+  "stats": {
+    "A": 38,
+    "M": 135,
+    "D": 65
+  },
+  "changedModules": [
+    "evolution-contract.mjs",
+    "tiangong-home.mjs",
+    "workspace-key.mjs"
+  ],
+  "closure": {
+    "checked": 14,
+    "issues": []
+  },
+  "unresolvedImports": [
+    "src/core/session-fold-worker.mjs"
+  ],
+  "scenariosAffected": 89,
+  "unmappedPaths": 188,
+  "review": [
+    {
+      "file": ".tiangong/repo-watch.json",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "CHANGELOG.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "README.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "docs/engineering-acceptance.md",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "docs/review-checklist.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "docs/test-tiers.json",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "package.json",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "plugin.json",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "rules/AGENTS.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "rules/portable-core.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/build-targets.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/build.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/eval-ab-effort.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "scripts/install-codex.ps1",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/install.ps1",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/install.sh",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/lib/memory-replay.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/replay-memory.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "scripts/replay-relay.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "scripts/target-overlays/review/claude.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "scripts/target-overlays/review/codex.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "scripts/target-overlays/test-craft/portable.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "scripts/test-plan.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/evolve/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/handoff/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/pause/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/relay/SKILL.md",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "skills/repo-watch/SKILL.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "skills/resume/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/review/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/skill-craft/SKILL.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "skills/skill-craft/references/eval-playbook.md",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "skills/swarm-playbook/SKILL.md",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "skills/test-craft/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "skills/ui-craft/SKILL.md",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/cli/blueprint-cli.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/cli/personal-rules-audit-cli.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/cli/relay-cli.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/cli/repo-watch-cli.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/cli/skill-audit-cli.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/cli/ui-audit-cli.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/antigravity-db.mjs",
+      "code": "M",
+      "ids": [
+        "X08"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-acceptance.mjs",
+      "code": "D",
+      "ids": [
+        "A04"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-degrade.mjs",
+      "code": "D",
+      "ids": [
+        "A07"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-evidence.mjs",
+      "code": "D",
+      "ids": [
+        "A05"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-graph.mjs",
+      "code": "D",
+      "ids": [
+        "A02"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-review-reads.mjs",
+      "code": "D",
+      "ids": [
+        "A06"
+      ]
+    },
+    {
+      "file": "src/core/blueprint-scratch.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/core/blueprint-snapshot.mjs",
+      "code": "D",
+      "ids": [
+        "A03"
+      ]
+    },
+    {
+      "file": "src/core/blueprint.mjs",
+      "code": "D",
+      "ids": [
+        "A01"
+      ]
+    },
+    {
+      "file": "src/core/cache-monitor.mjs",
+      "code": "M",
+      "ids": [
+        "U06"
+      ]
+    },
+    {
+      "file": "src/core/cli-contract.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/compaction-tracker.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/context-ledger.mjs",
+      "code": "M",
+      "ids": [
+        "U02",
+        "A22"
+      ]
+    },
+    {
+      "file": "src/core/daily-review-evidence.mjs",
+      "code": "D",
+      "ids": [
+        "Q08"
+      ]
+    },
+    {
+      "file": "src/core/daily-review-stats.mjs",
+      "code": "M",
+      "ids": [
+        "Q07"
+      ]
+    },
+    {
+      "file": "src/core/derived-cache.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/engineering-brief.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/core/engineering-experience.mjs",
+      "code": "D",
+      "ids": [
+        "M09"
+      ]
+    },
+    {
+      "file": "src/core/engineering-metrics.mjs",
+      "code": "D",
+      "ids": [
+        "A21"
+      ]
+    },
+    {
+      "file": "src/core/engineering-policy.mjs",
+      "code": "D",
+      "ids": [
+        "A16"
+      ]
+    },
+    {
+      "file": "src/core/engineering-recovery.mjs",
+      "code": "D",
+      "ids": [
+        "A13"
+      ]
+    },
+    {
+      "file": "src/core/engineering-review.mjs",
+      "code": "D",
+      "ids": [
+        "A20"
+      ]
+    },
+    {
+      "file": "src/core/engineering-runtime.mjs",
+      "code": "D",
+      "ids": [
+        "A17"
+      ]
+    },
+    {
+      "file": "src/core/error-fingerprint.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/evolution-contract.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/evolution-engine.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/evolution-store.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/fleet-view.mjs",
+      "code": "M",
+      "ids": [
+        "A14"
+      ]
+    },
+    {
+      "file": "src/core/friction-collector.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/gateway-catalog.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/gateway-models.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/guard-rule-catalog.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/memory-service.mjs",
+      "code": "M",
+      "ids": [
+        "M01"
+      ]
+    },
+    {
+      "file": "src/core/model-account.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/model-catalog-cache.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/personal-docs.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/personal-rules-audit.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/prefix-fingerprint.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/pricing-store.mjs",
+      "code": "M",
+      "ids": [
+        "U05"
+      ]
+    },
+    {
+      "file": "src/core/project-policy.mjs",
+      "code": "M",
+      "ids": [
+        "Q12"
+      ]
+    },
+    {
+      "file": "src/core/quota-sampler.mjs",
+      "code": "M",
+      "ids": [
+        "U13"
+      ]
+    },
+    {
+      "file": "src/core/quota-store.mjs",
+      "code": "M",
+      "ids": [
+        "U14"
+      ]
+    },
+    {
+      "file": "src/core/relay-transfer.mjs",
+      "code": "D",
+      "ids": [
+        "A19"
+      ]
+    },
+    {
+      "file": "src/core/relay.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/core/release-package.mjs",
+      "code": "M",
+      "ids": [
+        "P10"
+      ]
+    },
+    {
+      "file": "src/core/repo-tiangong.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/runtime-overview.mjs",
+      "code": "M",
+      "ids": [
+        "D09",
+        "P04"
+      ]
+    },
+    {
+      "file": "src/core/secret-maintenance.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/session-detail.mjs",
+      "code": "M",
+      "ids": [
+        "U01"
+      ]
+    },
+    {
+      "file": "src/core/settings.mjs",
+      "code": "M",
+      "ids": [
+        "Q17",
+        "P01"
+      ]
+    },
+    {
+      "file": "src/core/skill-static-audit.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/state.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/task-board.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/core/test-receipts.mjs",
+      "code": "M",
+      "ids": [
+        "A08"
+      ]
+    },
+    {
+      "file": "src/core/test-tiers.mjs",
+      "code": "M",
+      "ids": [
+        "A10"
+      ]
+    },
+    {
+      "file": "src/core/tiangong-home.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/tool-result.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/core/ui-static-audit.mjs",
+      "code": "M",
+      "ids": [
+        "Q20"
+      ]
+    },
+    {
+      "file": "src/core/updater.mjs",
+      "code": "M",
+      "ids": [
+        "P09"
+      ]
+    },
+    {
+      "file": "src/core/verification-diagnostic.mjs",
+      "code": "M",
+      "ids": [
+        "Q14"
+      ]
+    },
+    {
+      "file": "src/core/verification-policy.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/core/verification-scope.mjs",
+      "code": "M",
+      "ids": [
+        "A11"
+      ]
+    },
+    {
+      "file": "src/core/verification-tasks.mjs",
+      "code": "M",
+      "ids": [
+        "A12"
+      ]
+    },
+    {
+      "file": "src/core/workspace-snapshot.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/mcp/server.mjs",
+      "code": "M",
+      "ids": [
+        "D07"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/blueprint-guard.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/daily-review-guard.mjs",
+      "code": "M",
+      "ids": [
+        "Q09"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/engineering-ownership.mjs",
+      "code": "D",
+      "ids": [
+        "A15"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/helpers.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/live-verification-guard.mjs",
+      "code": "M",
+      "ids": [
+        "Q13"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/memory-delivery.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/on-demand-inject.mjs",
+      "code": "M",
+      "ids": [
+        "Q18"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/pre-invocation.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/pre-tool-use.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/relay-guard.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/repo-hygiene-guard.mjs",
+      "code": "M",
+      "ids": [
+        "Q11"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/safety-fence.mjs",
+      "code": "M",
+      "ids": [
+        "Q01"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/stop.mjs",
+      "code": "M",
+      "ids": [
+        "Q15"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/swarm-plan-drift.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/quota-guard/test-craft-guard.mjs",
+      "code": "M",
+      "ids": [
+        "Q19"
+      ]
+    },
+    {
+      "file": "src/modules/quota-guard/workflow-guard.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/modules/repo-watch/checker.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/modules/repo-watch/store.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/portable/daily-review-core.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/portable/engine.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/portable/ledger.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/portable/live-verification-core.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/cdp-bridge.mjs",
+      "code": "M",
+      "ids": [
+        "X07"
+      ]
+    },
+    {
+      "file": "src/sidecar/control-server.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/hub-origin.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/main.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/memory-console-rpc.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/overview-client.js",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/session-tabs.js",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/sidebar-panel.js",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/statistics-worker.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/sidecar/statistics.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "src/ui/app.ts",
+      "code": "M",
+      "ids": [
+        "P06"
+      ]
+    },
+    {
+      "file": "src/ui/index.html",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/ui/insights-overview.ts",
+      "code": "M",
+      "ids": [
+        "U04"
+      ]
+    },
+    {
+      "file": "src/ui/insights-types.ts",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/ui/migration-import-view.ts",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/ui/session-context-view.ts",
+      "code": "M",
+      "ids": [
+        "U09"
+      ]
+    },
+    {
+      "file": "src/ui/session-fleet-view.ts",
+      "code": "M",
+      "ids": [
+        "U15"
+      ]
+    },
+    {
+      "file": "src/ui/session-views.css",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "src/ui/styles.css",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-acceptance.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-evidence.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-flow.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-orphan-and-recovery.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-regressions.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-scope-ownership-and-invalidation.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-snapshot.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint-wave.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/blueprint.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/cli-contract-and-output.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/codegraph-and-delegate.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/context-ledger.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/core.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/daily-review-evidence.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/daily-review-guard.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/daily-review-reconciliation.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/diagnostic-export.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-batch.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-continuity.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-dispatch-v2.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-experience.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-metrics.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-policy.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-recovery.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/engineering-review.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/eval-ab-effort.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/evidence-coupling.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/evolution-noise-and-calibration.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/evolution-pipeline-p0-p2.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/fixtures/relay-seven-hops.json",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/fleet-ui.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/fleet-view.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/fusion-contracts.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/gateway-models.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/guard-rule-catalog.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/helpers/blueprint-fixture.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/helpers/blueprint-proof.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/helpers/dispatch-benchmark-fixtures.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/helpers/swarm-ledger-fixture.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/hooks-cli-git.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/hooks.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/insights-overview.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/live-verification-guard.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/mcp-and-bundle.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/memory-oos-replay.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/migration-boundaries.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/orchestration-convergence-v15.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/personal-docs.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/policy-drift.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/portable-guard.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/project-policy.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/quota-calibration-and-store.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/quota-sampler.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/relay-replay.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/relay-transfer.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/relay.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/repo-tiangong.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/repo-watch.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/review-convergence-v18.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/review-efficiency-and-dual-tier.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/review-quota-and-pause-fixes.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/runtime-overview.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/safety-fence.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/secret-document-safety.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/secret-hooks-landing.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/secret-repo-guards.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/session-context-view.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/session-detail.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/session-tabs.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/settings-panel.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/settings-schema.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/sidecar-bridge.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/skill-audit-cli.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/skill-static-audit.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/statistics.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/swarm-delivery.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/swarm-dispatch.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/swarm-intent.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/swarm-package.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/swarm-readback.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/task-board.test.mjs",
+      "code": "A",
+      "ids": []
+    },
+    {
+      "file": "test/test-craft-governance.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/test-receipts-and-guard.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/ui-craft-signal-b.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/updater.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/user-text-guard.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/v239-compat.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/verification-runtime.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/w2a-blueprint-scope.test.mjs",
+      "code": "D",
+      "ids": []
+    },
+    {
+      "file": "test/w2a-collect.test.mjs",
+      "code": "M",
+      "ids": []
+    },
+    {
+      "file": "test/workflow-support.test.mjs",
+      "code": "M",
+      "ids": []
+    }
+  ]
+}

@@ -1,0 +1,806 @@
+{
+  "date": "2026-12-28",
+  "scope": "isolated-windows-lab-only",
+  "production": false,
+  "published": false,
+  "sync": {
+    "branch": "origin/dsh",
+    "tag": "dsh-v0.2.0-alpha.2",
+    "before": "64f1349aa5c4f395a39c4877361342ec64ada93f",
+    "after": "f0e8f97023095b5f100ea94695d0c6253e1222b0",
+    "localUnchangedAtPush": true
+  },
+  "artifact": {
+    "profile": "tiangong.dsh.deployment.v1",
+    "artifact": "7aebf533d47518e769bc37abad8d51739d77a1a44b8a2534e70c39f344e165a3",
+    "host": "0992814baaf1c215b0dea095189383f2d335fa0307eaa2b75a5a14ba5ad0ca70",
+    "client": "caec6d8a337231de9c7c27edd9fd98ac444e48a9ad71948cdca1ca24da84a2bd",
+    "version": "0.2.0-alpha.2",
+    "build": "9ffbe5db8b954242cc3d397c0be9d7df0db024f92b766623b4b5dbdbed536bae",
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+    "platform": "win32",
+    "arch": "x64",
+    "gpuMode": "skip-dx12-info",
+    "args": [
+      "--disable-gpu-process-for-dx12-info-collection"
+    ],
+    "environment": "45ef4111e05337de889ea2d7acd33d159b6061d59efbe7c9f9b460e4bf2b6eb9",
+    "files": 116,
+    "release": false,
+    "path": "release/validation-9ffbe5db/tiangong-dsh-0.2.0-alpha.2-lab-9ffbe5db.tgz",
+    "independentPackMatches": true,
+    "productionVersion": null,
+    "channel": null,
+    "tag": null
+  },
+  "tools": {
+    "node": "v24.15.0",
+    "nodeSha256": "3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5",
+    "pwsh": "7.6.9",
+    "pwshSha256": "2a6769a3330dc1084d0154bfde7d164ab750ca7f700f313f9d417c1be78b2233",
+    "npm": "11.12.1",
+    "playwrightCore": "1.66.1",
+    "lock": "ad1a1f449a79f313f2dc3b6ac932429b9daaf4081235035f44e1e0942b0c01e3"
+  },
+  "changedInputs": {
+    "scripts/behaviors/M.mjs": "b6243a65487daa80c39d496486d179f7306b650a8a95881862c7fa5657e52da3",
+    "scripts/behaviors/U.mjs": "9e8183ce7ba3648e680fc369ab3b92faa7e9fe8ba1b2f47aef188d7b3864df42",
+    "src/dsh/context/hooks.mjs": "8ed0eb64c3232ea3739160eea8a6412696bd29fca8ade84be22016d3a12bb4f2",
+    "src/dsh/context/personal.mjs": "15a35e84d878f3507b2d375ed2b93958f30c9c3e082332325cb2d64b7584a76f",
+    "src/dsh/engineering/blueprint.mjs": "7ed4a9f8890e8aac693344537a61bc149c54eda22038e0a256de338b2edf14dc",
+    "src/dsh/engineering/inspection.mjs": "632e30fefea8502061538e2df31da5fb93e4d8a52e8324ac104c030be6a79e4d",
+    "src/dsh/engineering/observers.mjs": "5536adaf9bc3b65e3ed957baa88ba4252ee89e47e30a8b0b0a38cb5727b65799",
+    "src/dsh/guards/verification.mjs": "fab40e0298dba5988c96c81c70879dcac9f36898dc061eb84c28b29d937f9a0b",
+    "src/dsh/memory/personal-rules.mjs": "e55650ce4e4bde8e71ddc0941ac53f32cd00c1426faf20a51cc3dda8d67b3ed4",
+    "src/dsh/memory/reminders.mjs": "d9712d23ef177014e8c5c2bcb7dee701ca676ef9a27a1b2d091a17a7605cdd0c",
+    "src/dsh/usage/aggregator.mjs": "41966af844490439e9c024f76356ba27e35506c4b4284c201908fca5e2034ff2",
+    "src/dsh/usage/types.mjs": "d05f7c2d06d1b4c014e5d93c8db85585fb7b6c58d3f52a4a347a889dc0ab1483",
+    "test/evo-A.test.mjs": "4466550a31e33bc25ed8ed52eba8fd9064e5f2cab89dc10ac215d83553dbf05b",
+    "test/evo-C.test.mjs": "0515dddfd1b762d66f678772b13a39a20f6439731b5131c23e6678c05509ccdf",
+    "test/evo-E.test.mjs": "b3806268685d45fbd1fa40926a0ef9d9a52eed8c2521e47fc21480b431ba04d5",
+    "test/evo-G.test.mjs": "b4319dc225c907957f8fc03b2dec2e738671cc462554cafc97a828636c7f6c02",
+    "test/evo-H.test.mjs": "c46a0b3cb2fa206ca7665ac82ee29a210d468191a88b676063813375e1ca85e5",
+    "test/evo-M.test.mjs": "b1f6c00a6886e9ac3232eff778ab0b8885e655f094c69e0bb65c44a1cce6d086",
+    "test/evo-Q.test.mjs": "cfc870958e5ffe690b5d35b5ca0963ea0aeb2e93f95ccfd7230f6ce1bace687f",
+    "test/phase2-time.test.mjs": "66df7545e55a464c1e882f97aaec9688ef067d6832d3d14294659e3ad2f68fb2",
+    "test/phase3-memory.test.mjs": "a7b2aa26d07db247be183dbd8b2103747ad8c13bc025f61c1e490609f94b7d85",
+    "test/phase4-engineering.test.mjs": "187a04abd075ac39fdd508c5c9d45b844fd7b39c59fbc1a62234f4237fa3f252",
+    "test/phase5-inspection.test.mjs": "2330f341dc6876118e8e689bb91ff85162372286bf8128dff9f464e84c3fa59b",
+    "test/v029-reasoning-sync.test.mjs": "7ae4f80767babb66ed1b961714c676c8fec099432305d8044f82f6a04b9fe398"
+  },
+  "baseline": {
+    "checks": [
+      {
+        "sha256": "d7ad0eee532274286404558597565686f35e23481c8a695f668e9b19ded9eb5b",
+        "passed": 654,
+        "failed": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0,
+        "durationMsFloor": 88244,
+        "build": "f8c1b5f1093feddb74fb7ea2ae2d60e79a000bffe8a51775003dcf363191827b",
+        "coldWarmDeltaMs": [
+          79.99,
+          17.52,
+          15.75
+        ]
+      },
+      {
+        "sha256": "47fa5acd7d1377fe568474b301096cbda917de97fcf4155ea535cd446363d13c",
+        "passed": 654,
+        "failed": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0,
+        "durationMsFloor": 94169,
+        "build": "f8c1b5f1093feddb74fb7ea2ae2d60e79a000bffe8a51775003dcf363191827b",
+        "coldWarmDeltaMs": [
+          79.6,
+          19.05,
+          15.26
+        ]
+      }
+    ],
+    "probes": [
+      217,
+      217
+    ],
+    "priorOverLimitMs": [
+      50.23,
+      50.81
+    ],
+    "warmMs": [
+      19.92,
+      19.29,
+      22.14,
+      19.41,
+      19.36,
+      18.17,
+      18.02,
+      19.17,
+      24.23,
+      18.83,
+      21.49,
+      18.75,
+      19.19,
+      19.38,
+      20.59
+    ]
+  },
+  "intermediate": {
+    "firstFullCheck": {
+      "passed": 660,
+      "total": 664
+    },
+    "obsoleteSuite": "322d57f341357e36ff14acf10e151aebf03b99c47493d458fd4dc40042bcf575",
+    "failedMutations": [
+      [
+        "D10"
+      ],
+      [
+        "D10"
+      ]
+    ],
+    "warmMs": [
+      22.82,
+      23.81,
+      21.77,
+      22.32,
+      20.08,
+      18.81,
+      20.99,
+      19.95,
+      21.89,
+      23.31,
+      20.59,
+      18.79,
+      18.8,
+      18.98,
+      18.37
+    ],
+    "blankWorkspaceUI": "failed at devServers before fixture registration",
+    "incompleteCheckLog": "rejected"
+  },
+  "tests": [
+    {
+      "sha256": "17930e3e34e0bdffad43d099529a45e5b7126f030b1cb3ecf4c7470f3c68995e",
+      "passed": 665,
+      "failed": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "durationMsFloor": 98617,
+      "build": "9ffbe5db8b954242cc3d397c0be9d7df0db024f92b766623b4b5dbdbed536bae",
+      "coldWarmDeltaMs": [
+        105.1,
+        19.89,
+        17.68
+      ]
+    },
+    {
+      "sha256": "51c32ff6755aab7a4859f7f18503180504f381e437b0ba109031a1676026403a",
+      "passed": 665,
+      "failed": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "durationMsFloor": 107001,
+      "build": "9ffbe5db8b954242cc3d397c0be9d7df0db024f92b766623b4b5dbdbed536bae",
+      "coldWarmDeltaMs": [
+        90.2,
+        15.41,
+        15.26
+      ]
+    }
+  ],
+  "upstream": 14,
+  "localeKeys": 892,
+  "warmMs": [
+    21.49,
+    19.26,
+    19.97,
+    20.19,
+    19.2,
+    20.68,
+    19.62,
+    19.81,
+    20.52,
+    23.17,
+    20.45,
+    21.45,
+    20.11,
+    21.54,
+    22.46
+  ],
+  "thresholdMs": 50,
+  "mutation": {
+    "historicalGroups": 106,
+    "missingHistoricalProbes": 0,
+    "addedGroups": 89,
+    "probes": 217,
+    "leafTests": 201,
+    "baseline": {
+      "null": 217
+    },
+    "reports": [
+      {
+        "passed": 217,
+        "sha256": "8064765d331289126780b10369b5643b70cf2f7fa92eabee0b5192c38a935961"
+      },
+      {
+        "passed": 217,
+        "sha256": "33f6202d030d8768902e51d7fcafef16f99d550abbd28b661de553df437d9ed4"
+      }
+    ]
+  },
+  "acceptance": {
+    "rows": 106,
+    "counts": {
+      "契约": 48,
+      "实录": 4,
+      "实机": 20,
+      "替代": 26,
+      "受限": 5,
+      "可选": 3
+    },
+    "passed": 665,
+    "linkedTests": 200,
+    "profile": "tgstage7",
+    "signature": "9ffbe5db8b954242cc3d397c0be9d7df0db024f92b766623b4b5dbdbed536bae",
+    "revisions": [
+      9,
+      11
+    ]
+  },
+  "host": [
+    {
+      "tabs": 7,
+      "pageErrors": 0,
+      "indexHit": true,
+      "team": {
+        "enabled": true,
+        "spawn": true,
+        "model": "tg-test/offline"
+      },
+      "revision": 9,
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "sameTask": true,
+      "reassigned": true,
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "packageCommandDenied": true,
+      "gapCheck": {
+        "audit": true,
+        "recall": true,
+        "environmentHidden": true,
+        "localComparison": true,
+        "skillLinks": true
+      },
+      "boardDrift": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "directoryTokens": 15150,
+      "staleTokens": 0,
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      }
+    },
+    {
+      "tabs": 7,
+      "pageErrors": 0,
+      "indexHit": true,
+      "team": {
+        "enabled": true,
+        "spawn": true,
+        "model": "tg-test/offline"
+      },
+      "revision": 11,
+      "restoredRevision": 9,
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "sameTask": true,
+      "reassigned": true,
+      "handoff": [
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "packageCommandDenied": true,
+      "gapCheck": {
+        "audit": true,
+        "recall": true,
+        "environmentHidden": true,
+        "localComparison": true,
+        "skillLinks": true
+      },
+      "boardDrift": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "directoryTokens": 15150,
+      "staleTokens": 0,
+      "proof": {
+        "review": "verdict",
+        "read": 1,
+        "test": "test-call",
+        "eligible": false,
+        "release": false
+      }
+    },
+    {
+      "tabs": 7,
+      "pageErrors": 0,
+      "indexHit": true,
+      "team": {
+        "enabled": true,
+        "spawn": true,
+        "model": "tg-test/offline"
+      },
+      "revision": 14,
+      "restoredRevision": 11,
+      "rootResumed": true,
+      "identityMatched": true,
+      "paused": true,
+      "sameTask": true,
+      "reassigned": true,
+      "handoff": [
+        {
+          "accepted": 1,
+          "localOnly": 0,
+          "unfinished": 0,
+          "inventory": "absent"
+        },
+        {
+          "accepted": 0,
+          "localOnly": 1,
+          "unfinished": 1,
+          "inventory": "absent"
+        }
+      ],
+      "packageCommandDenied": true,
+      "gapCheck": {
+        "audit": true,
+        "recall": true,
+        "environmentHidden": true,
+        "localComparison": true,
+        "skillLinks": true
+      },
+      "boardDrift": true,
+      "skillProbe": {
+        "available": true,
+        "mounted": true,
+        "clean": true
+      },
+      "directoryTokens": 15150,
+      "staleTokens": 0,
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "live": {
+        "key": "ephemeral",
+        "blockedWhilePending": true,
+        "scope": "host",
+        "checks": [
+          [
+            "entry",
+            "pass"
+          ],
+          [
+            "restart",
+            "pass"
+          ],
+          [
+            "failure",
+            "pass"
+          ],
+          [
+            "cleanup",
+            "pass"
+          ]
+        ],
+        "faults": [
+          {
+            "boundary": "control",
+            "kind": "control",
+            "status": "PASS"
+          },
+          {
+            "boundary": "B08",
+            "kind": "uncertain",
+            "status": "PASS"
+          },
+          {
+            "boundary": "B08-flush",
+            "kind": "recover",
+            "status": "PASS"
+          },
+          {
+            "boundary": "B09",
+            "kind": "recover",
+            "status": "PASS"
+          },
+          {
+            "boundary": "B04",
+            "kind": "uncertain",
+            "status": "PASS"
+          }
+        ]
+      }
+    }
+  ],
+  "serviceFixtures": {
+    "controls": 12,
+    "injections": 48,
+    "recover": 19,
+    "uncertain": 14,
+    "reject": 15,
+    "level": "process-and-disk-with-service-fixtures",
+    "realModelRequests": 0,
+    "stable": true
+  },
+  "delivery": [
+    {
+      "action": "reject",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "rejected",
+      "success": false,
+      "denied": true
+    },
+    {
+      "action": "permit",
+      "asked": 1,
+      "logged": true,
+      "decisions": 1,
+      "decision": "allowed-once",
+      "success": true,
+      "denied": false
+    },
+    {
+      "action": "reuse",
+      "asked": 0,
+      "logged": false,
+      "decisions": 0,
+      "success": false,
+      "denied": true
+    },
+    {
+      "action": "old",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "action": "restart",
+      "restored": true
+    },
+    {
+      "action": "stale",
+      "denied": true,
+      "unchanged": true
+    },
+    {
+      "reconnected": true,
+      "closed": true
+    },
+    {
+      "closedRestart": true,
+      "reopened": true
+    },
+    {
+      "signature": "9ffbe5db8b954242cc3d397c0be9d7df0db024f92b766623b4b5dbdbed536bae",
+      "nativeApproval": true,
+      "answerer": "scripted",
+      "human": false
+    }
+  ],
+  "installation": {
+    "matchedFiles": 116,
+    "extraFiles": 0,
+    "settings": [
+      {
+        "profile": "tgstage7pack",
+        "mode": "toggle",
+        "home": 200,
+        "before": true,
+        "after": false
+      },
+      {
+        "profile": "tgstage7pack",
+        "mode": "restore",
+        "home": 200,
+        "before": false,
+        "after": true
+      },
+      {
+        "profile": "tgstage7pack",
+        "mode": "check",
+        "home": 200,
+        "before": true,
+        "tab": "Blueprint",
+        "pageErrors": 0
+      }
+    ],
+    "removed": [
+      {
+        "profile": "tgstage7",
+        "mode": "removed",
+        "home": 200,
+        "absent": {
+          "probe": 404,
+          "settings": 404,
+          "memory": 404,
+          "engineering": 404
+        }
+      },
+      {
+        "profile": "tgstage7pack",
+        "mode": "removed",
+        "home": 200,
+        "absent": {
+          "probe": 404,
+          "settings": 404,
+          "memory": 404,
+          "engineering": 404
+        }
+      }
+    ],
+    "directoryJunctionCleaned": true
+  },
+  "desktop": {
+    "phases": [
+      {
+        "enabled": true,
+        "mounted": 21,
+        "disposed": 20,
+        "stylesWhenDisabled": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "mainKilledAtMs": 176270
+      },
+      {
+        "enabled": true,
+        "mounted": 1,
+        "disposed": 1,
+        "stylesWhenDisabled": [
+          0
+        ],
+        "mainKilledAtMs": 20435
+      },
+      {
+        "enabled": false,
+        "mounted": 1,
+        "disposed": 1,
+        "stylesWhenDisabled": [
+          null
+        ],
+        "mainKilledAtMs": 19346
+      }
+    ],
+    "cycles": 20,
+    "themes": [
+      "light",
+      "dark"
+    ],
+    "devices": 3,
+    "primaries": 3,
+    "noAssist": true,
+    "assists": 0,
+    "nativeGpu": true,
+    "late": 0,
+    "remaining": 0,
+    "exitLagMs": [
+      27,
+      20,
+      26
+    ],
+    "clean": true
+  },
+  "windows": {
+    "afterRuns": {
+      "sameInputDesktop": false,
+      "foregroundSamples": 0,
+      "samples": 10,
+      "attribution": "not measured during activation"
+    },
+    "guardedOnFinalBuild": {
+      "passed": 0,
+      "attempts": 3,
+      "release": false,
+      "thirdAttempt": {
+        "guardedRoute": 3,
+        "exitCode": 21,
+        "activationObserved": false,
+        "passed": false
+      },
+      "secondAttempt": {
+        "guardedRoute": 3,
+        "exitCode": 21,
+        "activationObserved": false,
+        "passed": false
+      },
+      "interruptedAttempt": {
+        "guardedRoute": 3,
+        "stepSequence": [
+          "host",
+          "client",
+          "shutdown"
+        ],
+        "nativeEvents": [
+          "started",
+          "workspace-ready",
+          "state/idle",
+          "quit-requested"
+        ],
+        "quitAfterMs": 7716,
+        "requestedBy": "unknown",
+        "passed": false
+      }
+    },
+    "namedEntryInventory": {
+      "scope": "local-named-entries-only",
+      "folders": {
+        "DesktopDirectory": {
+          "examined": true,
+          "links": [
+            {
+              "target": true,
+              "arguments": false,
+              "workingDirectory": true,
+              "pinned": false
+            }
+          ]
+        },
+        "CommonDesktopDirectory": {
+          "examined": true,
+          "links": []
+        },
+        "Programs": {
+          "examined": true,
+          "links": [
+            {
+              "target": true,
+              "arguments": false,
+              "workingDirectory": true,
+              "pinned": false
+            }
+          ]
+        },
+        "CommonPrograms": {
+          "examined": true,
+          "links": []
+        },
+        "Startup": {
+          "examined": true,
+          "links": []
+        },
+        "CommonStartup": {
+          "examined": true,
+          "links": []
+        }
+      },
+      "runNamed": {
+        "HKCU": 0,
+        "HKLM": 0
+      },
+      "protocol": {
+        "registered": true,
+        "directDefault": true,
+        "directManaged": false
+      },
+      "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+      "exhaustive": false,
+      "activated": false,
+      "release": false
+    },
+    "pinAvailable": false,
+    "temporaryAcl": {
+      "ok": true,
+      "scope": "windows-acl-temporary-sample",
+      "limitation": "The same identity can change the sample ACL. Production isolation is unverified.",
+      "baselineReadWrite": true,
+      "readDenied": true,
+      "writeDenied": true,
+      "contentUnchanged": true,
+      "restoredReadWrite": true,
+      "cleaned": true,
+      "failedStage": null
+    },
+    "guardedPriorBuildOnly": {
+      "build": "322d57f341357e36ff14acf10e151aebf03b99c47493d458fd4dc40042bcf575",
+      "secondLaunchSingleOwner": true,
+      "busyRejected": true,
+      "tamperRejected": true,
+      "activationObserved": true,
+      "minimizedFirst": true,
+      "copiedMetadataRejected": true,
+      "complete": true,
+      "production": false,
+      "release": false,
+      "routes": [
+        {
+          "route": "unmanaged-owner",
+          "observedFlag": false,
+          "secondExit": 20
+        },
+        {
+          "route": "direct-with-flag",
+          "observedFlag": true,
+          "secondExit": 20
+        },
+        {
+          "route": "guarded",
+          "observedFlag": true,
+          "secondExit": 0
+        },
+        {
+          "route": "guarded-restart",
+          "observedFlag": true,
+          "secondExit": 20
+        }
+      ]
+    }
+  },
+  "productionGate": {
+    "windowsEvents": 0,
+    "required": 17,
+    "productionChallenge": false,
+    "machineReceipt": false,
+    "signatures": 0,
+    "consumed": false,
+    "publishAllowed": false
+  },
+  "offlineEvidence": {
+    "coverage.json": "a210a25871add5b0a6c28352f0921ef5d88d1b5f462f444ae543f3b29f5aa557",
+    "environment.json": "45ef4111e05337de889ea2d7acd33d159b6061d59efbe7c9f9b460e4bf2b6eb9",
+    "fault-cases.json": "7507801c410808afd26e00e91e28e0570734ababfd154571bec867638fe790b6",
+    "inputs.json": "84e13f83c5cc1001ab4ed337ce7a8b4d32852dafef241b2f0fedb38769620389",
+    "replaymut1.json": "8064765d331289126780b10369b5643b70cf2f7fa92eabee0b5192c38a935961",
+    "replaymut2.json": "33f6202d030d8768902e51d7fcafef16f99d550abbd28b661de553df437d9ed4",
+    "smoke.mjs": "c173fc7ac6e0461ed8dd43e85e2390e76117b34e55066b64225a7b90395c7cca"
+  }
+}

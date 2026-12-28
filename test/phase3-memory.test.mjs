@@ -54,10 +54,10 @@ async function fixture(t, ctx = null) {
     }));
     return result.messages[1]?.content[0]?.text ?? '';
   };
-  const post = async ({ error = false, path = '', sessionId = 's', next } = {}) => {
+  const post = async ({ error = false, path = '', sessionId = 's', next, raw } = {}) => {
     const result = await hooks.get('tools/post-execute')(
       { sessionId, cwd: workspaceRoot, arguments: { path } },
-      error ? { isError: true, text: 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module' } : { text: 'ok' },
+      raw ?? (error ? { isError: true, text: 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module' } : { text: 'ok' }),
       next ?? (() => ({ ok: true })),
     );
     return result.additionalContexts?.[0]?.content[0]?.text ?? '';
@@ -223,4 +223,18 @@ test('等待下游时禁用单条命中项，禁止交付并停止计数', async
   } }), '');
   assert.deepEqual(counts.hits, []);
   assert.equal((await service.recordHits([item.key])).count, 0);
+});
+
+test('R10 拒绝、取消和被替换的回显不送达路径记忆，也不消耗去重', async t => {
+  const {save,post,counts} = await fixture(t);
+  await save('Path rule',{paths:['src/**']});
+  const path='src/demo.mjs';
+  for (const params of [
+    {raw:{isError:true,error:{info:{name:'ApprovalError',code:'rejected'},message:'denied'}}},
+    {raw:{cancelled:true}}, {raw:{value:{aborted:true}}}, {raw:{value:{sandbox:{denied:true}}}},
+    {next:()=>({kind:'block'})}, {next:()=>({kind:'accept',content:[]})},
+  ]) assert.equal(await post({path,...params}),'');
+  assert.equal(counts.hits.length,0);
+  assert.match(await post({path}),/Original rule/);
+  assert.equal(counts.hits.length,1);
 });

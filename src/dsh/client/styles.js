@@ -1635,6 +1635,10 @@ export const TIANGONG_STYLES_CSS = String.raw`
   min-width: 0;
 }
 
+.tg-dsh-directoryFilter {
+  max-width: min(100%, 19rem);
+  font-variant-numeric: tabular-nums;
+}
 .tg-dsh-usageControls {
   display: flex;
   align-items: center;
@@ -1780,6 +1784,7 @@ export const TIANGONG_STYLES_CSS = String.raw`
 
 .tg-dsh-heatmapSvg {
   display: block;
+  margin-inline: auto;
   width: 100%;
   min-width: 240px;
   max-width: 540px;

@@ -5,8 +5,9 @@
  * - 使用有界 LRU Map<sessionId>（上限 500）+ WeakMap<sessionObj>，避免内存泄漏并在 dispose() 时全量清空。
  */
 
-import { posix } from 'node:path';
+import { posix, isAbsolute, relative, resolve } from 'node:path';
 import { MEMORY_LIMITS } from '../shared/constants.mjs';
+import { failures, toolFailure } from './tool-result.mjs';
 
 const MAX_INPUT_CHARS = 16384;
 
@@ -19,12 +20,15 @@ export function sourceFile(raw, cwd) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   const path = raw.replace(/\\/g, '/');
   const root = typeof cwd === 'string' ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : '';
-  const normal = posix.normalize(root && path.startsWith(root + '/') ? path.slice(root.length + 1) : path);
+  const prefix = path.slice(0, root.length + 1);
+  const inside = process.platform === 'win32' ? prefix.toLowerCase() === root.toLowerCase() + '/' : prefix === root + '/';
+  const normal = posix.normalize(root && inside ? path.slice(root.length + 1) : path);
   if (IGNORED_SOURCES.test(normal) || normal === '.') return '';
   return process.platform === 'win32' ? normal.toLowerCase() : normal;
 }
 
 function countChanges(oldText, newText) {
+  if (oldText === newText) return 0;
   const lines = (value) => typeof value === 'string' && value.length
     ? value.replace(/\r?\n$/, '').split(/\r?\n/) : [];
   const old = lines(oldText);
@@ -34,15 +38,80 @@ function countChanges(oldText, newText) {
   while (start < min && old[start] === next[start]) start++;
   let end = 0;
   while (start + end < min && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
-  return Math.max(old.length, next.length) - start - end;
+  return Math.max(1, Math.max(old.length, next.length) - start - end);
+}
+
+// 消费原生提交结果，兼容仅有 meta.diffs 的宿主。每条变动只从一个来源计数。
+function writeChanges(name, args, result) {
+  const value = result.value;
+  const fallback = value?.path ?? args.file_path ?? args.filePath ?? args.path ?? args.target_file;
+  const changes = [];
+  function add(change, path) {
+    if (!change || typeof change !== 'object') return;
+    if ('before' in change || 'after' in change) {
+      changes.push({ path, changedLines: countChanges(change.before, change.after) });
+    } else if ('oldText' in change || 'newText' in change) {
+      changes.push({ path, changedLines: countChanges(change.oldText, change.newText) });
+    }
+  }
+  if (name === 'apply_patch') {
+    if (value?.phase != null && value.phase !== 'commit') return [];
+    if (Array.isArray(value?.operations)) {
+      const affected = new Set(Array.isArray(value.affectedPaths) ? value.affectedPaths : []);
+      for (const op of value.operations) {
+        // DSH can commit the destination and then fail to delete the source of a move.
+        if (op?.status === 'failed' && op.kind === 'move' && value.phase === 'commit'
+          && op.destination && affected.has(op.destination) && Array.isArray(op.changes)) {
+          for (const change of op.changes) {
+            if (change?.path === op.destination && Object.hasOwn(change, 'before') && typeof change.after === 'string') {
+              add(change, op.destination);
+            }
+          }
+          continue;
+        }
+        if (!op || op.error || op.cancelled || op.canceled || op.ok === false
+          || (op.status != null && !/^(?:applied|committed|completed|success|succeeded|ok)$/i.test(op.status))) continue;
+        const start = changes.length;
+        if (Array.isArray(op.changes)) {
+          for (const change of op.changes) add(change, change?.path ?? op.path);
+        }
+        if (changes.length === start && Array.isArray(result.meta?.diffs)) {
+          for (const diff of result.meta.diffs) {
+            if (diff?.path === op.path || (op.destination && diff?.path === op.destination)) add(diff, diff.path);
+          }
+        }
+        if (changes.length === start || op.kind === 'move') {
+          for (const path of [op.path, op.destination]) {
+            if (path && !changes.slice(start).some(c => c.path === path && c.changedLines)) changes.push({ path });
+          }
+        }
+      }
+      return changes;
+    }
+  }
+  if (value && typeof value === 'object') add(value, fallback);
+  if (!changes.length && Array.isArray(result.meta?.diffs)) {
+    for (const diff of result.meta.diffs) add(diff, diff?.path ?? fallback);
+  }
+  if (changes.length) return changes;
+  if (name === 'apply_patch' && Array.isArray(value?.affectedPaths)) {
+    return [...new Set(value.affectedPaths)].map(path => ({ path }));
+  }
+  const lines = countChanges(args.old_string ?? args.oldText ?? args.old_str,
+    args.new_string ?? args.newText ?? args.content ?? args.file_text ?? args.new_str);
+  return [{ path: fallback, changedLines: Math.max(1, lines,
+    Number.isSafeInteger(result.meta?.changedLines) ? result.meta.changedLines : 0) }];
 }
 
 function resetActivity(st) {
   st.stepInput = '';
   st.authorizedInput = '';
   st.files = new Set();
+  st.writeRoot = undefined;
   st.changedLines = 0;
   st.verification = 'none';
+  st.verificationFailure = '';
+  st.latestAttempt = undefined;
   st.gitAskCount = 0;
 }
 
@@ -148,6 +217,8 @@ export function isWriteToolName(toolName) {
 export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxSessionCacheEntries, logger } = {}) {
   const byId = new Map();
   let byObj = new WeakMap();
+  let attempts = new WeakMap();
+  let observed = new WeakMap();
   let disposed = false;
   let nextAnchor = 0;
 
@@ -247,47 +318,69 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     if (!file || !Number.isFinite(changedLines) || changedLines <= 0) return false;
     const st = getOrCreateState(source);
     if (!st) return false;
+    // A whole-turn verification cannot cover a mixture of workspaces, even after switching back.
+    const root = !source?.host && typeof cwd === 'string' && isAbsolute(cwd) ? resolve(cwd) : '';
+    const rel = root && relative(root, resolve(root, path));
+    const inside = rel && !isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
+    if (!inside || (st.writeRoot !== undefined && st.writeRoot !== root)) st.writeRoot = '';
+    else st.writeRoot = root;
     st.writeTurn = st.turn;
     if (st.files.size < 2048) st.files.add(file);
     st.changedLines += Math.ceil(changedLines);
     st.writeSeq++;
     st.writeAnchor = String(++nextAnchor);
     st.verification = 'none';
+    st.verificationFailure = '';
+    st.latestAttempt = undefined;
     return true;
   };
 
-  const observeSuccessfulTool = (exec, result) => {
-    if (disposed || !result || exec?.signal?.aborted || result.isError || result.error || result.ok === false
-      || result.aborted || result.cancelled || result.canceled
-      || /^(?:error|failed|failure|abort(?:ed)?|cancelled|canceled|timed_out|refusal)$/i.test(result.status || '')) return false;
-    const name = exec?.toolName || exec?.name || exec?.tool?.name || '';
+  const observeSuccessfulTool = (exec, result, stable = true) => {
+    observed.delete(exec);
+    if (disposed || !exec || toolFailure(exec, result)) return false;
+    const name = exec.name || exec.toolName || exec.tool?.name || '';
     const args = exec?.arguments ?? exec?.args ?? {};
-    if (!isWriteToolName(name) || (name === 'str_replace_editor' && args.command === 'view')) return false;
-    if (/^(?:started|pending|running|queued|failed|aborted|canceled|cancelled|error)$/i.test(result.status ?? result.value?.status ?? '')) return false;
+    if (!isWriteToolName(name) || (name === 'str_replace_editor'
+      && !['create', 'str_replace', 'insert'].includes(args.command))) return false;
+    const changes = writeChanges(name, args, result);
+    if (!changes.length) return false;
     recordWriteToolInTurn(exec, name);
-    const diffs = result?.meta?.diffs;
-    if (Array.isArray(diffs)) {
-      let changed = false;
-      for (const diff of diffs) {
-        const wrote = recordSubstantiveWrite(exec, {
-          path: diff?.path ?? args.file_path,
-          changedLines: countChanges(diff?.oldText, diff?.newText),
-        });
-        changed ||= wrote;
+    const paths = new Set();
+    let changed = false;
+    for (const change of changes) {
+      if (recordSubstantiveWrite(exec, change)) {
+        changed = true;
+        if (paths.size < 24 && change.path.length <= 1024) paths.add(change.path);
       }
-      return changed;
     }
-    const lines = result?.meta?.changedLines ?? args.changedLines
-      ?? (countChanges(args.old_string ?? args.oldText, args.new_string ?? args.newText ?? args.content) || 1);
-    return recordSubstantiveWrite(exec, {
-      path: args.file_path ?? args.filePath ?? args.path ?? args.target_file ?? result?.value?.path,
-      changedLines: lines,
-    });
+    if (changed && !stable) peekState(exec).writeRoot = '';
+    if (changed && stable) observed.set(exec, [...paths]);
+    return changed;
+  };
+
+  // 只对已识别的实机入口登记重试。旧请求无论先返回还是后返回，均不能覆盖最新尝试。
+  const beginVerification = (exec) => {
+    const st = !disposed && peekState(exec);
+    if (!exec || typeof exec !== 'object' || !st?.files.size) return;
+    st.latestAttempt = Symbol();
+    attempts.set(exec, st.latestAttempt);
+    st.verification = 'none';
+    st.verificationFailure = failures.pending;
+  };
+
+  const recordVerificationFailure = (source, reason) => {
+    const st = !disposed && peekState(source);
+    if (!st?.files.size || attempts.get(source) !== st.latestAttempt || !Object.values(failures).includes(reason)) return false;
+    st.verification = 'none';
+    st.verificationFailure = reason;
+    return true;
   };
 
   const recordVerification = (source, level) => {
     const st = !disposed && peekState(source);
     if (!st?.files?.size || VERIFICATION.indexOf(level) <= VERIFICATION.indexOf(st.verification)) return false;
+    if (level === 'live' && attempts.get(source) !== st.latestAttempt) return false;
+    if (level === 'live') st.verificationFailure = '';
     st.verification = level;
     return true;
   };
@@ -302,6 +395,7 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
       // 兼容旧调用者。完成通知与子代理自述不构成独立审查证明。
       reviewed: false,
       verification: st?.verification || 'none',
+      verificationFailure: st?.verificationFailure || '',
       gitAskCount: st?.gitAskCount || 0,
     };
   };
@@ -418,6 +512,8 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     }
     byId.clear();
     byObj = new WeakMap();
+    observed = new WeakMap();
+    attempts = new WeakMap();
   };
 
   return {
@@ -425,7 +521,14 @@ export function createSessionInputTracker(ctx, { maxEntries = MEMORY_LIMITS.maxS
     noteTurnStart,
     recordWriteToolInTurn,
     recordSubstantiveWrite,
+    coversWrites(source, root) {
+      const written = peekState(source)?.writeRoot;
+      return !!written && relative(written, root) === '';
+    },
     observeSuccessfulTool,
+    observedPaths: exec => [...(observed.get(exec) ?? [])],
+    beginVerification,
+    recordVerificationFailure,
     recordVerification,
     getTurnActivity,
     claimGitAsk,

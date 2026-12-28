@@ -1,0 +1,365 @@
+{
+  "version": "a55a86d6d624c6c08a59580cbed9ca31eb414276",
+  "samples": 28,
+  "equal": 26,
+  "compare": [
+    {
+      "sample": "board/empty",
+      "same": true,
+      "expected": {
+        "done": 0,
+        "pending": 0,
+        "items": []
+      },
+      "actual": {
+        "done": 0,
+        "pending": 0,
+        "items": []
+      }
+    },
+    {
+      "sample": "board/done",
+      "same": true,
+      "expected": {
+        "done": 1,
+        "pending": 0,
+        "items": []
+      },
+      "actual": {
+        "done": 1,
+        "pending": 0,
+        "items": []
+      }
+    },
+    {
+      "sample": "board/mixed",
+      "same": true,
+      "expected": {
+        "done": 1,
+        "pending": 2,
+        "items": [
+          "next",
+          "more"
+        ]
+      },
+      "actual": {
+        "done": 1,
+        "pending": 2,
+        "items": [
+          "next",
+          "more"
+        ]
+      }
+    },
+    {
+      "sample": "board/fenced",
+      "same": true,
+      "expected": {
+        "done": 0,
+        "pending": 1,
+        "items": [
+          "present"
+        ]
+      },
+      "actual": {
+        "done": 0,
+        "pending": 1,
+        "items": [
+          "present"
+        ]
+      }
+    },
+    {
+      "sample": "board/limit",
+      "same": true,
+      "expected": {
+        "done": 0,
+        "pending": 10,
+        "items": [
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting"
+        ]
+      },
+      "actual": {
+        "done": 0,
+        "pending": 10,
+        "items": [
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting",
+          "waiting"
+        ]
+      }
+    },
+    {
+      "sample": "board/nested",
+      "same": false,
+      "expected": {
+        "done": 0,
+        "pending": 1,
+        "items": [
+          "hidden"
+        ]
+      },
+      "actual": {
+        "done": 0,
+        "pending": 1,
+        "items": [
+          "real"
+        ]
+      },
+      "allowedDifference": "DSH requires a matching fence delimiter"
+    },
+    {
+      "sample": "personal/content",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          false,
+          true
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          false,
+          true
+        ]
+      ]
+    },
+    {
+      "sample": "personal/alias",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "sample": "personal/quoted",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "sample": "personal/inherited",
+      "same": true,
+      "expected": [],
+      "actual": []
+    },
+    {
+      "sample": "personal/foreign",
+      "same": true,
+      "expected": [],
+      "actual": []
+    },
+    {
+      "sample": "personal/private",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "sample": "personal/directory",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "sample": "personal/sensitive",
+      "same": true,
+      "expected": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ],
+      "actual": [
+        [
+          "Database",
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "sample": "principles/root",
+      "same": true,
+      "expected": [
+        "PRODUCT.md",
+        "DESIGN.md",
+        "SECURITY.md"
+      ],
+      "actual": [
+        "PRODUCT.md",
+        "DESIGN.md",
+        "SECURITY.md"
+      ]
+    },
+    {
+      "sample": "principles/docs",
+      "same": true,
+      "expected": [
+        "docs/PRODUCT.md",
+        "DESIGN.md",
+        "docs/SECURITY.md"
+      ],
+      "actual": [
+        "docs/PRODUCT.md",
+        "DESIGN.md",
+        "docs/SECURITY.md"
+      ]
+    },
+    {
+      "sample": "principles/overrides",
+      "same": true,
+      "expected": [
+        ".tiangong/PRODUCT.md",
+        ".tiangong/design-system.md",
+        ".tiangong/SECURITY.md"
+      ],
+      "actual": [
+        ".tiangong/PRODUCT.md",
+        ".tiangong/design-system.md",
+        ".tiangong/SECURITY.md"
+      ]
+    },
+    {
+      "sample": "verify/multi",
+      "same": true,
+      "expected": [
+        "apps/web/.agents/skills/verify/SKILL.md",
+        "apps/api/skills/verify/SKILL.md",
+        "apps/.claude/skills/verify/SKILL.md"
+      ],
+      "actual": [
+        "apps/web/.agents/skills/verify/SKILL.md",
+        "apps/api/skills/verify/SKILL.md",
+        "apps/.claude/skills/verify/SKILL.md"
+      ]
+    },
+    {
+      "sample": "verify/root",
+      "same": true,
+      "expected": [
+        "skills/verify/SKILL.md"
+      ],
+      "actual": [
+        "skills/verify/SKILL.md"
+      ]
+    },
+    {
+      "sample": "verify/outside",
+      "same": true,
+      "expected": [
+        "skills/verify/SKILL.md"
+      ],
+      "actual": [
+        "skills/verify/SKILL.md"
+      ]
+    },
+    {
+      "sample": "t3/npm run build",
+      "same": true,
+      "expected": false,
+      "actual": false
+    },
+    {
+      "sample": "t3/npm test",
+      "same": true,
+      "expected": false,
+      "actual": false
+    },
+    {
+      "sample": "t3/npm run dev",
+      "same": true,
+      "expected": false,
+      "actual": false
+    },
+    {
+      "sample": "t3/node tmp/smoke.mjs",
+      "same": false,
+      "expected": true,
+      "actual": false,
+      "allowedDifference": "DSH also excludes relative temporary directories"
+    },
+    {
+      "sample": "t3/npm run check:live",
+      "same": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "sample": "t3/dotnet test --filter Category=Live",
+      "same": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "sample": "t3/node dist/hygiene-audit-cli.mjs --git-diff --workspace . --text",
+      "same": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "sample": "t3/node dist/verification-cli.mjs test-plan --workspace . --compact",
+      "same": true,
+      "expected": true,
+      "actual": true
+    }
+  ]
+}

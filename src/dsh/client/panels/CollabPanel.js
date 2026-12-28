@@ -252,6 +252,12 @@ export function CollabPanel({ connection, t, data, refresh }) {
           ids:flow.checkpoint.drift.join(', ')||'—'})) : null,
         flow.report ? hint(c('report',{done:flow.report.done.join(', ')||'—',remaining:flow.report.unfinished.join(', ')||'—',
           unknown:flow.report.unknown.length,local:flow.report.localOnly?.join(', ')||'—',jobs:flow.report.jobs.length})) : null,
+        flow.board ? hint(c('boardNow',{path:flow.board.path,done:flow.board.done,pending:flow.board.pending})) : null,
+        flow.checkpoint?.board ? hint(c('boardThen',{
+          path:flow.checkpoint.board.path,done:flow.checkpoint.board.done,pending:flow.checkpoint.board.pending,
+          status:c(flow.checkpoint.board.changed===true?'boardChanged':
+            flow.checkpoint.board.changed===false?'boardSame':'boardUnknown'),
+        })) : null,
         flow.report?.inventory ? hint(c('inventory.'+flow.report.inventory.kind,flow.report.inventory)) : null,
         row(...(flow.phase==='closed'?['reopen']:flow.phase==='paused'?['restore','finish']:
           ['pending','transferring'].includes(flow.phase)?['finish']:['freeze','finish']).map(name=>

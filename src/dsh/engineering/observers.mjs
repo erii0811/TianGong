@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve } from 'node:path';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
 import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { digest, reject } from './ledger.mjs';
+import { toolFailure } from '../guards/tool-result.mjs';
 import { workspaceIdentity } from './claims.mjs';
 import { snapshot, testCommand } from './blueprint.mjs';
 
@@ -79,8 +80,7 @@ export function observe(ctx, root) {
 
 function passingCount(command, root, result) {
   const value = result?.value;
-  if (result?.isError !== false || result.error || result.ok === false || result.aborted || result.cancelled
-    || result.canceled || (result.status != null && !/^(?:ok|completed|success|succeeded)$/i.test(result.status))
+  if (toolFailure(null, result)
     || value?.kind !== 'foreground' || value.exitCode !== 0
     || value.timedOut !== false || value.aborted !== false || value.signal != null || value.stopped
     || value.sandbox?.denied || value.sandbox?.runnerFailed || value.stdout?.truncated !== false

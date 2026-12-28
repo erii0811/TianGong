@@ -1,3 +1,4 @@
+import { workspaceIdentity } from './claims.mjs';
 import { projectInputs } from './inspection.mjs';
 import { opendirSync } from 'node:fs';
 import { matchesGlob } from 'node:path';
@@ -173,7 +174,22 @@ export function snapshot(root, tasks, command = '') {
     }
     return files.get(path);
   }
-  const local = projectInputs(root, tasks, name => {
+  function entriesFor(command) {
+    if (command === 'npm test') hash('package.json');
+    const runner = command === 'npm test' ? safeNpm : command;
+    if (!entries.has(runner)) {
+      try { entries.set(runner, runner ? discoverTests(root, runner) : null); }
+      catch { entries.set(runner, null); }
+    }
+    return entries.get(runner);
+  }
+  // 自动发现的 JS 测试与显式入口共用依赖采样。仅扩展取证范围，绝不扩展任务文件授权。
+  const scopes = tasks.map(task => {
+    if (!['node --test', 'npm test'].includes(task.command)) return task;
+    const tests = entriesFor(task.command);
+    return tests ? { ...task, files: [...task.files, ...tests] } : task;
+  });
+  const local = projectInputs(root, scopes, name => {
     if (hash(name) === '') reject('evidence-unavailable');
     return content.get(name) ?? null;
   });
@@ -185,17 +201,7 @@ export function snapshot(root, tasks, command = '') {
     const inputs = [...task.files, ...(extraTest ? [extraTest] : [])].map(hash);
     if (local.has(task.id)) inputs.push(local.get(task.id));
     const config = manifests(task.command).map(hash);
-    let tests = [];
-    if (!extraTest) {
-      const runner = task.command === 'npm test' ? safeNpm : task.command;
-      if (!entries.has(runner)) {
-        try {
-          const discovered = runner && discoverTests(root, runner);
-          entries.set(runner, discovered ? discovered.map(name => [name, hash(name)]) : null);
-        } catch { entries.set(runner, null); }
-      }
-      tests = entries.get(runner);
-    }
+    const tests = extraTest ? [] : entriesFor(task.command)?.map(name => [name, hash(name)]) ?? null;
     const valid = tests && tests.every(([, value]) => value) && dependencies.every(Boolean) && inputs.every(Boolean) && !config.includes('')
       && (task.command !== 'npm test' || safeNpm);
     const value = valid ? digest(JSON.stringify([task, inputs, config, dependencies, tests])) : '';
@@ -238,13 +244,19 @@ export function evaluate(root, data, now = Date.now()) {
     }
     owners.get(key).add(id);
   }
+  let workspace;
+  if (data.runs.length) {
+    try { workspace = workspaceIdentity(root); }
+    catch { /* Unavailable workspace cannot substantiate a previous run. */ }
+  }
   function evaluateTask(task) {
     const { id, command } = task;
     if (rows.has(id)) return rows.get(id);
     const proof = proofs.get(id);
     const prior = data.accepted[id];
     const last = data.runs.find((run) => run.command === command);
-    const hasReceipt = Boolean(proof && last?.at && last.at <= now && now - last.at <= DAY && last.proofs[id] === proof);
+    const hasReceipt = Boolean(proof && workspace && last?.workspace === workspace && last.passed > 0
+      && last.at && last.at <= now && now - last.at <= DAY && last.proofs?.[id] === proof);
     const blockedBy = task.dependsOn.filter((dep) => evaluateTask(byId.get(dep)).status !== 'verified');
     if (hasReceipt) {
       const receipt = receipts.find((run) => run.id === last.id);

@@ -8,7 +8,7 @@ export const PLUGIN_ID = 'tiangong';
 export const HOST_PLUGIN_NAME = 'tiangong-dsh-host';
 export const CLIENT_PLUGIN_NAME = 'tiangong-dsh-client';
 export const LOCALE_NAMESPACE = 'tiangong';
-export const PLUGIN_VERSION = '0.2.0-alpha.2';
+export const PLUGIN_VERSION = '0.2.0-rc.1';
 export const UPSTREAM_MODULES_COUNT = 14;
 
 /** Host <-> Client RPC 载体路由前缀（对应 /api/tiangong-dsh/<channel>） */
@@ -151,7 +151,7 @@ export const GLOBAL_MEMORY_REL_DIR = 'tiangong/memory';
 
 export const MEMORY_TYPES = Object.freeze(['user', 'feedback', 'project', 'reference', 'lesson']);
 export const MEMORY_SCOPES = Object.freeze(['project', 'global']);
-export const MEMORY_SOURCE_KINDS = Object.freeze(['project', 'global', 'legacy-global', 'legacy-project']);
+export const MEMORY_SOURCE_KINDS = Object.freeze(['project', 'global', 'legacy-global', 'legacy-project', 'personal']);
 export const MEMORY_TRIGGER_KINDS_V1 = Object.freeze(['error_category', 'path', 'keyword']);
 export const SIDEBAR_TRAILING_MODES = Object.freeze(['todayTokens', 'memoryCount', 'none']);
 

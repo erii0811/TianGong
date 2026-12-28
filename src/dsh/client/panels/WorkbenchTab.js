@@ -287,6 +287,9 @@ function ResourcePanel({ connection, t, data }) {
       row(badge('v' + sample.upstream.version), h('code', { title: sample.upstream.commit }, sample.upstream.commit.slice(0, 12)),
         badge(title('pin') + ' ' + sample.upstream.pinned)),
       hint(title('delta') + ' · ' + sample.upstream.changed.join(', ')),
+      sample.comparison ? row(badge(t('projectHints.reference')+' v'+sample.comparison.version),
+        h('code',{title:sample.comparison.commit},sample.comparison.commit.slice(0,12)),
+        hint(sample.comparison.changed.join(', '))) : null,
       heading(title('caps')),
       row(badge(title('scopes') + ' ' + sample.scopes), badge(title('providers') + ' ' + (sample.providers ?? '—'))),
       h('div', { className: 'tg-dsh-coopGrid' }, ...Object.entries(sample.capabilities)
@@ -298,6 +301,22 @@ function ResourcePanel({ connection, t, data }) {
         ...graph.edges.slice(0, limit).map(([source, target], i) =>
           h('code', { key: i, className: 'tg-dsh-workItem' }, source + ' → ' + target)),
         graph.edges.length > limit ? button(title('more'), () => setLimit(limit + 20)) : null) : null) : null);
+}
+
+function ProjectHints({ hints, t }) {
+  if (!hints) return null;
+  const { board, principles, entries } = hints;
+  if (!board && !principles.length && !entries.length) return null;
+  return h('section', { className: 'tg-dsh-card tg-dsh-workStack tg-dsh-projectHints' },
+    row(heading(t('projectHints.title')), badge(t('projectHints.readOnly'))),
+    board ? h(React.Fragment, null,
+      row(h('code', null, board.path), badge(t('projectHints.checked') + ' ' + board.done + '/' + (board.done + board.pending))),
+      board.items.length ? h('ul', null, board.items.map((title,i) => h('li',{ key:i }, title))) : null,
+      board.pending > board.items.length ? hint(t('projectHints.remaining') + ' ' + (board.pending-board.items.length)) : null,
+      hint(t('projectHints.explain'))) : null,
+    principles.length ? hint(t('projectHints.review') + ' · ' + principles.join(' · ')) : null,
+    entries.length ? h('div',null, hint(t('projectHints.verify')),
+      entries.map(cmd => h('div',{ key:cmd },h('code',null,cmd)))) : null);
 }
 
 function Engineering({ data, run, locked, t, connection }) {
@@ -322,6 +341,7 @@ function Engineering({ data, run, locked, t, connection }) {
       row(h('strong', null, x.name || x.command), badge(x.status ? t('engineering.status.' + x.status) : t(x.valid ? 'engineering.valid' : 'engineering.stale')),
         x.at ? date(x.at) : null))));
   return h(React.Fragment, null,
+    !draft && !lesson ? h(ProjectHints, { hints: data.hints, t }) : null,
     card(row(heading(data.title || t('engineering.new')), badge(t('engineering.revision') + ' ' + data.revision),
       button(t('engineering.edit'), start, locked || Boolean(draft || lesson), 'Primary')), hint(t('engineering.description')),
     lesson ? card(heading(t('review.experience')), hint(t('engineering.lessonHint')),

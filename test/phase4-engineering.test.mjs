@@ -130,7 +130,8 @@ test('reject command substitution, spurious results, wrong working directory, fa
     { stdout: { text: 'Looks good', truncated: false } },
   ]) {
     await h.run(h.exec(), h.result(invalid));
-    assert.equal((await service.overview()).tasks[0].canVerify, false);
+    assert.equal((await service.overview()).tasks[0].canVerify, false,
+      invalid.kind === 'background' ? 'background result issued a receipt' : 'invalid result issued a receipt');
   }
   await h.run(h.exec(), h.result(), { isError: true });
   assert.equal((await service.overview()).tasks[0].canVerify, false);

@@ -211,6 +211,41 @@ export function apply(ctx) {
         phase = 'prompt';
         const prompt = await ctx.systemPrompt.assemble({ scope: agent, modelSelection: team ? route : { model: 'offline-fixture' }, session: agent.session });
         data.protocol = JSON.stringify(prompt).includes('【天工工程约定】');
+        if (process.env.TG_VERIFY_CONTEXT === '1') {
+          phase = 'context-tools';
+          const batch = await ctx.tools.execute({agent,signal:AbortSignal.timeout(10000),
+            calls:[{type:'toolCall',id:randomUUID(),name:'memory_search',arguments:JSON.stringify({query:'ZQK',scope:'all'})}]});
+          const result = batch.results[0].result;
+          const items = result.value?.items;
+          const messages=[{id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:'/review fast'}]}];
+          const first = await agent.ctx.waterfall('agent/pre-step',{agent,session:agent.session,
+            signal:AbortSignal.timeout(3000),messages},async()=>({kind:'continue',messages}));
+          const text = JSON.stringify(first.messages);
+          if (process.env.TG_VERIFY_GAPS==='1') {
+            const hint=async query=>{
+              const messages=[{id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:query}]}];
+              const decision=await agent.ctx.waterfall('agent/pre-step',{agent,session:agent.session,
+                signal:AbortSignal.timeout(3000),messages},async()=>({kind:'continue',messages}));
+              return JSON.stringify(decision.messages);
+            };
+            const audit=await hint('/personal-audit'),recall=await hint('ZQK');
+            const comparison=await hint('/repo-watch local example/fixture@'+'a'.repeat(40)+'...'+'b'.repeat(40));
+            const skills=await hint('/skill-craft audit');
+            data.gapCheck={
+              audit:audit.includes('个人规则只读体检') && audit.includes('KiB'),
+              recall:recall.includes('示例规则正文') && recall.includes('personal:'),
+              environmentHidden:!(audit+recall).includes('禁止送达的正文'),
+              localComparison:comparison.includes('本地比较文件') && comparison.includes('命中 1 个文件'),
+              skillLinks:skills.includes('本地文件链接不可用 1 处'),
+            };
+          }
+          data.contextCheck={
+            search:result.isError===false && items?.length===2 && items.every(item=>item.readOnly && item.source==='personal'),
+            pointer:JSON.stringify(result).includes('示例规则正文') && !JSON.stringify(result).includes('禁止送达的正文'),
+            initial:text.includes('规则示例') && !text.includes('示例规则正文') && !text.includes('禁止送达的正文')
+              && text.includes('单人快速复核') && text.includes('docs/DESIGN.md'),
+          };
+        }
         // 只触发策略决策，终点固定返回 allow，不调用任何文件读取工具。
         phase = 'guard';
         const decision = await agent.ctx.waterfall('tools/pre-execute',

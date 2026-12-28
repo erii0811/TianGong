@@ -198,7 +198,7 @@ test('cancelled step contributes a closed step with no inferred latency, turn en
 test('v3 moves an entire sample between days, models and efforts, preserving prior snapshots', () => {
   const s = session();
   assert.equal(s.def.stateVersion, 3);
-  assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 3);
+  assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 4);
   s.send('step/start', 0);
   s.send('request/header', 10, header('A', 'high'));
   s.send('assistant/attempt', 350, { stream: [usageChunk(usage)] });

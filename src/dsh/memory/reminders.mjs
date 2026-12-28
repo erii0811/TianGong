@@ -1188,8 +1188,10 @@ export function installMemoryReminders(
         }
 
         const strippedResultText = stripResultEnvelope(resultText);
-        const hasErrorSignal = !isNonTerminalNoiseResult(result, strippedResultText)
-          && (Boolean(result?.isError) || (strippedResultText ? ERROR_SIGNAL_RE.test(strippedResultText) : false));
+        if (isNonTerminalNoiseResult(result, strippedResultText) || isNonTerminalNoiseResult(result?.value, '')
+          || [result, result?.value].some(part => part?.sandbox?.denied || part?.sandbox?.runnerFailed
+            || /Approval|Abort|Cancel/i.test(part?.error?.info?.name))) return runNext();
+        const hasErrorSignal = Boolean(result?.isError) || ERROR_SIGNAL_RE.test(strippedResultText);
         const rawPathCandidates = extractRawPathsFromArgs(exec?.arguments ?? exec?.args);
         if (hasErrorSignal || rawPathCandidates.length > 0) {
           workspaceRoot = resolveWorkspaceFromSessionOrExec(ctx, exec, defaultWorkspaceRoot, onWorkspaceResolved);
@@ -1252,6 +1254,8 @@ export function installMemoryReminders(
     }
 
     const downstream = await runNext();
+    if (downstream && ((downstream.kind != null && downstream.kind !== 'accept')
+        || Object.hasOwn(downstream, 'value') || Object.hasOwn(downstream, 'content'))) return downstream;
     if (disposed || matched.length === 0 || !sessionState || !remindedVersions || exec?.signal?.aborted || !remindersEnabled(store)) {
       return downstream;
     }

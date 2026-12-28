@@ -294,6 +294,8 @@ export function UsageTab({
   const [balanceShowLoading, setBalanceShowLoading] = React.useState(false);
   const [balanceError, setBalanceError] = React.useState(null);
   const [balanceReloadToken, setBalanceReloadToken] = React.useState(0);
+  const [directoryId, setDirectoryId] = React.useState('');
+  const [heatMetric, setHeatMetric] = React.useState('tokens');
 
   const mountedRef = React.useRef(true);
   const reqSeqRef = React.useRef(0);
@@ -473,6 +475,7 @@ export function UsageTab({
       range,
       sortBy,
       query: cleanQuery,
+      ...(directoryId ? { directoryId } : {}),
       model: selectedModel,
       reasoningEffort: selectedReasoningEffort,
       limit: DEFAULT_RANKING_LIMIT,
@@ -497,7 +500,7 @@ export function UsageTab({
           hasLoaded: true,
         });
 
-        if (typeof onTodaySyncRef.current === 'function') {
+        if (!directoryId && typeof onTodaySyncRef.current === 'function') {
           const isUnfiltered = !cleanQuery && !selectedModel && !selectedReasoningEffort
             && !normalizedData.query && !normalizedData.model && !normalizedData.reasoningEffort;
           if (normalizedData.today || isUnfiltered) {
@@ -541,6 +544,7 @@ export function UsageTab({
     appliedQuery,
     selectedModel,
     selectedReasoningEffort,
+    directoryId,
     reloadToken,
     usageSettingsKey,
   ]);
@@ -579,9 +583,11 @@ export function UsageTab({
     setAppliedQuery('');
     setSelectedModel('');
     setSelectedReasoningEffort('');
+    setDirectoryId('');
+    setSelectedDayKey('');
   };
 
-  const data = overviewState.data;
+  const data = (overviewState.data?.directoryId || '') === directoryId ? overviewState.data : null;
   const summary = data?.summary && typeof data.summary === 'object' ? data.summary : {};
   const totals = summary.totals && typeof summary.totals === 'object'
     ? summary.totals
@@ -634,7 +640,8 @@ export function UsageTab({
   const totalMatched = Number(sessionsObj.totalMatched ?? sessionItems.length);
   const totalIndexedSessions = Number(summary.totalIndexedSessions ?? 0);
 
-  const hasAppliedFilters = Boolean(appliedQuery.trim() || selectedModel || selectedReasoningEffort);
+  const directories = Array.isArray(data?.directories) ? data.directories : [];
+  const hasAppliedFilters = Boolean(appliedQuery.trim() || selectedModel || selectedReasoningEffort || directoryId);
   const hasActiveFilters = Boolean(searchInput.trim() || hasAppliedFilters);
   const showInitialLoading = loading && showLoading && !overviewState.hasLoaded;
   const showRefreshingPill = loading && showLoading && overviewState.hasLoaded;
@@ -823,6 +830,7 @@ export function UsageTab({
   };
 
   const renderHeatmapSection = () => {
+    const bySessions = heatMetric === 'sessions';
     const startDow = parseDayWeekday(heatmapDays[0]?.dayKey);
     const totalCols = Math.max(1, Math.ceil((startDow + heatmapDays.length) / 7));
     const svgWidth = HEATMAP_PAD * 2 + totalCols * HEATMAP_CELL + Math.max(0, totalCols - 1) * HEATMAP_GAP;
@@ -841,12 +849,21 @@ export function UsageTab({
           h(
             'p',
             { className: 'tg-dsh-cardSubtitle tg-dsh-tabular' },
-            t('usage.heatmap.subtitle', {
+            bySessions ? t('usage.heatmap.sessionSubtitle', {
+              activeDays: formatExactTokens(data?.heatmap?.sessionDays || 0),
+              peak: formatExactTokens(data?.heatmap?.maxSessions || 0),
+            }) : t('usage.heatmap.subtitle', {
               activeDays: formatExactTokens(heatmapActiveDays),
               total: formatCompactTokens(heatmapTotalTokens),
             }),
           ),
         ),
+        h('div', { className: 'tg-dsh-rangeGroup', role: 'group', 'aria-label': t('usage.heatmap.metric') },
+          ['tokens','sessions'].map(metric => h('button', {
+            key: metric, type: 'button', className: 'tg-dsh-rangeBtn',
+            'data-active': String(heatMetric === metric), 'aria-pressed': heatMetric === metric,
+            onClick: () => setHeatMetric(metric),
+          }, t('usage.heatmap.' + metric)))),
       ),
       h(
         'div',
@@ -857,7 +874,7 @@ export function UsageTab({
             className: 'tg-dsh-heatmapSvg',
             viewBox: `0 0 ${svgWidth} ${svgHeight}`,
             role: 'group',
-            'aria-label': t('usage.heatmap.ariaLabel'),
+            'aria-label': t(bySessions ? 'usage.heatmap.sessionsAria' : 'usage.heatmap.ariaLabel'),
           },
           heatmapDays.map((day, index) => {
             const slot = startDow + index;
@@ -865,7 +882,8 @@ export function UsageTab({
             const row = slot % 7;
             const x = HEATMAP_PAD + col * HEATMAP_STEP;
             const y = HEATMAP_PAD + row * HEATMAP_STEP;
-            const level = clampHeatLevel(day, heatmapMaxTokens);
+            const level = bySessions ? clampHeatLevel({level:day.sessionLevel,totalTokens:day.sessionCount}, data?.heatmap?.maxSessions)
+              : clampHeatLevel(day, heatmapMaxTokens);
             const isSelected = selectedDayKey === day.dayKey;
             const tooltip = t('usage.heatmap.cellTooltip', {
               date: day.dayKey,
@@ -919,6 +937,12 @@ export function UsageTab({
                 output: formatCompactTokens(selectedDayObj.outputTokens || 0),
                 sessions: formatExactTokens(selectedDayObj.sessionCount || 0),
               }),
+              Number.isFinite(selectedDayObj.hitRate) ? t('usage.heatmap.hits',{
+                rate:(selectedDayObj.hitRate*100).toFixed(1),
+              }) : null,
+              Number.isFinite(selectedDayObj.changeFromYesterday) ? t('usage.heatmap.delta',{
+                points:(selectedDayObj.changeFromYesterday>0?'+':'')+(selectedDayObj.changeFromYesterday*100).toFixed(1),
+              }) : null,
             )
           : null,
         h(
@@ -1435,6 +1459,7 @@ export function UsageTab({
     'section',
     {
       className: 'tg-dsh-usageTab',
+      'data-directory': data ? (data.directoryId || 'all') : 'pending',
       role: 'tabpanel',
       id: 'tg-dsh-tabpanel-usage',
       'aria-labelledby': 'tg-dsh-tab-usage',
@@ -1466,6 +1491,20 @@ export function UsageTab({
         h(
           'div',
           { className: 'tg-dsh-usageControls' },
+          directories.length || directoryId ? h('select', {
+            className: 'tg-dsh-select tg-dsh-directoryFilter', value: directoryId,
+            'aria-label': t('usage.directory.label'),
+            onChange: event => {
+              setDirectoryId(event.target.value);
+              setSelectedDayKey('');
+              setSelectedModel('');
+              setSelectedReasoningEffort('');
+            },
+          }, h('option', {value:''}, t('usage.directory.all')),
+          directoryId && !directories.some(d=>d.id===directoryId)
+            ? h('option',{value:directoryId}, t('usage.directory.stale')) : null,
+          directories.map(dir=>h('option',{key:dir.id,value:dir.id},
+            (dir.id==='unassigned'?t('usage.directory.none'):(dir.label || t('usage.directory.private'))+' · '+dir.id.slice(0,6))+' ('+dir.count+')'))) : null,
           h(
             'div',
             {

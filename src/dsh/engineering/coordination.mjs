@@ -710,7 +710,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
         ...(!live.has(r.child) && (!r.end || r.end==='uncertain' || control || writes?.length)
           ? {disposition:'uncertain',lookup:'native-task-and-child'}:{}),
         status: live.has(r.child) ? 'running' : control ? 'uncertain' : r.end || 'interrupted' }));
-      const orchestration = overview(state, tasks);
+      const orchestration = overview(state, tasks, root);
       orchestration.transfer=relay.describe(state);
       orchestration.unresolvedOperations=(state.rootLeases?.length??0)
         +(data.exceptionAudit??[]).filter(r=>r.effect==='uncertain').length;

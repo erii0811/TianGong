@@ -5,6 +5,7 @@ import { digest, readStable, reject } from './ledger.mjs';
 import { evaluate } from './blueprint.mjs';
 import { workspaceIdentity, evidenceVersion, needsLive, liveDependencies } from './claims.mjs';
 import { handoffInventory } from '../guards/repo-hygiene.mjs';
+import { taskBoard } from '../context/inputs.mjs';
 
 const hash = value => digest(JSON.stringify(value));
 export const unresolved = r => !r.end || r.end === 'uncertain' || !!r.writes?.length || !!r.control;
@@ -86,11 +87,28 @@ function drift(cp, tasks) {
     || cp.receipts[t.id] !== t.receiptId).map(t => t.id);
 }
 
-export function overview(s, tasks) {
+// 看板是只读提示。标题只在本次预览中可见，断点只保留当时的来源与计数。
+function boardAt(root) {
+  try { return root ? taskBoard(root) : null; }
+  catch { return null; }
+}
+
+function boardProgress(board) {
+  return board && { path: board.path, done: board.done, pending: board.pending };
+}
+
+export function overview(s, tasks, root) {
   const cp = s.checkpoint;
+  const board = boardAt(root);
+  const prior = cp?.board;
+  // 更换了来源、读取失败或旧断点缺少看板时，不推断进度变化。
+  const changed = prior && prior.path === board?.path
+    ? prior.done !== board.done || prior.pending !== board.pending : null;
   return {
     phase: s.phase ?? 'ready', generation: generation(s), owner: s.owner ?? null, frozen: frozen(s),
-    checkpoint: cp ? { id: cp.id, at: cp.at, reason: cp.reason, drift: drift(cp, tasks) } : null,
+    board,
+    checkpoint: cp ? { id: cp.id, at: cp.at, reason: cp.reason, drift: drift(cp, tasks),
+      board: prior ? { ...boardProgress(prior), changed } : null } : null,
     report: s.report ?? null, budget: budget(s),
     // Only a live Host with the required public services can enable transfer.
     transfer: { enabled: false, reason: 'host-unavailable' },
@@ -155,6 +173,7 @@ export function seal(data, root, id, facts, liveCurrent) {
   const pending = unknown.length || !facts.native || !facts.route || facts.unknownJobs || inventory?.kind==='unknown';
   s.checkpoint = {
     schema: 1, id, at: now, owner: s.owner, generation: s.generation, revision: data.revision,
+    board: boardProgress(boardAt(root)),
     reason: closing ? 'finish' : 'freeze', git: gitState(root), native: facts.native, route: facts.route,
     proofs: Object.fromEntries(review.proofs), receipts: Object.fromEntries(review.tasks.map(t => [t.id, t.receiptId])),
   };

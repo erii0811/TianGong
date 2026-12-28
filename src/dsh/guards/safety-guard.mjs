@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { createSessionInputTracker } from './session-input.mjs';
 import { inspectRepoHygiene } from './repo-hygiene.mjs';
-import { buildDailyReviewReason, needsDailyReview } from './daily-review.mjs';
+import { buildDailyReviewReason, createReviewHints, needsDailyReview } from './daily-review.mjs';
 import { createDefaultSettings, GUARD_LIMITS } from '../shared/constants.mjs';
 import { redactTextForOutput, stripControlAndBidi } from '../memory/types.mjs';
 
@@ -2185,7 +2185,7 @@ function readCommit(call, commits, cfg, runtime, activity) {
   const { selection } = target;
   const scan = inspectRepoHygiene(target.cwd, {
     personalPaths: cfg.repoHygienePersonalPaths, hygiene: cfg.repoHygieneEnabled !== false, ...selection,
-    requiresLive:runtime?.requiresLive,
+    requiresLive:runtime?.requiresLive, collectReviewScope: Boolean(runtime?.reviewHints),
   });
   if (scan.complete) {
     // 绑定实际调用、目标目录、候选版本、启用策略和写入锚点，不缓存原文或文件内容。
@@ -2267,6 +2267,7 @@ function checkCommitQuality(call, commits, cfg, runtime, activity) {
   }
   const reason = buildDailyReviewReason(activity, {
     root: scan?.root, warnings: scan?.warn, detail, showVerification: cfg.liveVerificationEnabled !== false,
+    increment: runtime?.reviewHints?.(exec.agent?.session ?? exec.session, runtime.turn(exec), scan?.reviewScope),
   });
   recordAudit(auditStore, exec, rule, 'deny', '当前候选缺少有效独立审查。');
   return { kind: 'deny', reason, category: 'commit_review', ruleId: 'tiangong_commit_review' };
@@ -2359,7 +2360,8 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStor
 
   const ownedTracker = sessionInputTracker ? null : createSessionInputTracker(ctx, { logger: activeLogger });
   const options = { store, sessionInputTracker: sessionInputTracker ?? ownedTracker };
-  const runtime = { ctx, auditStore, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive };
+  const runtime = { ctx, auditStore, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive,
+    reviewHints: createReviewHints(), turn: exec => options.sessionInputTracker?.getCurrentTurn?.(exec) };
 
   const onPreExecute = async (exec, next) => {
     const runNext = () => (typeof next === 'function' ? next() : undefined);

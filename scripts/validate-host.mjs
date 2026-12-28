@@ -30,6 +30,37 @@ assert.equal(resolve(process.env.DSH_HOME), home);
 assert.equal(resolve(process.env.USERPROFILE), isolated);
 assert.equal(resolve(process.env.HOME), isolated);
 const exercise = process.argv.includes('--exercise');
+const evolution = process.argv.includes('--evolution');
+const resolveGaps = process.argv.includes('--resolve-gaps');
+if (resolveGaps) assert.ok(evolution);
+if (evolution) {
+  assert.ok(exercise && profile === 'tgstage7');
+  // Only write synthetic input inside the existing isolated validation tree.
+  for (const [base, rel, body] of [
+    ...(resolveGaps ? [
+      [workspace,'docs/sample/SKILL.md','---\nname: sample\ndescription: example\n---\n[ref](missing-reference.md)'],
+      [workspace,'.tiangong-dsh/repo-watch.json',JSON.stringify({schemaVersion:1,repos:[
+        {repo:'example/fixture',base_sha:'a'.repeat(40),tracked_paths:['src/']},
+      ]})],
+      [workspace,'.tiangong-dsh/repo-watch-diff.json',JSON.stringify({repo:'example/fixture',head:'b'.repeat(40),
+        base_commit:{sha:'a'.repeat(40)},status:'ahead',ahead_by:1,files:[{filename:'src/sample.js',status:'added'}]})],
+    ] : []),
+    [workspace,'.tiangong-dsh/task-board.md','- [x] 已验证\n- [ ] 检查任务恢复\n'],
+    [workspace,'docs/DESIGN.md','fixture design'],
+    [workspace,'docs/test-tiers.json',JSON.stringify({tiers:{t3:{entryPoints:['npm run smoke:live','npm run build']}}})],
+    [home,'tiangong/personal/fixture.md','# Guide\n<!-- tg: keywords=ZQK -->\n## 规则示例\n示例规则正文\n## 环境档案\n禁止送达的正文'],
+  ]) {
+    const path = join(base,rel);
+    for (const dir of rel.split('/').slice(0,-1).reduce((all,name)=>[...all,join(all.at(-1),name)],[base])) {
+      if (!existsSync(dir)) mkdirSync(dir);
+      assert.equal(realpathSync(dir),dir);
+    }
+    if (!existsSync(path)) writeFileSync(path,body,{flag:'wx'});
+    assert.equal(realpathSync(path),path);
+    assert.equal(lstatSync(path).nlink,1);
+    assert.equal(readFileSync(path,'utf8'),body);
+  }
+}
 const withTeam = /^tgstage[567]$/.test(profile) && exercise;
 const pauseProbe = withTeam && /^tgstage[67]$/.test(profile);
 const compare = withTeam && profile === 'tgstage7';
@@ -78,7 +109,7 @@ const host = spawn(join(desktop, 'DeepSeek Harness.exe'), [
   ...(process.argv.includes('--index') ? ['--patch', join(isolated, 'index.yml')] : []), '--host', '127.0.0.1', '--port', '0', '--no-open',
 ], {
   cwd: workspace, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  env: { ...process.env, TG_VALIDATION_ROOT: rootRun, TG_VALIDATION_PROOF:positive?'1':'0', ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
+  env: { ...process.env, TG_VERIFY_GAPS:resolveGaps?'1':'0', TG_VERIFY_CONTEXT:evolution?'1':'0', TG_VALIDATION_ROOT: rootRun, TG_VALIDATION_PROOF:positive?'1':'0', ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
 });
 const exit = once(host, 'exit');
 let log = '';
@@ -130,6 +161,17 @@ try {
   const probe = await call('probe', 'probe.status');
   assert.equal(probe.packageName, '@erii0811/tiangong-dsh');
   assert.equal(probe.projectionVersion, 3);
+  if (resolveGaps) {
+    const method='tiangong-dsh/probe',rpcId=randomUUID();
+    const raw=await fetch(origin+'/api/'+method,{method:'POST',headers:{'Content-Type':'application/json',origin,cookie},
+      body:JSON.stringify({type:'client-request',method,rpcId,payload:{method:'probe.update',payload:{confirmed:true}}}),
+      signal:AbortSignal.timeout(5000),redirect:'error'});
+    const reply=await raw.json();
+    assert.equal(reply.rpcId,rpcId);
+    assert.equal(reply.result.ok,false);
+    assert.equal(reply.result.error.code,'tiangong/unknown-method');
+    console.log(JSON.stringify({packageCommandDenied:true}));
+  }
   const settings = await call('settings', 'settings.get');
   assert.equal(resolve(settings.paths.dshHome), home);
   assert.equal(settings.storageBackend, 'storageDomain');
@@ -163,6 +205,11 @@ try {
       assert.equal(items.some(x => x.title === proposal.title), action === 'approve');
     }
     const plan = await read('engineering.overview');
+    if (evolution) {
+      assert.deepEqual(plan.hints.board,{path:'.tiangong-dsh/task-board.md',done:1,pending:1,items:['检查任务恢复']});
+      assert.deepEqual(plan.hints.entries,['npm run smoke:live']);
+      assert.deepEqual(plan.hints.principles,['docs/DESIGN.md']);
+    }
     assert.equal(relative(plan.workspaceRoot, workspace), '');
     if (resume) {
       const expected = JSON.parse(readFileSync(join(isolated, resume + '.checkpoint'), 'utf8'));
@@ -192,6 +239,16 @@ try {
         });
       } finally { watcher.close(); }
       const raw = JSON.parse(readFileSync(join(isolated, run + '.result'), 'utf8'));
+      if (resolveGaps) {
+        console.log(JSON.stringify({gapCheck:raw.gapCheck,phase:raw.phase}));
+        assert.deepEqual(raw.gapCheck,{audit:true,recall:true,environmentHidden:true,localComparison:true,skillLinks:true});
+        delete raw.gapCheck;
+      }
+      if (evolution) {
+        console.log(JSON.stringify({contextCheck:raw.contextCheck,phase:raw.phase}));
+        assert.deepEqual(raw.contextCheck,{search:true,pointer:true,initial:true});
+        delete raw.contextCheck;
+      }
       console.log(JSON.stringify({ execution: raw }));
       assert.ok(raw.protocol);
       assert.equal(raw.decision, 'deny');
@@ -208,6 +265,10 @@ try {
           assert.ok(sample.availableScopes >= sample.scopes);
           assert.equal(sample.scopes, 1);
           assert.ok(sample.memory.rss > 0 && sample.memory.heapUsed > 0);
+          if (evolution) {
+            assert.equal(sample.comparison.commit,'a55a86d6d624c6c08a59580cbed9ca31eb414276');
+            assert.deepEqual(sample.comparison.changed,['evolution-contract','tiangong-home','workspace-key']);
+          }
           assert.equal(sample.local.limited, false);
           assert.deepEqual(sample.local.edges, [['fixture.test.mjs','fixture.js']]);
           console.log(JSON.stringify({ resources: sample }));
@@ -364,6 +425,22 @@ try {
             view=await coordinate({action,lead:view.lead,revision:view.revision,epoch:view.epoch,
               generation:view.orchestration.generation,confirmed:true});
             lifecycle.push(view.orchestration.phase);
+            if (resolveGaps && action==='freeze') {
+              const board=view.orchestration.checkpoint?.board;
+              assert.ok(board && board.done===1 && board.pending===1 && board.changed===false);
+              assert.ok(!JSON.stringify(board).includes('检查任务恢复'));
+              const path=join(workspace,'.tiangong-dsh/task-board.md');
+              const original=readFileSync(path,'utf8');
+              assert.equal(original,'- [x] 已验证\n- [ ] 检查任务恢复\n');
+              try {
+                writeFileSync(path,original.replace('[ ]','[x]'));
+                const modified=await coordinate({});
+                assert.equal(modified.orchestration.checkpoint.board.changed,true);
+                assert.equal(modified.orchestration.board.pending,0);
+                assert.equal(modified.orchestration.phase,'paused');
+                console.log(JSON.stringify({boardDrift:true,approvalUnchanged:true}));
+              } finally { writeFileSync(path,original); }
+            }
             if (action==='finish') {
               const report=view.orchestration.report;
               const current=positive && lifecycle.length===1;
@@ -398,6 +475,14 @@ try {
     assert.equal((await call('guards', 'guards.auditList')).entries.length, 0);
   }
   const cold = await call('usage', 'usage.overview', { range: '7d' });
+  if (resolveGaps) {
+    const subset=await call('usage','usage.overview',{directoryId:'unassigned',range:'7d'});
+    assert.equal(subset.directoryId,'unassigned');
+    assert.ok(subset.heatmap.maxSessions>=1010 && subset.summary.totalTokens>=15150);
+    const stale=await call('usage','usage.overview',{directoryId:'0'.repeat(64)});
+    assert.equal(stale.summary.totalTokens,0);
+    console.log(JSON.stringify({directoryTokens:subset.summary.totalTokens,staleTokens:0}));
+  }
   const expected = process.argv.find(arg => arg.startsWith('--tokens='))?.slice(9);
   if (expected) {
     const hot = await call('usage', 'usage.overview', { range: '7d' });

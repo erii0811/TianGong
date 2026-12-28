@@ -60,12 +60,12 @@ for (const [mode, description] of [
     assert.equal(first.server.status, 'running');
     assert.ok(first.server.pid > 0);
     if (mode !== 'silent') assert.match(first.server.detectedUrl, /^http:\/\/127\.0\.0\.1:\d+\/health$/);
-    assert.equal(first.ready, mode === 'ok');
-    assert.equal(first.server.ready, first.ready);
+    assert.equal(first.ready, mode === 'ok', 'initial readiness requires a positive probe');
+    assert.equal(first.server.ready, first.ready, 'initial server flag must match the probe');
     const again = await start();
     assert.equal(again.alreadyRunning, true);
     assert.equal(again.server.pid, first.server.pid);
-    assert.equal(again.ready, mode === 'ok');
+    assert.equal(again.ready, mode === 'ok', 'restart readiness requires a positive probe');
     assert.equal((await list()).servers[0].ready, again.ready);
     assert.equal((await stop()).server.ready, false);
     assert.equal((await list()).servers[0].pid, null);
@@ -104,7 +104,7 @@ test('运行中健康端点从 200 变成 503，列表和再次启动同步撤�
   const initial = await h.start();
   assert.equal(initial.ready, true);
   writeFileSync(join(h.root, 'down'), '');
-  assert.equal((await h.list()).servers[0].ready, false);
+  assert.equal((await h.list()).servers[0].ready, false, '503 must revoke readiness');
   const latest = await h.start();
   assert.equal(latest.server.pid, initial.server.pid);
   assert.equal(latest.ready, false);

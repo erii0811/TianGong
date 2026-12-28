@@ -956,7 +956,7 @@ describe('Suite 3: Usage Aggregator & RPC Reasoning Effort Synchronization', () 
         },
       }), 'utf8');
 
-      assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 3);
+      assert.equal(USAGE_SUMMARY_SCHEMA_VERSION, 4);
       const agg = createUsageAggregator({
         dshHome,
         store: {

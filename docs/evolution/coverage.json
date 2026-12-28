@@ -1,0 +1,2741 @@
+{
+  "history": [
+    {
+      "id": "U01",
+      "category": "契约",
+      "scenario": "纳秒与毫秒不混加，按请求计算首输出与解码时间",
+      "probes": [
+        "U01",
+        "U01.2",
+        "U01.3"
+      ]
+    },
+    {
+      "id": "U02",
+      "category": "实录",
+      "scenario": "按调用配对，轮尾悬停显示累计与去重时长，旧记录或缺失区间标为不完整",
+      "probes": [
+        "U02"
+      ]
+    },
+    {
+      "id": "U03",
+      "category": "实机",
+      "scenario": "在 7 天范围查看合成用量，合计 15150 Token",
+      "probes": [
+        "U03"
+      ]
+    },
+    {
+      "id": "U04",
+      "category": "实机",
+      "scenario": "打开用量页查看热力图和最近会话",
+      "probes": [
+        "U04",
+        "U04.2"
+      ]
+    },
+    {
+      "id": "U05",
+      "category": "契约",
+      "scenario": "未配置价格不伪造费用，本地设置计价后再估算",
+      "probes": [
+        "U05"
+      ]
+    },
+    {
+      "id": "U06",
+      "category": "契约",
+      "scenario": "热读复用原生投影，单条变化只重读必要检查点",
+      "probes": [
+        "U06"
+      ]
+    },
+    {
+      "id": "U07",
+      "category": "替代",
+      "scenario": "区分缓存读取和输入，缺宿主逐前缀数据时不臆测命中原因",
+      "probes": [
+        "U07"
+      ]
+    },
+    {
+      "id": "U08",
+      "category": "契约",
+      "scenario": "对照当前和待切换模型，分别显示推理档位",
+      "probes": [
+        "U08",
+        "U08.2"
+      ]
+    },
+    {
+      "id": "U09",
+      "category": "契约",
+      "scenario": "右栏显示上下文分配，缺失上报不推算精确明细",
+      "probes": [
+        "U09"
+      ]
+    },
+    {
+      "id": "U10",
+      "category": "替代",
+      "scenario": "逐轮核对行内用量，原时间轴和树图合并为构成与轮次",
+      "probes": [
+        "U10"
+      ]
+    },
+    {
+      "id": "U11",
+      "category": "实机",
+      "scenario": "输入已知片段命中原生索引，关闭时说明不可搜索",
+      "probes": [
+        "U11",
+        "U11.2"
+      ]
+    },
+    {
+      "id": "U12",
+      "category": "替代",
+      "scenario": "索引维护交还宿主，不建立第二份全文库",
+      "probes": [
+        "U12"
+      ]
+    },
+    {
+      "id": "U13",
+      "category": "替代",
+      "scenario": "用账户余额替代 AG 五小时窗口，空账户显示不可用",
+      "probes": [
+        "U13"
+      ]
+    },
+    {
+      "id": "U14",
+      "category": "契约",
+      "scenario": "低于阈值同币种只提醒一次，换服务、登出或原生账号变更后旧响应不得交付",
+      "probes": [
+        "U14",
+        "U14.2"
+      ]
+    },
+    {
+      "id": "U15",
+      "category": "替代",
+      "scenario": "模型与档位筛选合并到会话列表，打开失败保留当前面板并提示",
+      "probes": [
+        "U15"
+      ]
+    },
+    {
+      "id": "U16",
+      "category": "实录",
+      "scenario": "旧版本投影标记估算，缺数据会话单列，不重放完整历史",
+      "probes": [
+        "U16"
+      ]
+    },
+    {
+      "id": "M01",
+      "category": "实机",
+      "scenario": "项目和全局范围分离，保存后能检索和删除",
+      "probes": [
+        "M01"
+      ]
+    },
+    {
+      "id": "M02",
+      "category": "契约",
+      "scenario": "更新时校验正文版本，冲突不覆盖",
+      "probes": [
+        "M02"
+      ]
+    },
+    {
+      "id": "M03",
+      "category": "契约",
+      "scenario": "旧目录只读，未开启不主动探测",
+      "probes": [
+        "M03"
+      ]
+    },
+    {
+      "id": "M04",
+      "category": "契约",
+      "scenario": "首轮按任务提取索引，同会话冻结以保护缓存",
+      "probes": [
+        "M04"
+      ]
+    },
+    {
+      "id": "M05",
+      "category": "实录",
+      "scenario": "按错误、路径和关键词提醒，空库无正文读取，非空命中只枚举一次并定向复查",
+      "probes": [
+        "M05"
+      ]
+    },
+    {
+      "id": "M06",
+      "category": "契约",
+      "scenario": "只读问题不弹仅写入规则，写入后恢复",
+      "probes": [
+        "M06"
+      ]
+    },
+    {
+      "id": "M07",
+      "category": "契约",
+      "scenario": "列出来源、提醒次数与最近时间，命中不代表采纳",
+      "probes": [
+        "M07"
+      ]
+    },
+    {
+      "id": "M08",
+      "category": "契约",
+      "scenario": "按时效、重复和长期无命中提示人工检查",
+      "probes": [
+        "M08"
+      ]
+    },
+    {
+      "id": "M09",
+      "category": "实机",
+      "scenario": "从已验收任务提取经验，经宿主核对任务与回执，送审后显示两者编号",
+      "probes": [
+        "M09"
+      ]
+    },
+    {
+      "id": "M10",
+      "category": "契约",
+      "scenario": "选择纠错时绑定旧版本，审批前正文变化需重审",
+      "probes": [
+        "M10"
+      ]
+    },
+    {
+      "id": "M11",
+      "category": "实机",
+      "scenario": "提案等待明确批准，驳回后正文不变",
+      "probes": [
+        "M11"
+      ]
+    },
+    {
+      "id": "M12",
+      "category": "实机",
+      "scenario": "撤销只改回所批版本，中断记录禁止盲重放",
+      "probes": [
+        "M12"
+      ]
+    },
+    {
+      "id": "M13",
+      "category": "替代",
+      "scenario": "主动演进合并到健康候选、纠错与有来源经验，未自动改变规则",
+      "probes": [
+        "M13"
+      ]
+    },
+    {
+      "id": "M14",
+      "category": "替代",
+      "scenario": "打开评审页按需计算，不在空闲后台扫描或调用模型",
+      "probes": [
+        "M14"
+      ]
+    },
+    {
+      "id": "M15",
+      "category": "替代",
+      "scenario": "采纳、驳回、撤销留存本地，尚无跨任务效果因果校准",
+      "probes": [
+        "M15"
+      ]
+    },
+    {
+      "id": "M16",
+      "category": "受限",
+      "scenario": "共用工作树归属键，无跨仓库自动写回，需单独授权来源与冲突策略",
+      "probes": [
+        "M16"
+      ]
+    },
+    {
+      "id": "A01",
+      "category": "实机",
+      "scenario": "编辑计划后刷新版本递增，重启仍可回读",
+      "probes": [
+        "A01"
+      ]
+    },
+    {
+      "id": "A02",
+      "category": "契约",
+      "scenario": "依赖缺失、环和重复编号拒绝保存",
+      "probes": [
+        "A02"
+      ]
+    },
+    {
+      "id": "A03",
+      "category": "契约",
+      "scenario": "文件改变后关联任务过期，独立任务仍有效",
+      "probes": [
+        "A03"
+      ]
+    },
+    {
+      "id": "A04",
+      "category": "实机",
+      "scenario": "观察真实测试终态后还要人工确认，没有回执禁止验收",
+      "probes": [
+        "A04"
+      ]
+    },
+    {
+      "id": "A05",
+      "category": "契约",
+      "scenario": "拒绝被改写的本地记录，旧版本不能覆盖新计划",
+      "probes": [
+        "A05"
+      ]
+    },
+    {
+      "id": "A06",
+      "category": "替代",
+      "scenario": "列出变更与未变文件，尚未证明审查员实际阅读了差异",
+      "probes": [
+        "A06"
+      ]
+    },
+    {
+      "id": "A07",
+      "category": "替代",
+      "scenario": "文件过大、缺失、符号链接无有效证据，要求缩小范围",
+      "probes": [
+        "A07"
+      ]
+    },
+    {
+      "id": "A08",
+      "category": "实机",
+      "scenario": "真实前台运行显式 Node 入口，宿主成功摘要与文件指纹同时满足",
+      "probes": [
+        "A08"
+      ]
+    },
+    {
+      "id": "A09",
+      "category": "契约",
+      "scenario": "排除失败、取消、后台、截断和 Node 空文件的文件级兜底通过",
+      "probes": [
+        "A09"
+      ]
+    },
+    {
+      "id": "A10",
+      "category": "替代",
+      "scenario": "复用限当前工作区当前快照 24 小时，未开放跨项目证明",
+      "probes": [
+        "A10"
+      ]
+    },
+    {
+      "id": "A11",
+      "category": "契约",
+      "scenario": "测试入口、支持的根配置、依赖清单与前置任务改变时撤销对应验收",
+      "probes": [
+        "A11"
+      ]
+    },
+    {
+      "id": "A12",
+      "category": "契约",
+      "scenario": "旧尝试不得覆盖新回执，验收必须带当前回执编号，重跑须再确认",
+      "probes": [
+        "A12"
+      ]
+    },
+    {
+      "id": "A13",
+      "category": "实机",
+      "scenario": "计划按工作区恢复，无自动重派或重启外部服务",
+      "probes": [
+        "A13"
+      ]
+    },
+    {
+      "id": "A14",
+      "category": "契约",
+      "scenario": "只列同工作区原生 Team 任务，未安装不构造虚拟团队",
+      "probes": [
+        "A14"
+      ]
+    },
+    {
+      "id": "A15",
+      "category": "替代",
+      "scenario": "提示无先后依赖的文件职责交叉，允许依赖重用，不强制跨代理写锁",
+      "probes": [
+        "A15"
+      ]
+    },
+    {
+      "id": "A16",
+      "category": "实机",
+      "scenario": "辅助、编排、自主三种模式及按收益切换，展开面板后保存并重读模式；启动批次需明确确认",
+      "probes": [
+        "A16"
+      ]
+    },
+    {
+      "id": "A17",
+      "category": "实机",
+      "scenario": "同根 Team 派单、限定工具及文件、暂停与重新分配，检查实际读取和关闭；预算在上报时停止",
+      "probes": [
+        "A17"
+      ]
+    },
+    {
+      "id": "A18",
+      "category": "契约",
+      "scenario": "仅允许宿主提供的模型路由和档位，手动覆盖受可用性及预算约束。实机为单离线路由，价格仅估算",
+      "probes": [
+        "A18"
+      ]
+    },
+    {
+      "id": "A19",
+      "category": "实机",
+      "scenario": "持久化检查点，暂停后换子会话接手同一任务，恢复已验收任务；不明终态阻止重发",
+      "probes": [
+        "A19"
+      ]
+    },
+    {
+      "id": "A20",
+      "category": "契约",
+      "scenario": "复核切片去重和前置传递，变更使回执失效；失败历史阻止自动重派，重测后再确认",
+      "probes": [
+        "A20"
+      ]
+    },
+    {
+      "id": "A21",
+      "category": "契约",
+      "scenario": "用同任务、角色和配置的对照计算净收益，缺证不自动选派。未证明真实模型费用和工程净收益",
+      "probes": [
+        "A21"
+      ]
+    },
+    {
+      "id": "A22",
+      "category": "替代",
+      "scenario": "为新子会话按需构建有界复核摘要，预算耗尽退回人工；不自动压缩或替换用户主会话",
+      "probes": [
+        "A22"
+      ]
+    },
+    {
+      "id": "Q01",
+      "category": "契约",
+      "scenario": "识别破坏性目录操作并拒绝，优先级不低于宿主决定",
+      "probes": [
+        "Q01"
+      ]
+    },
+    {
+      "id": "Q02",
+      "category": "实机",
+      "scenario": "只触发宿主策略判断，读取凭据文件的请求被拒绝",
+      "probes": [
+        "Q02"
+      ]
+    },
+    {
+      "id": "Q03",
+      "category": "契约",
+      "scenario": "危险 SQL 被拒绝，审计内容不回显凭据",
+      "probes": [
+        "Q03",
+        "Q03.2"
+      ]
+    },
+    {
+      "id": "Q04",
+      "category": "契约",
+      "scenario": "块引用、通知、示例、图片与旧消息不能授权",
+      "probes": [
+        "Q04",
+        "Q04.2"
+      ]
+    },
+    {
+      "id": "Q05",
+      "category": "契约",
+      "scenario": "危险 Git 默认同轮先询问，超限拒绝",
+      "probes": [
+        "Q05"
+      ]
+    },
+    {
+      "id": "Q06",
+      "category": "实录",
+      "scenario": "重复诊断给出简短纠偏，定时唤醒不重置",
+      "probes": [
+        "Q06"
+      ]
+    },
+    {
+      "id": "Q07",
+      "category": "契约",
+      "scenario": "按源码变化统计行数与文件，文档和测试排除",
+      "probes": [
+        "Q07"
+      ]
+    },
+    {
+      "id": "Q08",
+      "category": "契约",
+      "scenario": "达阈值后提示独立复核，启动消息或过时结果不算完成",
+      "probes": [
+        "Q08"
+      ]
+    },
+    {
+      "id": "Q09",
+      "category": "契约",
+      "scenario": "提交时检查独立复核，文本、静默与重复询问不能豁免欠审",
+      "probes": [
+        "Q09"
+      ]
+    },
+    {
+      "id": "Q10",
+      "category": "契约",
+      "scenario": "使用真实暂存版本，指定路径和全量跟踪模式检查正确来源",
+      "probes": [
+        "Q10"
+      ]
+    },
+    {
+      "id": "Q11",
+      "category": "契约",
+      "scenario": "检查个人路径、BOM、双向控制字符、规则大小与失效链接",
+      "probes": [
+        "Q11"
+      ]
+    },
+    {
+      "id": "Q12",
+      "category": "替代",
+      "scenario": "自定义规则用有界字面量，未执行项目脚本或自定义正则",
+      "probes": [
+        "Q12",
+        "Q12.2"
+      ]
+    },
+    {
+      "id": "Q13",
+      "category": "契约",
+      "scenario": "分级识别测试、服务就绪与浏览器通过，失败或过时无效",
+      "probes": [
+        "Q13"
+      ]
+    },
+    {
+      "id": "Q14",
+      "category": "替代",
+      "scenario": "构建成功后提醒核对入口和披露缺口，未强制续跑模型",
+      "probes": [
+        "Q14"
+      ]
+    },
+    {
+      "id": "Q15",
+      "category": "替代",
+      "scenario": "触发审查阈值后记录回合欠项，不强制续跑或授予验收",
+      "probes": [
+        "Q15"
+      ]
+    },
+    {
+      "id": "Q16",
+      "category": "实机",
+      "scenario": "审计保留至多 200 条，可按动作筛选和确认清空",
+      "probes": [
+        "Q16",
+        "Q16.2"
+      ]
+    },
+    {
+      "id": "Q17",
+      "category": "实机",
+      "scenario": "临时静默一小时和恢复只影响提示，硬拒绝和独立审查保留",
+      "probes": [
+        "Q17"
+      ]
+    },
+    {
+      "id": "Q18",
+      "category": "实机",
+      "scenario": "标准预设组装工程提示，关闭相关设置后停止生成",
+      "probes": [
+        "Q18"
+      ]
+    },
+    {
+      "id": "Q19",
+      "category": "替代",
+      "scenario": "通过可验证的测试摘要与回执约束交付，未覆盖领域规则库",
+      "probes": [
+        "Q19"
+      ]
+    },
+    {
+      "id": "Q20",
+      "category": "替代",
+      "scenario": "限定样式范围并检查真实截图和控制台，未提供任意外部 UI 的审计 CLI",
+      "probes": [
+        "Q20"
+      ]
+    },
+    {
+      "id": "D01",
+      "category": "契约",
+      "scenario": "只写本工作区启动配置，旧配置只读",
+      "probes": [
+        "D01"
+      ]
+    },
+    {
+      "id": "D02",
+      "category": "契约",
+      "scenario": "脚本候选仅预览，采纳后才持久化",
+      "probes": [
+        "D02"
+      ]
+    },
+    {
+      "id": "D03",
+      "category": "契约",
+      "scenario": "首次启动、再次启动和刷新区分运行与就绪，健康端点失败撤销就绪，关闭仅清理托管进程",
+      "probes": [
+        "D03",
+        "D03.2",
+        "D03.3"
+      ]
+    },
+    {
+      "id": "D04",
+      "category": "契约",
+      "scenario": "端口冲突可见，不擅自结束占用者",
+      "probes": [
+        "D04"
+      ]
+    },
+    {
+      "id": "D05",
+      "category": "契约",
+      "scenario": "临时环境不落盘，拒绝把密钥写入配置",
+      "probes": [
+        "D05",
+        "D05.2"
+      ]
+    },
+    {
+      "id": "D06",
+      "category": "契约",
+      "scenario": "按需查看尾部日志，敏感字段脱敏",
+      "probes": [
+        "D06"
+      ]
+    },
+    {
+      "id": "D07",
+      "category": "契约",
+      "scenario": "注册列表、配置、启动、停止与日志五个原生工具",
+      "probes": [
+        "D07",
+        "D07.2"
+      ]
+    },
+    {
+      "id": "D08",
+      "category": "契约",
+      "scenario": "面板预览与采纳，显示探测结果、操作和日志，运行中不得改写启动配置",
+      "probes": [
+        "D08",
+        "D08.2"
+      ]
+    },
+    {
+      "id": "D09",
+      "category": "契约",
+      "scenario": "后台作业仅展示所属会话及同工作区状态",
+      "probes": [
+        "D09"
+      ]
+    },
+    {
+      "id": "D10",
+      "category": "替代",
+      "scenario": "不接管宿主进程，后台启动不签发成功回执",
+      "probes": [
+        "D10"
+      ]
+    },
+    {
+      "id": "P01",
+      "category": "契约",
+      "scenario": "价格、提醒和审查阈值保留用户值，非法值拒绝",
+      "probes": [
+        "P01",
+        "P01.2"
+      ]
+    },
+    {
+      "id": "P02",
+      "category": "契约",
+      "scenario": "旧 JSON 顺序迁移，冲突时保留只读原件",
+      "probes": [
+        "P02"
+      ]
+    },
+    {
+      "id": "P03",
+      "category": "契约",
+      "scenario": "损坏状态不静默重建，读取失败不得覆盖",
+      "probes": [
+        "P03"
+      ]
+    },
+    {
+      "id": "P04",
+      "category": "实机",
+      "scenario": "探针显示版本、原生存储和服务存在性",
+      "probes": [
+        "P04"
+      ]
+    },
+    {
+      "id": "P05",
+      "category": "契约",
+      "scenario": "管理请求校验环回 Host 和 Origin",
+      "probes": [
+        "P05",
+        "P05.2"
+      ]
+    },
+    {
+      "id": "P06",
+      "category": "实机",
+      "scenario": "侧栏进入七个页签，卸载样式和挂载点另以生命周期测试验证",
+      "probes": [
+        "P06"
+      ]
+    },
+    {
+      "id": "P07",
+      "category": "契约",
+      "scenario": "中英文字典键集合一致，数值使用等宽数字",
+      "probes": [
+        "P07"
+      ]
+    },
+    {
+      "id": "P08",
+      "category": "替代",
+      "scenario": "保留迁移前文件，未提供一键跨宿主恢复",
+      "probes": [
+        "P08"
+      ]
+    },
+    {
+      "id": "P09",
+      "category": "受限",
+      "scenario": "更新由宿主插件管理触发，无自动热更或通用系统通知保证",
+      "probes": []
+    },
+    {
+      "id": "P10",
+      "category": "契约",
+      "scenario": "包清单与加载器核验，无重复 DSH 运行依赖",
+      "probes": [
+        "P10"
+      ]
+    },
+    {
+      "id": "X01",
+      "category": "可选",
+      "scenario": "按本地会话查看图像工具可见性，实际生成依赖外部服务及授权",
+      "probes": [
+        "X01"
+      ]
+    },
+    {
+      "id": "X02",
+      "category": "可选",
+      "scenario": "检查三维工具可见性，未安装引擎时不发起请求",
+      "probes": [
+        "X02"
+      ]
+    },
+    {
+      "id": "X03",
+      "category": "可选",
+      "scenario": "列出宿主供应商数量与许可的派发路由，不存密钥。未实测计费服务",
+      "probes": [
+        "X03",
+        "X03.2"
+      ]
+    },
+    {
+      "id": "X04",
+      "category": "受限",
+      "scenario": "跨宿主历史导入需独立格式与许可，只保留只读旧记忆",
+      "probes": [
+        "X04",
+        "X04.2"
+      ]
+    },
+    {
+      "id": "X05",
+      "category": "替代",
+      "scenario": "携带工程约定，跳过其他宿主的钩子加载",
+      "probes": [
+        "X05"
+      ]
+    },
+    {
+      "id": "X06",
+      "category": "替代",
+      "scenario": "使用 Cordis 事件，不向其他桌面程序写配置",
+      "probes": [
+        "X06"
+      ]
+    },
+    {
+      "id": "X07",
+      "category": "替代",
+      "scenario": "只通过槽位渲染，禁用即卸载，无浏览器注入",
+      "probes": [
+        "X07"
+      ]
+    },
+    {
+      "id": "X08",
+      "category": "替代",
+      "scenario": "由 DSH 日志投影和查询提供数据，不读取 AG 数据库",
+      "probes": [
+        "X08"
+      ]
+    },
+    {
+      "id": "X09",
+      "category": "受限",
+      "scenario": "技能管理交还宿主，第三方安装需要来源和版本许可",
+      "probes": [
+        "X09"
+      ]
+    },
+    {
+      "id": "X10",
+      "category": "受限",
+      "scenario": "使用 DSH 自有根目录，未启用跨宿主整库搬移",
+      "probes": [
+        "X10"
+      ]
+    },
+    {
+      "id": "X11",
+      "category": "替代",
+      "scenario": "手动查看蓝图局部依赖图，按显式 JS/TS 相对引用计算，无常驻索引",
+      "probes": [
+        "X11"
+      ]
+    },
+    {
+      "id": "X12",
+      "category": "替代",
+      "scenario": "常驻规则收敛为可关闭提示，不自动改写项目规则文件",
+      "probes": [
+        "X12"
+      ]
+    }
+  ],
+  "added": [
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08",
+    "C09",
+    "C10",
+    "C11",
+    "C12",
+    "C13",
+    "C14",
+    "C15",
+    "C16",
+    "C17",
+    "C18",
+    "C19",
+    "C20",
+    "C21",
+    "C22",
+    "C23",
+    "C24",
+    "C25",
+    "C26",
+    "C27",
+    "C28",
+    "C29",
+    "C30",
+    "C31",
+    "C32",
+    "C33",
+    "C34",
+    "C35",
+    "C36",
+    "C37",
+    "C38",
+    "C39",
+    "C40"
+  ],
+  "samples": [
+    {
+      "id": "A01",
+      "group": "A01",
+      "title": "第二次保存仍停在首版",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A01 edited blueprint revision survives reopening",
+      "baseline": "pass",
+      "contract": "4944618cde6d2e5ed1f105051a98fd30ea19ace80fa2fed5f589a74a3bfb98de"
+    },
+    {
+      "id": "A02",
+      "group": "A02",
+      "title": "同号任务被静默接受",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A02 duplicate task identifiers are rejected",
+      "baseline": "pass",
+      "contract": "71f4d1f95a9732511a41c3a3c4a83eef5ef24c80a2c97e8aad0c7c57be78c61e"
+    },
+    {
+      "id": "A03",
+      "group": "A03",
+      "title": "任务指纹遗漏源码内容",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A03 changed source expires only its own acceptance",
+      "baseline": "pass",
+      "contract": "8f0761ca14906c713ecc1a0c7465b77d6497f9699145165825ecf46af6081a21"
+    },
+    {
+      "id": "A04",
+      "group": "A04",
+      "title": "未点名回执也能确认验收",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A04 confirmation must name the current receipt",
+      "baseline": "pass",
+      "contract": "4f5ba4e79826035fc51832a98f0edc2ab1dc47b8707c17d0b72813cdf13d76aa"
+    },
+    {
+      "id": "A05",
+      "group": "A05",
+      "title": "旧草稿覆盖新版计划",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A05 delayed save cannot replace newer ledger state",
+      "baseline": "pass",
+      "contract": "03b3a4ec568237cfa41dfbc147b9cde4085b7ff6d993beef761ccbf7d1dffb17"
+    },
+    {
+      "id": "A06",
+      "group": "A06",
+      "title": "按路径存在性误判文件可复用",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A06 revision comparison distinguishes changed and reused files",
+      "baseline": "pass",
+      "contract": "055f6f981a2c5d78d76a9bce8268cba5abfcc175c35ce82a4857e9092d53e820"
+    },
+    {
+      "id": "A07",
+      "group": "A07",
+      "title": "缺失文件仍可为任务生成证据",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A07 missing input prevents evidence while independent tasks remain usable",
+      "baseline": "pass",
+      "contract": "3003453a95b4b1b03f5dd324b8990739687268a2a9854615224f6d85df545242"
+    },
+    {
+      "id": "A08",
+      "group": "A08",
+      "title": "测试中途改写输入后仍签发回执",
+      "upstream": "src/core/test-receipts.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A08 content changes between invocation and result prevent sealing",
+      "baseline": "pass",
+      "contract": "a024abb6f2263efe9b3ed7790c93e1aaf1312e6d2a67339d8d90106b3fcb27a7"
+    },
+    {
+      "id": "A09",
+      "group": "A09",
+      "title": "截断的成功摘要被当成完整输出",
+      "upstream": "src/core/test-results.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A09 truncated output invalidates an otherwise successful summary",
+      "baseline": "pass",
+      "contract": "be199ad81c4836e28c689a4a94e041a1c5d601e5f1677dc2c2c341a252a893f9"
+    },
+    {
+      "id": "A10",
+      "group": "A10",
+      "title": "回执超出一天仍可复用",
+      "upstream": "src/core/test-tiers.mjs",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A10 receipt lifetime includes exactly one day",
+      "baseline": "pass",
+      "contract": "637d2c6fe5248da0bf5c079c7aab9d675516a8d6b197327462d5bc86b46d33de"
+    },
+    {
+      "id": "A11",
+      "group": "A11",
+      "title": "依赖锁变更后沿用旧验收",
+      "upstream": "src/core/verification-scope.mjs",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A11 lockfile changes invalidate a previously accepted result",
+      "baseline": "pass",
+      "contract": "ec157e70ba5b101e4740bf63c7c7c21d6ed18e71e990fbda493009f94d2143da"
+    },
+    {
+      "id": "A12",
+      "group": "A12",
+      "title": "按命令替代运行编号匹配迟到结果",
+      "upstream": "src/core/verification-tasks.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A12 late success cannot supersede a newer failure",
+      "baseline": "pass",
+      "contract": "bd3b3b2f9075eeb7f1b85efa7c81c7a92ffe0d780d60ef1d9cce4a857d6dec08"
+    },
+    {
+      "id": "A13",
+      "group": "A13",
+      "title": "按用户目录误合并不同工作区的工程账本",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/ledger.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A13 restart loads only the selected workspace",
+      "baseline": "pass",
+      "contract": "aad5b5f3e8c438ec4e6ba88836160342cce3e3d89bf6f330fde5ce1a4e698c7f"
+    },
+    {
+      "id": "A14",
+      "group": "A14",
+      "title": "忽略 Team 主会话所在工作区",
+      "upstream": "src/core/fleet-view.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A14 team lead must belong to the local workspace",
+      "baseline": "pass",
+      "contract": "53d5f27612b0ad725810c7bde215427328b08402885e2a4dc77493260f7a1430"
+    },
+    {
+      "id": "A15",
+      "group": "A15",
+      "title": "已排序的前后任务错误提示文件职责交叉",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/blueprint.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A15 file ownership overlap excludes ordered dependencies",
+      "baseline": "pass",
+      "contract": "2c2912a2c572b665762c2adb2e9bcd93f33967c7cd091a156aef05304ad82728"
+    },
+    {
+      "id": "A16",
+      "group": "A16",
+      "title": "派单跳过用户确认",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/coordination.mjs",
+      "test": "test/phase5-coordination.test.mjs",
+      "name": "A17 只读、取消、未确认、模型未获准和团队未开启时均不发布",
+      "baseline": "pass",
+      "contract": "2e7f5b2790393fab34a84e79f1f9dc8522328a12e9103ce4a4f33ed1a3652344"
+    },
+    {
+      "id": "A17",
+      "group": "A17",
+      "title": "同路径远程工具越过本地工作区限制",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/coordination.mjs",
+      "test": "test/phase5-coordination.test.mjs",
+      "name": "A17 并发重复派单仅成功一次，写权限限本地已分配文件，不影响父会话",
+      "baseline": "pass",
+      "contract": "b82e2b178c60c140e4bf34f5a3eb47ec195b5dbd72c900c6b44bcdc0094c8fa5"
+    },
+    {
+      "id": "A18",
+      "group": "A18",
+      "title": "手工指定不可用模型仍能派单",
+      "upstream": "src/core/models.mjs",
+      "file": "src/dsh/engineering/schedule.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A18 unavailable model cannot be restored by manual override",
+      "baseline": "pass",
+      "contract": "bde3be3bce7f4c7edf63ce4780046e5b0b7121924a0395f650b980b2ba49681a"
+    },
+    {
+      "id": "A19",
+      "group": "A19",
+      "title": "恢复暂停断点时忽略任务漂移",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/orchestration.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A19 paused checkpoint cannot restore after task inputs drift",
+      "baseline": "pass",
+      "contract": "6ecd6a49c891e0d72c58cb17ff75edd3e73a8998ee8522fb0c163602581e9fe1"
+    },
+    {
+      "id": "A20",
+      "group": "A20",
+      "title": "下游切片丢失前置任务的变化",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/inspection.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A20 upstream edits invalidate downstream review slices",
+      "baseline": "pass",
+      "contract": "9ea5e68a15e8b4b858ed0f4a6847bdb8e8a6aabe88a7c4c6bc09bbe7c8630788"
+    },
+    {
+      "id": "A21",
+      "group": "A21",
+      "title": "忽略派单开销后负收益被当成正收益",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/engineering/schedule.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A21 parallel overhead can erase a positive saving",
+      "baseline": "pass",
+      "contract": "7da1cf7d522d1b7bda1d7812100b23f1c4c80277930413c35cbaaf3a9540bd19"
+    },
+    {
+      "id": "A22",
+      "group": "A22",
+      "title": "复核摘要放宽长度限制导致交接超额",
+      "upstream": "src/core/context-ledger.mjs",
+      "file": "src/dsh/engineering/inspection.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "A22 handoff summary stays bounded even for long paths",
+      "baseline": "pass",
+      "contract": "3ae29199aff63d03bb7ecfc41f50412a5095def7643bb02825195e33c2c6e6ec"
+    },
+    {
+      "id": "M01",
+      "group": "M01",
+      "title": "全局搜索混入同名项目记忆",
+      "upstream": "src/core/memory-service.mjs",
+      "file": "src/dsh/memory/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M01 same-title global and project rules stay separate",
+      "baseline": "pass",
+      "contract": "35de746648e765a95cc53e1989a9a3860bda9f6c9078f653a90737ae1d7d1d3c"
+    },
+    {
+      "id": "M02",
+      "group": "M02",
+      "title": "内容更新漏传旧版本哈希",
+      "upstream": "src/core/memory-files.mjs",
+      "file": "src/dsh/memory/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M02 stale hash cannot overwrite another edit",
+      "baseline": "pass",
+      "contract": "53de8f0bb98c9db924dfd5f8e18e2eb5dad3f766601276e205050c91d99f404b"
+    },
+    {
+      "id": "M03",
+      "group": "M03",
+      "title": "旧源已配置路径被误当成已授权挂载",
+      "upstream": "src/core/external-sources.mjs",
+      "file": "src/dsh/memory/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M03 configured legacy folder stays invisible until enabled and remains read-only",
+      "baseline": "pass",
+      "contract": "0fab78e12d6d2fb0eefd02c140635c0beb313fcfe5a797e719c5234650e44125"
+    },
+    {
+      "id": "M04",
+      "group": "M04",
+      "title": "同会话重建首轮前缀",
+      "upstream": "src/core/memory-delivery-format.mjs",
+      "file": "src/dsh/memory/injection.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M04 frozen session index survives a new memory",
+      "baseline": "pass",
+      "contract": "950c27fddca67cb122d59b03b03c02b2c8e34eaf4c333fca2a874009869e4af1"
+    },
+    {
+      "id": "M05",
+      "group": "M05",
+      "title": "通知文本被当成用户关键词",
+      "upstream": "src/core/reminder-engine.mjs",
+      "file": "src/dsh/memory/reminders.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M05 notice text cannot impersonate a user keyword trigger",
+      "baseline": "pass",
+      "contract": "2267a8691a2612f3feaa9c7f07995d8edcf3201ec26bd8def5eace367573e57e"
+    },
+    {
+      "id": "M06",
+      "group": "M06",
+      "title": "同轮写入后仍压制路径提醒",
+      "upstream": "src/core/memory-intent.mjs",
+      "file": "src/dsh/memory/reminders.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M06 read-only path filter is lifted by a write in the same turn",
+      "baseline": "pass",
+      "contract": "4e112462c1333250707452d9013253f1ea4b220b62ef5d67f2634216bc6c3122"
+    },
+    {
+      "id": "M07",
+      "group": "M07",
+      "title": "后一次提醒覆盖累计次数",
+      "upstream": "src/core/memory-attribution.mjs",
+      "file": "src/dsh/memory/service.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M07 two separate hits retain their count and latest timestamp",
+      "baseline": "pass",
+      "contract": "593585b41cf30f9e297e9c58a9f906d90c5362011b5a6e1f667a62981468f0e0"
+    },
+    {
+      "id": "M08",
+      "group": "M08",
+      "title": "不同标题的重复正文漏检",
+      "upstream": "src/core/memory-health.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M08 distinct titles with identical active bodies require duplicate review",
+      "baseline": "pass",
+      "contract": "f71938b5f3bad4d79750e69130892e918e0cb994136f6d0f673fcee05192bfbe"
+    },
+    {
+      "id": "M09",
+      "group": "M09",
+      "title": "审批时未重查工程经验来源",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M09 invalidated engineering evidence blocks memory approval",
+      "baseline": "pass",
+      "contract": "d0ff6459262ebe38b377fe212c21743f2910faafb934136ebb3f8992f3cfd0b4"
+    },
+    {
+      "id": "M10",
+      "group": "M10",
+      "title": "旧版纠错被套用到最新正文",
+      "upstream": "src/core/memory-correction.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M10 correction binds to the version actually selected",
+      "baseline": "pass",
+      "contract": "edceb7bf5969880592e9f23bc6390509207628f2df82f4bb7c56266e6dab90e0"
+    },
+    {
+      "id": "M11",
+      "group": "M11",
+      "title": "缺省确认被当成明确批准",
+      "upstream": "src/core/inbox-file-approval.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M11 draft requires affirmative approval before creating the file",
+      "baseline": "pass",
+      "contract": "6a2b158a7ca7f0891e568e1b4f9aa52d3e93dc8afbbc73698f90ff69f66e5278"
+    },
+    {
+      "id": "M12",
+      "group": "M12",
+      "title": "重启后漏报批准中断",
+      "upstream": "src/core/correction-journal.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M12 interrupted approval remains visible after reopening",
+      "baseline": "pass",
+      "contract": "1ebeea874eead1e88fdacc4a98418fe8b032a191f8093f06558b03cae049db15"
+    },
+    {
+      "id": "M13",
+      "group": "M13",
+      "title": "一次多任务测试失败误触发重复失败候选",
+      "upstream": "src/core/evolution-policy.mjs",
+      "file": "src/dsh/memory/evolution.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M13 one failed run across two tasks is not a recurring failure",
+      "baseline": "pass",
+      "contract": "06ca0d7036d559f6ef6c2a57a3992c0150e1457c9ab738e50219397c3c61f8c3"
+    },
+    {
+      "id": "M14",
+      "group": "M14",
+      "title": "评审页缓存旧清单导致新建记忆不可见",
+      "upstream": "src/core/evolution-scheduler.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M14 each requested overview reflects newly saved memories",
+      "baseline": "pass",
+      "contract": "b8a360a28cd528440965866660931af2fc3e49557f9aae7d79c66e16cb641a24"
+    },
+    {
+      "id": "M15",
+      "group": "M15",
+      "title": "驳回记录重载后仍待审",
+      "upstream": "src/core/evolution-feedback.mjs",
+      "file": "src/dsh/memory/review.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M15 rejection survives reopening and cannot be approved later",
+      "baseline": "pass",
+      "contract": "f4f302b93e2d7aa31fe75be1b5536d976553bf4136507e756e50083c885581df"
+    },
+    {
+      "id": "M16",
+      "group": "M16",
+      "title": "关联工作树误用独立记忆归属键",
+      "upstream": "src/core/repo-memory-sync.mjs",
+      "file": "src/dsh/memory/paths.mjs",
+      "test": "test/evo-A.test.mjs",
+      "name": "M16 only linked worktrees share the main repository metadata key",
+      "baseline": "pass",
+      "contract": "292f37e4e862cfac9b7f99b0d97639a84693453bbb38fc86f725f78bc6c9f5e5"
+    },
+    {
+      "id": "C01",
+      "group": "C01",
+      "title": "代码围栏不算看板任务",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C01 mixed fences do not create tasks",
+      "baseline": "missing-module",
+      "contract": "4be8ef045803b9f4b5f957a985a29efb43df556d9812c1f988da07b1abef5a87"
+    },
+    {
+      "id": "C02",
+      "group": "C02",
+      "title": "本地任务板优先",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C02 native board precedes legacy sources",
+      "baseline": "missing-module",
+      "contract": "a88a1fd230402c9b8e9f997988658c4de4758fd38b8a40d020d9af51916154d0"
+    },
+    {
+      "id": "C03",
+      "group": "C03",
+      "title": "最多六条待办",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C03 bounded board stays accurate",
+      "baseline": "missing-module",
+      "contract": "2d336e926590ed23b9ad2c7c85d3a43ffd5dd2119e0c9a06130d8812ffa1a3cf"
+    },
+    {
+      "id": "C04",
+      "group": "C04",
+      "title": "拒绝超长任务文件",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C04 unsafe boards are ignored",
+      "baseline": "missing-module",
+      "contract": "b2cae18d68ef5d5f81bf497afd908c999865eaaffe557a382745e5fa9c02965b"
+    },
+    {
+      "id": "C05",
+      "group": "C05",
+      "title": "压缩后恢复任务",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C05 only real compaction restores task hints once",
+      "baseline": "missing-module",
+      "contract": "b5321747c87597bbc61fbf1ac81e588f9dd540915f5e5aa3793c2391305af2cc"
+    },
+    {
+      "id": "C06",
+      "group": "C06",
+      "title": "远程会话不读本机目录",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C06 remote roots cannot expose personal rules or board",
+      "baseline": "missing-module",
+      "contract": "59af19691e1b6d63177e460c357217f1c33e0bc15ad6cc048730c665a0fdc499"
+    },
+    {
+      "id": "C07",
+      "group": "C07",
+      "title": "回合结束只记一次",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C07 turn closure is idempotent",
+      "baseline": "missing-module",
+      "contract": "1050a1e4e47536cbc2ca76b779a16d9db4832d53ee463ff63771a62da4b2eec4"
+    },
+    {
+      "id": "C08",
+      "group": "C08",
+      "title": "按需带入仓库原则",
+      "upstream": "src/modules/quota-guard/daily-review-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C08 review uses available design and security files",
+      "baseline": "missing-module",
+      "contract": "befcf6b0628a59392924370c9e8fe19099ba4bea268168db80a5d7cc3d7e6b2d"
+    },
+    {
+      "id": "C09",
+      "group": "C09",
+      "title": "嵌套验证技能",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C09 repo nested verify skill discovery",
+      "baseline": "missing-module",
+      "contract": "51785a028f7077e7609ce83afed9ed792087d046a73cfdf3c9e9d4b5fd6d03e9"
+    },
+    {
+      "id": "C10",
+      "group": "C10",
+      "title": "阻止临时脚本冒充验证",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C10 t3 excludes build, unit, serve, temp and empty commands",
+      "baseline": "missing-module",
+      "contract": "adfb811c393daa183be4ecba492b0fd54eb562203edfac9af3919e248452a86c"
+    },
+    {
+      "id": "C11",
+      "group": "C11",
+      "title": "拒绝重复字段",
+      "upstream": "src/core/test-tiers.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C11 duplicate config keys do not authorize an entry",
+      "baseline": "missing-module",
+      "contract": "6a7939493c6330fbca2c242c8bffa508989e90f0ea2038423d53524c1d5824a3"
+    },
+    {
+      "id": "C12",
+      "group": "C12",
+      "title": "项目入口正确计入提醒",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C12 foreground direct t3 updates only turn reminder",
+      "baseline": "missing-module",
+      "contract": "06c54d173cf14388edd9936385a2b090e838c89940b634816a1e00c6164a37da"
+    },
+    {
+      "id": "C13",
+      "group": "C13",
+      "title": "旧快照不算实测",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C13 stale or unsuccessful runs cannot promote",
+      "baseline": "missing-module",
+      "contract": "543ec0e388b2ab645cf1a043e492691907a3343afb915e304445a7671fc26bf5"
+    },
+    {
+      "id": "C14",
+      "group": "C14",
+      "title": "不跨工作区承认实测",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C14 wrong workspace t3 rejected",
+      "baseline": "missing-module",
+      "contract": "3e0e970ce2c891c11ad76436d21de3f78b6d0db83d2a5c931aec9e66d624e9e6"
+    },
+    {
+      "id": "C15",
+      "group": "C15",
+      "title": "H1 下元信息继承",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C15 metadata immediately below H1 is inherited",
+      "baseline": "missing-module",
+      "contract": "763806f185b0280294281b7b29409e249be076b7c3ca3e835293594b2ba04497"
+    },
+    {
+      "id": "C16",
+      "group": "C16",
+      "title": "指针不带正文",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C16 environment pointer never emits body",
+      "baseline": "missing-module",
+      "contract": "112f20dde5b90b7758b75375f525f5aed859b803d32727f658f55f4ad3b491a6"
+    },
+    {
+      "id": "C17",
+      "group": "C17",
+      "title": "三字母大写词命中",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C17 directory only shows compact titles before trigger",
+      "baseline": "missing-module",
+      "contract": "a7a5a3b95f737d9c87ec04094beee7c2c94dac5a3956b9ec8f922c69c91e3c0b"
+    },
+    {
+      "id": "C18",
+      "group": "C18",
+      "title": "检索结果只读",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C18 search exposes read-only line references with isolation",
+      "baseline": "missing-module",
+      "contract": "b7b554239c01b7a408a8acb850d7297994d5c0649e40f01203bbd4e489b43a62"
+    },
+    {
+      "id": "C19",
+      "group": "C19",
+      "title": "凭据文件不进索引",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C19 secrets excluded even from the title index",
+      "baseline": "missing-module",
+      "contract": "3c25f12fb400557361d1de6ca543966951aea24299e665042d99f48ad5a1a955"
+    },
+    {
+      "id": "C20",
+      "group": "C20",
+      "title": "停用清除所有挂载",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C20 dispose unregisters all context hooks",
+      "baseline": "missing-module",
+      "contract": "b6a3913ecac0e03e084c5ed967c0570a12da86f4aedd5c2142871bdbc98b0cd7"
+    },
+    {
+      "id": "C21",
+      "group": "C21",
+      "title": "敏感元数据别名受保护",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C21 pointer aliases lock the index, prompt and tool",
+      "baseline": "missing-module",
+      "contract": "7f1e1240d0d93e3ef9126dec4aeb1d8c23cdef109719cec54a915fce13b69506"
+    },
+    {
+      "id": "C22",
+      "group": "C22",
+      "title": "YAML 列表限制宿主",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C22 foreign hosts in YAML sequences are excluded",
+      "baseline": "missing-module",
+      "contract": "8214e71822f198d838bc36c7a7ff98fa567e51b983000a5737c5a365dd79b53a"
+    },
+    {
+      "id": "C23",
+      "group": "C23",
+      "title": "错误 HTTP 状态不能消除提醒",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C23 no positive result on HTTP failure or empty output",
+      "baseline": "missing-module",
+      "contract": "640369073e228d4002ae9ed726627442f57295b66b1ec8804818ad29e46e6253"
+    },
+    {
+      "id": "C24",
+      "group": "C24",
+      "title": "拒绝跨目录验证入口",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C24 project declarations reject foreign or no-op invocations",
+      "baseline": "missing-module",
+      "contract": "084fd3d415578740a4a0f91c5a12c136fcd77b6a6338a91a57112cb24d994d94"
+    },
+    {
+      "id": "C25",
+      "group": "C25",
+      "title": "浏览器结果绑定当前目录",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C25 built-in browser results must belong to the same root",
+      "baseline": "missing-module",
+      "contract": "b9de10191b15e116b169d0a18253d5dcc49f59f65915ebc20a63f0f62049f0b0"
+    },
+    {
+      "id": "C26",
+      "group": "C26",
+      "title": "首步直接识别真实消息",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C26 user input precedes user/message in real DSH step order",
+      "baseline": "missing-module",
+      "contract": "75f53d0d05c9cfafbf652bf932c2b24a42d616babfb7f869c98f0da8cd1988eb"
+    },
+    {
+      "id": "C27",
+      "group": "C27",
+      "title": "插件通知不触发命令",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C27 plugin input must not activate a hint",
+      "baseline": "missing-module",
+      "contract": "c496af24ca1dc81a8f105f680f5a6ac40c3f09c64a70f5f82509c19da5514bdc"
+    },
+    {
+      "id": "C28",
+      "group": "C28",
+      "title": "压缩失败不重复读入看板",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C28 failed compaction cannot restore a board",
+      "baseline": "missing-module",
+      "contract": "e38ed97215706c113f5ec1fe8c1a81b4dbeec6c8d7b9876cadfdd1103f789aeb"
+    },
+    {
+      "id": "C29",
+      "group": "C29",
+      "title": "卸载失败不报告清理成功",
+      "upstream": "CHANGELOG.md",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C29 failed cleanup rejects after remaining handlers are removed",
+      "baseline": "missing-module",
+      "contract": "18c140416d79a8346e9a8074d7c47ae058518fbe97e1ddfc56cfcc2fd7e6683a"
+    },
+    {
+      "id": "C30",
+      "group": "C30",
+      "title": "文件头保密声明覆盖子节",
+      "upstream": "src/core/personal-docs.mjs",
+      "file": "src/dsh/context/personal.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C30 confidentiality notice applies across headings",
+      "baseline": "missing-module",
+      "contract": "06d5a82e79026a345f51edd2dddda65a07c8d8bbe9563317350e91553c66d17b"
+    },
+    {
+      "id": "C31",
+      "group": "C31",
+      "title": "阻断嵌入参数的上级路径",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C31 reject build and foreign workspace arguments",
+      "baseline": "missing-module",
+      "contract": "cdbf77ce796a4167a01d2daa74607ab23d7592dcde3a7908de6d0395450379c6"
+    },
+    {
+      "id": "C32",
+      "group": "C32",
+      "title": "声明不能覆盖浏览器验收",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C32 declared playwright cannot promote missing test reports",
+      "baseline": "missing-module",
+      "contract": "49da66f684197011bbf92127b093bed3c59c7a7b059cec47fe7d7511f4dd7454"
+    },
+    {
+      "id": "C33",
+      "group": "C33",
+      "title": "空请求不能因提示而复活",
+      "upstream": "src/core/task-board.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C33 downstream removed messages stay empty after compaction",
+      "baseline": "missing-module",
+      "contract": "edb20f6523d8aed0bd03c0ae07f2c04db39b2d5da5808a9cd35950d9cd68e136"
+    },
+    {
+      "id": "C34",
+      "group": "C34",
+      "title": "错误状态优先于摘要",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C34 conflicting HTTP status wins over browser success text",
+      "baseline": "missing-module",
+      "contract": "69aff71017f450bf1462483b22654a7c33f5829df1aeae8a17886ec7941fef25"
+    },
+    {
+      "id": "C35",
+      "group": "C35",
+      "title": "技能正文查重",
+      "upstream": "src/core/skill-static-audit.mjs",
+      "file": "src/dsh/context/advice.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C35 skill audit identifies duplicates without returning bodies",
+      "baseline": "missing-module",
+      "contract": "0b07a23e4da25eb1cb6f7ddbfd15ee7e45bf6c16d8049c8e14f6257f4048e355"
+    },
+    {
+      "id": "C36",
+      "group": "C36",
+      "title": "按路径选择专项测试",
+      "upstream": "src/core/test-tiers.mjs",
+      "file": "src/dsh/context/advice.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C36 test plan respects path domains and budgets",
+      "baseline": "missing-module",
+      "contract": "4eb83a354c2101a13304ab35d32508505f18316d180b41eb8c09ff7333e5a37d"
+    },
+    {
+      "id": "C37",
+      "group": "C37",
+      "title": "仅展示固定上游版本",
+      "upstream": "src/modules/repo-watch/store.mjs",
+      "file": "src/dsh/context/advice.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C37 repo-watch reads pinned local references only",
+      "baseline": "missing-module",
+      "contract": "4feadebb566ed1450beaec8b25f144b123d34ec31548696ed75800b269f09144"
+    },
+    {
+      "id": "C38",
+      "group": "C38",
+      "title": "优先读取项目指定的原则文档",
+      "upstream": "src/core/repo-tiangong.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C38 review takes the first safe reference in each group",
+      "baseline": "missing-module",
+      "contract": "aa708b52e3aa146f0614af6366d202ad6c5dafcfcb3ce0824d3ed631f8aea1da"
+    },
+    {
+      "id": "C39",
+      "group": "C39",
+      "title": "改动包优先于共享验证技能",
+      "upstream": "src/core/repo-tiangong.mjs",
+      "file": "src/dsh/context/inputs.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C39 verification follows both changed packages before their shared ancestors",
+      "baseline": "missing-module",
+      "contract": "b86cb68d3cbba2171e5c70b8318ce1deb5362513105ee35507f7908b35b0fcd1"
+    },
+    {
+      "id": "C40",
+      "group": "C40",
+      "title": "改动路径按回合隔离",
+      "upstream": "src/core/repo-tiangong.mjs",
+      "file": "src/dsh/context/hooks.mjs",
+      "test": "test/evo-C.test.mjs",
+      "name": "C40 verification hints remember only accepted writes in the same session turn",
+      "baseline": "missing-module",
+      "contract": "6bbac0739784fca3dc3174e67298e1033339ed4731e0809a8e04a50635a44bf5"
+    },
+    {
+      "id": "Q01",
+      "group": "Q01",
+      "title": "下游 ask 抢先返回，绕过递归强删拒绝",
+      "upstream": "src/modules/quota-guard/safety-fence.mjs",
+      "file": "src/dsh/guards/safety-guard.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q01 强删覆盖下游询问，取消仍有效",
+      "baseline": "pass",
+      "contract": "5e148431400baa48f5564b4110a900d3280d17f261681f25df1372361a53a209"
+    },
+    {
+      "id": "Q02",
+      "group": "Q02",
+      "title": "批量文件读取只检查第一项",
+      "upstream": "src/modules/quota-guard/safety-fence.mjs",
+      "file": "src/dsh/guards/safety-guard.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q02 批量读取逐个识别私钥路径",
+      "baseline": "pass",
+      "contract": "cbc08186def9c87dc7f626c1fb0d6843a3a95c65f206b7bcf0efc723aface484"
+    },
+    {
+      "id": "Q03",
+      "group": "Q03",
+      "title": "漏掉数据库工具的 query 入参",
+      "upstream": "src/modules/quota-guard/safety-fence.mjs",
+      "file": "src/dsh/guards/safety-guard.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q03 直接数据库查询拒绝破坏性 SQL 并隐藏输入",
+      "baseline": "pass",
+      "contract": "dc142611457cafb357798e09555ffa14d7991ad2e7a30562e3315d7330b60bca"
+    },
+    {
+      "id": "Q03.2",
+      "group": "Q03",
+      "title": "审计记录误存 SQL 查询片段",
+      "upstream": "src/core/privacy-redact.mjs",
+      "file": "src/dsh/guards/safety-guard.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q03 直接数据库查询拒绝破坏性 SQL 并隐藏输入",
+      "baseline": "pass",
+      "contract": "13abf700b4aed53bb05bfbb6e7011f0517c71e8c0d65352f6005a4dd9735e4c9"
+    },
+    {
+      "id": "Q04",
+      "group": "Q04",
+      "title": "将引用行当作有效指令",
+      "upstream": "src/modules/quota-guard/escape-hatch.mjs",
+      "file": "src/dsh/guards/escape-hatch.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q04 引用、通知、图片和上一轮文本不产生当前授权",
+      "baseline": "pass",
+      "contract": "d894b1b329dd63de99a233e0193ca51441aa5d3fe803c81fa4d0bfa8b83293ea"
+    },
+    {
+      "id": "Q04.2",
+      "group": "Q04",
+      "title": "通知进入可信用户文本",
+      "upstream": "src/modules/quota-guard/escape-hatch.mjs",
+      "file": "src/dsh/guards/session-input.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q04 引用、通知、图片和上一轮文本不产生当前授权",
+      "baseline": "pass",
+      "contract": "973f7c56c6e885ff0777d2bad4e49a32c5b6dc2a5974713de77bcc580167f82c"
+    },
+    {
+      "id": "Q05",
+      "group": "Q05",
+      "title": "没有记住本轮已用的 Git 询问次数",
+      "upstream": "src/modules/quota-guard/safety-fence.mjs",
+      "file": "src/dsh/guards/session-input.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q05 同轮跨危险 Git 操作共用确认额度",
+      "baseline": "pass",
+      "contract": "bbd61e726518fce25a34a544e2a934e64931986c3b3128a3a2de7626965c9236"
+    },
+    {
+      "id": "Q06",
+      "group": "Q06",
+      "title": "定时器回包被算作命令成功",
+      "upstream": "src/modules/quota-guard/command-retry.mjs",
+      "file": "src/dsh/guards/command-retry.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q06 两次失败中间的唤醒不清除纠偏计数",
+      "baseline": "pass",
+      "contract": "162f940465efc1c41000308f372bc58453eee0bc8cbcd52e67b99e154200cf65"
+    },
+    {
+      "id": "Q07",
+      "group": "Q07",
+      "title": "源码统计漏掉文档目录排除",
+      "upstream": "src/modules/quota-guard/daily-review-guard.mjs",
+      "file": "src/dsh/guards/session-input.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q07 文档和测试不计入源码变动，同路径只计一次文件",
+      "baseline": "pass",
+      "contract": "a8f4a87a3e6fdc7f732cab40e683a86a93c9dd9be68df97d1e623e2e7c5c9a41"
+    },
+    {
+      "id": "Q08",
+      "group": "Q08",
+      "title": "独立审查行数阈值晚一行触发",
+      "upstream": "src/modules/quota-guard/daily-review-guard.mjs",
+      "file": "src/dsh/guards/daily-review.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q08 达到行数阈值立即提示，启动与完成通知不解除复核",
+      "baseline": "pass",
+      "contract": "82f3f503c7a59f3cb85e1714c0cdb2c8aeff84413c1c696bbdf286fb4cac18d1"
+    },
+    {
+      "id": "Q09",
+      "group": "Q09",
+      "title": "提交审查遗漏会话外暂存的行数",
+      "upstream": "src/modules/quota-guard/daily-review-guard.mjs",
+      "file": "src/dsh/guards/safety-guard.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q09 外部暂存变更需要独立审查，重复询问和静默无效",
+      "baseline": "pass",
+      "contract": "a25cfea75ae10e6b6acb38fc9bf0ce2496f4d4cc1ad6c71102a65e8833269fb7"
+    },
+    {
+      "id": "Q10",
+      "group": "Q10",
+      "title": "以本地工作树替换暂存内容",
+      "upstream": "src/core/repo-hygiene-audit.mjs",
+      "file": "src/dsh/guards/repo-hygiene.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q10 暂存版本与指定路径提交读取不同内容",
+      "baseline": "pass",
+      "contract": "ce421e6d1215521f8d86e16d0c7f603a549eea75ae8224f21eea2f436d7e3b69"
+    },
+    {
+      "id": "Q11",
+      "group": "Q11",
+      "title": "双向控制符由阻断降级为警告",
+      "upstream": "src/modules/quota-guard/repo-hygiene-guard.mjs",
+      "file": "src/dsh/guards/repo-hygiene.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q11 忽略规则不可隐藏双向控制符，失效链接仅警告",
+      "baseline": "pass",
+      "contract": "d7db7c24830b1ad9697edd7a11e21f42f58e03290bcbc3d20d53c6e4af31b045"
+    },
+    {
+      "id": "Q12",
+      "group": "Q12",
+      "title": "将字面量解释成正则表达式",
+      "upstream": "src/core/repo-hygiene-audit.mjs",
+      "file": "src/dsh/guards/repo-hygiene.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q12 项目规则按字面量匹配且拒收超长模式",
+      "baseline": "pass",
+      "contract": "8a91f004cac27dca0d03e86c02f6c0161fc1673b5a2cd8b2cbfd4bb0239428d9"
+    },
+    {
+      "id": "Q12.2",
+      "group": "Q12",
+      "title": "放过超过上限的项目规则",
+      "upstream": "src/core/repo-hygiene-audit.mjs",
+      "file": "src/dsh/guards/repo-hygiene.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q12 项目规则按字面量匹配且拒收超长模式",
+      "baseline": "pass",
+      "contract": "ed0c2cec6869a730b1170fe243c05c8211d885e88c7c341821f35e3a403dbc79"
+    },
+    {
+      "id": "Q13",
+      "group": "Q13",
+      "title": "忽略浏览器测试输出截断",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q13 截断的浏览器测试摘要不能提升验证等级",
+      "baseline": "pass",
+      "contract": "d4386a029c936305c9ae2fcab28d721654af1abcb4ae73f666f7cd12afcb2015"
+    },
+    {
+      "id": "Q14",
+      "group": "Q14",
+      "title": "仅启动服务才触发入口验证提醒",
+      "upstream": "src/modules/quota-guard/live-verification-guard.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q14 构建后提醒实际入口验证且对同版本去重",
+      "baseline": "pass",
+      "contract": "72bb4002deaa89cd9b80764e1c0786913ff5e4d3ced2d04e9af4b06ff9ad0317"
+    },
+    {
+      "id": "Q15",
+      "group": "Q15",
+      "title": "回合结束未登记独立审查缺口",
+      "upstream": "src/modules/quota-guard/stop.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q15 收尾只登记一次欠审，子代理与取消不登记",
+      "baseline": "pass",
+      "contract": "f393c6bc79115eca7334f571b6bd2674200cab5651c45292c65c35737b810211"
+    },
+    {
+      "id": "Q16",
+      "group": "Q16",
+      "title": "审计容量边界偏一条",
+      "upstream": "src/core/audit-display.mjs",
+      "file": "src/dsh/shared/constants.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q16 审计只保留最近两百条，可筛选清空",
+      "baseline": "pass",
+      "contract": "6dc0911377cbb9e9165d438c7a3f2089af6fede87244d19aa31d20e67ace8bf7"
+    },
+    {
+      "id": "Q16.2",
+      "group": "Q16",
+      "title": "筛选时返回其他动作",
+      "upstream": "src/core/audit-display.mjs",
+      "file": "src/dsh/guards/audit-store.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q16 审计只保留最近两百条，可筛选清空",
+      "baseline": "pass",
+      "contract": "9f6c45feb92f4bcfdd898cae963bdafe5ad8fd0940a721caa75083e7d5d56634"
+    },
+    {
+      "id": "Q17",
+      "group": "Q17",
+      "title": "静默在到期毫秒后继续有效",
+      "upstream": "src/core/settings.mjs",
+      "file": "src/dsh/guards/audit-store.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q17 一小时静默到期即恢复提示，期间仍拒绝危险操作",
+      "baseline": "pass",
+      "contract": "d1cac07ab4516cd650b6068b2d16381ec706e7dbb819f4782e30e19c8c68c5d3"
+    },
+    {
+      "id": "Q18",
+      "group": "Q18",
+      "title": "工程约定总开关误读为记忆开关",
+      "upstream": "src/modules/quota-guard/on-demand-inject.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q18 关闭工程约定后同会话不复用旧提示",
+      "baseline": "pass",
+      "contract": "ec5b864f082fae85e7267eb0edbf607050f9ee40d7485f6354cf55765d61b9d0"
+    },
+    {
+      "id": "Q19",
+      "group": "Q19",
+      "title": "只有汇总数字的输出也封存为通过",
+      "upstream": "src/modules/quota-guard/test-craft-guard.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q19 仅命名用例可生成 Node 测试回执",
+      "baseline": "pass",
+      "contract": "f987657987785a123c615031bfad8b75a20b0ba6e8be93fa6b024be5aeb53bf1"
+    },
+    {
+      "id": "Q20",
+      "group": "Q20",
+      "title": "重复挂载时漏记样式引用",
+      "upstream": "src/core/ui-static-audit.mjs",
+      "file": "src/dsh/client/styles.js",
+      "test": "test/evo-Q.test.mjs",
+      "name": "Q20 两个客户端共享样式，最后一个关闭才卸载",
+      "baseline": "pass",
+      "contract": "d538ed0baf9c9b7d37363555062e5622fa5e6306e0ca3eae6fe7fcd6ab9b7a90"
+    },
+    {
+      "id": "P01",
+      "group": "P01",
+      "title": "修改其他设置时错误回退到默认价格表",
+      "upstream": "src/core/settings.mjs",
+      "file": "src/dsh/config/store.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P01 修改部分设置保留单价和提醒，拒绝非整数审查阈值",
+      "baseline": "pass",
+      "contract": "b44b760f435dc00de87fb05199f3c9ea7f0a6a2d68a22a4612956ffdbfa42b06"
+    },
+    {
+      "id": "P01.2",
+      "group": "P01",
+      "title": "仅校验有限值，接受小数阈值",
+      "upstream": "src/core/settings.mjs",
+      "file": "src/dsh/config/store.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P01 修改部分设置保留单价和提醒，拒绝非整数审查阈值",
+      "baseline": "pass",
+      "contract": "052103529052120d86dbc0d812cbf6f89bca653100412a71e330ce7e0ed1a2fa"
+    },
+    {
+      "id": "P02",
+      "group": "P02",
+      "title": "已完成的迁移回执误作待处理",
+      "upstream": "src/core/migration-status.mjs",
+      "file": "src/dsh/config/domain.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P02 原生迁移完成后再次打开不恢复用户删除的行",
+      "baseline": "pass",
+      "contract": "2d6b3e9b60c101c1e0ca64e270f009ae65d9ef6085f601887b6969000c1d0a2a"
+    },
+    {
+      "id": "P03",
+      "group": "P03",
+      "title": "用普通 JSON 解析吞掉重复键",
+      "upstream": "src/core/checked-json.mjs",
+      "file": "src/dsh/config/domain.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P03 同名 JSON 键触发只读且原件不变",
+      "baseline": "pass",
+      "contract": "2df11ed7e6eb7171aee3852bd911b4a6e2d439c0fdeabddc02a1f59dc8df5b6a"
+    },
+    {
+      "id": "P04",
+      "group": "P04",
+      "title": "忽略 Cordis 服务查找接口",
+      "upstream": "src/core/runtime-overview.mjs",
+      "file": "src/dsh/rpc/probe-rpc.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P04 探针按实际 Cordis 服务和当前存储状态报告",
+      "baseline": "pass",
+      "contract": "e9dd5f6d8c03eb3aef6e508899fcb8688aab1ea8bab575983489c1d241bb6ed4"
+    },
+    {
+      "id": "P05",
+      "group": "P05",
+      "title": "错误地使用 Host 代替 Origin",
+      "upstream": "src/core/host-privacy.mjs",
+      "file": "src/dsh/rpc/carrier.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P05 管理 RPC 在调用处理器前分别检查 Host 和 Origin",
+      "baseline": "pass",
+      "contract": "773f31e7c377a00b1b1906c208b4e7feffef45230c1c079c7de2c9241840b358"
+    },
+    {
+      "id": "P05.2",
+      "group": "P05",
+      "title": "仅检查 Host 存在性",
+      "upstream": "src/core/host-privacy.mjs",
+      "file": "src/dsh/rpc/carrier.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P05 管理 RPC 在调用处理器前分别检查 Host 和 Origin",
+      "baseline": "pass",
+      "contract": "39a9ce4090fae676ef23646d33bafbdb508f8fa01178654018dc50baafb190d0"
+    },
+    {
+      "id": "P06",
+      "group": "P06",
+      "title": "漏掉审计页签",
+      "upstream": "src/ui/app.ts",
+      "file": "src/dsh/client/index.js",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P06 侧栏注册指向含七个标签的主面板",
+      "baseline": "pass",
+      "contract": "ad5771cdff4c2dc72113590da4423012db418e7e380573fcb67438610b95ef3b"
+    },
+    {
+      "id": "P07",
+      "group": "P07",
+      "title": "中文语言只识别短代码",
+      "upstream": "src/core/number-format.mjs",
+      "file": "src/dsh/client/i18n.js",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P07 两种语言键集合对齐，切换地区语言后翻译立即生效",
+      "baseline": "pass",
+      "contract": "d32af378d049fd7a5a01ee7904e31fff8517b319758e758b816e11220a4100cd"
+    },
+    {
+      "id": "P08",
+      "group": "P08",
+      "title": "仅新文件写入时核查迁移回执",
+      "upstream": "src/core/backup-integrity.mjs",
+      "file": "src/dsh/config/domain.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P08 原生迁移后，既有 JSON 写句柄不能覆盖回滚原件",
+      "baseline": "pass",
+      "contract": "04036dd8009397f03c3d18dd48ebc7c753ca334e6ef7454f5163e91848001d9f"
+    },
+    {
+      "id": "P10",
+      "group": "P10",
+      "title": "运行时包标识与清单分离",
+      "upstream": "src/core/release-package.mjs",
+      "file": "src/dsh/shared/constants.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "P10 清单包名与运行时插件详情动作匹配",
+      "baseline": "pass",
+      "contract": "11af3d49ab0b37e3327bb77800503d8d631e15fecaa4306088f77b5b4db59a49"
+    },
+    {
+      "id": "X01",
+      "group": "X01",
+      "title": "漏识别按文本生成图像的工具名",
+      "upstream": "skills/flow-image/SKILL.md",
+      "file": "src/dsh/engineering/resources.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X01 图像工具可见性限于选中会话",
+      "baseline": "pass",
+      "contract": "5a8b638490a5401c50413a6766baaf78ee13ef3828bbecebedb3b11cfad2360c"
+    },
+    {
+      "id": "X02",
+      "group": "X02",
+      "title": "把子会话独有的三维工具列为可用",
+      "upstream": "skills/sculta-3d/SKILL.md",
+      "file": "src/dsh/engineering/resources.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X02 三维工具不能从子会话或其他工程借用",
+      "baseline": "pass",
+      "contract": "626e737183d789c1c43304dae7fb9ba2a81b12e44ffae5e487e7a85e20abbc3c"
+    },
+    {
+      "id": "X03",
+      "group": "X03",
+      "title": "返回供应商原始对象而非计数",
+      "upstream": "src/core/host-byok.mjs",
+      "file": "src/dsh/engineering/resources.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X03 供应商只返回数量，缺少服务时区分未知和零",
+      "baseline": "pass",
+      "contract": "ba8bbc1209a4aaf10c6b290412ace7e261e0523af2266be0a8332fd279b7b0eb"
+    },
+    {
+      "id": "X03.2",
+      "group": "X03",
+      "title": "缺少供应商服务时误报为空列表",
+      "upstream": "src/core/host-byok.mjs",
+      "file": "src/dsh/engineering/resources.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X03 供应商只返回数量，缺少服务时区分未知和零",
+      "baseline": "pass",
+      "contract": "f3fdd2d5fc701626c70df1297a714219ab9a7f1d17ba5bb4919cd0d8f6a39b0e"
+    },
+    {
+      "id": "X04",
+      "group": "X04",
+      "title": "将外部全局记忆标记为可写",
+      "upstream": "src/core/claude-source.mjs",
+      "file": "src/dsh/memory/types.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X04 外部记忆只读，跳过索引文件",
+      "baseline": "pass",
+      "contract": "f309ff4f5428ce7fa0d638bbdc7f468ba0a581761b0d85cafe1c31d182bfa08d"
+    },
+    {
+      "id": "X04.2",
+      "group": "X04",
+      "title": "外部索引被当作普通记忆",
+      "upstream": "src/core/claude-source.mjs",
+      "file": "src/dsh/memory/legacy-source.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X04 外部记忆只读，跳过索引文件",
+      "baseline": "pass",
+      "contract": "33a3c4e2713f9acd231be4260768d075d7a1e596497aff57183d489672d8e88b"
+    },
+    {
+      "id": "X05",
+      "group": "X05",
+      "title": "已注销的工程约定仍可被读取",
+      "upstream": "src/adapters/codex-desktop/hook-entry.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X05 Cordis 工程约定在注销后立即失效",
+      "baseline": "pass",
+      "contract": "0024a481c31a594a991dbcdc0acde4ebf8028a57b7a3318fce7214789633cb31"
+    },
+    {
+      "id": "X06",
+      "group": "X06",
+      "title": "未释放最后一个 Cordis 监听器",
+      "upstream": "src/adapters/claude-desktop/hook-entry.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X06 注销宿主守卫释放全部 Cordis 事件",
+      "baseline": "pass",
+      "contract": "dd13a7442325c1fb59b350aa84de8dc76e458e68288867f1c30cde1ce4b4daa2"
+    },
+    {
+      "id": "X07",
+      "group": "X07",
+      "title": "仅清理函数句柄而遗漏宿主对象句柄",
+      "upstream": "src/sidecar/cdp-bridge.mjs",
+      "file": "src/dsh/client/slots/PluginPage.js",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X07 宿主槽位返回对象清理句柄时禁用插件不残留",
+      "baseline": "pass",
+      "contract": "71062c9f3d6fcf24d8b8c78e7c73db632867eb83f9b24cc2ab20d7b1a5f943c8"
+    },
+    {
+      "id": "X08",
+      "group": "X08",
+      "title": "监听错投影缓存域",
+      "upstream": "src/core/antigravity-db.mjs",
+      "file": "src/dsh/usage/native-cache.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X08 原生检查点变更后丢弃旧会话用量",
+      "baseline": "pass",
+      "contract": "323f325062bffd185670fc19835897a9f4d666c480b3a793ea82cb97d6c5ab27"
+    },
+    {
+      "id": "X09",
+      "group": "X09",
+      "title": "许可未知时仍保留技能正文",
+      "upstream": "src/core/skill-library.mjs",
+      "file": "src/dsh/skills/versions.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X09 未声明有效许可时只保留技能元数据",
+      "baseline": "pass",
+      "contract": "da228dfd7006533eb0e728f734e968e9edc0a8e4f9eddfe1ba44bdda6f61d445"
+    },
+    {
+      "id": "X10",
+      "group": "X10",
+      "title": "将项目记忆定位到旧版根目录",
+      "upstream": "src/core/data-relocation.mjs",
+      "file": "src/dsh/shared/constants.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X10 全局与工程记忆使用不同的 DSH 专属目录",
+      "baseline": "pass",
+      "contract": "4bba2482e7d8a59fcf458902e4108e4ecbd0db08fc28c826246974e5fb1fc05a"
+    },
+    {
+      "id": "X11",
+      "group": "X11",
+      "title": "图中遗漏重导出引用",
+      "upstream": "src/core/codegraph-detect.mjs",
+      "file": "src/dsh/engineering/inspection.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X11 按需解析显式相对引用，反向重导出构成循环",
+      "baseline": "pass",
+      "contract": "4fa72b53d5ffae7768f9629a51b756ccee847834d8863123c599384438c2db93"
+    },
+    {
+      "id": "X12",
+      "group": "X12",
+      "title": "仓库卫生开关未参与缓存失效",
+      "upstream": "src/core/resident-rules.mjs",
+      "file": "src/dsh/guards/verification.mjs",
+      "test": "test/evo-Q.test.mjs",
+      "name": "X12 单独关闭仓库卫生约定会刷新同一会话中的常驻文本",
+      "baseline": "pass",
+      "contract": "a8530bb0617f93aa3252d2824021a63c62860a64ff695e541ecc0551d451a092"
+    },
+    {
+      "id": "U01",
+      "group": "U01",
+      "title": "压缩流的首输出时间漏计前一个间隔",
+      "upstream": "src/core/session-detail.mjs",
+      "file": "src/dsh/usage/projection.mjs",
+      "test": "test/phase2-time.test.mjs",
+      "name": "DSH compressed runs use cumulative gaps and the first nonempty fragment or tool name",
+      "baseline": "pass",
+      "contract": "7fa80c8f4a6d596df3108f0677b058ca1d1255bb1c547ddde48ace677170f63b"
+    },
+    {
+      "id": "U01.2",
+      "group": "U01",
+      "title": "解码时间误含首输出等待时间",
+      "upstream": "src/core/session-detail.mjs",
+      "file": "src/dsh/usage/projection.mjs",
+      "test": "test/phase2-time.test.mjs",
+      "name": "DSH compressed runs use cumulative gaps and the first nonempty fragment or tool name",
+      "baseline": "pass",
+      "contract": "ad33c932cec84d0ff8627ce2f280722bd332e200344af0a4fefa92ffa384a193"
+    },
+    {
+      "id": "U01.3",
+      "group": "U01",
+      "title": "越界纳秒值抢占有效毫秒片段",
+      "upstream": "src/core/session-detail.mjs",
+      "file": "src/dsh/usage/projection.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U01 毫秒流跳过越界的纳秒时间戳并使用下一条有效记录",
+      "baseline": "pass",
+      "contract": "ad8f04ecf8ed0f208f02e397f6c9afc75a02aa66d588869f9d0666924c5f088d"
+    },
+    {
+      "id": "U02",
+      "group": "U02",
+      "title": "重叠工具区间重复计时",
+      "upstream": "src/core/context-ledger.mjs",
+      "file": "src/dsh/usage/projection.mjs",
+      "test": "test/phase4-duration.test.mjs",
+      "name": "并行工具按调用配对，跨日累计不变，检查点恢复后并集与整轮经过时间分开",
+      "baseline": "pass",
+      "contract": "1ff8f6961002f5facc9403cd198382039fcc2a98a3b30a6e78bd559201f1e614"
+    },
+    {
+      "id": "U03",
+      "group": "U03",
+      "title": "七日窗口多计一天",
+      "upstream": "src/core/insights-contract.mjs",
+      "file": "src/dsh/usage/aggregator.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U03 七日窗口包含第七个自然日，排除前一天",
+      "baseline": "pass",
+      "contract": "d57052d18ce670d3da1412cc42a16ef83cdcf34123fd7bfffde8132f331242e7"
+    },
+    {
+      "id": "U04",
+      "group": "U04",
+      "title": "热力图格子错误地显示该日会话数作为用量",
+      "upstream": "src/ui/insights-overview.ts",
+      "file": "src/dsh/client/panels/UsageTab.js",
+      "test": "test/evo-U.test.mjs",
+      "name": "U04 热力图按日显示真实计数，排行只列所选范围",
+      "baseline": "pass",
+      "contract": "68680f0c707fd70d628c18f37e453af33bdc5963059140b6ee9e5f864f5b5479"
+    },
+    {
+      "id": "U04.2",
+      "group": "U04",
+      "title": "会话排行漏掉首条记录",
+      "upstream": "src/ui/insights-overview.ts",
+      "file": "src/dsh/client/panels/UsageTab.js",
+      "test": "test/evo-U.test.mjs",
+      "name": "U04 热力图按日显示真实计数，排行只列所选范围",
+      "baseline": "pass",
+      "contract": "a94a2bfa8e116b0ee568d8774771f3df382d4a3e45eb5fbae5532417489859b0"
+    },
+    {
+      "id": "U05",
+      "group": "U05",
+      "title": "未定价模型误报零成本",
+      "upstream": "src/core/pricing-store.mjs",
+      "file": "src/dsh/usage/pricing.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U05 缺失费率和显式免费使用不同的成本值",
+      "baseline": "pass",
+      "contract": "2db6e05e6a85ba16e1bc50068f98f1c532a8620cae277c357ae70206386160c6"
+    },
+    {
+      "id": "U06",
+      "group": "U06",
+      "title": "热读时强制重读全部检查点",
+      "upstream": "src/core/cache-monitor.mjs",
+      "file": "src/dsh/usage/native-cache.mjs",
+      "test": "test/phase3-native.test.mjs",
+      "name": "native cold / hot / one / refresh use 3 / 0 / 1 / 3 checkpoint reads and no L2 or file fallback",
+      "baseline": "pass",
+      "contract": "bbd17301a2185738f48769d23c000941a407efdd67291f81e30ba097df766902"
+    },
+    {
+      "id": "U07",
+      "group": "U07",
+      "title": "缓存命中率把输出也计入分母",
+      "upstream": "src/core/host-cache-state.mjs",
+      "file": "src/dsh/usage/types.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U07 缓存读量只占输入侧，写入和输出均不计为命中",
+      "baseline": "pass",
+      "contract": "f41206a45de55be955f38766893d8029cdf39a09be05c948fc5ca1551912335b"
+    },
+    {
+      "id": "U08",
+      "group": "U08",
+      "title": "同名模型从其他供应商借用推理档位",
+      "upstream": "src/core/models.mjs",
+      "file": "src/dsh/client/slots/RightContextTab.js",
+      "test": "test/phase4-context.test.mjs",
+      "name": "当前模型缺档位时不借用其他模型、其他供应商或全会话的历史档位",
+      "baseline": "pass",
+      "contract": "c0f0c2fb8b8ad6feb7e7624367a7100bb50ed4d8af21a7e0186655af636af33c"
+    },
+    {
+      "id": "U08.2",
+      "group": "U08",
+      "title": "同模型切换档位时遗漏切换提示",
+      "upstream": "src/core/models.mjs",
+      "file": "src/dsh/client/slots/RightContextTab.js",
+      "test": "test/phase4-context.test.mjs",
+      "name": "同模型适配器默认档位可补充当前选择，切换另一个档位时单独显示",
+      "baseline": "pass",
+      "contract": "839629f7a012878116f3391a74da37c8147c586d4c7e2f4e70867d337ad2aee3"
+    },
+    {
+      "id": "U09",
+      "group": "U09",
+      "title": "上下文分项与总数不符时仍显示完整百分比",
+      "upstream": "src/ui/session-context-view.ts",
+      "file": "src/dsh/client/slots/RightContextTab.js",
+      "test": "test/phase4-context.test.mjs",
+      "name": "分类有缺失或与上报总量不一致时保留计数，避免将局部构成绘成完整占比",
+      "baseline": "pass",
+      "contract": "5413923b3199612cd84f006e723520a1d5a241c0766cdafa83374c7496b3a4b2"
+    },
+    {
+      "id": "U10",
+      "group": "U10",
+      "title": "轮尾行内条错用上一轮用量",
+      "upstream": "src/ui/context-timeline-viz.ts",
+      "file": "src/dsh/client/slots/TurnTailBar.js",
+      "test": "test/evo-U.test.mjs",
+      "name": "U10 指定轮次的行内条不得引用相邻轮数据",
+      "baseline": "pass",
+      "contract": "fef4cef6ef8deaaf6b1d54d66e57c7527cebe0bb630d0688333345f3cd030617"
+    },
+    {
+      "id": "U11",
+      "group": "U11",
+      "title": "最佳命中片段误读为来源字段",
+      "upstream": "src/core/session-search-fts.mjs",
+      "file": "src/dsh/usage/search.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U11 原生索引命中保留片段和续页位置，禁用索引时告知原因",
+      "baseline": "pass",
+      "contract": "b939a9c3726481049d5f4635427a7ed2a1c74914feee04b6ed01908a79dfe2b2"
+    },
+    {
+      "id": "U11.2",
+      "group": "U11",
+      "title": "把索引已关闭混同为服务缺席",
+      "upstream": "src/core/session-search-fts.mjs",
+      "file": "src/dsh/usage/search.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U11 原生索引命中保留片段和续页位置，禁用索引时告知原因",
+      "baseline": "pass",
+      "contract": "b590d3bdb17833460c97fabd802462cefb6e1e7fec771648d9554debb007045c"
+    },
+    {
+      "id": "U12",
+      "group": "U12",
+      "title": "原生检索服务缺席时伪报成功检索",
+      "upstream": "src/core/search-cache-maintenance.mjs",
+      "file": "src/dsh/usage/search.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U12 索引服务卸载后不得沿用之前的命中或伪报已检索",
+      "baseline": "pass",
+      "contract": "ff0ce69da5cb350651b7f65a799a22aea5f511b7a370b8e714123600962ecf63"
+    },
+    {
+      "id": "U13",
+      "group": "U13",
+      "title": "无有效钱包却显示余额服务可用",
+      "upstream": "src/core/quota-sampler.mjs",
+      "file": "src/dsh/usage/balance.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U13 空账户与确有零余额的钱包必须区分",
+      "baseline": "pass",
+      "contract": "01a62f0feeac1b8449c2bd99297522b9736d5350fe07ddeb3c773bb0626a29d3"
+    },
+    {
+      "id": "U14",
+      "group": "U14",
+      "title": "币种去重丢失导致重复提醒",
+      "upstream": "src/core/quota-store.mjs",
+      "file": "src/dsh/usage/balance.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "U14 低水位按币种独立去重，回升后可再提醒",
+      "baseline": "pass",
+      "contract": "10205628a282af32efa9e6e34d1dfd6ffe1f49154be50a8a71f5f62cdc19d821"
+    },
+    {
+      "id": "U14.2",
+      "group": "U14",
+      "title": "原生账户更换时仍交付上个账户在途余额",
+      "upstream": "src/core/quota-store.mjs",
+      "file": "src/dsh/usage/balance.mjs",
+      "test": "test/phase4-balance.test.mjs",
+      "name": "余额缓存随账号替换、服务卸载与在途响应失效",
+      "baseline": "pass",
+      "contract": "f4ae0b9c64af688c06b4516e6b9730acfd1af5a72fd3947a894041ae899fd65d"
+    },
+    {
+      "id": "U15",
+      "group": "U15",
+      "title": "模型与档位分别命中时错误保留不匹配的组合",
+      "upstream": "src/ui/session-fleet-view.ts",
+      "file": "src/dsh/usage/aggregator.mjs",
+      "test": "test/phase2-live.test.mjs",
+      "name": "daily model and reasoning intersections drive ranking, costs, today, and rehydration",
+      "baseline": "pass",
+      "contract": "c3d73d95487d2b27befffbf4ea94ac53b05bd6150a3e30c02305b6d17d559f03"
+    },
+    {
+      "id": "U16",
+      "group": "U16",
+      "title": "旧版本投影当作精确归因",
+      "upstream": "src/core/session-fold-worker.mjs",
+      "file": "src/dsh/usage/aggregator.mjs",
+      "test": "test/phase2-live.test.mjs",
+      "name": "distinguishes old estimates from missing v3 day attribution and checks disk row versions and seq",
+      "baseline": "pass",
+      "contract": "8fe84aee7bb0276d44df7efa5c341cb21a920c73ef7318c7c515bcc98b687d7a"
+    },
+    {
+      "id": "D01",
+      "group": "D01",
+      "title": "旧启动配置失去只读标记",
+      "upstream": "src/modules/dev-servers/config.mjs",
+      "file": "src/dsh/dev-servers/config.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "D01 本地同名配置优先，删除覆写后恢复旧配置只读来源",
+      "baseline": "pass",
+      "contract": "16a68a278108c870dc366bc62c0b075647f4da1f9409679beff6f786c4be557f"
+    },
+    {
+      "id": "D02",
+      "group": "D02",
+      "title": "已采纳的服务重复列作未配置候选",
+      "upstream": "src/modules/dev-servers/detector.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "D02 探测只读，采纳后同名候选退出预览",
+      "baseline": "pass",
+      "contract": "c4e75a3001bceacddffeb4332dc68fa6aaa5c7a2cb5d9f6e20e53d19fd884ceb"
+    },
+    {
+      "id": "D03",
+      "group": "D03",
+      "title": "进程仍存活就沿用上次 HTTP 就绪状态",
+      "upstream": "src/modules/dev-servers/supervisor.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/phase4-readiness.test.mjs",
+      "name": "运行中健康端点从 200 变成 503，列表和再次启动同步撤销就绪",
+      "baseline": "pass",
+      "contract": "89e0494250f51fb080eb0b5e63c8e1b9cb4779d12b7b256da165d097b05d7cc6"
+    },
+    {
+      "id": "D03.2",
+      "group": "D03",
+      "title": "首次启动将无探针的存活进程标为就绪",
+      "upstream": "src/modules/dev-servers/supervisor.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/phase4-readiness.test.mjs",
+      "name": "仅进程存活，首次与重复启动均按探测结果报告就绪",
+      "baseline": "pass",
+      "contract": "69b1a32809411fb19387ea2cf68b83c71b90b2de6fd56bea22444c7064366e76"
+    },
+    {
+      "id": "D03.3",
+      "group": "D03",
+      "title": "再次启动仅依据进程存活性报告就绪",
+      "upstream": "src/modules/dev-servers/supervisor.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/phase4-readiness.test.mjs",
+      "name": "仅进程存活，首次与重复启动均按探测结果报告就绪",
+      "baseline": "pass",
+      "contract": "0b2b9ccf8766f314e09582c8b70f236cf19c26b29fc90485648c17e8c971b8dc"
+    },
+    {
+      "id": "D04",
+      "group": "D04",
+      "title": "只检查健康地址而忽略显式配置的冲突端口",
+      "upstream": "src/modules/dev-servers/ports.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/phase4-readiness.test.mjs",
+      "name": "配置的 port 已由其他进程监听时拒绝启动，原服务保持运行",
+      "baseline": "pass",
+      "contract": "49779b85a7b0b587b4120a1936b43c87441966c466af3c557b4a35858c8f0bb1"
+    },
+    {
+      "id": "D05",
+      "group": "D05",
+      "title": "允许环境变量中的凭据写入配置",
+      "upstream": "src/modules/dev-servers/credentials.mjs",
+      "file": "src/dsh/dev-servers/config.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "D05 保存包含凭据的环境变量时拒绝写入",
+      "baseline": "pass",
+      "contract": "60048f24bb375784a2fa4753bdd6de25349b736f56a79507f58b40ea8fbc6c8b"
+    },
+    {
+      "id": "D05.2",
+      "group": "D05",
+      "title": "子进程启动遗漏本次临时环境",
+      "upstream": "src/modules/dev-servers/credentials.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/w3-dev-servers-core.test.mjs",
+      "name": "完整生命周期：configure -> start（临时 env 仅内存传参未落盘 + HTTP 就绪 + URL 提取）-> logs 脱敏 -> stop -> dispose",
+      "baseline": "pass",
+      "contract": "bfa294be0c2ee937b85239db59cb8d5d086a7762750097b570219ea68b74505e"
+    },
+    {
+      "id": "D06",
+      "group": "D06",
+      "title": "日志仅清理终端控制符，遗漏凭据脱敏",
+      "upstream": "src/modules/dev-servers/log-buffer.mjs",
+      "file": "src/dsh/dev-servers/log-buffer.mjs",
+      "test": "test/evo-U.test.mjs",
+      "name": "D06 尾部日志中跨块凭据必须完整脱敏",
+      "baseline": "pass",
+      "contract": "6f27b9bedc938429bd946da09626e5c0902805995eb68b5e1eae66f9412ff364"
+    },
+    {
+      "id": "D07",
+      "group": "D07",
+      "title": "原生开发工具清理顺序颠倒",
+      "upstream": "src/mcp/server.mjs",
+      "file": "src/dsh/dev-servers/tools.mjs",
+      "test": "test/w3-dev-servers-rpc.test.mjs",
+      "name": "支持缺失 tools 降级、命名冲突跳过与幂等逆序注销",
+      "baseline": "pass",
+      "contract": "9873d9dda6d27cebdc12eaab2ac72a26a3268fbd9da8fbb1b5c9a88c636c5cfa"
+    },
+    {
+      "id": "D07.2",
+      "group": "D07",
+      "title": "注册清单遗漏日志工具",
+      "upstream": "src/mcp/server.mjs",
+      "file": "src/dsh/dev-servers/tools.mjs",
+      "test": "test/w3-dev-servers-rpc.test.mjs",
+      "name": "支持缺失 tools 降级、命名冲突跳过与幂等逆序注销",
+      "baseline": "pass",
+      "contract": "4c9b42ccf6cc08e24e678abe22ed230f64dda593ca4ef8d35de8508523713a7f"
+    },
+    {
+      "id": "D08",
+      "group": "D08",
+      "title": "面板允许编辑运行中的服务",
+      "upstream": "src/modules/dev-servers/supervisor.mjs",
+      "file": "src/dsh/client/panels/DevServersTab.js",
+      "test": "test/evo-U.test.mjs",
+      "name": "D08 面板展示候选，运行服务禁止编辑，停止服务可以编辑",
+      "baseline": "pass",
+      "contract": "fad86757272dcd3fea24f7b386b1707a2314cce766d0dbbcd5bfd43f121ef59f"
+    },
+    {
+      "id": "D08.2",
+      "group": "D08",
+      "title": "宿主仅保护启停过程，放行运行中配置覆写",
+      "upstream": "src/modules/dev-servers/supervisor.mjs",
+      "file": "src/dsh/dev-servers/supervisor.mjs",
+      "test": "test/phase4-readiness.test.mjs",
+      "name": "运行期间不能把新配置关联到旧进程，停止后可修改",
+      "baseline": "pass",
+      "contract": "030f09b7b9f1951b9f59969affcfd63135819925dd890a76e8ee3f21e9669388"
+    },
+    {
+      "id": "D09",
+      "group": "D09",
+      "title": "会话列表展示其他所有者的后台作业",
+      "upstream": "src/core/runtime-overview.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/phase4-engineering.test.mjs",
+      "name": "workspace ownership and native Team/job views exclude unowned, remote and unrelated tasks",
+      "baseline": "pass",
+      "contract": "d70ad9cf2eefc0b35544ccb0cb26f19d44e6a7b9fac76ce4385989f21729c2cc"
+    },
+    {
+      "id": "D10",
+      "group": "D10",
+      "title": "后台任务返回成功摘要就签发验证回执",
+      "upstream": "src/core/external-delivery-state.mjs",
+      "file": "src/dsh/engineering/observers.mjs",
+      "test": "test/phase4-engineering.test.mjs",
+      "name": "reject command substitution, spurious results, wrong working directory, failure and background",
+      "baseline": "pass",
+      "contract": "5a26686de8b55c7680b2765362205fd851eb40673b0c27eba87e7bdcafc9781a"
+    }
+  ],
+  "runs": [
+    [
+      "2026-12-27T03:57:52.080Z",
+      "2026-12-27T04:00:48.292Z"
+    ],
+    [
+      "2026-12-27T03:57:52.052Z",
+      "2026-12-27T04:00:48.295Z"
+    ]
+  ],
+  "unproven": [
+    "P09"
+  ],
+  "counts": {
+    "historicalGroups": 106,
+    "missingHistoricalProbes": 1,
+    "addedGroups": 40,
+    "probes": 164,
+    "leafTests": 151,
+    "baseline": {
+      "pass": 124,
+      "missing-module": 40
+    }
+  }
+}

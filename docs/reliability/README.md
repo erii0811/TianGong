@@ -1,6 +1,8 @@
 # 天工 DSH 可靠工程交付设计
 
-**2026-12-26**　[单实例接管复验](ROUND-7-OWNER.md) · [第七轮隔离预验](ROUND-7.md) · [第八轮暂缓签认](ROUND-8.md) · [第九轮发布预检](ROUND-9.md) · [剩余轮次与可复制提示词](NEXT-ROUNDS.md)
+**2026-12-28**　[剩余计划与提示词](NEXT-ROUNDS.md) · [最新功能复验](ROUND-10.md) · [Windows 预演](ROUND-11.md) · [生产签认](ROUND-12.md) · [发布前只读核对](ROUND-13.md) · [12 月 27 日复验](../RESOLUTION.md) · [隔离复验与回退](../evolution/REPLAY.md)
+
+**2026-12-26**　[单实例接管复验](ROUND-7-OWNER.md) · [第七轮隔离预验](ROUND-7.md) · [第八轮暂缓签认](ROUND-8.md) · [第九轮公开测试版发布与生产预检](ROUND-9.md) · [原计划存档](PLAN-7-9.md)
 
 **2026-12-25 · [第六轮 Windows 实测](ROUND-6.md) · [生产证据交接单](WINDOWS-AUDIT.md) · [第五轮部署与发布前验收](ROUND-5.md) · [第四轮对照](ROUND-4.md) · [独立发行签认](RELEASE-SIGNING.md) · [任务实机证明](LIVE-PROOF.md) · [第三轮实机](ROUND-3.md) · [第二轮实测](ROUND-2.md) · [第一轮实施记录](IMPLEMENTATION-RESULTS.md)**
 

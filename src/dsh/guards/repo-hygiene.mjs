@@ -9,7 +9,7 @@ import {
   findCredentials, isPlaceholderUsername,
 } from '../../upstream/privacy-redact.mjs';
 import { matchGlob } from '../../upstream/path-glob.mjs';
-import { redactTextForOutput } from '../memory/types.mjs';
+import { findCredentialsWithBidiCuts, redactTextForOutput } from '../memory/types.mjs';
 import { sourceFile } from './session-input.mjs';
 
 const MAX_BYTES = 1024 * 1024;
@@ -274,8 +274,22 @@ function inspectFile(root, path, bytes, rules, personalLevel, report) {
   }
 }
 
+// 复审索引最多记录 128 个候选的摘要和短相对名。完整指纹、卫生检查和证据门禁不受此上限影响。
+function reviewScope(base, candidates) {
+  if (candidates.length > 128) return null;
+  const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+  const files = candidates.map(({ path, mode, oldOid, oid, workingDigest }) => ({
+    id: hash(path),
+    version: hash([mode, oldOid, workingDigest ?? oid]),
+    label: /^[\p{L}\p{N}_./-]{1,96}$/u.test(path) && !/(?:^|\/)\./.test(path)
+      && !findCredentialsWithBidiCuts(path).length && redactTextForOutput(path) === path ? path : '',
+  }));
+  return { base: hash(base), files };
+}
+
 export function inspectRepoHygiene(cwd, {
   personalPaths = 'remote_only', includeTracked = false, paths = [], include = false, hygiene = true, requiresLive,
+  collectReviewScope = false,
 } = {}) {
   const block = [];
   const warn = [];
@@ -321,12 +335,18 @@ export function inspectRepoHygiene(cwd, {
     if (hygiene) {
       for (const [path, bytes] of stagedContents(root, staged)) inspectFile(root, path, bytes, rules, personalLevel, report);
     }
-    for (const { path, deleted } of working) {
+    for (const file of working) {
+      const { path, deleted } = file;
       if (deleted) continue;
       const bytes = readLocal(root, path, MAX_BYTES);
       if (!bytes) return result;
-      bind([path, createHash('sha256').update(bytes).digest('hex')]);
+      file.workingDigest = createHash('sha256').update(bytes).digest('hex');
+      bind([path, file.workingDigest]);
       if (hygiene) inspectFile(root, path, bytes, rules, personalLevel, report);
+    }
+    if (collectReviewScope) {
+      result.reviewScope = reviewScope([info, String(identity.dev), String(identity.ino), cwd,
+        includeTracked, include, paths], [...staged, ...working]);
     }
     result.fingerprint = fingerprint.digest('hex');
     result.complete = true;

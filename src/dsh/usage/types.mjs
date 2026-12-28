@@ -35,7 +35,7 @@ export const USAGE_SORT_KEYS = Object.freeze(['tokens', 'cost', 'recent', 'turns
 
 /** 跨会话聚合摘要与热力图固定参数 */
 export const HEATMAP_DAYS = 90;
-export const USAGE_SUMMARY_SCHEMA_VERSION = 3;
+export const USAGE_SUMMARY_SCHEMA_VERSION = 4;
 export const MAX_FIRST_PROMPT_CHARS = 240;
 export const MAX_TITLE_CHARS = 180;
 export const MAX_RANKING_LIMIT = 200;
@@ -695,9 +695,16 @@ export function normalizeUsageOverviewQuery(payload) {
   const rawOffset = Number(p.offset);
   const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.trunc(rawOffset) : 0;
   const forceRefresh = Boolean(p.forceRefresh);
+  if (p.directoryId !== undefined && (typeof p.directoryId !== 'string'
+      || !/^(?:|unassigned|[a-f0-9]{64})$/.test(p.directoryId))) {
+    const err = new Error('Invalid session directory filter.');
+    err.code = USAGE_ERROR_CODES.VALIDATION;
+    throw err;
+  }
   return {
     range,
     sortBy,
+    ...(p.directoryId ? { directoryId: p.directoryId } : {}),
     query,
     model,
     reasoningEffort,

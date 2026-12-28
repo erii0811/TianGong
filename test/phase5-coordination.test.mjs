@@ -481,7 +481,7 @@ test('A17 只读、取消、未确认、模型未获准和团队未开启时均�
   await assert.rejects(h.service.coordinate(input), error('read-only'));
   h.store.readOnly = false;
   await assert.rejects(h.service.coordinate(input, AbortSignal.abort()), error('cancelled'));
-  await assert.rejects(h.act('dispatch', { confirmed: false }), error('confirmation-required'));
+  await assert.rejects(h.act('dispatch', { confirmed: false }), error('confirmation-required'), 'dispatch must require confirmation');
   await assert.rejects(h.act('dispatch', { model: 'external/other' }), error('host-unavailable'));
   await assert.rejects(h.act('dispatch', { effort: 'medium' }), error('not-selected'));
   await assert.rejects(h.act('checkpoint', { costBudget: 1 }), error('unsupported-budget'));

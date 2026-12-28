@@ -1,6 +1,8 @@
-import { isAbsolute, posix } from 'node:path';
+import { lstatSync } from 'node:fs';
+import { isAbsolute, join, posix } from 'node:path';
 import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { findCredentialsWithBidiCuts, stripControlAndBidi } from '../memory/types.mjs';
+import { assertSafeMemoryPath } from '../memory/paths.mjs';
 import { digest, readStable, reject } from './ledger.mjs';
 
 const JS = /\.[cm]?[jt]sx?$/i;
@@ -8,6 +10,7 @@ const MAX_FILE = 256 * 1024;
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 256;
 const MAX_SCOPE = 128;
+const EXTENSIONS = ['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.json'];
 const hash = value => digest(JSON.stringify(value));
 
 function safeName(name) {
@@ -17,45 +20,97 @@ function safeName(name) {
   return !name.split('/').some(part => !part || /[. ]$/.test(part)
     || /^(?:\.git|\.dsh|\.tiangong(?:-dsh)?|\.ssh|\.aws|\.gnupg|node_modules)$/i.test(part)
     || /^(?:\.env|\.npmrc|\.netrc|\.pypirc|id_rsa|id_ed25519|credentials|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
-    || /\.(?:pem|key|pfx|p12)$/i.test(part));
+    || /\.(?:pem|key|pfx|p12|node)$/i.test(part));
 }
 
-// 只追踪可直接定位的 JS/TS 字面量。不执行源码，不解析包、别名、模板或拼接表达式。
+// 只追踪 JS/TS 字面量。未知表达式单独标记，绝不按字符串前缀猜测目标。
 function localImports(name, text) {
   const imports = new Set();
   function include(literal) {
-    if (literal.at(-1) !== literal[0]) reject();
+    if (literal.length < 2 || literal.at(-1) !== literal[0]) reject();
     const spec = literal.slice(1, -1);
     if (/^(?:file:|[a-z]:|\/)|\\/i.test(spec)) reject();
-    if (!/^\.\.?\//.test(spec)) return;
+    if (spec !== '.' && spec !== '..' && !/^\.\.?\//.test(spec)) return;
     if (spec.length > 240 || /[%?#]/.test(spec)) reject();
-    const file = posix.join(posix.dirname(name), spec);
+    // Explicit "." and ".." resolve directories, never the adjacent <name>.js.
+    const file = posix.join(posix.dirname(name), /(?:^|\/)\.{1,2}$/.test(spec) ? spec + '/' : spec);
     if (imports.has(file)) return;
-    if (imports.size >= 32 || !safeName(file)) reject();
+    if (imports.size >= 32 || !safeName(file.replace(/\/$/, ''))) reject();
     imports.add(file);
   }
   const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\r\n]|\\[\s\S])*"?|'(?:[^'\\\r\n]|\\[\s\S])*'?|\x60(?:[^\x60\\]|\\[\s\S])*\x60?|[\w$]+|\S/g;
   let prev = '';
   let before = '';
+  let receiver = '';
+  let argument = false;
+  let unknown = false;
   let pending = '';
   for (const [token] of text.matchAll(tokens)) {
     if (token.startsWith('//') || token.startsWith('/*')) continue;
-    if (pending && token === ')') include(pending);
-    pending = '';
-    if (token.startsWith("'") || token.startsWith('"')) {
-      if (prev === 'from' || prev === 'import') include(token);
-      else if ((before === 'require' || before === 'import') && prev === '(') pending = token;
+    if (pending) {
+      if (token === ')' || token === ',') include(pending);
+      else unknown = true;
+      pending = '';
     }
+    const quoted = token.startsWith("'") || token.startsWith('"');
+    if (argument) {
+      if (quoted || (token.startsWith('`') && !token.includes('${'))) pending = token;
+      else unknown = true;
+    } else if (quoted && (prev === 'from' || prev === 'import')) include(token);
+    argument = token === '(' && ((before !== '.' && (prev === 'require' || prev === 'import'))
+      || (receiver === 'module' && before === '.' && prev === 'require'));
+    receiver = before;
     before = prev;
     prev = token;
   }
-  return imports;
+  return { imports, unknown: unknown || argument || !!pending };
+}
+
+// 每次采样独立解析。只接受唯一的仓内候选，目录含包入口时不猜测运行时加载规则。
+function localResolver(root) {
+  const resolved = new Map();
+  let probes = 1024;
+  function probe(parent, name) {
+    if (--probes < 0) reject();
+    const stat = lstatSync(join(parent, name), { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (stat.isDirectory()) return 'directory';
+    if (stat.isFile() && stat.nlink === 1) return 'file';
+    reject();
+  }
+  return spec => {
+    if (posix.extname(spec) && !spec.endsWith('/')) return spec;
+    if (resolved.has(spec)) return resolved.get(spec);
+    const path = spec.replace(/\/$/, '');
+    const name = posix.basename(path);
+    const parent = assertSafeMemoryPath(root, posix.dirname(path), { expectDirectory: true, allowMissing: false });
+    const kind = probe(parent, name);
+    const candidates = [];
+    if (!spec.endsWith('/')) {
+      if (probe(parent, name + '.node')) reject();
+      if (kind === 'file') candidates.push(path);
+      for (const ext of EXTENSIONS) {
+        if (probe(parent, name + ext) === 'file') candidates.push(path + ext);
+      }
+    }
+    if (kind === 'directory') {
+      const dir = assertSafeMemoryPath(root, path, { expectDirectory: true, allowMissing: false });
+      if (probe(dir, 'package.json') || probe(dir, 'index.node')) reject();
+      for (const ext of EXTENSIONS) {
+        if (probe(dir, 'index' + ext) === 'file') candidates.push(path + '/index' + ext);
+      }
+    }
+    if (candidates.length !== 1 || !safeName(candidates[0])) reject();
+    resolved.set(spec, candidates[0]);
+    return candidates[0];
+  };
 }
 
 // 所有任务共享一次有界采样。沿局部引用广度遍历，Set 同时处理循环和重复引用。
 function explore(root, tasks, read, dependenciesOnly = false) {
   if (!isAbsolute(root) || tasks.length > 64) reject();
   const cache = new Map();
+  const resolveLocal = localResolver(root);
   let remaining = MAX_BYTES;
   function sample(name) {
     if (cache.has(name)) return cache.get(name);
@@ -68,9 +123,10 @@ function explore(root, tasks, read, dependenciesOnly = false) {
         remaining -= bytes.length;
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         if (text.includes('\0')) reject();
+        const refs = JS.test(name) ? localImports(name, text) : { imports: [] };
         result = {
           hash: digest(bytes), lines: text ? text.split('\n').length : 0,
-          imports: JS.test(name) ? localImports(name, text) : [],
+          imports: new Set([...refs.imports].map(resolveLocal)), unknown: refs.unknown,
         };
       }
     } catch { /* 不回显文件、凭据或系统错误。覆盖不全的切片不得复用。 */ }
@@ -121,6 +177,7 @@ export function localGraph(root, tasks) {
     if (!complete) limited = true;
     for (const [name, file] of files) {
       paths.add(name);
+      if (file.unknown) limited = true;
       for (const target of file.imports) {
         if (!files.has(target)) continue;
         if (edges.size >= 512) { limited = true; break; }
@@ -138,6 +195,7 @@ function summarize(scope, reviewFiles, invalidatedBy, needsTest, complete) {
     needsTest ? '需重新测试' : '测试以宿主回执为准',
   ];
   if (invalidatedBy.length) details.push('前置变化 ' + invalidatedBy.join(', '));
+  if ([...scope.files.values()].some(file => file.unknown)) details.push('动态路径需人工补查');
   const review = new Set(reviewFiles);
   const names = [...reviewFiles, ...[...scope.files.keys()].filter(name => !review.has(name))];
   for (const name of names) {

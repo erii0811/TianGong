@@ -6,7 +6,7 @@
  * - 对无 `tiangongUsage` 的历史会话自动兜底读取 DSH 原生 `tokenUsage` / `sessionStats` / `modelSelection`
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { resolveDshHome } from '../config/store.mjs';
@@ -233,12 +233,19 @@ function unwrapProjcacheRecord(parsed) {
   };
 }
 
+function directoryLabel(path) {
+  // Never use a later working directory as a label for the initial identity.
+  if (typeof path !== 'string' || path.length > 512) return '';
+  return sanitizePathText(path).split(/[\\/]/).filter(Boolean).at(-1)?.slice(0, 128) || '';
+}
+
 function lifecycleOf(identity) {
   if (!Number.isSafeInteger(identity.createdAt)) return null;
   return {
     createdAt: identity.createdAt,
     formatVersion: identity.formatVersion ?? identity.version,
     // 原始 cwd 只用于比较。截断或脱敏后的展示文本不是身份标识，缺失与空串也不同。
+    directoryLabel: directoryLabel(identity.cwd),
     cwdFingerprint: typeof identity.cwd === 'string'
       ? createHash('sha256').update(identity.cwd, 'utf16le').digest('hex') : null,
     isSeeded: identity.isSeeded ?? false,
@@ -550,7 +557,6 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
     if (!Object.keys(byModel).length && Object.values(byDay).every(hasCompleteBreakdown)) {
       byModel = mergeDailyModels(Object.values(byDay));
     }
-    if (!Object.keys(byReasoning).length) byReasoning = groupEffortsByModel(byModel);
 
     let dayReasoning = 0;
     for (const d of Object.values(byDay)) {
@@ -638,9 +644,6 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
       };
     }
     // 兼容旧版 v1 `tiangongUsage`（无 byReasoning / reasoningEfforts）与 DSH 原生 `modelSelection` 衔接
-    if ((totalTok > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0) && Object.keys(byReasoning).length === 0) {
-      byReasoning[fallbackEffortKey] = counters;
-    }
     for (const [mKey, mEntry] of Object.entries(byModel)) {
       if (
         (!isPlainRecord(mEntry.reasoningEfforts) || Object.keys(mEntry.reasoningEfforts).length === 0)
@@ -653,6 +656,12 @@ function extractSessionRecord(sessionId, parsed, { mtimeMs = 0, size = 0 } = {})
           ...mEntry,
           reasoningEfforts: { [effKey]: usageCounters(mEntry) },
         };
+      }
+    }
+    if (!Object.keys(byReasoning).length) {
+      byReasoning = groupEffortsByModel(byModel);
+      if (!Object.keys(byReasoning).length && (totalTok > 0 || stepCount > 0 || llmMs > 0 || toolMs > 0)) {
+        byReasoning[fallbackEffortKey] = counters;
       }
     }
   } else {
@@ -780,6 +789,7 @@ function sanitizePersistedSummary(expectedSid, rec) {
   const reasoningEfforts = sortEffortKeysByTokens(byReasoning);
   return {
     ...rec,
+    lifecycle: { ...rec.lifecycle, directoryLabel: directoryLabel(rec.lifecycle.directoryLabel) },
     unknownReasoningSteps: toNonNegativeInt(rec.unknownReasoningSteps),
     createdAt: toNonNegativeInt(rec.createdAt, 0),
     lastActivityAt: toNonNegativeInt(rec.lastActivityAt, 0),
@@ -1088,9 +1098,19 @@ function rangeBreakdown(sess, days, counters) {
   if (!days && sess.usageAttribution === 'exact') {
     return { byModel: sess.byModel, byReasoning: groupEffortsByModel(sess.byModel), usageAttribution: 'exact' };
   }
+  // Legacy windows can only assign missing reasoning counts unambiguously to a sole bucket.
+  // Clone before adjustment: full-range allocation may return the cached record itself.
+  const withUnknown = (map, models = false) => {
+    const keys = Object.keys(map);
+    if (keys.length !== 1) return map;
+    const key = keys[0];
+    const entry = { ...map[key], unknownReasoningSteps: counters.unknownReasoningSteps };
+    if (models) entry.reasoningEfforts = withUnknown(entry.reasoningEfforts ?? {});
+    return { [key]: entry };
+  };
   return {
-    byModel: allocateByModelForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens),
-    byReasoning: allocateByReasoningForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens),
+    byModel: withUnknown(allocateByModelForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens), true),
+    byReasoning: withUnknown(allocateByReasoningForRange(sess, totals, steps, llmMs, toolMs, reasoningTokens)),
     usageAttribution: sess.usageAttribution,
   };
 }
@@ -1161,8 +1181,19 @@ function summarizeHeatmap(summariesList, nowMs) {
     }
   }
 
+  const maxSessions = days.reduce((peak, day) => Math.max(peak, day.sessionCount), 0);
+  let previous=null;
+  for (const day of days) {
+    day.sessionLevel = maxSessions ? Math.ceil(4 * day.sessionCount / maxSessions) : 0;
+    const rate=computeCacheHitRate(day);
+    day.hitRate=rate;
+    day.changeFromYesterday=rate==null || previous==null ? null : rate-previous;
+    previous=rate;
+  }
   return {
     days,
+    maxSessions,
+    sessionDays: days.filter(d => d.sessionCount > 0).length,
     maxTokens,
     totalTokens,
     activeDays,
@@ -1429,6 +1460,10 @@ export function createUsageAggregator({
   persistSummaries = false,
 } = {}) {
   const sessionsDir = resolveProjcacheDir({ dshHome, projcacheDir });
+  // Scope keys are opaque and local to this host. Display paths can be truncated
+  // or redacted, so never group sessions by their visible labels.
+  const directorySalt = randomUUID();
+  const directoryIds = new WeakMap();
   const diskCache = new Map();
   const pendingDirtyIds = new Set();
   const pendingDeleteIds = new Set();
@@ -1864,7 +1899,25 @@ export function createUsageAggregator({
     const now = resolveValidNowMs(nowMs);
     const q = normalizeUsageOverviewQuery(rawQuery);
 
-    const { summaries, syncStats } = await getMergedSummaries({ forceRefresh: q.forceRefresh });
+    const { summaries: allSummaries, syncStats } = await getMergedSummaries({ forceRefresh: q.forceRefresh });
+    const directoryMap = new Map();
+    const summaries = [];
+    for (const sess of allSummaries) {
+      const key = sess.lifecycle?.cwdFingerprint || '';
+      let directory = directoryMap.get(key);
+      if (!directory) {
+        let id = key ? directoryIds.get(sess.lifecycle) : 'unassigned';
+        if (!id) {
+          id = createHash('sha256').update(directorySalt).update(key).digest('hex');
+          directoryIds.set(sess.lifecycle, id);
+        }
+        const label = key ? sess.lifecycle.directoryLabel : '';
+        directory = { id, label, count: 0 };
+        directoryMap.set(key, directory);
+      }
+      directory.count++;
+      if (!q.directoryId || directory.id === q.directoryId) summaries.push(sess);
+    }
     const usageSettings = getUsageSettings(store);
 
     const daysCount = rangeToDays(q.range);
@@ -2238,6 +2291,8 @@ export function createUsageAggregator({
       },
       dailySeries,
       heatmap,
+      directoryId: q.directoryId || '',
+      directories: [...directoryMap.values()].sort((a,b) => b.count - a.count || a.id.localeCompare(b.id)),
       models,
       reasoningEfforts,
       ...(includeToday ? { today: computeTodayFromSummaries(summaries, now) } : {}),
