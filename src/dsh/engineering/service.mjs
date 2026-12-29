@@ -9,6 +9,7 @@ import { createLiveVerifier } from './live-proof.mjs';
 import { workspaceIdentity, needsLive, liveDependencies } from './claims.mjs';
 import { resources } from './resources.mjs';
 import { resolveDshHome } from '../config/store.mjs';
+import { assuranceReport } from './assurance.mjs';
 import { evaluate, snapshot } from './evidence.mjs';
 import { validateScopes } from './scopes.mjs';
 import { digest, reject, workspaceLedger, readHistory } from './ledger.mjs';
@@ -130,6 +131,8 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
         if (source.index && indexVersion(staged(root)) !== next.tasks[0].indexVersion) reject('conflict');
         if (state.binding && state.binding !== identity) reject('workspace-required');
         if (payload.workspaceId) state.binding = identity;
+        if (source.index && payload.workspaceId) state.reviewScope={registry:payload.workspaceId,head:source.index.head};
+        else delete state.reviewScope;
         if (state.revision !== payload.revision) reject('conflict');
         if (state.coordination?.records.some(r => !r.end || r.end === 'uncertain')) reject('conflict');
         // 显式加严按文件单独保留。更换候选、取消勾选或重启均不代表撤销。
@@ -209,6 +212,15 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
   }
 
   return {
+    fence:coordination.fence,
+    continuity(input,options,session) {
+      if (disposed) reject('cancelled');
+      return coordination.continuity(input,options,session);
+    },
+    assurance(input,options) {
+      if (disposed) reject('cancelled');
+      return assuranceReport(ctx,ledgerFor(options.root),verifier,input,options);
+    },
     checkSource(requested, taskId, receiptId, workspaceId) {
       const root = boundWorkspace(ctx, { workspaceId, workspaceRoot: requested })
         ?? resolveWorkspace(ctx, defaultWorkspaceRoot, requested);

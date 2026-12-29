@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { conflict, digest, invalid } from '../memory/asset-ledger.mjs';
 import { library, namespace, prepare, version } from './versions.mjs';
+import { verifyTransfer } from './replay.mjs';
 import { candidate, catalog, choose, discoveries, familyOf, grant, metric, nameFor,
   observeStep, permitted, shared, track, unpack } from './recipes.mjs';
 
@@ -43,6 +44,31 @@ export function createTrials({dshHome,now,enabled,active,release,verify,selected
     return {enabled:state.automatic!==false,version:stamp(state,list,target),
       observed:discoveries(state,now()).reduce((n,g)=>n+g.proof.length,0),
       shared:list.rows.filter(g=>g.owner===info.workspace || validGrant(g)).map(g=>shared(g,info.workspace))};
+  }
+  // Read-only projection. Re-run the holdout without granting tools or attaching a skill.
+  function inspect(state,info,session) {
+    const items=[], groups=discoveries(state,now());
+    const automatic=enabled() && state.automatic!==false;
+    for (const group of groups) {
+      if (state.versions.some(v=>v.name===nameFor(group.family))) continue;
+      const eligible=group.proof.length>=2;
+      const item=eligible && candidate(state,{...group,proof:group.proof.slice(0,2)});
+      items.push({kind:'discovery',family:group.family,independent:group.proof.length,
+        stage:!automatic?'disabled':!eligible?'collecting':allowed(state,item)?'awaiting-idle':'blocked',
+        ...(item && {replay:item.evaluation.assisted,control:item.evaluation.baseline,
+          holdout:verifyTransfer(group.family,q=>choose(item,q))})});
+    }
+    for (const item of state.versions) {
+      if (!item.recipe) continue;
+      const binding=bindingOf(state,item.name),handle=active.get(keyOf(info,item.name));
+      const mounted=handle?.agent.session===session && handle.entry.metadata.version===item.id;
+      const {stage,successes,failures}=status(state,item,binding?.id===item.id,mounted,false);
+      const family=item.recipe.family;
+      items.push({kind:'recipe',family,version:item.id.slice(0,12),stage,successes,failures,
+        independent:item.recipe.proof.length,holdout:verifyTransfer(family,q=>choose(item,q)),
+        rollback:!!(binding?.id===item.id && binding.rollbackId)});
+    }
+    return {summary:{automatic,observed:groups.reduce((n,g)=>n+g.proof.length,0)},items};
   }
   function status(state,item,current,mounted,selected=true) {
     const stats=metric(state,item.id), binding=bindingOf(state,item.name);
@@ -164,8 +190,8 @@ export function createTrials({dshHome,now,enabled,active,release,verify,selected
       && hit.text===p.textDigest && hit.operation===binding.operation
       && (item.recipe.grant || item.recipe.flow===digest(p.command))) {
       deliveries.delete(session);
-      if (p.outcome!=='success' || p.attempts!==1 || p.failed || !allowed(state,item)) fail(state,info,binding);
-      else {
+      if (!state.samples[0].success || !allowed(state,item)) fail(state,info,binding);
+      else if (!item.recipe.proof.some(sample=>sample.task===p.taskRef)) {
         const stats=track(state,item.id);
         const tasks=stats.tasks??=[];
         if (!stats.hits.includes(p.runRef) && !tasks.includes(p.taskRef) && stats.hits.length<32) {
@@ -265,5 +291,5 @@ export function createTrials({dshHome,now,enabled,active,release,verify,selected
     if (action==='disable') await withdraw(info.workspace);
     return {changed:true};
   }
-  return {withdraw,status,automation,allowed,observe,hint,reconcile,manage};
+  return {withdraw,status,automation,allowed,observe,hint,reconcile,manage,inspect};
 }

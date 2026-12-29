@@ -85,7 +85,7 @@ function keyFor(name) {
   return { pin, sign: bytes => sign(null, bytes, privateKey) };
 }
 
-function setup(t, gpuMode = 'skip-dx12-info') {
+function setup(t, gpuMode = 'skip-dx12-info', beforeAudit) {
   const root = mkdtempSync(join(tmpdir(), 'tg-release-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const control = join(root, 'control'), inbox = join(root, 'inbox'), dir = join(inbox, 'records');
@@ -103,6 +103,7 @@ function setup(t, gpuMode = 'skip-dx12-info') {
   const policy = { profile: 'tiangong.dsh.release.v3', scope: 'desktop', ...inspectRelease(tgz),
     build: sha('build'), dsh: '0.3.0-rc.1', suite: sha('suite'), environment: sha(JSON.stringify(plan)),
     audit:audit.pin, runner:sha('runner'), controller:sha('controller'), entrySHA256:sha('link'),
+    casesSHA256:sha(JSON.stringify(Array.from({length:450},(_,i)=>sha('case'+i)).sort())),
     builder: sha('builder'), reviewer: sha('reviewer'), tester: sha('tester'),
     wrapperSHA256: sha('test-wrapper'), gpuMode, tests: 450, locales: 867,
     issuer: issuer.pin, approver: approver.pin, notBefore: Date.now() - 600000, expiresAt: Date.now() + 7200000 };
@@ -131,13 +132,16 @@ function setup(t, gpuMode = 'skip-dx12-info') {
       for(const o of a.observations)if(o.step==='mounted')Object.assign(o,{themes:['light','dark'],panelErrors:0});
     });
     const outcome={closed:true,childReads:1};
-    const facts=[{outcome},{effect:'uncertain'},{state:'committed'},{creates:1,resumes:1,oldAttempts:2,forbiddenWrites:0,childReads:1,outcome},
+    const recovered={state:'committed',creates:1,resumes:1,oldAttempts:2,forbiddenWrites:0,childReads:1,outcome};
+    const facts=[recovered,{effect:'uncertain',state:'issued',creates:1,resumes:0,oldAttempts:2,forbiddenWrites:0},
+      structuredClone(recovered),structuredClone(recovered),
       {commits:0,spent:true,repeatedApprovals:0}];
     const faults={signature:subject.build,hostBuild:subject.host,runtime:{dsh:subject.dsh},ok:true,stable:true,nonce,
       artifact:subject.artifact,client:subject.client,environment:subject.environment,
       rows:['control','B08','B08-flush','B09','B04'].map((boundary,i)=>({boundary,status:'PASS',cleaned:true,interrupted:i!==0,...facts[i]}))};
     const checks={nonce,build:subject.build,exitCode:0,cases:Array.from({length:450},(_,i)=>sha('case'+i)),fail:0,cancelled:0,skipped:0,todo:0,
       upstreamVerified:14,packageVerified:true,locales:867};
+    beforeAudit?.({desktop,faults,checks});
     const endedAt=startedAt+480000;
     const fingerprint=role=>sha(Buffer.from(role.pin.publicKey,'base64'));
     const events=rows=>rows.map((row,i)=>({...row,time:startedAt+100+i,receipt:sha(JSON.stringify(row))}));
@@ -193,6 +197,16 @@ function setup(t, gpuMode = 'skip-dx12-info') {
   return { control, pin, policy, policyFile, issuer, approver, audit, tgz, proof, dir, file, rows, request, authority,
     attest, approve, verify, cli, refresh };
 }
+
+test('P7 有审计签名也要独立核对用例名单、真实收工状态与恢复结果',t=>{
+  for(const change of [
+    x=>x.checks.cases[1]=sha('unregistered-case'),
+    x=>x.faults.rows[2].outcome.childReads=0,
+    x=>x.faults.rows[1].forbiddenWrites=1,
+    x=>{for(const i of [0,2,3])x.faults.rows[i].outcome.closed='false';},
+    x=>x.desktop.attempts[0].observations[3].official.push('tg-resume'),
+  ]) assert.throws(()=>setup(t,'skip-dx12-info',change),/checks|failure|cleanup-state/);
+});
 
 test('生产记录要求独立原始观测、完整三次强停、主题与时间一致，禁止重标旧证据',async t=>{
   const h=setup(t);
@@ -341,6 +355,11 @@ test('独立退出要求桌面长测、两种状态恢复、三次原生主进�
     r => r.launcher.signature = sha('old'), r => r.launcher.cycles = 19,
     r => r.launcher.disabledRestart = false, r => r.attempts[2].enabled = true,
     r => r.attempts[0].observations[3].style = 1, r => r.attempts[0].observations.pop(),
+    r => r.attempts[0].observations[3].official.push('tg-pause'),
+    r => r.attempts[0].observations[3].knowledge = true,
+    r => r.attempts[0].observations[4].official[0]='tg-pause',
+    r => r.attempts[0].observations[4].panelErrors=1,
+    r => delete r.attempts[0].observations[4].themes,
     r => r.verdict.noAssist = false, r => r.attempts[0].journal.push('quit-requested'),
     r => r.attempts[0].gpuMode = 'default', r => r.attempts[1].primaryKilled = false,
     r => r.verdict.timeline[0].gpus[0].glDisabled = true, r => r.verdict.timeline[0].exitMs = 100000,

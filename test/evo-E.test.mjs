@@ -36,6 +36,7 @@ async function engineering(t) {
   const lead = { id: 'local', session: { id: 'local', header: { cwd: root } },
     model: { current: () => ({ provider: 'local', model: 'small' }) } };
   const ctx = {
+    jobs: { list: () => [] },
     agents: { list: () => [lead] },
     subagents: { rootOf: () => lead, capacityOf: () => ({ running: 0, limit: 1 }) },
     agentTeams: { isEnabled: () => true, listTasks: () => [] },

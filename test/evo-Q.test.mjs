@@ -459,6 +459,7 @@ async function client(t) {
     'export const createElement = (type, props, ...children) => ({type, props, children:children.flat()});',
     'export const useSyncExternalStore = (listen, snapshot) => snapshot();',
     'export const useState = initial => [initial, () => {}];',
+    'export const useRef = current => ({ current });',
     'export const useEffect = () => {};',
   ].join('\n');
   const hook = registerHooks({
@@ -494,6 +495,15 @@ test('P06 侧栏注册指向含七个标签的主面板', async t => {
   const tabs = view.type(view.props).children.find(el => el?.props?.role === 'tablist');
   assert.deepEqual(tabs.children.map(el => el.props.key),
     ['usage', 'memory', 'search', 'devServers', 'review', 'engineering', 'guards'], '主面板标签缺失');
+  assert.deepEqual(tabs.children.map(el=>el.props.tabIndex),[0,-1,-1,-1,-1,-1,-1]);
+  let focused,handled=0;
+  for (const el of tabs.children) el.props.ref({focus(){focused=el.props.key;}});
+  for (const [key,expected] of [['ArrowRight','memory'],['ArrowLeft','guards'],['Home','usage'],['End','guards']]) {
+    tabs.children[0].props.onKeyDown({key,preventDefault(){handled++;}});
+    assert.equal(focused,expected);
+  }
+  tabs.children[0].props.onKeyDown({key:'Tab',preventDefault(){handled++;}});
+  assert.equal(handled,4);
 });
 
 test('P07 两种语言键集合对齐，切换地区语言后翻译立即生效', () => {

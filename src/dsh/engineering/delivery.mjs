@@ -2,6 +2,7 @@ import { staged } from './index-scope.mjs';
 export { staged };
 import { digest, reject } from './ledger.mjs';
 import { evaluate } from './evidence.mjs';
+import { rememberReview } from './assurance.mjs';
 import { workspaceIdentity, inspectReview, inspectTest, gate, evidenceVersion, needsLive, liveDependencies } from './claims.mjs';
 export { evidenceVersion };
 import { assertPlanWritable } from './orchestration.mjs';
@@ -59,7 +60,8 @@ export function deliveryPolicy(ctx,ledgerFor,writable,verifier) {
     if (signal?.aborted || !writable() || boundWorkspace(ctx,payload)!==root) reject('cancelled');
     ledger.update(current=>{
       assertPlanWritable(current.coordination);
-      const {proofs}=evaluate(root,current);
+      const sampled=evaluate(root,current);
+      const {proofs}=sampled;
       if (current.binding!==workspace || workspaceIdentity(root,payload.workspaceId)!==workspace
         || sources!==evidenceVersion(current,task)
         || (claim.eligible && !liveDependencies(current,task,proofs,verifier?.current))
@@ -75,6 +77,7 @@ export function deliveryPolicy(ctx,ledgerFor,writable,verifier) {
         current.revision++;
       } else claim.accepted=!!(claim.eligible && prior?.accepted && prior.contract===contract);
       current.claims[task.id]=claim;
+      rememberReview(current,task,sampled,claim);
     });
     if (review.valid) {
       if (audits.size>=64) audits.delete(audits.keys().next().value);

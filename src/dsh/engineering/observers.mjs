@@ -6,6 +6,7 @@ import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { digest, reject } from './ledger.mjs';
 import { toolFailure } from '../guards/tool-result.mjs';
 import { workspaceIdentity } from './claims.mjs';
+import { controlStamp } from './relay.mjs';
 import { snapshot, testCommand } from './evidence.mjs';
 
 export { workspaceOf };
@@ -144,14 +145,15 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
     const ledger = ledgerFor(root);
     if (!ledger.read().tasks.some((task) => task.command === command)) return;
     const id = randomUUID();
-    let before;
+    let before, stamp;
     ledger.update((data) => {
+      stamp=controlStamp(data.coordination);
       before = snapshot(root, data.tasks, command).proofs;
       // 新尝试立即撤销该命令旧回执，失败、取消、崩溃或后到的旧成功都不得恢复它。
       data.runs = [{ id, command, startedAt: Date.now() }, ...data.runs.filter((run) => run.command !== command)];
     });
     return { id, command, name: exec.name, root, ledger, before, actor:exec.agent.session.id,
-      callId:exec.callId, workspace:workspaceIdentity(root) };
+      callId:exec.callId, workspace:workspaceIdentity(root), stamp };
   }
 
   async function capture(exec, next) {
@@ -194,7 +196,7 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
       const observations = [];
       ledger.update((data) => {
         const run = data.runs.find((item) => item.id === id);
-        if (!run) return false;
+        if (!run || attempt.stamp!==controlStamp(data.coordination)) return false;
         const after = snapshot(root, data.tasks, command).proofs;
         const matched = data.tasks.filter((task) => task.command === command
           && before.get(task.id) && before.get(task.id) === after.get(task.id));

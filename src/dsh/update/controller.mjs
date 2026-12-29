@@ -3,6 +3,7 @@ import { registerTiangongRpc } from '../rpc/carrier.mjs';
 import { PACKAGE_NAME } from '../shared/constants.mjs';
 import { acquire, ensure, snapshot, stage } from './storage.mjs';
 import { fetchUpdate } from './feed.mjs';
+import { jobInventory } from '../shared/job-inventory.mjs';
 
 const day = 86_400_000;
 const invalid = () => ({ ok: false, error: { code: 'tiangong/update-blocked', message: 'Update request blocked.' } });
@@ -26,11 +27,16 @@ function health(ctx, version) {
   return !answers[0].busy;
 }
 
-function idle(ctx) {
-  const agents = ctx.get('agents')?.list();
-  return Array.isArray(agents) && agents.every(a => a?.status === 'idle' &&
-    Array.isArray(a.inbox?.nextStep) && Array.isArray(a.inbox?.nextTurn) &&
-    !a.inbox.nextStep.length && !a.inbox.nextTurn.length);
+function busyReason(ctx) {
+  try {
+    const agents = ctx.get('agents')?.list();
+    if (!Array.isArray(agents) || agents.length > 1024) return 'unknown';
+    if (!agents.every(a => a?.status === 'idle' &&
+      Array.isArray(a.inbox?.nextStep) && Array.isArray(a.inbox?.nextTurn) &&
+      !a.inbox.nextStep.length && !a.inbox.nextTurn.length)) return 'agents';
+    const jobs = jobInventory(ctx.get('jobs'), agents.map(a => a.id), true);
+    return jobs.unknown ? 'unknown' : jobs.live.length ? 'jobs' : null;
+  } catch { return 'unknown'; }
 }
 
 async function applied(promise) {
@@ -45,15 +51,23 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
   const stop = new AbortController();
   const store = acquire(policy);
   let state = store.state, current = null, running, timer, closed = false;
+  let waitingFor, generation = 0;
+  const idle = () => {
+    waitingFor = busyReason(ctx);
+    return !waitingFor;
+  };
   const limited = () => state.retryAt > Date.now();
   let status = state.switching ? 'recovery' : !state.enabled ? 'disabled' : state.pending ? 'pending'
     : limited() ? 'limited' : 'idle';
   const save = patch => {
     const next = { ...state, ...patch };
     store.save(next);
+    // A complete switch (including rollback) can occur while a tool awaits approval.
+    if (next.switching && !state.switching) generation++;
     state = next;
   };
   const view = () => ({ enabled: state.enabled, channel: state.channel, status, current,
+    ...(status === 'pending' && waitingFor ? { waitingFor } : {}),
     target: state.pending?.envelope.statement.version ?? null, lastCheck: state.lastCheck });
   const active = () => snapshot(policy, state.active);
   const trust = () => ({ current, channel: state.channel });
@@ -66,18 +80,24 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
   const install = async read => {
     ensure(!await installed(manager));
     const item = read();
+    // 主包已移除时仍允许恢复旧版。候选包必须在最后一次异步等待后再检查。
+    if (read === candidate) {
+      stop.signal.throwIfAborted();
+      if (!idle()) return false;
+    }
     await applied(manager.installBundle(item.path, { enabled: true }));
     await ready(item);
+    return true;
   };
 
   // 从任一中断点回到已接受的包。只移除能精确绑定到本次事务的候选。
-  async function recover() {
+  async function recover(retry = false) {
     status = 'recovery';
     const old = active();
     const row = await installed(manager);
     if (row && !matches(row, old)) {
       const failed = snapshot(policy, state.pending);
-      ensure(matches(row, failed) && idle(ctx));
+      ensure(matches(row, failed) && idle());
       await applied(manager.removeBundle(PACKAGE_NAME));
     }
     if (!row || !matches(row, old)) {
@@ -85,20 +105,25 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     }
     await ready(active());
     current = old.version;
+    if (retry) {
+      save({ switching: false });
+      status = 'pending';
+      return;
+    }
     save({ switching: false, rejected: state.pending.envelope.statement.sha256, pending: null });
     status = 'rolled-back';
   }
 
   async function applyPending() {
     status = 'pending';
-    if (!idle(ctx) || !await ready(active())) return;
+    if (!idle() || !await ready(active()) || !idle()) return;
     const next = candidate();
     stop.signal.throwIfAborted();
     // 同步设置栅栏，随后二次读取 agent、RPC、进程和安装目录，消除等待期间的状态变化。
     save({ switching: true });
     status = 'applying';
     try {
-      if (!await ready(active()) || !idle(ctx)) {
+      if (!await ready(active()) || !idle()) {
         save({ switching: false });
         status = 'pending';
         return;
@@ -107,8 +132,7 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
       stop.signal.throwIfAborted();
       await applied(manager.removeBundle(PACKAGE_NAME));
       stop.signal.throwIfAborted();
-      ensure(idle(ctx));
-      await install(candidate);
+      if (!await install(candidate)) return recover(true);
       stop.signal.throwIfAborted();
       candidate();
       save({ active: state.pending, pending: null, switching: false, rejected: null });
@@ -206,9 +230,11 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
   try {
     off.push(ctx.on('tools/pre-execute', async (_, next) => {
       const deny = { kind: 'deny', reason: '天工正在切换版本或恢复，工具已暂停。' };
-      if (state.switching) return deny;
+      if (closed || state.switching) return deny;
+      const entered = generation;
       const result = await next?.();
-      return state.switching && !['cancel','deny'].includes(result?.kind) ? deny : result;
+      return (closed || state.switching || entered !== generation) &&
+        !['cancel','deny'].includes(result?.kind) ? deny : result;
     }));
     off.push(ctx.on('tiangong-dsh/update-freeze', freeze => { if (state.switching) freeze(); }));
     off.push(registerTiangongRpc(ctx, '/updates', rpc));

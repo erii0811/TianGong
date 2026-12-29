@@ -1,0 +1,978 @@
+{
+  "date": "2026-12-29",
+  "kind": "development-only",
+  "desktopHost": "0.3.0-rc.1",
+  "os": "win32",
+  "arch": "x64",
+  "node": "v24.15.0",
+  "adapter": "offline, deterministic",
+  "externalModelRequests": 0,
+  "profile": "temporary",
+  "realUserActionsMeasured": false,
+  "fingerprint": "0077d4949ef4e6fce3be40802f05147ddf67569384cda562fc72188ce7b30715",
+  "baseline": {
+    "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+    "host": "532e2b6c1318a76f7b7e02b72f65796088d2915d8f2372d4cf56b62d3d7fc9a5",
+    "client": "ca5476380f3816d223e8caad46522acb34a4355dd4690ae11b29ecc651952c37",
+    "version": "0.2.0-rc.3",
+    "files": 133,
+    "archiveBytes": 1184767,
+    "skills": [],
+    "jobs": [
+      {
+        "kind": "agent-running",
+        "queries": 0,
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "rpc-busy",
+        "queries": 0,
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "running",
+        "queries": 0,
+        "status": "updated",
+        "moves": [
+          "remove",
+          "0.3.0-rc.1"
+        ]
+      },
+      {
+        "kind": "stopping",
+        "queries": 0,
+        "status": "updated",
+        "moves": [
+          "remove",
+          "0.3.0-rc.1"
+        ]
+      },
+      {
+        "kind": "throws",
+        "queries": 0,
+        "status": "updated",
+        "moves": [
+          "remove",
+          "0.3.0-rc.1"
+        ]
+      },
+      {
+        "kind": "empty",
+        "queries": 0,
+        "status": "updated",
+        "moves": [
+          "remove",
+          "0.3.0-rc.1"
+        ]
+      }
+    ],
+    "automaticMemory": [
+      1,
+      2,
+      3,
+      3
+    ],
+    "otherProject": 0,
+    "approvalDelta": [
+      0,
+      1,
+      0
+    ],
+    "rejectedUnconfirmed": true,
+    "skillAfterDraft": [
+      "draft"
+    ],
+    "registrationsAfterStop": 0,
+    "reminders": {
+      "correct": 18,
+      "messages": 8,
+      "chars": 1486,
+      "tokens": [
+        171,
+        171
+      ],
+      "observations": [
+        [
+          "unrelated",
+          true,
+          0
+        ],
+        [
+          "partial-identifier",
+          true,
+          0
+        ],
+        [
+          "quoted",
+          true,
+          0
+        ],
+        [
+          "code",
+          true,
+          0
+        ],
+        [
+          "oversize",
+          true,
+          0
+        ],
+        [
+          "negation",
+          true,
+          0
+        ],
+        [
+          "package-synonym",
+          true,
+          1
+        ],
+        [
+          "test-preference",
+          true,
+          1
+        ],
+        [
+          "migration-synonym",
+          true,
+          1
+        ],
+        [
+          "summary",
+          true,
+          1
+        ],
+        [
+          "repeat",
+          true,
+          0
+        ],
+        [
+          "after-compaction",
+          true,
+          1
+        ],
+        [
+          "quiet",
+          true,
+          0
+        ],
+        [
+          "quiet-repeated",
+          true,
+          0
+        ],
+        [
+          "resume",
+          true,
+          0
+        ],
+        [
+          "resumed-request",
+          true,
+          1
+        ],
+        [
+          "before-switch",
+          true,
+          1
+        ],
+        [
+          "same-basename",
+          true,
+          1
+        ]
+      ],
+      "resources": {
+        "elapsedMs": 1775,
+        "cpuMs": 1781,
+        "rssBytesAtEnd": 89735168,
+        "retainedBytesBeforeCleanup": 20585
+      }
+    }
+  },
+  "candidate": {
+    "artifact": "ec1972f15c6e22a0a653f13b75e3c66cf763dec8450c39399af496c1d16c9e53",
+    "host": "d4c281b2ee9e12b0764c048cda4baee98f269bab43b3987776c2a179982c5faa",
+    "client": "5c7462f2a7301b1e8b9f9c1b1e55b4dbc33407731912ee838281c4eba71542ae",
+    "version": "0.2.0-rc.2",
+    "files": 136,
+    "archiveBytes": 1191089,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "bytes": 1467,
+        "sha256": "627516c4aa7f1acee5a6ec478f6d7f7652a8480b07fb6523f6cf8c71dcdeada7"
+      }
+    ],
+    "jobs": [
+      {
+        "kind": "agent-running",
+        "queries": 0,
+        "reason": "agents",
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "rpc-busy",
+        "queries": 2,
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "running",
+        "queries": 2,
+        "reason": "jobs",
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "stopping",
+        "queries": 2,
+        "reason": "jobs",
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "throws",
+        "queries": 2,
+        "reason": "unknown",
+        "status": "pending",
+        "moves": []
+      },
+      {
+        "kind": "empty",
+        "queries": 8,
+        "status": "updated",
+        "moves": [
+          "remove",
+          "0.3.0-rc.1"
+        ]
+      }
+    ],
+    "automaticMemory": [
+      1,
+      2,
+      3,
+      3
+    ],
+    "otherProject": 0,
+    "approvalDelta": [
+      0,
+      1,
+      0
+    ],
+    "rejectedUnconfirmed": true,
+    "skillAfterDraft": [
+      "draft"
+    ],
+    "registrationsAfterStop": 0,
+    "reminders": {
+      "correct": 18,
+      "messages": 8,
+      "chars": 1486,
+      "tokens": [
+        171,
+        171
+      ],
+      "observations": [
+        [
+          "unrelated",
+          true,
+          0
+        ],
+        [
+          "partial-identifier",
+          true,
+          0
+        ],
+        [
+          "quoted",
+          true,
+          0
+        ],
+        [
+          "code",
+          true,
+          0
+        ],
+        [
+          "oversize",
+          true,
+          0
+        ],
+        [
+          "negation",
+          true,
+          0
+        ],
+        [
+          "package-synonym",
+          true,
+          1
+        ],
+        [
+          "test-preference",
+          true,
+          1
+        ],
+        [
+          "migration-synonym",
+          true,
+          1
+        ],
+        [
+          "summary",
+          true,
+          1
+        ],
+        [
+          "repeat",
+          true,
+          0
+        ],
+        [
+          "after-compaction",
+          true,
+          1
+        ],
+        [
+          "quiet",
+          true,
+          0
+        ],
+        [
+          "quiet-repeated",
+          true,
+          0
+        ],
+        [
+          "resume",
+          true,
+          0
+        ],
+        [
+          "resumed-request",
+          true,
+          1
+        ],
+        [
+          "before-switch",
+          true,
+          1
+        ],
+        [
+          "same-basename",
+          true,
+          1
+        ]
+      ],
+      "resources": {
+        "elapsedMs": 1641,
+        "cpuMs": 1609,
+        "rssBytesAtEnd": 90161152,
+        "retainedBytesBeforeCleanup": 20585
+      }
+    }
+  },
+  "skill": {
+    "id": "test-craft",
+    "name": "tg-test-craft",
+    "setting": "testCraft",
+    "version": "1.0.0",
+    "origin": "erii0811/TianGong@dsh",
+    "license": "GPL-3.0-only",
+    "description": "为具体变更设计分层测试、反例和失败判据。只给建议，不执行测试。",
+    "sha256": "627516c4aa7f1acee5a6ec478f6d7f7652a8480b07fb6523f6cf8c71dcdeada7",
+    "maxBytes": 4096,
+    "tools": [],
+    "risk": "guidance"
+  },
+  "hostRuns": [
+    {
+      "mode": "baseline",
+      "calls": 4,
+      "auxiliary": 2,
+      "tools": [],
+      "phases": {
+        "irrelevant": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 18986,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 403
+        },
+        "auto": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19001,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 302
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 0,
+      "unmounted": 0,
+      "remounted": 0,
+      "final": 0,
+      "rssMiB": 282,
+      "peakMiB": 288
+    },
+    {
+      "mode": "candidate",
+      "calls": 10,
+      "auxiliary": 4,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19235,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 373
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19250,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 21356,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 1,
+          "ms": 324
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 21027,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 268
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19240,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 271
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19001,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 267
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "unownedError": "JOB_CONTROLLER_UNAVAILABLE",
+      "inventory": {
+        "local": "running",
+        "hidden": "absent",
+        "afterCancel": "stopping",
+        "settled": 0
+      },
+      "shadow": true,
+      "restored": true,
+      "disposedJobs": 0,
+      "disabled": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "rssMiB": 291,
+      "peakMiB": 297
+    },
+    {
+      "mode": "candidate",
+      "calls": 10,
+      "auxiliary": 4,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19235,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 389
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19250,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 21356,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 1,
+          "ms": 327
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 21027,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 265
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 19240,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 273
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19001,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 284
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "unownedError": "JOB_CONTROLLER_UNAVAILABLE",
+      "inventory": {
+        "local": "running",
+        "hidden": "absent",
+        "afterCancel": "stopping",
+        "settled": 0
+      },
+      "shadow": true,
+      "restored": true,
+      "disposedJobs": 0,
+      "disabled": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "rssMiB": 289,
+      "peakMiB": 294
+    },
+    {
+      "mode": "baseline",
+      "calls": 4,
+      "auxiliary": 2,
+      "tools": [],
+      "phases": {
+        "irrelevant": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 18986,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 390
+        },
+        "auto": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19001,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 270
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 0,
+      "unmounted": 0,
+      "remounted": 0,
+      "final": 0,
+      "rssMiB": 285,
+      "peakMiB": 290
+    }
+  ],
+  "tamper": {
+    "checksRejected": [
+      "unexpected script",
+      "changed SKILL.md"
+    ],
+    "runtime": [
+      {
+        "phase": "auto",
+        "name": "skill",
+        "matched": true,
+        "success": false,
+        "body": false
+      }
+    ]
+  },
+  "tests": {
+    "check": [
+      "ℹ tests 881",
+      "ℹ pass 881",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 1003 aligned locale keys, lib/index.js (1451979 bytes) & lib/client.js (753234 bytes) clean."
+    ],
+    "upstreamFiles": 14,
+    "localeKeys": 1003,
+    "behaviorPass": 217,
+    "behaviorCount": 217,
+    "behaviorIds": [
+      "A01",
+      "A02",
+      "A03",
+      "A04",
+      "A05",
+      "A06",
+      "A07",
+      "A08",
+      "A09",
+      "A10",
+      "A11",
+      "A12",
+      "A13",
+      "A14",
+      "A15",
+      "A16",
+      "A17",
+      "A18",
+      "A19",
+      "A20",
+      "A21",
+      "A22",
+      "M01",
+      "M02",
+      "M03",
+      "M04",
+      "M05",
+      "M06",
+      "M07",
+      "M08",
+      "M09",
+      "M10",
+      "M11",
+      "M12",
+      "M13",
+      "M14",
+      "M15",
+      "M16",
+      "C01",
+      "C02",
+      "C03",
+      "C04",
+      "C05",
+      "C06",
+      "C07",
+      "C08",
+      "C09",
+      "C10",
+      "C11",
+      "C12",
+      "C13",
+      "C14",
+      "C15",
+      "C16",
+      "C17",
+      "C18",
+      "C19",
+      "C20",
+      "C21",
+      "C22",
+      "C23",
+      "C24",
+      "C25",
+      "C26",
+      "C27",
+      "C28",
+      "C29",
+      "C30",
+      "C31",
+      "C32",
+      "C33",
+      "C34",
+      "C35",
+      "C36",
+      "C37",
+      "C38",
+      "C39",
+      "C40",
+      "E62",
+      "E51",
+      "E52",
+      "E53",
+      "E54",
+      "E55",
+      "E56",
+      "E57",
+      "E58",
+      "E59",
+      "E60",
+      "E61",
+      "G64",
+      "G63",
+      "G61",
+      "G62",
+      "G51",
+      "G52",
+      "G53",
+      "G54",
+      "G55",
+      "G56",
+      "G57",
+      "G58",
+      "G59",
+      "G59.2",
+      "G59.3",
+      "G60",
+      "G60.2",
+      "H57",
+      "H56",
+      "H53",
+      "H54",
+      "H55",
+      "H51",
+      "H52",
+      "P09",
+      "M66",
+      "M51",
+      "M52",
+      "M53",
+      "M54",
+      "M55",
+      "M56",
+      "M57",
+      "M58",
+      "M59",
+      "M60",
+      "M61",
+      "M62",
+      "M63",
+      "M64",
+      "M65",
+      "Q01",
+      "Q02",
+      "Q03",
+      "Q03.2",
+      "Q04",
+      "Q04.2",
+      "Q05",
+      "Q06",
+      "Q07",
+      "Q08",
+      "Q09",
+      "Q10",
+      "Q11",
+      "Q12",
+      "Q12.2",
+      "Q13",
+      "Q14",
+      "Q15",
+      "Q16",
+      "Q16.2",
+      "Q17",
+      "Q18",
+      "Q19",
+      "Q20",
+      "P01",
+      "P01.2",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P05.2",
+      "P06",
+      "P07",
+      "P08",
+      "P10",
+      "X01",
+      "X02",
+      "X03",
+      "X03.2",
+      "X04",
+      "X04.2",
+      "X05",
+      "X06",
+      "X07",
+      "X08",
+      "X09",
+      "X10",
+      "X11",
+      "X12",
+      "U01",
+      "U01.2",
+      "U01.3",
+      "U02",
+      "U03",
+      "U04",
+      "U04.2",
+      "U05",
+      "U06",
+      "U07",
+      "U08",
+      "U08.2",
+      "U09",
+      "U10",
+      "U11",
+      "U11.2",
+      "U12",
+      "U13",
+      "U14",
+      "U14.2",
+      "U15",
+      "U16",
+      "D01",
+      "D02",
+      "D03",
+      "D03.2",
+      "D03.3",
+      "D04",
+      "D05",
+      "D05.2",
+      "D06",
+      "D07",
+      "D07.2",
+      "D08",
+      "D08.2",
+      "D09",
+      "D10"
+    ],
+    "faultSummary": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "faultContract": "d60735ba9e765954b334053c6b3ccdccc235a5889b12185ea9537f5f912d677e",
+    "repeatTeamCases": 20,
+    "level": "process-and-disk-with-service-fixtures",
+    "stable": true
+  }
+}

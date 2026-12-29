@@ -1,0 +1,1632 @@
+{
+  "date": "2026-12-29",
+  "phase": "P6",
+  "release": false,
+  "host": "DSH Desktop Host 0.3.0-rc.1",
+  "os": "win32",
+  "node": "v24.15.0",
+  "arch": "x64",
+  "profile": "isolated",
+  "adapter": "deterministic offline",
+  "externalModelRequests": 0,
+  "build": {
+    "sourceCount": 300,
+    "artifact": "3a3af32cc7ad657339b6d69cf162edb3fd0976449924b1662ff7dd53c6644fdc",
+    "host": "9ff7d31c58753b95b9a1155725693d46416e492e7aefeeb954ed78161a13ea4b",
+    "client": "1b890e3c949633d9bbbbb9968a258a15ef4cc26a491b289997ee183d73e22001",
+    "version": "0.2.0-rc.2",
+    "archiveBytes": 1264744,
+    "files": 157,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/evolve/SKILL.md",
+        "sha256": "2cbfcd16c9c9bf002418ec6c2aead56bd27b7ab642017928e8a595c5d56d33a0",
+        "bytes": 827
+      },
+      {
+        "path": "src/dsh/skills/official/handoff/SKILL.md",
+        "sha256": "afe97407ac49a472959f30830eece458714e314dbd36c81a9e367e5d5c02d2a6",
+        "bytes": 877
+      },
+      {
+        "path": "src/dsh/skills/official/kb-audit/SKILL.md",
+        "sha256": "80bd847adec4d129e12e8e94cefedf05d6cdc671af109633356a94d44460bb48",
+        "bytes": 998
+      },
+      {
+        "path": "src/dsh/skills/official/kb-init/SKILL.md",
+        "sha256": "211e2e3689d3e3c3a7f66028adc8e3d1e82da7c0d35f211dc7a658e37de6e7c0",
+        "bytes": 1521
+      },
+      {
+        "path": "src/dsh/skills/official/kb-sync/SKILL.md",
+        "sha256": "d5bc91855d7d545c49aa6b0c9d1e52181430694c2631cd114f59f55b40a2948d",
+        "bytes": 881
+      },
+      {
+        "path": "src/dsh/skills/official/pause/SKILL.md",
+        "sha256": "d0cda3042e3be3d4402214011de7f3a58fc22e12011093511bf652cebec3bdfd",
+        "bytes": 828
+      },
+      {
+        "path": "src/dsh/skills/official/repo-watch/SKILL.md",
+        "sha256": "2f66b98daac3237d578b5dc6e8864aa55b2cbd8c8045e84cdf95eee004b8a689",
+        "bytes": 979
+      },
+      {
+        "path": "src/dsh/skills/official/resume/SKILL.md",
+        "sha256": "b25c84d5ae8612c8ef1bc1a32a05798cfcd7e21588d8dde85dcd6634664ecc69",
+        "bytes": 851
+      },
+      {
+        "path": "src/dsh/skills/official/review/SKILL.md",
+        "sha256": "306aa5d2511e827c7d6cfd762fc25de870956887b27993e31ba2dd33b80d955a",
+        "bytes": 1173
+      },
+      {
+        "path": "src/dsh/skills/official/skill-craft/SKILL.md",
+        "sha256": "8897992b4abc95dc683ef618abe5f3d2dbbaa34ca986f4b82bfe28ac4f7d5602",
+        "bytes": 930
+      },
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "sha256": "5b017aaedb1832a6901df8747e3dd14298de6f13fd2fa9b647540aaceb44a69f",
+        "bytes": 1844
+      },
+      {
+        "path": "src/dsh/skills/official/ui-craft/SKILL.md",
+        "sha256": "924f667522171bfa1c71392dd7dfac84beb07be2cbda79bdc5e4171da7b31a0a",
+        "bytes": 1229
+      }
+    ],
+    "fingerprint": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808"
+  },
+  "prior": [
+    {
+      "mode": "candidate",
+      "modelSteps": 6,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "knowledge",
+      "modelSteps": 9,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "knowledge",
+      "modelSteps": 9,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "freshness",
+      "modelSteps": 10,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "cycle",
+      "modelSteps": 22,
+      "final": 0,
+      "idleCalls": 0
+    }
+  ],
+  "continuity": {
+    "catalog": [
+      "tg-evolve",
+      "tg-handoff",
+      "tg-kb-audit",
+      "tg-kb-init",
+      "tg-kb-sync",
+      "tg-pause",
+      "tg-repo-watch",
+      "tg-resume",
+      "tg-review",
+      "tg-skill-craft",
+      "tg-test-craft",
+      "tg-ui-craft"
+    ],
+    "phases": {
+      "irrelevant": {
+        "provider": "tiangong-official",
+        "summaryOnly": true,
+        "turn": [
+          {
+            "catalog": true,
+            "body": false,
+            "bytes": 21870,
+            "skillTool": true
+          }
+        ],
+        "manual": 0,
+        "receipts": 0,
+        "ms": 451
+      },
+      "off": {
+        "requests": 2,
+        "results": [
+          false
+        ],
+        "notice": false
+      },
+      "pause": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "resume": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "handoff": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "oldOwner": {
+        "requests": 2,
+        "results": [
+          false
+        ],
+        "notice": false
+      }
+    },
+    "oldFenced": true,
+    "transitions": [
+      {
+        "action": "freeze",
+        "phase": "paused",
+        "generation": 1,
+        "checkpoint": true,
+        "ownerChanged": false
+      },
+      {
+        "action": "restore",
+        "phase": "running",
+        "generation": 2,
+        "checkpoint": false,
+        "ownerChanged": false
+      },
+      {
+        "action": "freeze",
+        "phase": "paused",
+        "generation": 2,
+        "checkpoint": true,
+        "ownerChanged": false
+      },
+      {
+        "action": "transfer",
+        "phase": "running",
+        "generation": 3,
+        "checkpoint": false,
+        "ownerChanged": true
+      }
+    ],
+    "disabledRejected": true,
+    "counts": [
+      9,
+      12,
+      0,
+      12,
+      0
+    ],
+    "toolResidual": false,
+    "modelSteps": 14,
+    "auxiliary": 2,
+    "idleCalls": 0,
+    "peakMiB": 286
+  },
+  "desktop": {
+    "signature": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808",
+    "hostBuild": "9ff7d31c58753b95b9a1155725693d46416e492e7aefeeb954ed78161a13ea4b",
+    "level": "desktop-bundled-host",
+    "gui": false,
+    "provider": "offline",
+    "approval": "scripted",
+    "rows": [
+      {
+        "boundary": "control",
+        "kind": "control",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "before": {
+          "state": "committed",
+          "generation": 3,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": false,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 30176
+      },
+      {
+        "boundary": "B08",
+        "kind": "uncertain",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "registered-before-create-return",
+        "before": {
+          "state": "issued",
+          "generation": 2,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 0,
+          "persisted": false,
+          "materialized": false
+        },
+        "generation": 2,
+        "state": "issued",
+        "effect": "uncertain",
+        "replays": 2,
+        "commits": 1,
+        "creates": 1,
+        "resumes": 0,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 24374
+      },
+      {
+        "boundary": "B08-flush",
+        "kind": "recover",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "registered-before-create-return",
+        "before": {
+          "state": "issued",
+          "generation": 2,
+          "sessions": 3,
+          "materializedAtRegistration": true
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 30549
+      },
+      {
+        "boundary": "B09",
+        "kind": "recover",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "committed-before-http-headers",
+        "before": {
+          "state": "committed",
+          "generation": 3,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 28794
+      },
+      {
+        "boundary": "B04",
+        "kind": "uncertain",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "approval": {
+          "asked": 19,
+          "decided": 20
+        },
+        "interrupted": true,
+        "barrier": "spent-before-tool-body",
+        "commits": 0,
+        "spent": true,
+        "effect": "uncertain",
+        "unresolved": 2,
+        "repeatedApprovals": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 17789
+      }
+    ],
+    "runtime": {
+      "node": "v24.22.3",
+      "dsh": "0.3.0-rc.1"
+    },
+    "stable": true,
+    "ok": true,
+    "summary": {
+      "controls": 1,
+      "interruptions": 4,
+      "recovered": 2,
+      "uncertain": 2
+    }
+  },
+  "assuranceProbe": {
+    "catalog": [
+      "tg-evolve",
+      "tg-handoff",
+      "tg-kb-audit",
+      "tg-kb-init",
+      "tg-kb-sync",
+      "tg-pause",
+      "tg-repo-watch",
+      "tg-resume",
+      "tg-review",
+      "tg-skill-craft",
+      "tg-test-craft",
+      "tg-ui-craft"
+    ],
+    "current": true,
+    "rejected": true,
+    "stale": true,
+    "phases": {
+      "irrelevant": {
+        "provider": "tiangong-official",
+        "summaryOnly": true,
+        "turn": [
+          {
+            "catalog": true,
+            "body": false,
+            "bytes": 21870,
+            "skillTool": true
+          }
+        ],
+        "manual": 0,
+        "receipts": 0,
+        "ms": 1026
+      },
+      "off": {
+        "requests": 2,
+        "results": [
+          false
+        ],
+        "notice": false
+      },
+      "test": {
+        "requests": 2,
+        "results": [
+          true
+        ],
+        "notice": false
+      },
+      "review": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "test-craft": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "ui-craft": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "changed": {
+        "requests": 2,
+        "results": [
+          true
+        ],
+        "notice": false
+      }
+    },
+    "peakMiB": 281,
+    "modelSteps": 16,
+    "auxiliary": 2,
+    "idleCalls": 0,
+    "registrations": [
+      9,
+      12,
+      0,
+      12,
+      0
+    ],
+    "toolResidual": false
+  },
+  "isolatedFixtures": [
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "ddeef3cc96460c1507429fb2dbeb8bbac0fc6455a4cc11b0fe69a9fb014a63df",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "7708b9a459992ed5be65f1ff492a3da8f9eae5f007ec5b78fe0dad3ca8443a82"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "a057ea438d93f71d71593b6328b4a5b0945e5b9c72bc3f2b81fe4c7d0146d23e"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "ca9280e370f8e738e52f6738c3806b7f81fcc3b5854007f71c6649039b9c64f8"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "cf2cc40213759b5ae241a05440118367b3381a1793e899f3d915237eba4b6712"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "b1347e2228121b0f016cdff72566eb8f758bb72a632581906b508b623c1fbdd7"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "3d23144c791f55e7e563a808ff65af11a288666ab1e3711a470545fe0770d5d4"
+          }
+        ],
+        "management": [
+          {
+            "width": 1360,
+            "entries": 12,
+            "restored": true,
+            "audit": true,
+            "control": true
+          },
+          {
+            "width": 760,
+            "entries": 12
+          },
+          {
+            "width": 410,
+            "entries": 12
+          }
+        ],
+        "proposalLink": true,
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "62b7654d0e86ac849bbb609161be55ff941944841eb64f308914b9dd7a45158b",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "1df82c56f79f85cb668e4960acfa2d1f3617a78ff30913c0392fba09c368e8cd"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "768e546705074e3c303b473553a00aad31c2c69f272df381232470f3ceaaf911"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "8cdfbcc5ccd60fa62157325d4f90345fa25cfb9a2ce96393617c7634d2a2ecb3"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "68dc3dd82c69aff0e02042a3d9cea5112fbf15a104d3745d7b5b7e56de601b9b"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "d27a352bf12921743abfc1226c83d39e090da5f3e677d6d928c4207aaa03bf90"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "3d23144c791f55e7e563a808ff65af11a288666ab1e3711a470545fe0770d5d4"
+          }
+        ],
+        "management": [
+          {
+            "width": 1360,
+            "entries": 12,
+            "restored": true,
+            "audit": true,
+            "control": true
+          },
+          {
+            "width": 760,
+            "entries": 12
+          },
+          {
+            "width": 410,
+            "entries": 12
+          }
+        ],
+        "proposalLink": true,
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "1152adbeb57d8341b76a97f7c8b7287f4f0873801e7ede87088157f8be6ee815",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "631f0fbc0683420e305ca91d16b7731ff38cf53aa1620251b82a6b4b1348a7d0"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "9cac156725fc5bd0074343c33d3c874ca0ec95f02b2643f957fa0ab2339b2415"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "abad536c00581ce0f786c722d62dea6f70d2f260790329d53e9b9b9074935a2c"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "7c3d9b12915cb4884111f9a104053ff48bb7c1f87e81f1a5dad635230fa2fa4a"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "6987fe1b1e734f746079f57a197acdc4285ddf5bf430dbf15d3d320356ff2324"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "3d23144c791f55e7e563a808ff65af11a288666ab1e3711a470545fe0770d5d4"
+          }
+        ],
+        "management": [
+          {
+            "width": 1360,
+            "entries": 12,
+            "restored": true,
+            "audit": true,
+            "control": true
+          },
+          {
+            "width": 760,
+            "entries": 12
+          },
+          {
+            "width": 410,
+            "entries": 12
+          }
+        ],
+        "proposalLink": true,
+        "passed": true
+      }
+    }
+  ],
+  "automation": {
+    "incompleteTrials": [
+      {
+        "build": "cb649fe272f3e1b2a3b44cec2140ec6cd2d6ab1283b7c57f755c613e3281e808",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [],
+        "error": "TimeoutError",
+        "trial": "verified"
+      }
+    ],
+    "priorBuilds": {
+      "screenshotAttempt": {
+        "build": "7a8c00516ae468c7d32ac2c64dbcefb01d4c14b4ebd62f7fcd79297c1232e8c7",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [],
+        "error": "TimeoutError"
+      },
+      "faultBuild": "dc399de9b6a3148344b24ccac2e9780140b1de84fc15816b861948b0518b4002",
+      "failed": [
+        "B01.0",
+        "B01.1",
+        "B01.2",
+        "B01.3",
+        "B01.4",
+        "B02.0",
+        "B02.1",
+        "B02.2",
+        "B02.3",
+        "B02.4",
+        "B03.0",
+        "B03.1",
+        "B03.2",
+        "B03.3",
+        "B03.4",
+        "B04.0",
+        "B04.1",
+        "B04.2",
+        "B04.3",
+        "B04.4",
+        "B10.0",
+        "B10.1",
+        "B10.2",
+        "B10.3",
+        "B10.4"
+      ],
+      "acceptance": false
+    },
+    "scanner": "axe-core 4.10.3",
+    "automatedOnly": true,
+    "limitations": [
+      "color contrast outside main tabs",
+      "assistive technology",
+      "native Desktop lifecycle",
+      "production signatures"
+    ]
+  },
+  "regression": {
+    "hashes": {
+      "controls.json": "c76450452c9b733745350ddff597af759d862465091ba7b9b6e6d038b28823b4",
+      "desktop.json": "b5a516e016e73085206bfe92f60d176b247966dffdf748bca24e49028198cfe8",
+      "check.log": "201d316cf9500705a88c43a5ec6af7b2a0c5968d106444e44f4fbc062f7895ee",
+      "behaviors.json": "6931d7934b91fe737ed42b79442d179031113c90396598a734e49f4553a28efb",
+      "faults.json": "675a78b0f486c18eddd490f246fc94f9c5a08eed942a720a07218b904474dc92",
+      "relevance.json": "82db146416ff93e21b099e01172b32229f52cc97806f49bf9f87a2d8217eee2d",
+      "assurance1.json": "ecedc001f945803c2a3d465c6d3420d8e06bcd00b6d6d03a49adc17dc27c4c85",
+      "fresh1.json": "04c32a8fe1c2c6917f76f1fb3022ce37b2546ac26e154280f57f6c293daf9da9",
+      "kb1.json": "b0cf36d3a42bd322e080f9345f2f49aa6848fd34fe129c9fe52268d34cd7b102",
+      "kb2.json": "11e425e484d4c68b37e201f88f97e44d683b6d67afd1ddfbbe38e0e98f9a828b",
+      "p1.json": "0ef6f02004de4bf473263e6f10a17cda1d2385e876d1b6f0072219b1a18c701d",
+      "cycle1.json": "c77c3590231a1a38d02378099e85f7f33b8d93f697cd6bc3b5222f9d064e0f9b"
+    },
+    "check": [
+      "ℹ tests 924",
+      "ℹ pass 924",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 1074 aligned locale keys, lib/index.js (1544318 bytes) & lib/client.js (774229 bytes) clean."
+    ],
+    "behaviorCount": 217,
+    "behavioralVerified": 217,
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "cells": [
+      {
+        "caseId": "B01.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "冻结清单与索引逐字相符，审查一次"
+      },
+      {
+        "caseId": "B01.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "派单前强停，重启后派单一次"
+      },
+      {
+        "caseId": "B01.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "派单完成后强停，同键恢复同一审查"
+      },
+      {
+        "caseId": "B01.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "丢应答重发，仅一条审查记录"
+      },
+      {
+        "caseId": "B01.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "候选变化，迟到请求未产生第二次派单"
+      },
+      {
+        "caseId": "B02.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "原生日志缺失时阻断，落盘后回读有效"
+      },
+      {
+        "caseId": "B02.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "日志写前强停，缺口明确，补证后恢复"
+      },
+      {
+        "caseId": "B02.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "日志写后强停，重启回读，同一测试一次"
+      },
+      {
+        "caseId": "B02.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "丢应答补读，无重复测试"
+      },
+      {
+        "caseId": "B02.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "旧回读迟到被拒，证据指向新尝试"
+      },
+      {
+        "caseId": "B03.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "两种独立来源，业务接受一次"
+      },
+      {
+        "caseId": "B03.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "签发前强停，重启后接受一次"
+      },
+      {
+        "caseId": "B03.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "签发后强停，旧版本拒绝，重读已接受"
+      },
+      {
+        "caseId": "B03.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "丢应答后重复接受被拒，版本只增一次"
+      },
+      {
+        "caseId": "B03.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新尝试替换旧合同，旧接受无法覆盖"
+      },
+      {
+        "caseId": "B04.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "消耗一次，真实夹具提交一次，结果已记"
+      },
+      {
+        "caseId": "B04.1",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "消费前强停，旧挑战重启后失效"
+      },
+      {
+        "caseId": "B04.2",
+        "observer": "proofcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "消费后强停，动作零次，已消费未决"
+      },
+      {
+        "caseId": "B04.3",
+        "observer": "proofcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "动作后丢结果，未决保留，重送无新动作"
+      },
+      {
+        "caseId": "B04.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "两个审批乱序结束，旧挑战失效，动作一次"
+      },
+      {
+        "caseId": "B05.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "派工一次，写域与额度一致"
+      },
+      {
+        "caseId": "B05.1",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "预留前强停，重送仅一项"
+      },
+      {
+        "caseId": "B05.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "预留后强停，未派发且额度待核"
+      },
+      {
+        "caseId": "B05.3",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "应答丢失，原意图和额度只记一次"
+      },
+      {
+        "caseId": "B05.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新版先提交，旧请求未重复预留"
+      },
+      {
+        "caseId": "B06.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "创建和指派各一次，归属与绑定一致"
+      },
+      {
+        "caseId": "B06.1",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "创建前和指派前分别强停，未决未重放"
+      },
+      {
+        "caseId": "B06.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "创建后和指派后分别强停，未决未重放"
+      },
+      {
+        "caseId": "B06.3",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "两类应答分别丢失，额度保留且无重发"
+      },
+      {
+        "caseId": "B06.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "收工先于旧回调，未决清单保留且旧写被拒"
+      },
+      {
+        "caseId": "B07.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "在途写一次，排空后同根恢复"
+      },
+      {
+        "caseId": "B07.1",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "检查点前强停，未虚报暂停，重送后同根恢复"
+      },
+      {
+        "caseId": "B07.2",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "检查点后强停，重送沿用同一断点"
+      },
+      {
+        "caseId": "B07.3",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "丢应答重送，旧代不能写入或派工"
+      },
+      {
+        "caseId": "B07.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新冻结先完成，旧回调不能覆盖检查点"
+      },
+      {
+        "caseId": "B08.0",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "创建一次，持久会话与新持有人一致"
+      },
+      {
+        "caseId": "B08.1",
+        "observer": "relaycases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "调用前强停，查无目标，保留原编号和冻结状态待核"
+      },
+      {
+        "caseId": "B08.2",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "创建后强停，按原编号恢复，未重复创建"
+      },
+      {
+        "caseId": "B08.3",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "创建应答丢失，重送只恢复原会话"
+      },
+      {
+        "caseId": "B08.4",
+        "observer": "relaycases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新进程恢复后，迟到创建回调和旧写均被拒绝"
+      },
+      {
+        "caseId": "B09.0",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "确认后换代一次，新持有人可调整调度"
+      },
+      {
+        "caseId": "B09.1",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "换代前强停，恢复同一确认并换代"
+      },
+      {
+        "caseId": "B09.2",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "换代后强停，重连原会话，代次不再增加"
+      },
+      {
+        "caseId": "B09.3",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "提交应答丢失，重送和重连未再次换代"
+      },
+      {
+        "caseId": "B09.4",
+        "observer": "relaycases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新进程先提交，旧提交和旧写均未改变结果"
+      },
+      {
+        "caseId": "B10.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "仅停受管进程，Git 差异与外部作业可回读"
+      },
+      {
+        "caseId": "B10.1",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "调用前强停，停止待核，清点与封存可恢复"
+      },
+      {
+        "caseId": "B10.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "调用后强停，停止未重放，清点与封存可恢复"
+      },
+      {
+        "caseId": "B10.3",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "应答丢失，停止与作业清点待核，封存不重复"
+      },
+      {
+        "caseId": "B10.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "旧回调和清点锁竞争均未覆盖报告"
+      },
+      {
+        "caseId": "B11.0",
+        "observer": "assetcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "新增、纠错与两类撤销的正文、身份和索引一致"
+      },
+      {
+        "caseId": "B11.1",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "写前强停，人工核对前像并重新确认，目标各变更一次"
+      },
+      {
+        "caseId": "B11.2",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "写后强停，人工核对后像，无重写"
+      },
+      {
+        "caseId": "B11.3",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "丢应答后重发被拒，终态与原文件未变"
+      },
+      {
+        "caseId": "B11.4",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "失效来源或同内容替换文件阻断旧请求"
+      },
+      {
+        "caseId": "B12.0",
+        "observer": "assetcases",
+        "kind": "recover",
+        "status": "PASS",
+        "detail": "模拟作用域注册、升级、回滚后均读回唯一有效版本并清理"
+      },
+      {
+        "caseId": "B12.1",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "注册前强停，旧选择拒绝，显式清除意图并重批"
+      },
+      {
+        "caseId": "B12.2",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS",
+        "detail": "注册后核对前强停，旧选择拒绝，显式重批并复核旧版"
+      },
+      {
+        "caseId": "B12.3",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "丢应答后旧选择重送被拒，无重复注册"
+      },
+      {
+        "caseId": "B12.4",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS",
+        "detail": "新版本生效及回滚后拒绝迟到的发布和停用请求"
+      }
+    ],
+    "faultContract": "d60735ba9e765954b334053c6b3ccdccc235a5889b12185ea9537f5f912d677e",
+    "faultLevel": "process-and-disk-with-service-fixtures",
+    "stable": true,
+    "relevance": {
+      "correct": 18,
+      "count": 18,
+      "messages": 8,
+      "registrationsAfterStop": 0
+    }
+  }
+}

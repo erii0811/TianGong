@@ -1,4 +1,6 @@
-# Desktop 发行候选签认与离线核验
+# 企业受管 Desktop 部署签认与离线核验
+
+适用于需要证明 Windows 生产权限、统一入口和独立验收的部署。普通开源包遵循[分级发布流程](../autonomy/RELEASE.md)，启用自动更新还需[单独的附件验签](../autonomy/UPDATE.md)。两套签名绑定的对象不同，不能互相替用。
 
 **尚无生产签认。** 本文给出独立操作员的交接流程。[签认工具](../../scripts/release-attestation.mjs)只回答两名指定主体是否对同一份 Desktop 候选、同一套观测完成签认。即使一次性消费成功，返回的 `release` 仍为 `false`。发布、推送、安装到日常 profile 都需要另行授权。
 
@@ -34,6 +36,7 @@ node "$tool" inspect "$tgz"
 | `dsh`, `suite`, `environment` | 目标 DSH 版本、经审查的固定套件摘要、受控环境清单摘要。固定部署清单原字节必须随同观测交付。运行时和隔离边界另由固定套件核实 |
 | `wrapperSHA256`, `gpuMode` | 独立退出观察器的原文件摘要及唯一获准的启动策略。生产仅允许 `skip-dx12-info`，保留原生 GPU 渲染。默认参数只用于对照 |
 | `tests`, `locales` | 此候选必须通过的完整测试数和双语键数，均为正整数。由管理员根据用例清单和词典复核，验签要求精确相等 |
+| `casesSHA256` | P7 起生产 v3 必填。受信运行器对每个通过的测试标题原文取 UTF-8 SHA-256 小写十六进制，排除套件行，拒绝重复或缺项。将这些摘要以数组形式写入 `checks.cases`。管理员从独立复核的完整清单按相同方式计算，对 `JSON.stringify([...cases].sort())` 的 UTF-8 原字节再取 SHA-256。旧策略必须重新核准，禁止用收到的待验记录自行确定可信值 |
 | `notBefore`, `expiresAt` | 独立策略生效和过期时间，右端不包含 |
 | `builder`, `reviewer`, `tester` | 构建、审查、测试三个身份摘要 |
 | `runner`, `controller` | 隔离运行器与唯一消费服务各自的身份摘要 |

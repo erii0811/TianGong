@@ -566,6 +566,7 @@ function TiangongMainView({
 }) {
   const workspace = React.useSyncExternalStore(selection.subscribe, selection.getSnapshot, selection.getSnapshot);
   const [activeTab, setActiveTab] = React.useState('usage');
+  const tabButtons = React.useRef({});
   const projectTab = ['review', 'engineering', 'devServers'].includes(activeTab);
   const [openFailed, setOpenFailed] = React.useState(false);
   const open = id => {
@@ -595,6 +596,18 @@ function TiangongMainView({
     { id: 'devServers', label: t('tabs.devServers') },
     ...['review', 'engineering', 'guards'].map(id => ({ id, label: t('tabs.' + id) })),
   ];
+  const selectTab = id => { setOpenFailed(false); setActiveTab(id); };
+  function moveTab(event, id) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const index = tabs.findIndex(tab => tab.id === id);
+    const next = { Home: 0, End: tabs.length - 1, ArrowRight: (index + 1) % tabs.length,
+      ArrowLeft: (index + tabs.length - 1) % tabs.length }[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    const target = tabs[next].id;
+    selectTab(target);
+    tabButtons.current[target]?.focus();
+  }
 
   return h(
     'div',
@@ -641,8 +654,11 @@ function TiangongMainView({
             id: `tg-dsh-tab-${tab.id}`,
             className: 'tg-dsh-tab',
             'aria-selected': activeTab === tab.id,
-            'aria-controls': `tg-dsh-tabpanel-${tab.id}`,
-            onClick: () => { setOpenFailed(false); setActiveTab(tab.id); },
+            'aria-controls': activeTab === tab.id ? 'tg-dsh-tabpanel-' + tab.id : undefined,
+            tabIndex: activeTab === tab.id ? 0 : -1,
+            ref: node => { tabButtons.current[tab.id] = node; },
+            onKeyDown: event => moveTab(event, tab.id),
+            onClick: () => selectTab(tab.id),
           },
           tab.label,
         )),
@@ -650,10 +666,12 @@ function TiangongMainView({
     h('div', { role: 'alert', hidden: !openFailed, className: openFailed ? 'tg-dsh-errorBox' : undefined }, openFailed ? t('usage.openFailed') : ''),
     projectTab || activeTab === 'memory' ? h(WorkspacePicker, { selection: workspace, memory: activeTab === 'memory', t }) : null,
     projectTab && workspace && !workspace.current
-      ? h('div', { className: 'tg-dsh-card', role: 'tabpanel', id: 'tg-dsh-tabpanel-' + activeTab },
+      ? h('div', { className: 'tg-dsh-card', role: 'tabpanel', id: 'tg-dsh-tabpanel-' + activeTab,
+          'aria-labelledby': 'tg-dsh-tab-' + activeTab },
           t(workspace.pending ? 'work.loading' : 'workspace.required'))
       : ['review', 'engineering', 'guards'].includes(activeTab)
       ? h(WorkbenchTab, { key: activeTab + (workspace?.current?.workspaceId ?? ''), connection, t, kind: activeTab,
+          settingsState,settingsController,onReview:()=>selectTab('review'),
           target: projectTab ? workspaceTarget(workspace) : {},
           onMemoriesMutated: () => { void memoryStatsController.refresh(); } })
       : activeTab === 'usage'

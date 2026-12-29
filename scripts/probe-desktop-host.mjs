@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {registerTiangongRpc} from '../src/dsh/rpc/carrier.mjs';
 export const name='tg-desktop-fixture';
-export const inject=['connection','llm','tools','agents','agentPresets','sessionProjections'];
+export const inject=['connection','llm','tools','agents','agentPresets','sessionProjections','skills'];
 export function apply(ctx) {
   const root=realpathSync(process.env.TG_DESKTOP_BOX);
   if(realpathSync(process.env.DSH_HOME)!==join(root,'home'))throw Error('fixture required');
@@ -42,6 +42,9 @@ export function apply(ctx) {
           signal:AbortSignal.timeout(8000),agentOptions:{provider,model,reasoningEffort:'low'}});
         const {agent}=await owner;
         proof.tools=tools.filter(name=>ctx.tools.get(name,agent)).length;
+        proof.knowledge=!!ctx.tools.get('project_knowledge',agent);
+        const available=await agent.ctx.get('skills').list({cwd:root,scope:agent});
+        proof.official=available.filter(item=>item.provider==='tiangong-official').map(item=>item.name).sort();
         const {meta,values}=ctx.sessionProjections.getProjections(agent.session,['tiangongUsage']);
         const entry=meta?.tiangongUsage;
         proof.projection=entry?.error?'error':entry?.registered!==false && Object.hasOwn(values,'tiangongUsage');

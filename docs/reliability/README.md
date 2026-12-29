@@ -1,5 +1,7 @@
 # 天工 DSH 可靠工程交付设计
 
+**当前发布流程**　[普通开源发行与企业受管部署](../autonomy/RELEASE.md) · [更新附件双签](../autonomy/UPDATE.md) · [企业独立验收](RELEASE-SIGNING.md)。下列历史轮次用于追溯，产品中的高风险任务门禁始终生效。
+
 **2026-12-28**　[剩余计划与提示词](NEXT-ROUNDS.md) · [最新功能复验](ROUND-10.md) · [Windows 预演](ROUND-11.md) · [生产签认](ROUND-12.md) · [发布前只读核对](ROUND-13.md) · [12 月 27 日复验](../RESOLUTION.md) · [隔离复验与回退](../evolution/REPLAY.md)
 
 **2026-12-26**　[单实例接管复验](ROUND-7-OWNER.md) · [第七轮隔离预验](ROUND-7.md) · [第八轮暂缓签认](ROUND-8.md) · [第九轮公开测试版发布与生产预检](ROUND-9.md) · [原计划存档](PLAN-7-9.md)

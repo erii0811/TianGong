@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { parseLosslessJson } from '../../upstream/checked-json.mjs';
 import { testCommand } from '../engineering/evidence.mjs';
 import { assetLedger, conflict, digest, invalid } from '../memory/asset-ledger.mjs';
-import { replay } from './replay.mjs';
+import { replay, verifyTransfer } from './replay.mjs';
 import { prepare } from './versions.mjs';
 
 // 来源只决定流程类别和证据摘要。用户输入、命令参数、模型输出均不能变成指令。
@@ -43,7 +43,7 @@ export function choose(item,query) {
   if (!classify(query).text) return '';
   const q=query.trim().toLowerCase().replace(/[。.]$/,'');
   const subject=label.toLowerCase();
-  const request=/^(?:请|帮我|请帮我)?(?:复查|复核|核对|检查|核验)(?:一下)? *(.*?) *的?测试(?:结果|报告|汇总)$/.exec(q);
+  const request=/^(?:请|帮我|请帮我)?(?:复查|复核|核对|检查|核验)(?:一下)? *(.*?) *的? *测试(?:结果|报告|汇总)$/.exec(q);
   if (request && (request[1]===subject || family==='node-file' && /^node\.js *单文件$/.test(request[1]))) return item.body;
   const cn=q.replace(/^请[ ]*/,'').replace(/^(?:核验|检查)[ ]*/,'').replace(/[ ]*测试结果$/,'');
   if (/^(?:请[ ]*)?(?:核验|检查)/.test(q) && q.endsWith('测试结果') && cn===label.toLowerCase()
@@ -53,8 +53,9 @@ export function choose(item,query) {
 
 export function candidate(state,recipe) {
   const entry=prepare(state,template(recipe.family,recipe.level));
-  const evaluation=replay(recipe.family,q=>choose({...entry,recipe},q));
-  if (entry.conflicts.length || !evaluation.passed) throw conflict();
+  const select=q=>choose({...entry,recipe},q);
+  const evaluation=replay(recipe.family,select);
+  if (entry.conflicts.length || !evaluation.passed || !verifyTransfer(recipe.family,select).passed) throw conflict();
   const {id,...body}=entry;
   const record={...body,recipe,evaluation};
   return {...record,id:digest(record)};
@@ -66,7 +67,9 @@ export function observeStep(state,step,now) {
   const flow=digest(step.command);
   const rows=state.samples??=[];
   if (rows.some(r=>r.event===step.sourceEventRef)) return false;
-  const success=step.outcome==='success' && step.attempts===1 && !step.failed;
+  const retry=rows.some(row=>row.flow===flow && row.task===step.taskRef && row.success===false &&
+    row.at<=now && now-row.at<=ttl);
+  const success=step.outcome==='success' && step.attempts===1 && !step.failed && !retry;
   rows.unshift({family,flow,event:step.sourceEventRef,run:step.runRef,task:step.taskRef,success,at:now});
   rows.length=Math.min(128,rows.length);
   return true;
@@ -78,7 +81,7 @@ export function discoveries(state,now) {
   for (const row of state.samples??[]) {
     if (!recipes.has(row.family) || ![row.flow,row.event,row.task,row.run].every(hash)
       || !Number.isSafeInteger(row.at) || now<row.at || now-row.at>ttl || stopped.has(row.flow)) continue;
-    if (!row.success) { stopped.add(row.flow); continue; }
+    if (row.success!==true) { stopped.add(row.flow); continue; }
     const group=groups.get(row.flow)??{family:row.family,level:1,flow:row.flow,proof:[]};
     if (group.family!==row.family) continue;
     if (!group.proof.some(p=>p.run===row.run || p.event===row.event || p.task===row.task)) group.proof.push(row);
@@ -103,11 +106,12 @@ export function permitted(state,item,grants,now) {
         || item.upstream!==expected.body || item.tools.length || item.permissionsChanged
         || ['name','source','revision','license','description','body'].some(k=>item[k]!==expected[k])) return false;
     const assessment=replay(r.family,q=>choose(item,q));
-    if (!assessment.passed || digest(assessment)!==digest(item.evaluation)) return false;
+    if (!assessment.passed || digest(assessment)!==digest(item.evaluation) ||
+      !verifyTransfer(r.family,q=>choose(item,q)).passed) return false;
     if (r.grant) return grants.rows.some(g=>g.id===r.grant && g.family===r.family && g.level===r.level);
     return hash(r.flow) && r.proof.length===2 && r.proof.every(p=>p.success===true && p.flow===r.flow
       && p.family===r.family && [p.run,p.event,p.task].every(hash) && Number.isSafeInteger(p.at)
-      && p.at<=now && now-p.at<=ttl)
+      && p.at<=now && now-p.at<=ttl && state.samples?.some(row=>row.event===p.event && digest(row)===digest(p)))
       && ['run','event','task'].every(k=>r.proof[0][k]!==r.proof[1][k]);
   } catch { return false; }
 }

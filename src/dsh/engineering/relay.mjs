@@ -1,10 +1,34 @@
 import { randomUUID } from 'node:crypto';
-import { physicalRoot, workspaceOf } from '../host/workspaces.mjs';
+import { boundWorkspace, physicalRoot, workspaceOf } from '../host/workspaces.mjs';
 import { digest, reject } from './ledger.mjs';
 import { budget, dispatchIntent, entity, frozen, recover } from './orchestration.mjs';
 
 const hash = input => digest(JSON.stringify(input));
 const tag = id => digest(id).slice(0,16);
+export const controlStamp = s => hash([s?.owner,s?.principal,s?.generation,s?.entity,s?.freezeId,frozen(s),s?.transfer?.state]);
+export const hasPausedTask = s => s.records.some(r=>r.end==='paused' && s.records.find(x=>x.id===r.id)===r);
+const retired = (s,id) => s?.retired?.includes(id) || s?.records?.some(r=>r.child===id);
+
+// Capture at turn start. Recheck both roots at every asynchronous write boundary.
+export function learningFence(ctx,ledgerFor,session,root) {
+  const key=tag(session.id);
+  const original=physicalRoot(session.header.cwd);
+  const read=()=>{
+    if (physicalRoot(session.header.cwd)!==original || workspaceOf(ctx,session)!==root) return null;
+    const stamps=[];
+    for (const path of new Set([root,original].filter(Boolean))) {
+      const s=ledgerFor(path).read().coordination;
+      const t=s?.transfer;
+      if (retired(s,session.id) || (t && (tag(t.target)===key || (t.state==='committed' && t.from===key)))
+        || (s?.owner===key && (frozen(s) || s.entity!==entity(path)
+          || s.principal!==hash([session.id,session.header.createdAt??null])))) return null;
+      stamps.push(controlStamp(s));
+    }
+    return hash(stamps);
+  };
+  const before=read();
+  return ()=>!!before && before===read();
+}
 const routeOf = agent => {
   const { provider, model, reasoningEffort } = agent.model.current();
   return { provider, model, reasoningEffort };
@@ -30,7 +54,7 @@ export function createRelay(ctx, { ledgerFor, durable, check, principal, routeKe
   const active = new Map();
   const scopes = new WeakMap();
   const prepared = new WeakMap();
-  const stamp = s => hash([s?.owner,s?.principal,s?.generation,s?.entity,s?.freezeId,frozen(s),s?.transfer?.state]);
+  const stamp = controlStamp;
   const endpoints = (a,lead) => new Set([workspaceOf(ctx,a.session),physicalRoot(a.session.header?.cwd),
     physicalRoot(lead.session?.header?.cwd),workspaceOf(ctx,lead.session)].filter(Boolean));
   function prepare(exec) {
@@ -58,11 +82,14 @@ export function createRelay(ctx, { ledgerFor, durable, check, principal, routeKe
   // admission record until the native operation returns, including on errors.
   async function execute(exec,next) {
     const a=exec.agent;
+    if ((!a?.session?.id && (exec.session?.id || exec.sessionId))
+      || (a?.session?.id && ((a.id && a.id!==a.session.id) || (exec.sessionId && exec.sessionId!==a.session.id)
+        || (exec.session?.id && exec.session.id!==a.session.id)))) conflict();
     if (!a?.session?.id || !ledgerFor) return next();
     // Observer-only adapters have neither a session identity nor an agent registry.
     if (!a.session.header?.createdAt && !get('agents')?.get && !get('subagents')?.rootOf) return next();
     const lead=get('subagents')?.rootOf?.(a) ?? a;
-    const keys=new Set([a.id,lead.id,lead.session?.id].filter(Boolean).map(tag));
+    const keys=new Set([a.id,a.session.id,lead.id,lead.session?.id,a.session.header?.parentSessionId].filter(Boolean).map(tag));
     const locations=endpoints(a,lead);
     const ticket=prepared.get(exec);
     prepared.delete(exec);
@@ -73,6 +100,7 @@ export function createRelay(ctx, { ledgerFor, durable, check, principal, routeKe
         const ledger=ledgerFor(root);
         const gate = s => {
           if (!s) return false;
+          if (retired(s,a.session.id)) conflict();
           const t=s.transfer;
           if (t && (keys.has(tag(t.target)) || (keys.has(t.from) && t.state==='committed'))) conflict();
           if (!keys.has(s.owner)) return false;
@@ -129,6 +157,7 @@ export function createRelay(ctx, { ledgerFor, durable, check, principal, routeKe
       state.generation,data.revision,state.spent,state.tokenBudget,state.limit,state.mode,budget(state)]);
     function validate(data,t) {
       check(signal);
+      if (get('workspaceRegistry') && boundWorkspace(ctx,input)!==root) conflict();
       const state=data.coordination;
       if (!state || data.binding!==binding || entity(root,input.workspaceId)!==binding || state.entity!==entity(root)) conflict();
       if (t && (t.id!==id || t.project!==binding || t.state==='cancelled')) conflict();
@@ -140,12 +169,12 @@ export function createRelay(ctx, { ledgerFor, durable, check, principal, routeKe
       if (!source || source.lead.status!=='idle' || source.key!==state.owner || principal(source.lead)!==state.principal
         || agents.get(source.lead.id)!==source.lead || source.key!==input.lead || state.rootLeases?.length
         || !source.lead.session.header.createdAt || physicalRoot(source.lead.session.header.cwd)!==root
-        || get('subagents').capacityOf(source.lead).running!==0 || state.records.some(r=>r.end==='paused')
+        || get('subagents').capacityOf(source.lead).running!==0 || hasPausedTask(state)
         || budget(state).available<=0 || data.exceptionAudit?.some(r=>r.effect==='uncertain')) conflict();
       if (t && (Date.now()<t.at || Date.now()>=t.expiresAt || state.phase!=='transferring'
         || t.manifest!==manifest(state,data) || t.epoch!==state.epoch || t.checkpoint!==input.checkpoint)) conflict();
       const facts=inventory(ctx,root,source,state);
-      if (facts.jobs.length) conflict();
+      if (facts.unknownJobs || facts.jobs.length) conflict();
       recover({...state,phase:'paused'}, {...data,claims:{}},root,'restore',facts);
       return facts;
     }

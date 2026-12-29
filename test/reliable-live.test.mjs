@@ -37,7 +37,7 @@ function setup(t,scope='host') {
   const path=join(dir,request.nonce+'.json');
   const write=envelope=>writeFileSync(path,JSON.stringify(envelope));
   const observe=nonce=>{
-    const checks=Object.fromEntries(['entry','restart','failure','cleanup','renderer','slots','theme']
+    const checks=Object.fromEntries(['entry','restart','failure','cleanup','renderer','slots','theme','keyboard','accessibility','responsive']
       .map(name=>[name,{passed:true,evidence:digest(name)}]));
     const exit=exitObservation(policy.build,policy.gpuMode,policy.wrapperSHA256);
     checks.cleanup.evidence=digest(JSON.stringify(exit));
@@ -118,11 +118,12 @@ test('签发端拒绝错误候选、失败或缺项、重复证据和不匹配�
   await assert.rejects(h.issue(undefined,generateKeyPairSync('ed25519').privateKey));
   await assert.rejects(h.issue(undefined,undefined,{...h.policy,candidate:digest('other')}));
   for(const mutate of [x=>x.candidate=digest('another'),x=>delete x.checks.slots,
+    x=>delete x.checks.keyboard,x=>delete x.checks.accessibility,x=>x.checks.responsive.passed=false,
     x=>x.checks.theme.passed=false,x=>x.checks.failure=x.checks.restart]) {
     await assert.rejects(h.issue(nonce=>{const result=h.observe(nonce);mutate(result);return result;}));
   }
   h.write(await h.issue());
-  assert.equal(h.check().checks.length,7);
+  assert.equal(h.check().checks.length,10);
 });
 test('签名、时钟、请求、覆盖、格式任意改变均拒绝，坏文件不授予资格',async t=>{
   const h=setup(t);

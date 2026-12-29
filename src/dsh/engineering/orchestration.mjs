@@ -126,7 +126,7 @@ export function recover(s, data, root, action, facts) {
   if (action === 'restore') {
     const review = evaluate(root, data);
     const tasks = review.tasks.map(t => ({ ...t, proof: review.proofs.get(t.id) }));
-    if (!cp.git || cp.git !== gitState(root) || drift(cp, tasks).length) reject('conflict');
+    if (facts.jobs?.length || !cp.git || cp.git !== gitState(root) || drift(cp, tasks).length) reject('conflict');
   }
   s.generation++;
   if (action === 'reopen') s.round = (s.round ?? 1) + 1;

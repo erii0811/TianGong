@@ -72,6 +72,11 @@ function useResource(connection, channel, method, t, onMemoriesMutated, target) 
       return true;
     } catch (err) {
       if (!controller.signal.aborted) {
+        if (method === 'knowledge.audit') {
+          setData(null);
+          setMessage(t(committed ? 'work.reloadFailed' : 'knowledge.reload'));
+          return committed;
+        }
         if (action === 'review.maintain' || (method === 'review.overview' && (!action || committed))) {
           // 提交结果不明或回读失败时，先刷新再允许操作，避免重用旧版确认。
           setData(prev => prev?.maintenance ? { ...prev, maintenance: { ...prev.maintenance, version: null } } : prev);
@@ -300,8 +305,34 @@ function MemoryMaintenance({ data, run, locked, t }) {
           item.canUndo === true && item.id ? control('undo', item) : hint(t('maintenance.cannotUndo')))))) : null);
 }
 
+function KnowledgeReview({ workspaceId, workspaceRoot, connection, t }) {
+  const {data,busy,message,run,locked}=useResource(connection,RPC_CHANNELS.engineering,
+    'knowledge.audit',t,null,{workspaceId,workspaceRoot});
+  const where=(path,line)=>path ? path+(line? '#L'+line : '') : '';
+  return card(
+    row(heading(t('knowledge.title')),button(t('work.reload'),()=>run(),busy),
+      h('span',{role:'status'},busy?t('work.loading'):message)),
+    hint(t('knowledge.boundary')),
+    data && hint(t('manage.sources',Object.fromEntries(['document','source','test','memories','skills','external']
+      .map(key=>[key,data.summary[key]??'—'])))),
+    data && row(badge(t('knowledge.'+data.summary.status)),
+      badge(t('knowledge.findings')+' '+data.summary.findings),
+      badge(t('knowledge.reviewed')+' '+data.summary.reviewed),
+      data.readOnly ? badge(t('work.readOnly')) : null),
+    ...(data?.items??[]).map((item,i)=>h('div',{className:'tg-dsh-workRow',key:item.ticket??i},
+      badge(t('knowledge.'+item.kind)),
+      hint([where(item.path,item.line),where(item.peer,item.peerLine)].filter(Boolean).join(' ↔ ')),
+      item.done ? badge(t('knowledge.reviewed')) : null,
+      item.ticket ? h(Confirm,{label:t('knowledge.'+item.action),t,disabled:locked,
+        detail:t('knowledge.boundary'),confirm:()=>run('knowledge.decide',{
+          ticket:item.ticket,action:item.action,confirmed:true,
+        })}) : null)),
+  );
+}
+
 function MemoryReview({ data, run, locked, t, connection }) {
   const [draft, setDraft] = React.useState(null);
+  const [inspect,showInspection] = React.useState(false);
   const [library,showLibrary] = React.useState(false);
   const stats = data.stats ?? {};
   const submit = async () => {
@@ -314,6 +345,7 @@ function MemoryReview({ data, run, locked, t, connection }) {
   const set = key => value => setDraft(prev => ({ ...prev, [key]: value }));
   return h(React.Fragment, null,
     card(row(heading(t('review.health')),
+      button(t('knowledge.title'),()=>showInspection(!inspect),!data.workspaceId || !data.workspaceRoot),
       button(t('asset.title'),()=>showLibrary(!library),!data.workspaceId),
       button(t('review.create'), () => setDraft({ kind: 'experience', workspaceRoot: data.workspaceRoot,
         scope: 'project', title: '', body: '', source: '', reason: '' }), locked || Boolean(draft), 'Primary')),
@@ -321,6 +353,8 @@ function MemoryReview({ data, run, locked, t, connection }) {
     row(...['active', 'disabled', 'stale', 'duplicate', 'unused', 'pending'].map(key =>
       badge(t('review.' + key) + ' ' + (stats[key] ?? 0))))),
     data.maintenance ? h(MemoryMaintenance, { data, run, locked, t }) : null,
+    inspect ? h(KnowledgeReview,{key:JSON.stringify([data.workspaceId,data.workspaceRoot]),
+      connection,t,workspaceId:data.workspaceId,workspaceRoot:data.workspaceRoot}) : null,
     library ? h(SkillLibrary, { key: JSON.stringify([data.workspaceId, data.workspaceRoot, data.readOnly]),
       connection, t, workspaceId: data.workspaceId, workspaceRoot: data.workspaceRoot, parentLocked: locked }) : null,
     data.evolution ? card(heading(t('evolution.title')),
@@ -583,13 +617,56 @@ function EvidencePanel({ data, run, locked, t }) {
     list(t('engineering.jobs'), data.jobs)) : null);
 }
 
-function Engineering({ data, run, locked, busy, t, connection }) {
+function OfficialList({connection,t,settingsState,settingsController}) {
+  const {data,busy,message,run}=useResource(connection,RPC_CHANNELS.engineering,'skills.catalog',t,null,{});
+  const current=settingsState?.data?.officialSkills;
+  const locked=!current || settingsState.saving || settingsState.readOnly || busy;
+  return h('div',{className:'tg-dsh-workStack'},
+    hint(t('manage.scope')),
+    row(button(t('work.reload'),()=>run(),busy),
+      h('span',{role:'status'},busy?t('work.loading'):message ||
+        (settingsState?.saveStatus==='error'?t('manage.error'):''))),
+    ...(data?.items??[]).map(item=>{
+      const enabled=current?.[item.setting];
+      const label=t(enabled?'manage.disable':'manage.enable',{name:item.name});
+      return h('article',{className:'tg-dsh-workItem',key:item.name},
+        row(h('strong',null,'/'+item.name),badge(item.version),
+          badge(enabled===undefined?'—':t(enabled?'settings.toggleOn':'settings.toggleOff'))),
+        hint(t('settings.official.'+item.setting+'.desc')),
+        hint([item.origin,item.license,'SHA-256 '+item.sha256.slice(0,12)+'…'].join(' · ')),
+        h(Confirm,{t,label,key:label,detail:t('manage.scope'),disabled:locked || typeof enabled!=='boolean',
+          confirm:()=>{
+            const snapshot=settingsController.getSnapshot();
+            if (!snapshot.saving && !snapshot.readOnly && snapshot.data?.officialSkills?.[item.setting]===enabled)
+              void settingsController.update({officialSkills:{[item.setting]:!enabled}});
+          }}));
+    }));
+}
+
+function Management({data,locked,t,connection,settingsController,settingsState,onReview}) {
+  const [open,setOpen]=React.useState('');
+  const {workspaceId,workspaceRoot}=data;
+  const project={connection,t,workspaceId,workspaceRoot};
+  const section=(key,label,disabled=false)=>h('button',{type:'button',className:'tg-dsh-button',
+    'aria-expanded':open===key,disabled,onClick:()=>setOpen(open===key?'':key)},t(label));
+  return card(heading(t('manage.title')),
+    row(section('official','manage.official'),section('project','asset.title',!workspaceId || !workspaceRoot),
+      section('knowledge','knowledge.title',!workspaceId || !workspaceRoot),
+      button(t('manage.review'),onReview,!workspaceId || !workspaceRoot || !onReview)),
+    open==='official'?h(OfficialList,{connection,t,settingsController,settingsState}):null,
+    open==='project'?h(SkillLibrary,{...project,parentLocked:locked}):null,
+    open==='knowledge'?(settingsState?.data?.officialSkills?.kbAudit===false
+      ?hint(t('manage.auditOff')):h(KnowledgeReview,project)):null);
+}
+
+function Engineering({ data, run, locked, busy, t, connection, settingsState, settingsController, onReview }) {
   const disabled = locked || !data.workspaceId || !data.workspaceRoot;
   return h(React.Fragment, null,
     data.board ? h(TaskBoard, { board: data.board, run, locked: disabled, t }) : null,
     h(ProjectHints, { hints: data.hints, t }),
     h(EvidencePanel, { data, run, locked: disabled, t }),
     h(CollabPanel, { connection, t, data, busy, refresh: () => run() }),
+    h(Management,{data,locked,t,connection,settingsState,settingsController,onReview}),
     h(ResourcePanel, { connection, t, data, key: data.revision }));
 }
 
@@ -598,7 +675,7 @@ const panels = {
   review: [MemoryReview, RPC_CHANNELS.engineering, 'review.overview'],
   engineering: [Engineering, RPC_CHANNELS.engineering, 'engineering.overview'],
 };
-export function WorkbenchTab({ connection, t, kind, onMemoriesMutated, target = {} }) {
+export function WorkbenchTab({ connection, t, kind, settingsState, settingsController, onReview, onMemoriesMutated, target = {} }) {
   const [Panel, channel, method] = panels[kind];
   const state = useResource(connection, channel, method, t, onMemoriesMutated, target);
   return h('div', { className: 'tg-dsh-workStack', role: 'tabpanel', id: 'tg-dsh-tabpanel-' + kind,
@@ -607,5 +684,5 @@ export function WorkbenchTab({ connection, t, kind, onMemoriesMutated, target = 
     button(t('work.reload'), () => state.run(), state.busy),
     state.data?.readOnly ? badge(t('work.readOnly')) : null,
     h('span', { role: 'status' }, state.busy ? t('work.loading') : state.message)),
-  state.data ? h(Panel, { ...state, connection, key: state.data.workspaceRoot ?? kind }) : null);
+  state.data ? h(Panel, { ...state, connection, settingsState, settingsController, onReview, key: state.data.workspaceRoot ?? kind }) : null);
 }

@@ -92,6 +92,8 @@ function buildDefaultSettings() {
     return createDefaultSettings();
   }
   return {
+    officialSkills: { testCraft: true, kbInit: true, kbSync: true, kbAudit: true,
+      evolve: true, skillCraft: true, repoWatch: true, review: true, uiCraft: true, pause: true, resume: true, handoff: true },
     memory: {
       enabled: true,
       injectIndex: true,
@@ -205,6 +207,8 @@ function mergeWithDefaults(raw) {
     : defaults.usage.balanceAlertThreshold;
 
   return {
+    officialSkills: Object.fromEntries(Object.entries(defaults.officialSkills).map(([key,fallback]) =>
+      [key,(raw.officialSkills?.[key] ?? fallback) === true])),
     memory: {
       enabled: typeof mem.enabled === 'boolean' ? mem.enabled : defaults.memory.enabled,
       injectIndex: typeof mem.injectIndex === 'boolean' ? mem.injectIndex : defaults.memory.injectIndex,
@@ -1126,6 +1130,15 @@ export function SettingsSection({
       h(
         'div',
         { className: 'tg-dsh-settingList' },
+        ...['testCraft','kbInit','kbSync','kbAudit','evolve','skillCraft','repoWatch','review','uiCraft','pause','resume','handoff'].map(key=>h('div', { className: 'tg-dsh-settingItem',key },
+          h('div', { className: 'tg-dsh-settingInfo' },
+            h('span', { className:'tg-dsh-settingLabel' }, t('settings.official.'+key+'.label')),
+            h('p', { className:'tg-dsh-settingDesc' }, t('settings.official.'+key+'.desc'))),
+          h('div', { className:'tg-dsh-settingControl' }, renderToggleSwitch({
+            label: t('settings.official.'+key+'.label'), checked: settings.officialSkills[key],
+            disabled: isSaving, onLabel: t('settings.toggleOn'), offLabel: t('settings.toggleOff'),
+            onToggle: () => { void applyPatch({ officialSkills: { [key]: !settings.officialSkills[key] } }); },
+          })))),
         h(
           'div',
           { className: 'tg-dsh-settingItem' },

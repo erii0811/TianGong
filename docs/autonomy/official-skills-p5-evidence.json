@@ -1,0 +1,1101 @@
+{
+  "date": "2026-12-29",
+  "phase": "P5",
+  "release": false,
+  "host": "DSH Desktop Host 0.3.0-rc.1",
+  "os": "win32",
+  "node": "v24.15.0",
+  "arch": "x64",
+  "profile": "isolated",
+  "adapter": "deterministic offline",
+  "externalModelRequests": 0,
+  "build": {
+    "sourceCount": 297,
+    "artifact": "4a2f9ffb544bac70dc5ecd67d854de34db116006a97d484e535d3c7e5b133d1c",
+    "host": "f0843a466cff20fc5d71f557537b2975c66a5416567fa4e2d1e0e9beb2c34997",
+    "client": "97fd79fdfdd74772a03f2d3d7faf3c9c8efcd493f118239f6b3f919d75c27671",
+    "version": "0.2.0-rc.2",
+    "archiveBytes": 1253223,
+    "files": 154,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/evolve/SKILL.md",
+        "sha256": "2cbfcd16c9c9bf002418ec6c2aead56bd27b7ab642017928e8a595c5d56d33a0",
+        "bytes": 827
+      },
+      {
+        "path": "src/dsh/skills/official/kb-audit/SKILL.md",
+        "sha256": "80bd847adec4d129e12e8e94cefedf05d6cdc671af109633356a94d44460bb48",
+        "bytes": 998
+      },
+      {
+        "path": "src/dsh/skills/official/kb-init/SKILL.md",
+        "sha256": "211e2e3689d3e3c3a7f66028adc8e3d1e82da7c0d35f211dc7a658e37de6e7c0",
+        "bytes": 1521
+      },
+      {
+        "path": "src/dsh/skills/official/kb-sync/SKILL.md",
+        "sha256": "d5bc91855d7d545c49aa6b0c9d1e52181430694c2631cd114f59f55b40a2948d",
+        "bytes": 881
+      },
+      {
+        "path": "src/dsh/skills/official/repo-watch/SKILL.md",
+        "sha256": "2f66b98daac3237d578b5dc6e8864aa55b2cbd8c8045e84cdf95eee004b8a689",
+        "bytes": 979
+      },
+      {
+        "path": "src/dsh/skills/official/review/SKILL.md",
+        "sha256": "306aa5d2511e827c7d6cfd762fc25de870956887b27993e31ba2dd33b80d955a",
+        "bytes": 1173
+      },
+      {
+        "path": "src/dsh/skills/official/skill-craft/SKILL.md",
+        "sha256": "8897992b4abc95dc683ef618abe5f3d2dbbaa34ca986f4b82bfe28ac4f7d5602",
+        "bytes": 930
+      },
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "sha256": "5b017aaedb1832a6901df8747e3dd14298de6f13fd2fa9b647540aaceb44a69f",
+        "bytes": 1844
+      },
+      {
+        "path": "src/dsh/skills/official/ui-craft/SKILL.md",
+        "sha256": "924f667522171bfa1c71392dd7dfac84beb07be2cbda79bdc5e4171da7b31a0a",
+        "bytes": 1229
+      }
+    ],
+    "fingerprint": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1"
+  },
+  "prior": [
+    {
+      "mode": "candidate",
+      "modelSteps": 6,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "knowledge",
+      "modelSteps": 9,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "knowledge",
+      "modelSteps": 9,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "freshness",
+      "modelSteps": 10,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "cycle",
+      "modelSteps": 22,
+      "final": 0,
+      "idleCalls": 0
+    }
+  ],
+  "skillsProbe": {
+    "catalog": [
+      "tg-evolve",
+      "tg-kb-audit",
+      "tg-kb-init",
+      "tg-kb-sync",
+      "tg-repo-watch",
+      "tg-review",
+      "tg-skill-craft",
+      "tg-test-craft",
+      "tg-ui-craft"
+    ],
+    "current": true,
+    "rejected": true,
+    "stale": true,
+    "phases": {
+      "irrelevant": {
+        "provider": "tiangong-official",
+        "summaryOnly": true,
+        "turn": [
+          {
+            "catalog": true,
+            "body": false,
+            "bytes": 21179,
+            "skillTool": true
+          }
+        ],
+        "manual": 0,
+        "receipts": 0,
+        "ms": 1027
+      },
+      "off": {
+        "requests": 2,
+        "results": [
+          false
+        ],
+        "notice": false
+      },
+      "test": {
+        "requests": 2,
+        "results": [
+          true
+        ],
+        "notice": false
+      },
+      "review": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "test-craft": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "ui-craft": {
+        "requests": 3,
+        "results": [
+          true,
+          true
+        ],
+        "notice": false,
+        "missing": []
+      },
+      "changed": {
+        "requests": 2,
+        "results": [
+          true
+        ],
+        "notice": false
+      }
+    },
+    "peakMiB": 281,
+    "modelSteps": 16,
+    "auxiliary": 2,
+    "idleCalls": 0,
+    "registrations": [
+      6,
+      9,
+      0,
+      9,
+      0
+    ],
+    "toolResidual": false
+  },
+  "isolatedFixtures": [
+    {
+      "driver": "playwright-core 1.56.1",
+      "hostLogSha256": "ad7321c6cf45284c11f133a700c7c0db91d4354858fda07fe3089f012993a7b6",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "ac098761dfbd9e9f01b0c4c6830fd43c6f71b9616f9c95ca704fc2a141aa0130"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "dc4cbf5bef94e0d5c61b0f1fcf77cdff6663fa1f302cc52a1538aaeeb402c12d"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "39f1a0366f6c89cb4258fbce9282474e2bbf34d4c1aefdf028c12908755ff7c0"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "86fc54a620e7e58e2f44c3c3c731ae2bff21af62c7931f5c5565d51de902b38f"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "3f39dc5d057bf3f6df52d183bb4acaba2acc05cecc85464913f3a522d5364949"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "11d7229bc4db6016a811523035fb0cf22036119776dba40c842e630fa3a61c7f"
+          }
+        ],
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.56.1",
+      "hostLogSha256": "2e47dabe12e281141d7a4b8dadd2b049cde00595e612f659e94e954e2c426f6e",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "07fe96b8c13fe3f8ca9d1c78c871ef95113a25f8da49d4c1aefb9dadc6518e9f"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "sha256": "dd51638e6b4f6c9ba2b6d0b8f19bdcc5601f26459d7458b56a7bf8e65b2dfb9a",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "sha256": "863e90c1a775877d5064ab657c14acf9b54adca865712352beaec2b89861b9d5",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "sha256": "cd657978008f97ee310fada9d79bbf9c41ca74ec741f917246cb3113f1a8a64c",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "sha256": "4dfb35bbc51f062f8fa5414b86a19ecfed44bfba1cf8709a7f932523a7f42a21",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "sha256": "11d7229bc4db6016a811523035fb0cf22036119776dba40c842e630fa3a61c7f",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          }
+        ],
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "5a759eea341cf6efbc819622ce974e3079ae230d67f162b33f76652e79ccd4cc",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "cf883fa04f3cee58129f0702932c388130decf4464b58c3de9cca002f059a171"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "sha256": "c909bc12aaa806ada6c79c6e35d079b0a2e8fa050bd02a930a8971b41e5af344",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "sha256": "4f88bef651dd1383bb8773acbf07202aa45ecb5cc36098a5b280b82f652a25e5",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "sha256": "e783bdd3562066423276c2651627cad3896cc0c0b150c347175b19b57413f040",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "sha256": "084ca54aeb1bdd39fa5b3509ee9dd6d363f5e7aa871d0de3f4232cf1b68a7bc2",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "sha256": "11d7229bc4db6016a811523035fb0cf22036119776dba40c842e630fa3a61c7f",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          }
+        ],
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "c7bd98de1d7236c80c58dff966b958443b0f8294152546c31aabca6e78ddee58",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "32395c0950425af76f2983043575eac9c766e635f4900a6e81eaa3ec658dc24a"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "sha256": "293bd0cff70e38403e00e87dd0e5baac0fb55412ed5d03cf5bc93c71464e6523",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "sha256": "3ebd4afad7f035fe5f8729091a2b6849e873e512b2fd88370ee0c051405915a5",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "sha256": "e783bdd3562066423276c2651627cad3896cc0c0b150c347175b19b57413f040",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "sha256": "c46f529bd440ce7478c7c0ed92fa9d88ac4d6f7aef54b4d9b2908a2366891b18",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "sha256": "11d7229bc4db6016a811523035fb0cf22036119776dba40c842e630fa3a61c7f",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          }
+        ],
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "6f42dcb66dbe819175296c7033cc7fcd0c953896151cba78f85e1e4597db677c",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "d293bbef46df8f1be9e5677d837eee7dc597ba9a040e2de2080c691cb8dd28af"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "sha256": "68d6bc4ac6f7b659019a983d3bd98d665a6eeb325a581087f8e3e6b795649c67",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "sha256": "189f66924ee1932abfaa13b09dd2b54bf153700416e5f9b91722c2203a7a601b",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "sha256": "e783bdd3562066423276c2651627cad3896cc0c0b150c347175b19b57413f040",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "sha256": "89c75033525049ee6e2cb3b4bd42db22484ef1420411d569c5d12957e1a92d5e",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "sha256": "e3d8a9655a471e67e3fa194e4857141d2cc36a8ebe4f47649c4dc918784959af",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "sha256": "11d7229bc4db6016a811523035fb0cf22036119776dba40c842e630fa3a61c7f",
+            "linked": true,
+            "overflow": 0,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "violations": 0
+          }
+        ],
+        "passed": true
+      }
+    }
+  ],
+  "automation": {
+    "recordedTimeout": {
+      "build": "d147b3af0e16ff54a28bd646afe2c3f238b3322ef32071e41596d4352a274cd1",
+      "browser": "159.0.4402.78",
+      "errors": 0,
+      "keyboard": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "screens": [],
+      "error": "TimeoutError"
+    },
+    "isolatedScreenshotDiagnostics": {
+      "perTrial": [
+        [
+          6,
+          6,
+          6,
+          6
+        ],
+        [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ]
+      ],
+      "acceptance": false
+    },
+    "scanner": "axe-core 4.10.3",
+    "automatedOnly": true,
+    "limitations": [
+      "color contrast outside main tabs",
+      "assistive technology",
+      "native Desktop lifecycle",
+      "production signatures"
+    ]
+  },
+  "regression": {
+    "hashes": {
+      "check.log": "20d66eb20cd1478d5da15e6ed3246edd6b9c3472782a7148c0c4a1f31cb878e9",
+      "behaviors.json": "6c92694a0477a2461006bcb4d62b18bc61d091d58c3a0faab0e675f6642cfd7f",
+      "faults.json": "8d390ccae502430495df749423d86b63d894e893b184cef2c07660b57cb4810c",
+      "relevance.json": "ba7eb4dbcd8d3285b7beeab5b669d751dccdf74d71447be35717e10c01e76f29",
+      "assurance1.json": "0d157c1f33f9c3d57cf19f3d4b7d8f8f1ff24144e368351d6b45ca6240678e9c",
+      "fresh1.json": "33903aa91e23c2edb2934829241f4617d3f7044d6cd3c6bc84a4edbd0f93118d",
+      "kb1.json": "2bcd00aff4ae06dbd1bc3c7e8a7004e00f89928d0f0239d70dfb334e1a2f245e",
+      "kb2.json": "4f7f1bac80a4ecc9abc05cf497a0e0c02743c282629aa3ca3b135a2550d19adf",
+      "p1.json": "f91ffab65ad5bdb7ccd1c72afb468b333813dde9e7f0c13762e4cdafd4f11336",
+      "cycle1.json": "97b1e355d89802fcc89a5bd7cf1daa9419c089b9b6ba5393f29ba526c276009b"
+    },
+    "check": [
+      "ℹ tests 916",
+      "ℹ pass 916",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 1044 aligned locale keys, lib/index.js (1534210 bytes) & lib/client.js (764544 bytes) clean."
+    ],
+    "behaviorCount": 217,
+    "behavioralVerified": 217,
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "faultContract": "d60735ba9e765954b334053c6b3ccdccc235a5889b12185ea9537f5f912d677e",
+    "faultLevel": "process-and-disk-with-service-fixtures",
+    "stable": true,
+    "relevance": {
+      "correct": 18,
+      "count": 18,
+      "messages": 8,
+      "registrationsAfterStop": 0
+    }
+  }
+}

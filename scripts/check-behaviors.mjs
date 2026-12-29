@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { fingerprint } from './check-acceptance.mjs';
 
 const { values } = parseArgs({ options: Object.fromEntries(['group','id','baseline','report'].map(k=>[k,{type:'string'}])) });
 const root = fileURLToPath(new URL('..',import.meta.url));
@@ -16,7 +17,7 @@ for (const name of groups) cases.push(...(await import('./behaviors/'+name)).def
 const selected = cases.filter(c=>!values.id || c.id === values.id);
 assert.ok(selected.length && new Set(cases.map(c=>c.id)).size === cases.length, 'Empty selection or duplicate ID');
 const sum = data=>createHash('sha256').update(data).digest('hex');
-const result = { node: process.version, started:new Date().toISOString(), cases:[] };
+const result = { node: process.version, signature:fingerprint(), started:new Date().toISOString(), cases:[] };
 const scratch = join(root,'.tmp');
 mkdirSync(scratch,{recursive:true});
 if (values.baseline) assert.ok(existsSync(resolve(values.baseline,'src/dsh/host/index.mjs')),'invalid baseline');
@@ -103,5 +104,6 @@ try {
 }
 result.passed=result.cases.filter(r=>r.normal&&r.detected&&r.restored).length;
 result.completed=new Date().toISOString();
+assert.equal(result.signature,fingerprint(),'candidate changed during behavior checks');
 if (values.report) writeFileSync(values.report,JSON.stringify(result,null,2)+'\n');
 console.log('verified',result.passed,'/',selected.length);

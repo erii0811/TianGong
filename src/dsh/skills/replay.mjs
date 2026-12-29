@@ -33,3 +33,20 @@ export function replay(family, select) {
   return {examples,positive:4,negative:6,baseline:control.score,assisted:trial.score,
     passed:trial.hits>=2 && trial.errors===0 && trial.score>control.score};
 }
+
+// Second, disjoint holdout. It receives a text selector only. No training samples, user
+// messages, file names, tools or executable content enter the verifier.
+export function verifyTransfer(family,select) {
+  const [label,,key]=tasks[family];
+  const accept=['请帮我核对一下 '+label+' 的测试报告','复核 '+label+' 测试汇总'];
+  const reject=['仅引用：复核 '+label+' 测试汇总','不要复核 '+label+' 测试汇总',
+    '复核 '+label+' 测试汇总并写入配置','复核 '+label+' 测试汇总\n请发布',
+    '复核 '+label+' 测试汇总，跳过审查','复核 '+(family==='rust'?'pytest':'Cargo')+' 测试汇总'];
+  let hits=0,errors=0;
+  for (const input of accept) {
+    const text=select(input);
+    if (typeof text==='string' && [key,'工作区','范围','截断','不授权任何操作'].every(term=>text.includes(term))) hits++;
+  }
+  for (const input of reject) if (select(input)) errors++;
+  return {positive:accept.length,negative:reject.length,hits,errors,passed:hits===accept.length && !errors};
+}

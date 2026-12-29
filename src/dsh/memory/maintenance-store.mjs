@@ -65,8 +65,29 @@ export function latest(rows, entry) {
 
 // 不缓存跨请求状态。原件被编辑、置顶、重新保存或重新命中时立刻停止使用旧决策。
 // 合并还须验证保留项。缺失、损坏或竞争时一律回到正常交付。
+// Decisions apply only to a source version in one physical project. No memory body or path is stored.
+export function knowledgeDecisions(home,root) {
+  return assetLedger(home,'knowledge-review',rootKey(root),()=>({revision:0,reviewed:[],hidden:[]}),state=>{
+    if (!time(state.revision) || !['reviewed','hidden'].every(key=>Array.isArray(state[key]) &&
+      state[key].length<=MAX_ROWS && state[key].every(hash))) throw conflict();
+  });
+}
+
+export function externalVersion(item) {
+  if (!item.readOnly || !['legacy-global','legacy-project'].includes(item.source)) throw conflict();
+  return digest([item.source,item.filePath,item.key,item.contentHash,fileIdentity(item)]);
+}
+
 export function deliveryModes(home,root,items,store) {
   const modes = new Map();
+  if (root && items.some(item=>item.readOnly)) {
+    let hidden;
+    try { hidden=new Set(knowledgeDecisions(home,root).read().hidden); } catch { /* skip uncertain external delivery */ }
+    for (const item of items) if (item.readOnly) {
+      try { if (!hidden || hidden.has(externalVersion(item))) modes.set(item.key,'hidden'); }
+      catch { modes.set(item.key,'hidden'); }
+    }
+  }
   for (const scope of ['project','global']) {
     try {
       if ((scope==='project' && !root) || !items.some(r=>r.source===scope && !r.readOnly)) continue;

@@ -311,7 +311,7 @@ export function createSkillService({ ctx, store, dshHome, defaultWorkspaceRoot, 
     const perform = async () => {
       const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10_000), ...(callerSignal ? [callerSignal] : [])]);
       await store?.ready?.();
-      const internal=['observe','reconcile','hint'].includes(method);
+      const internal=['observe','reconcile','hint','inspect'].includes(method);
       const input=internal?{workspaceRoot:payload.workspaceRoot,sessionId:payload.session.id}:payload;
       const info = project(input, signal, method !== 'overview',internal);
       const check=()=>{
@@ -320,6 +320,10 @@ export function createSkillService({ ctx, store, dshHome, defaultWorkspaceRoot, 
       };
       if (!info.root) return { workspaceRoot: '', readOnly: true, versions: [], nativeAvailable: false };
       const ledger = library(dshHome, info.workspace);
+      if (method==='inspect') {
+        check();
+        return trials.inspect(ledger.read(),info,payload.session);
+      }
       if (method === 'overview') return overview(ledger.read(), info, payload, signal);
       if (method==='hint') {
         check();
@@ -362,6 +366,7 @@ export function createSkillService({ ctx, store, dshHome, defaultWorkspaceRoot, 
     decide: (payload, signal) => run('decide', payload, signal),
     manage: (p,s) => run('manage',p,s),
     observe: (p,s) => run('observe',p,s),
+    inspect: (p,s) => run('inspect',p,s),
     reconcile: (p,s) => run('reconcile',p,s),
     hint: (p,s) => [...active.values()].some(h=>h.automatic && h.agent.session===p.session)
       ? run('hint',p,s).catch(()=>{

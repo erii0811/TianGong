@@ -29,7 +29,7 @@ export function evidenceVersion(data,task) {
   }
   task.dependsOn?.forEach(visit);
   return digest(JSON.stringify([data.binding,s?.generation,s?.principal,
-    r?.child,r?.start,r?.at,r?.end,r?.returnProof,run?.id,run?.at,run?.outputDigest,...ancestors]));
+    r?.child,r?.start,r?.at,r?.end,r?.returnProof,r?.brief,run?.id,run?.at,run?.outputDigest,...ancestors]));
 }
 export function workspaceIdentity(root, registry) {
   const st = lstatSync(root, { bigint:true });
@@ -53,7 +53,7 @@ async function stored(ctx, root, id, inspect, abort) {
       if (!events.length || events.length > 4096 || events.some((e,i) => !Number.isSafeInteger(e.seq)
           || e.seq < start || (i && events[i-1].seq + 1 !== e.seq))) return missing('incomplete-log');
       options.signal.throwIfAborted();
-      return inspect(events,handle.header);
+      return inspect(events,handle.header,start);
     } finally { await handle.close(); }
   } catch { return missing('unavailable'); }
 }
@@ -68,13 +68,38 @@ function paired(events,call) {
   return row;
 }
 
+// DSH wraps the lead's prompt in an agent-message and also emits host context
+// as user messages. Accept only the native envelope, once, before work begins.
+function blindInput(events,record) {
+  const first=events.find(e=>e.type==='assistant/message' || e.type==='tool/call')?.seq;
+  const seen=new Set();
+  for (const e of events.filter(e=>e.type==='user/message')) {
+    const {source,content}=e.data.message??e.data;
+    const kind=source?.kind;
+    if (!kind || seen.has(kind) || e.seq>=first) return false;
+    seen.add(kind);
+    if (kind==='agent-message') {
+      if (source.form!=='relay' || !source.senderSessionId || digest(source.senderSessionId).slice(0,16)!==record.lead ||
+        content?.length!==2 || content[0].type!=='text' || content[0].text!=='Agent lead sent a message: ' ||
+        content[1].type!=='text' || digest(content[1].text)!==record.brief) return false;
+    } else if (!['runtime-context/snapshot','time-context/snapshot','skill-catalog/catalog'].includes(kind+'/'+source.form) ||
+      content?.length!==1 || content[0].type!=='text' || !content[0].text.startsWith('<system-reminder>')) return false;
+  }
+  return seen.has('agent-message');
+}
+
 export async function inspectReview(ctx,root,task,proof,record,signal) {
   if (!proof || record?.id !== task.id || !record.started || !record.native || record.role !== 'review'
     || record.end !== 'returned' || !current(record.at) || !current(record.start) || record.at < record.start
     || record.proof !== proof || record.returnProof !== proof || !record.lead || !record.child
     || digest(record.child).slice(0,16) === record.lead) return missing('independent-review');
-  return stored(ctx,root,record.child,events => {
+  return stored(ctx,root,record.child,(events,header,inherited) => {
     const last = events.findLast(e=>e.type === 'turn/end');
+    if (inherited!==0 || header.isSeeded || !blindInput(events,record)
+      || events.filter(e=>e.type==='turn/start').length>1
+      || events.filter(e=>e.type==='turn/end').length!==1
+      || events.some(e=>['turn/start','user/message','assistant/message','tool/call','tool/result'].includes(e.type)
+        && e.seq>last?.seq)) return missing('blind-context');
     if (last?.data.reason?.kind !== 'completed') return missing('unfinished');
     const final = events.findLast(e=>e.type === 'assistant/message');
     const answer = final?.data.message.content.filter(x=>x.type==='text').map(x=>x.text).join('\n').trim();
@@ -139,7 +164,7 @@ export async function inspectTest(ctx,root,task,proof,run,signal) {
 }
 
 export const needsLive = task => task.liveRequired===true || task.files.some(file=>
-  /^(?:src\/dsh\/(?:client|host|rpc|guards|engineering|memory|skills|context|config|shared)\/|scripts\/|(?:package|plugin)\.json$|cordis\.patch\.yml$)/i.test(file.replaceAll('\\','/').normalize('NFC')));
+  /^(?:src\/dsh\/(?:client|host|rpc|guards|engineering|knowledge|memory|skills|context|config|shared)\/|scripts\/|locale\/|(?:package|plugin)\.json$|cordis\.patch\.yml$)/i.test(file.replaceAll('\\','/').normalize('NFC')));
 
 // Local verification permits scheduling. Delivery also requires every high-risk
 // ancestor to retain its own accepted, current environment proof.

@@ -415,7 +415,7 @@ try {
       assert.equal(raw.decision, 'deny');
       assert.ok(raw.success && raw.foreground && raw.exit === 0 && raw.summary);
       const coordinate = args => call('engineering','engineering.coordinate', { ...input, ...args });
-      let dispatch;
+      let dispatch, observedCandidate;
       if (withTeam) {
         assert.deepEqual(raw.team, { enabled: true, spawn: true, model: 'tg-test/offline' });
         if (pauseProbe) {
@@ -507,7 +507,14 @@ try {
         const retest = JSON.parse(readFileSync(file, 'utf8'));
         assert.equal(retest.passed, true);
         if (compare) console.log(JSON.stringify({ evidenceProbe: retest.facts }));
-        if (positive) assert.equal(retest.facts.loggedTest,true);
+        if (positive) {
+          assert.equal(retest.facts.loggedTest,true);
+          if (process.argv.includes('--assurance-ui')) {
+            assert.equal(retest.facts.assurance,true);
+            assert.match(retest.facts.candidate,/^[a-f0-9]{64}$/);
+            observedCandidate=retest.facts.candidate;
+          }
+        }
         console.log(JSON.stringify({ readFixture: true, postDispatchTest: true }));
       }
       const captured = await read('engineering.overview');
@@ -525,6 +532,11 @@ try {
         if (compare && input.workspaceId) {
           const auditInput={...input,taskId,revision:verified.revision};
           let audit=await call('engineering','engineering.audit',auditInput);
+          if (observedCandidate) {
+            assert.equal(audit.candidate,observedCandidate);
+            assert.equal(audit.review.candidate,observedCandidate);
+            assert.equal(audit.test.candidate,observedCandidate);
+          }
           if (observer) {
             console.log(JSON.stringify({livePending:audit.live?.reason,blocked:!audit.eligible}));
             assert.equal(audit.live?.reason,'pending');
@@ -665,13 +677,17 @@ try {
   assert.ok(search.searched || search.reason === 'session_query_disabled');
   const status = await call('probe', 'probe.status');
   assert.equal(status.storageBackend, settings.storageBackend);
+  if (process.argv.includes('--assurance-ui')) {
+    const {verifyAssuranceUI}=await import('./validate-assurance-ui.mjs');
+    await verifyAssuranceUI(link,lab,signature);
+  }
   assert.equal(fingerprint(), signature, '运行期间副本已变化');
   console.log(JSON.stringify({ profile, signature, linkedReview, calls, status, search: search.reason || 'active' }));
 } catch (error) {
   // 只输出初始化错误的分类及状态，避免输出带登录参数的 URL。
   if (observer) console.error({stage:error?.stack?.match(/(?:issue-live|live-observer)\.mjs:\d+/)?.[0],type:error?.name,exit:error?.status,cause:error.cause?.code});
   console.error({ logBytes: log.length, errors: log.split('\n').filter(l => /error|warn|failed/i.test(l)).length });
-  console.error('隔离实机验收未通过', error?.stack?.match(/validate-(?:host|ui)\.mjs:\d+:\d+/)?.[0] ?? 'host');
+  console.error('隔离实机验收未通过', error?.stack?.match(/validate-(?:host|ui|assurance-ui)\.mjs:\d+:\d+/)?.[0] ?? 'host');
   process.exitCode = 1;
 } finally {
   if (host.exitCode === null && host.signalCode === null) host.kill();

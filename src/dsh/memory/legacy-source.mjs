@@ -159,7 +159,7 @@ function resolveLegacyProjectDir(tiangongHome, workspaceRoot) {
   }
 }
 
-function scanLegacyDir(dirPath, realMemRoot, { source, scope }) {
+function scanLegacyDir(dirPath, realMemRoot, { source, scope, budget }) {
   const checkedDir = resolveSafeSubdir(dirPath, realMemRoot);
   if (!checkedDir.ok) return [];
 
@@ -174,6 +174,7 @@ function scanLegacyDir(dirPath, realMemRoot, { source, scope }) {
   const out = [];
 
   for (const name of names) {
+    if (budget && --budget.entries<0) { budget.partial=true; break; }
     if (!name || name.startsWith('.')) continue;
     if (/\.(?:tmp|lock)$/i.test(name)) continue;
     if (!/\.md$/i.test(name)) continue;
@@ -199,6 +200,7 @@ function scanLegacyDir(dirPath, realMemRoot, { source, scope }) {
       continue;
     }
 
+    if (budget && (budget.left-=st.size)<0) { budget.partial=true; break; }
     const parsed = readMemoryFile(filePath);
     if (!parsed || parsed.encodingBlocked) continue;
 
@@ -306,7 +308,7 @@ export function inspectLegacySource({ legacyPath = '', workspaceRoot = '' } = {}
 /**
  * 只读加载 ~/.tiangong/memory 的全局记忆与同工作区项目记忆（Fail-Open 返回经脱敏数组）。
  */
-export function readLegacyMemories({ legacyPath = '', workspaceRoot = '' } = {}) {
+export function readLegacyMemories({ legacyPath = '', workspaceRoot = '', budget } = {}) {
   try {
     const layout = resolveLegacyLayout(legacyPath);
     if (layout.unsafe || !layout.legacyMemoryDir) return [];
@@ -320,10 +322,10 @@ export function readLegacyMemories({ legacyPath = '', workspaceRoot = '' } = {})
     const realMemRoot = safeRealpath(layout.legacyMemoryDir);
     const projectDir = resolveLegacyProjectDir(layout.tiangongHome, workspaceRoot);
     const projectRecords = projectDir
-      ? scanLegacyDir(projectDir, realMemRoot, { source: 'legacy-project', scope: 'project' })
+      ? scanLegacyDir(projectDir, realMemRoot, { source: 'legacy-project', scope: 'project', budget })
       : [];
     const globalDir = join(layout.legacyMemoryDir, 'global');
-    const globalRecords = scanLegacyDir(globalDir, realMemRoot, { source: 'legacy-global', scope: 'global' });
+    const globalRecords = scanLegacyDir(globalDir, realMemRoot, { source: 'legacy-global', scope: 'global', budget });
 
     return [...projectRecords, ...globalRecords];
   } catch {

@@ -158,10 +158,11 @@ function explore(root, tasks, read, dependenciesOnly = false) {
 }
 
 // 无额外依赖时沿用旧验收指纹。空串表示拒绝采信，不能当成“无额外依赖”。
-export function projectInputs(root, tasks, read) {
+export function projectInputs(root, tasks, read, uncertain) {
   const inputs = new Map();
   for (const [id, { declared, files, complete }] of explore(root, tasks, read, true)) {
     if (!complete) { inputs.set(id, ''); continue; }
+    if ([...files.values()].some(file=>file.unknown)) uncertain?.add(id);
     const extra = [...files].filter(([name]) => !declared.has(name));
     if (extra.length) inputs.set(id, hash(extra.map(([name, file]) => [name, file.hash])));
   }

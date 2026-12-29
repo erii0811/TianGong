@@ -1,0 +1,514 @@
+{
+  "date": "2026-12-29",
+  "release": false,
+  "host": "DSH Desktop Host 0.3.0-rc.1",
+  "os": "win32",
+  "node": "v24.15.0",
+  "arch": "x64",
+  "externalModelRequests": 0,
+  "profile": "isolated",
+  "baseline": {
+    "catalog": [
+      "tg-test-craft",
+      "tg-kb-init",
+      "tg-kb-sync",
+      "tg-kb-audit"
+    ],
+    "wrongHead": "公开仓库比较 · 领先，目标侧新增 1 个提交。跟踪范围内命中 1 个文件，新增 1，删除 0，改名 0，修改 0。本地基线保持不变。",
+    "revoked": "公开仓库比较 · 领先，目标侧新增 1 个提交。跟踪范围内命中 1 个文件，新增 1，删除 0，改名 0，修改 0。本地基线保持不变。",
+    "candidate": true,
+    "unbackedProof": true,
+    "afterRetry": 0
+  },
+  "after": {
+    "catalog": [
+      "tg-test-craft",
+      "tg-kb-init",
+      "tg-kb-sync",
+      "tg-kb-audit",
+      "tg-evolve",
+      "tg-skill-craft",
+      "tg-repo-watch"
+    ],
+    "wrongHead": "比较未完成。请核对本地登记、公开访问权限和响应大小。未更新基线。",
+    "revoked": "",
+    "candidate": true,
+    "unbackedProof": false,
+    "afterRetry": 0
+  },
+  "cycle": [
+    {
+      "catalog": [
+        "tg-evolve",
+        "tg-kb-audit",
+        "tg-kb-init",
+        "tg-kb-sync",
+        "tg-repo-watch",
+        "tg-skill-craft",
+        "tg-test-craft"
+      ],
+      "adapter": "deterministic offline, standard Agent",
+      "idle": {
+        "wait": 15157,
+        "calls": 0,
+        "mounted": true,
+        "global": false,
+        "model": false
+      },
+      "tests": [
+        {
+          "phase": "control",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "independent",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "use1",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "use2",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "retry",
+          "exitCode": 1,
+          "complete": true,
+          "failedTests": true,
+          "passedTests": false
+        },
+        {
+          "phase": "retry",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        }
+      ],
+      "controlHint": false,
+      "firstHint": true,
+      "secondHint": true,
+      "trialHint": true,
+      "resumed": {
+        "ms": 15176,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "upgrade": {
+        "ms": 15150,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "withdrawn": true,
+      "rollback": {
+        "ms": 15153,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "queries": [
+        {
+          "name": "evolve",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        {
+          "name": "skill-craft",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        {
+          "name": "repo-watch",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        }
+      ],
+      "registrationCounts": [
+        4,
+        7,
+        0,
+        7,
+        0
+      ],
+      "toolResidual": false,
+      "peakMiB": 294,
+      "modelSteps": 22,
+      "auxiliary": 4
+    },
+    {
+      "catalog": [
+        "tg-evolve",
+        "tg-kb-audit",
+        "tg-kb-init",
+        "tg-kb-sync",
+        "tg-repo-watch",
+        "tg-skill-craft",
+        "tg-test-craft"
+      ],
+      "adapter": "deterministic offline, standard Agent",
+      "idle": {
+        "wait": 15158,
+        "calls": 0,
+        "mounted": true,
+        "global": false,
+        "model": false
+      },
+      "tests": [
+        {
+          "phase": "control",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "independent",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "use1",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "use2",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        },
+        {
+          "phase": "retry",
+          "exitCode": 1,
+          "complete": true,
+          "failedTests": true,
+          "passedTests": false
+        },
+        {
+          "phase": "retry",
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true
+        }
+      ],
+      "controlHint": false,
+      "firstHint": true,
+      "secondHint": true,
+      "trialHint": true,
+      "resumed": {
+        "ms": 15166,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "upgrade": {
+        "ms": 15262,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "withdrawn": true,
+      "rollback": {
+        "ms": 15310,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "queries": [
+        {
+          "name": "evolve",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        {
+          "name": "skill-craft",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        {
+          "name": "repo-watch",
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        }
+      ],
+      "registrationCounts": [
+        4,
+        7,
+        0,
+        7,
+        0
+      ],
+      "toolResidual": false,
+      "peakMiB": 292,
+      "modelSteps": 22,
+      "auxiliary": 4
+    }
+  ],
+  "build": {
+    "sourceCount": 292,
+    "artifact": "807b9736b0798c7c28b2580069bb284398542d9754241b4019ac99413be07d17",
+    "host": "0356e9028036e6ddc58f03d9a906261b01ae49801fdf8b1872093232c8e62749",
+    "client": "2bfebde267fcba0fa663767f77dd144a4c8fbe5a5cb439f3c4442e3b8269c226",
+    "version": "0.2.0-rc.2",
+    "archiveBytes": 1242000,
+    "files": 151,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/evolve/SKILL.md",
+        "sha256": "2cbfcd16c9c9bf002418ec6c2aead56bd27b7ab642017928e8a595c5d56d33a0",
+        "bytes": 827
+      },
+      {
+        "path": "src/dsh/skills/official/kb-audit/SKILL.md",
+        "sha256": "80bd847adec4d129e12e8e94cefedf05d6cdc671af109633356a94d44460bb48",
+        "bytes": 998
+      },
+      {
+        "path": "src/dsh/skills/official/kb-init/SKILL.md",
+        "sha256": "211e2e3689d3e3c3a7f66028adc8e3d1e82da7c0d35f211dc7a658e37de6e7c0",
+        "bytes": 1521
+      },
+      {
+        "path": "src/dsh/skills/official/kb-sync/SKILL.md",
+        "sha256": "d5bc91855d7d545c49aa6b0c9d1e52181430694c2631cd114f59f55b40a2948d",
+        "bytes": 881
+      },
+      {
+        "path": "src/dsh/skills/official/repo-watch/SKILL.md",
+        "sha256": "2f66b98daac3237d578b5dc6e8864aa55b2cbd8c8045e84cdf95eee004b8a689",
+        "bytes": 979
+      },
+      {
+        "path": "src/dsh/skills/official/skill-craft/SKILL.md",
+        "sha256": "8897992b4abc95dc683ef618abe5f3d2dbbaa34ca986f4b82bfe28ac4f7d5602",
+        "bytes": 930
+      },
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "sha256": "627516c4aa7f1acee5a6ec478f6d7f7652a8480b07fb6523f6cf8c71dcdeada7",
+        "bytes": 1467
+      }
+    ],
+    "fingerprint": "2c372a847a18f87ab16808f487c8be44be6a4290e9d28106bc2cd9696ec95d0c"
+  },
+  "fresh": [
+    {
+      "input": "standard Agent, offline deterministic adapter, authenticated loopback RPC",
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "skill",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "reviewReplayRejectUndoPreserved": true,
+      "syncEventVerified": true,
+      "auditEventVerified": true,
+      "auditExpected": [
+        "conflict",
+        "missing-link",
+        "modified"
+      ],
+      "auditMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "syncStepMessageBytes": [
+        20755,
+        22270,
+        23535
+      ],
+      "auditStepMessageBytes": [
+        20749,
+        22367,
+        23733
+      ],
+      "idleCalls": 0,
+      "modelSteps": 10,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "syncMs": 604,
+      "auditMs": 455,
+      "peakMiB": 290
+    }
+  ],
+  "knowledge": [
+    {
+      "input": "isolated standard Agent, deterministic offline adapter",
+      "firstStepSummaryOnly": true,
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "initEventVerified": true,
+      "lookupEventVerified": true,
+      "initStepMessageBytes": [
+        20767,
+        22919,
+        24140
+      ],
+      "lookupStepMessageBytes": [
+        20767,
+        22070
+      ],
+      "lookupExpected": [
+        "current",
+        "docs/billing.md",
+        "同一请求只入账一次",
+        "Q77",
+        "src/refund.ts",
+        "applyRefund",
+        "test/refund.test.ts"
+      ],
+      "lookupMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "idleCalls": 0,
+      "modelSteps": 9,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "initMs": 587,
+      "lookupMs": 395,
+      "peakMiB": 289
+    },
+    {
+      "input": "isolated standard Agent, deterministic offline adapter",
+      "firstStepSummaryOnly": true,
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "initEventVerified": true,
+      "lookupEventVerified": true,
+      "initStepMessageBytes": [
+        20767,
+        22919,
+        24140
+      ],
+      "lookupStepMessageBytes": [
+        20767,
+        22070
+      ],
+      "lookupExpected": [
+        "current",
+        "docs/billing.md",
+        "同一请求只入账一次",
+        "Q77",
+        "src/refund.ts",
+        "applyRefund",
+        "test/refund.test.ts"
+      ],
+      "lookupMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "idleCalls": 0,
+      "modelSteps": 9,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "initMs": 557,
+      "lookupMs": 360,
+      "peakMiB": 285
+    }
+  ],
+  "testCraft": 1,
+  "regression": {
+    "hashes": {
+      "check.log": "f0924b51d3667a6f59da0e0a3e2c2d710e54655b6827d0d15e1b4a1adaf1ea72",
+      "behaviors.json": "90d529d0f4b994f733632794f2d405cc81224597bc8c2de72828d4c4eb50ce45",
+      "faults.json": "a4cc9e7645a5c588e5ea3ab089035ac8ebbb27e866778827d374fe3eb3c2be38",
+      "relevance.json": "5df0e06b5d0498ff5b98e6f4ebc2a67799950e754f82ad0cef9cdc1f54dc6a5d",
+      "fresh1.json": "919d067778f096e5aa3a44cfa991af76e5061306837231a5a36c2ef2a82224e5",
+      "cycle1.json": "fe53c188d4fd0810487633a52469ccdd1eaf666a99f9d9bcea03f82f7f1cf649",
+      "cycle2.json": "94a305742c80ca11369b93df1572ef3f9bf76d3c09d9c24f97359de194134ca7"
+    },
+    "check": [
+      "ℹ tests 912",
+      "ℹ pass 912",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 1040 aligned locale keys, lib/index.js (1520080 bytes) & lib/client.js (762495 bytes) clean."
+    ],
+    "behaviorCount": 217,
+    "behavioralVerified": 217,
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "faultContract": "d60735ba9e765954b334053c6b3ccdccc235a5889b12185ea9537f5f912d677e",
+    "faultLevel": "process-and-disk-with-service-fixtures",
+    "stable": true,
+    "relevance": {
+      "correct": 18,
+      "count": 18,
+      "messages": 8,
+      "registrationsAfterStop": 0
+    }
+  }
+}

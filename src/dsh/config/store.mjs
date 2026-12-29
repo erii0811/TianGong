@@ -181,6 +181,12 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
   }
 
   const memIn = isPlainRecord(input.memory) ? input.memory : {};
+  const official = input.officialSkills;
+  const validOfficial = official === undefined || (isPlainRecord(official) &&
+    Object.keys(official).every(k => Object.hasOwn(defaults.officialSkills,k) && typeof official[k] === 'boolean'));
+  if (!validOfficial && strict) {
+    throw Object.assign(new Error('Invalid official skill settings.'), { code: 'tiangong/invalid-argument' });
+  }
   const uiIn = isPlainRecord(input.ui) ? input.ui : {};
   const usageIn = isPlainRecord(input.usage) ? input.usage : {};
   const guardsIn = isPlainRecord(input.guards) ? input.guards : {};
@@ -264,6 +270,8 @@ export function normalizeSettings(input, base = createDefaultSettings(), { stric
   }
 
   return {
+    officialSkills: Object.fromEntries(Object.entries(defaults.officialSkills).map(([key, fallback]) =>
+      [key, validOfficial && (official?.[key] ?? base.officialSkills?.[key] ?? fallback)])),
     memory: {
       enabled: typeof memIn.enabled === 'boolean' ? memIn.enabled : Boolean(baseMem.enabled ?? defaults.memory.enabled),
       injectIndex: typeof memIn.injectIndex === 'boolean'

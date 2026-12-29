@@ -3331,7 +3331,7 @@ describe('Suite 7: Client M2 Full Slots & E2E Interactions (lib/client.js)', () 
     await waitFor(() => mainView.getText().includes('Beta Experimental Model'));
 
     // 时间范围切换（今日 1d -> 全部 all）与排序选择器切换
-    const rangeAllBtn = mainView.findAll((n) => n.type === 'button' && n.props?.role === 'tab' && mainView.getText(n) === '全部')[0];
+    const rangeAllBtn = mainView.findAll((n) => n.type === 'button' && n.props?.['aria-pressed'] === false && mainView.getText(n) === '全部')[0];
     assert.ok(rangeAllBtn);
     rangeAllBtn.props.onClick();
     await waitFor(() => ctx.rpcCalls.some((c) => c.payload?.method === 'usage.overview' && c.payload?.payload?.range === 'all'));
@@ -3832,7 +3832,7 @@ describe('Suite 7: Client M2 Full Slots & E2E Interactions (lib/client.js)', () 
     // 4. 1d 口径即使热力图末日为昨日，也以 todayKey 同步今日 summary (6.6k)
     overviewForceEchoModel = '';
     overviewHeatmapMode = 'yesterdayOnly';
-    mainView.findAll((n) => n.type === 'button' && n.props?.role === 'tab' && mainView.getText(n) === '今日')[0].props.onClick();
+    mainView.findAll((n) => n.type === 'button' && n.props?.['aria-pressed'] === false && mainView.getText(n) === '今日')[0].props.onClick();
     await waitFor(() => trailingView.getText().includes('6.6k'));
     assert.equal(todaySnapshots.at(-1).dayKey, todayKey);
 

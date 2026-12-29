@@ -1,0 +1,631 @@
+{
+  "date": "2026-12-29",
+  "release": false,
+  "host": "DSH Desktop Host 0.3.0-rc.1",
+  "os": "win32",
+  "node": "v24.15.0",
+  "arch": "x64",
+  "externalModelRequests": 0,
+  "profile": "isolated",
+  "baseline": {
+    "init": "initialized",
+    "clean": "current",
+    "branch": "current",
+    "dirty": "current",
+    "reinit": "unchanged",
+    "moved": "changed",
+    "sync": "tiangong/invalid-argument",
+    "audit": "tiangong/invalid-argument"
+  },
+  "after": {
+    "init": [
+      "initialized",
+      {
+        "status": "clean",
+        "branchChanged": false,
+        "headChanged": false,
+        "read": 1,
+        "reused": 0,
+        "limited": 0,
+        "staged": 0,
+        "modified": 0,
+        "eol": 0,
+        "head": "773a5bacc53c",
+        "lastClean": "773a5bacc53c",
+        "pending": 0
+      },
+      [
+        "document"
+      ]
+    ],
+    "clean": [
+      "current",
+      null,
+      [
+        "document"
+      ]
+    ],
+    "branch": [
+      "changed",
+      null,
+      [
+        "document"
+      ]
+    ],
+    "dirty": [
+      "changed",
+      null,
+      [
+        "document"
+      ]
+    ],
+    "reinit": [
+      "initialized",
+      {
+        "status": "dirty",
+        "branchChanged": true,
+        "headChanged": false,
+        "read": 1,
+        "reused": 0,
+        "limited": 0,
+        "staged": 0,
+        "modified": 1,
+        "eol": 0,
+        "head": "773a5bacc53c",
+        "lastClean": "773a5bacc53c",
+        "pending": 1
+      },
+      [
+        "document"
+      ]
+    ],
+    "moved": [
+      "changed",
+      null,
+      [
+        "document"
+      ]
+    ],
+    "sync": [
+      "refreshed",
+      {
+        "status": "dirty",
+        "branchChanged": false,
+        "headChanged": false,
+        "read": 1,
+        "reused": 0,
+        "limited": 0,
+        "staged": 0,
+        "modified": 2,
+        "eol": 0,
+        "head": "773a5bacc53c",
+        "lastClean": "773a5bacc53c",
+        "pending": 1
+      },
+      [
+        "moved"
+      ]
+    ],
+    "audit": [
+      "dirty",
+      {
+        "status": "dirty",
+        "branchChanged": false,
+        "headChanged": false,
+        "read": 0,
+        "reused": 1,
+        "limited": 0,
+        "staged": 0,
+        "modified": 2,
+        "eol": 0,
+        "head": "773a5bacc53c",
+        "lastClean": "773a5bacc53c",
+        "pending": 1,
+        "memories": 0,
+        "proposals": 0,
+        "skills": 0,
+        "findings": 2,
+        "reviewed": 0
+      },
+      [
+        "modified",
+        "missing-link"
+      ]
+    ]
+  },
+  "linked": {
+    "primary": "clean",
+    "linked": "absent",
+    "linkedCheckout": "eol",
+    "linkedModified": "dirty",
+    "primaryAfter": "current",
+    "scanEdit": "tiangong/conflict",
+    "ledgerUnchanged": true
+  },
+  "build": {
+    "artifact": "2ee6586ef47f9b913fc072d13295c6c8d2f147ca7afbd6201b119e8ec293eec9",
+    "host": "99f78fdc17af4b28461a86891fe3acd3fb4ba408bd2513dbf472172b868cfa93",
+    "client": "1e8b7d59bf2244e2e417ce139804591c4f7baa30f973a1806436cde3fc303e02",
+    "version": "0.2.0-rc.2",
+    "archiveBytes": 1231603,
+    "files": 147,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/kb-audit/SKILL.md",
+        "sha256": "80bd847adec4d129e12e8e94cefedf05d6cdc671af109633356a94d44460bb48",
+        "bytes": 998
+      },
+      {
+        "path": "src/dsh/skills/official/kb-init/SKILL.md",
+        "sha256": "211e2e3689d3e3c3a7f66028adc8e3d1e82da7c0d35f211dc7a658e37de6e7c0",
+        "bytes": 1521
+      },
+      {
+        "path": "src/dsh/skills/official/kb-sync/SKILL.md",
+        "sha256": "d5bc91855d7d545c49aa6b0c9d1e52181430694c2631cd114f59f55b40a2948d",
+        "bytes": 881
+      },
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "sha256": "627516c4aa7f1acee5a6ec478f6d7f7652a8480b07fb6523f6cf8c71dcdeada7",
+        "bytes": 1467
+      }
+    ],
+    "fingerprint": "ccaf4683c7527dd15f5fca7c6ca74d221444f1811fa95326fdad7bef6d7a72b8"
+  },
+  "fresh": [
+    {
+      "input": "standard Agent, offline deterministic adapter, authenticated loopback RPC",
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "skill",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "reviewReplayRejectUndoPreserved": true,
+      "syncEventVerified": true,
+      "auditEventVerified": true,
+      "auditExpected": [
+        "conflict",
+        "missing-link",
+        "modified"
+      ],
+      "auditMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "syncStepMessageBytes": [
+        20008,
+        21523,
+        22788
+      ],
+      "auditStepMessageBytes": [
+        20002,
+        21620,
+        22986
+      ],
+      "idleCalls": 0,
+      "modelSteps": 10,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "syncMs": 532,
+      "auditMs": 400,
+      "peakMiB": 289
+    },
+    {
+      "input": "standard Agent, offline deterministic adapter, authenticated loopback RPC",
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "skill",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "reviewReplayRejectUndoPreserved": true,
+      "syncEventVerified": true,
+      "auditEventVerified": true,
+      "auditExpected": [
+        "conflict",
+        "missing-link",
+        "modified"
+      ],
+      "auditMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "syncStepMessageBytes": [
+        20008,
+        21523,
+        22788
+      ],
+      "auditStepMessageBytes": [
+        20002,
+        21620,
+        22986
+      ],
+      "idleCalls": 0,
+      "modelSteps": 10,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "syncMs": 494,
+      "auditMs": 397,
+      "peakMiB": 286
+    }
+  ],
+  "knowledge": [
+    {
+      "input": "isolated standard Agent, deterministic offline adapter",
+      "firstStepSummaryOnly": true,
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "initEventVerified": true,
+      "lookupEventVerified": true,
+      "initStepMessageBytes": [
+        20020,
+        22172,
+        23393
+      ],
+      "lookupStepMessageBytes": [
+        20020,
+        21323
+      ],
+      "lookupExpected": [
+        "current",
+        "docs/billing.md",
+        "同一请求只入账一次",
+        "Q77",
+        "src/refund.ts",
+        "applyRefund",
+        "test/refund.test.ts"
+      ],
+      "lookupMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "idleCalls": 0,
+      "modelSteps": 9,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "initMs": 525,
+      "lookupMs": 363,
+      "peakMiB": 284
+    },
+    {
+      "input": "isolated standard Agent, deterministic offline adapter",
+      "firstStepSummaryOnly": true,
+      "toolNames": [
+        "memory_save",
+        "skill",
+        "project_knowledge",
+        "project_knowledge"
+      ],
+      "toolsSuccessful": true,
+      "initEventVerified": true,
+      "lookupEventVerified": true,
+      "initStepMessageBytes": [
+        20022,
+        22174,
+        23395
+      ],
+      "lookupStepMessageBytes": [
+        20022,
+        21325
+      ],
+      "lookupExpected": [
+        "current",
+        "docs/billing.md",
+        "同一请求只入账一次",
+        "Q77",
+        "src/refund.ts",
+        "applyRefund",
+        "test/refund.test.ts"
+      ],
+      "lookupMissing": [],
+      "manualInvocations": 1,
+      "forgedInvocations": 0,
+      "irrelevantBody": false,
+      "idleCalls": 0,
+      "modelSteps": 9,
+      "auxiliaryCalls": 5,
+      "disabledAfterReload": 0,
+      "finalSkills": 0,
+      "toolResidual": false,
+      "initMs": 511,
+      "lookupMs": 364,
+      "peakMiB": 285
+    }
+  ],
+  "testCraft": 1,
+  "workspaceSample": {
+    "fixture": "isolated P3 source copy before report",
+    "queries": [
+      "init",
+      "sync",
+      "audit",
+      "后台作业",
+      "jobInventory",
+      "退款幂等"
+    ],
+    "examples": [
+      {
+        "summary": {
+          "status": "partial",
+          "branchChanged": false,
+          "headChanged": false,
+          "read": 368,
+          "reused": 0,
+          "limited": 5,
+          "pending": 0
+        },
+        "map": "initialized",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": true,
+        "total": 373,
+        "items": [
+          [
+            "README.md",
+            null,
+            "document"
+          ],
+          [
+            "src/dsh/client/i18n.js",
+            null,
+            "source"
+          ],
+          [
+            "test/autonomy-board.test.mjs",
+            null,
+            "test"
+          ],
+          [
+            "src/dsh/client/index.js",
+            null,
+            "source"
+          ],
+          [
+            "src/dsh/client/panels/CollabPanel.js",
+            null,
+            "source"
+          ]
+        ],
+        "ms": 875
+      },
+      {
+        "summary": {
+          "status": "partial",
+          "branchChanged": false,
+          "headChanged": false,
+          "read": 0,
+          "reused": 368,
+          "limited": 5,
+          "pending": 0
+        },
+        "map": "unchanged",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": true,
+        "total": 0,
+        "items": [],
+        "ms": 254
+      },
+      {
+        "summary": {
+          "status": "partial",
+          "branchChanged": false,
+          "headChanged": false,
+          "read": 0,
+          "reused": 368,
+          "limited": 5,
+          "pending": 0,
+          "memories": 0,
+          "proposals": 0,
+          "skills": 0,
+          "findings": 3,
+          "reviewed": 0
+        },
+        "map": "partial",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": true,
+        "total": 3,
+        "items": [
+          [
+            "docs/evo-E.md",
+            19,
+            "missing-link"
+          ],
+          [
+            "docs/reliability/EVIDENCE.md",
+            99,
+            "missing-link"
+          ],
+          [
+            "docs/reliability/ORCHESTRATION.md",
+            5,
+            "missing-link"
+          ]
+        ],
+        "ms": 309
+      },
+      {
+        "summary": null,
+        "map": "partial",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": false,
+        "total": 49,
+        "items": [
+          [
+            "docs/evo-U.md",
+            38,
+            "document"
+          ],
+          [
+            "docs/INHERITANCE.md",
+            119,
+            "document"
+          ],
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P0-P1.md",
+            5,
+            "document"
+          ],
+          [
+            "docs/ACCEPTANCE-106.md",
+            1,
+            "document"
+          ],
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P2.md",
+            32,
+            "document"
+          ]
+        ],
+        "ms": 351
+      },
+      {
+        "summary": null,
+        "map": "partial",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": false,
+        "total": 7,
+        "items": [
+          [
+            "src/dsh/shared/job-inventory.mjs",
+            5,
+            "definition"
+          ],
+          [
+            "test/official-skills.test.mjs",
+            120,
+            "call"
+          ],
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P0-P1.md",
+            5,
+            "document"
+          ],
+          [
+            "scripts/probe-official-skills.mjs",
+            78,
+            "call"
+          ],
+          [
+            "src/dsh/engineering/coordination.mjs",
+            113,
+            "call"
+          ]
+        ],
+        "ms": 1108
+      },
+      {
+        "summary": null,
+        "map": "partial",
+        "counts": {
+          "document": 77,
+          "source": 213,
+          "test": 83
+        },
+        "partial": false,
+        "total": 24,
+        "items": [
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P0-P1.md",
+            23,
+            "document"
+          ],
+          [
+            "scripts/probe-official-skills.mjs",
+            46,
+            "text"
+          ],
+          [
+            "test/project-knowledge.test.mjs",
+            19,
+            "text"
+          ],
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P2.md",
+            5,
+            "document"
+          ],
+          [
+            "docs/autonomy/OFFICIAL-SKILLS-P2.md",
+            32,
+            "document"
+          ]
+        ],
+        "ms": 1608
+      }
+    ]
+  },
+  "regression": {
+    "hashes": {
+      "check.log": "1bb56ed6158530cd341e897365292559354937ab384351826ce2c06313925a1f",
+      "behaviors.json": "7e14e2d41b4f45009ff97dbb5221bb536d43aa8b1e36fb5dfbde2e66e0aa7921",
+      "faults.json": "9defe14d463b36321128fca998580f8e83c12aeb3f2cf3647089a67548dc6888",
+      "relevance.json": "fa9b2f98ea0639d37ea81ebfa7b303372197163ef93e214e63003689318b4bc2",
+      "fresh1.json": "5d41c2a59174f2174ed8be84f073d848f030179ddfb730afe7198e201d08fb0e",
+      "fresh2.json": "245f5e1bc15317c24c453fad2df9c398e5d0cdda94c6fdc6d75b0223dec4b32a"
+    },
+    "check": [
+      "ℹ tests 902",
+      "ℹ pass 902",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 1034 aligned locale keys, lib/index.js (1505978 bytes) & lib/client.js (760495 bytes) clean."
+    ],
+    "behaviorCount": 217,
+    "behavioralVerified": 217,
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "faultContract": "d60735ba9e765954b334053c6b3ccdccc235a5889b12185ea9537f5f912d677e",
+    "faultLevel": "process-and-disk-with-service-fixtures",
+    "stable": true,
+    "relevance": {
+      "correct": 18,
+      "count": 18,
+      "messages": 8,
+      "registrationsAfterStop": 0
+    }
+  }
+}

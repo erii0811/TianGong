@@ -101,6 +101,27 @@ async function mount(context, { initial = maintenance, workspace = target, respo
   };
 }
 
+test('知识联合体检只在展开后查询，复核需二次确认，回读失败清除旧票',async context=>{
+  let loaded=false;
+  const view=await mount(context,{respond(method){
+    if (method==='knowledge.audit') {
+      if (loaded) return {ok:false,error:{code:'tiangong/conflict'}};
+      loaded=true;
+      return {ok:true,value:{summary:{status:'local',findings:1,reviewed:0},items:[
+        {kind:'conflict',path:'rules.md',line:2,peer:'guide.md',peerLine:4,action:'review',ticket:'single-use'}]}};
+    }
+  }});
+  assert.equal(loaded,false);
+  await view.click('knowledge.title');
+  assert.match(view.text(),/rules.md#L2 ↔ guide.md#L4/);
+  await view.click('knowledge.review');
+  assert.equal(view.calls.length,2);
+  await view.click('knowledge.review',true);
+  assert.deepEqual(view.calls.map(c=>c.method),['review.overview','knowledge.audit','knowledge.decide','knowledge.audit']);
+  assert.deepEqual(view.calls[2].payload,{...target,action:'review',ticket:'single-use',confirmed:true});
+  assert.equal(view.button('knowledge.review'),undefined);
+});
+
 test('P4 维护开关只在二次确认后写入，携带工作树和版本，成功后回读', async context => {
   const view = await mount(context, { initial: { ...maintenance, enabled: false },
     respond(method, payload, data) {

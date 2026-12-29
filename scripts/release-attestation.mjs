@@ -141,7 +141,7 @@ function policyOf(bytes, pin, profile) {
   const p = parse(bytes);
   requireThat(fields(p, ['profile', 'scope', ...subjectKeys, 'notBefore', 'expiresAt', 'wrapperSHA256', 'gpuMode', 'tests', 'locales',
     'builder', 'reviewer', 'tester', 'issuer', 'approver',
-    ...profile === production ? ['audit','runner','controller','entrySHA256'] : []]) && p.profile === profile && p.scope === 'desktop'
+    ...profile === production ? ['audit','runner','controller','entrySHA256','casesSHA256'] : []]) && p.profile === profile && p.scope === 'desktop'
     && version(p.version) && version(p.dsh) && pins.every(name => hex(p[name]))
     && hex(p.wrapperSHA256) && ['default', 'skip-dx12-info'].includes(p.gpuMode)
     && integer(p.tests) && p.tests > 0 && integer(p.locales) && p.locales > 0
@@ -154,32 +154,50 @@ function policyOf(bytes, pin, profile) {
   if (profile === production) {
     const audit = publicIdentity(p.audit);
     const principals = [...people, audit.principal, p.runner, p.controller];
-    requireThat(p.gpuMode === 'skip-dx12-info' && hex(p.entrySHA256) && principals.every(hex)
+    requireThat(p.gpuMode === 'skip-dx12-info' && hex(p.entrySHA256) && hex(p.casesSHA256) && principals.every(hex)
       && new Set(principals).size === principals.length
       && ![issuer.fingerprint, approver.fingerprint].includes(audit.fingerprint), 'windows-policy');
-    windows = { audit, runner:p.runner, controller:p.controller, entrySHA256:p.entrySHA256 };
+    windows = { audit, runner:p.runner, controller:p.controller, entrySHA256:p.entrySHA256, casesSHA256:p.casesSHA256 };
   }
   const subject = Object.fromEntries(subjectKeys.map(name => [name, p[name]]));
   return { subject, issuer, approver, ...windows, notBefore: p.notBefore, expiresAt: p.expiresAt,
     wrapperSHA256: p.wrapperSHA256, gpuMode: p.gpuMode, tests: p.tests, locales: p.locales };
 }
 
+// Keep the verifier independent of the package-provided catalog.
+export const expectedOfficial=Object.freeze(['tg-evolve','tg-handoff','tg-kb-audit','tg-kb-init','tg-kb-sync',
+  'tg-pause','tg-repo-watch','tg-resume','tg-review','tg-skill-craft','tg-test-craft','tg-ui-craft']);
+
 // 只认外部退出观察器的完整结果。重新检查三次启动的原始步骤，拒绝只摘录启动器的成功标志。
 export function checkExit(record, policy) {
+  return inspectExit(record, policy, 'soak');
+}
+
+// Separate caller for local RC smoke tests and supplementary cold starts.
+// No policy field or report can switch the enterprise validator to these modes.
+export function checkLocalExit(record, policy, mode) {
+  requireThat(mode === 'cold' || mode === 'smoke', 'cleanup-mode');
+  return inspectExit(record, policy, mode);
+}
+
+function inspectExit(record, policy, mode) {
+  const cold = mode === 'cold', primaries = cold ? 20 : 3;
   const { signature, launcher, attempts, verdict, exitCode } = record;
   requireThat(signature === policy.subject.build && record.wrapperSHA256 === policy.wrapperSHA256 && exitCode === 0
     && hex(signature) && hex(record.wrapperSHA256) && ['default','skip-dx12-info'].includes(policy.gpuMode)
-    && subset(launcher, { signature, gpuMode: policy.gpuMode, desktop: true, crashRestart: true, disabledRestart: true, clean: true })
-    && integer(launcher.cycles) && launcher.cycles >= 20 && launcher.cycles <= 1000
+    && subset(launcher, { signature, gpuMode: policy.gpuMode, desktop: true, crashRestart: true, disabledRestart: !cold, clean: true })
+    && (cold ? launcher.coldCycles === 20 : launcher.coldCycles === undefined || launcher.coldCycles === 0)
+    && integer(launcher.cycles) && (mode === 'soak' ? launcher.cycles >= 20 && launcher.cycles <= 1000
+      : launcher.cycles === (cold ? 0 : 1))
     && integer(launcher.preexisting) && launcher.preexisting === launcher.remaining
-    && subset(verdict, { observedPrimaries: 3, gpuAssists: 0, launcherExit: 0, unattendedClean: true,
+    && subset(verdict, { observedPrimaries: primaries, gpuAssists: 0, launcherExit: 0, unattendedClean: true,
       nativeGpu: true, noAssist: true, primaryOnly: true, late: 0, gpuMode: policy.gpuMode })
     && integer(verdict.observedGpu) && verdict.observedGpu >= 1
-    && Array.isArray(verdict.timeline) && verdict.timeline.length === 3
-    && Array.isArray(attempts) && attempts.length === 3, 'cleanup');
+    && Array.isArray(verdict.timeline) && verdict.timeline.length === primaries
+    && Array.isArray(attempts) && attempts.length === primaries, 'cleanup');
   let observed = 0;
   verdict.timeline.forEach(({ primary, gpus, exitMs }, i) => {
-    requireThat(primary === i + 1 && integer(exitMs) && exitMs >= (i ? 1 : 134990)
+    requireThat(primary === i + 1 && integer(exitMs) && exitMs >= (!i && mode === 'soak' ? 134990 : 1)
       && Array.isArray(gpus) && gpus.some(g => g.glDisabled === false && g.endMs >= exitMs), 'cleanup-primary');
     for (const gpu of gpus) {
       requireThat(gpu.assisted === false && integer(gpu.bornMs) && gpu.bornMs <= exitMs
@@ -189,14 +207,14 @@ export function checkExit(record, policy) {
     }
   });
   requireThat(observed === verdict.observedGpu, 'cleanup-count');
-  const sequences = [
+  const sequences = cold ? Array(primaries).fill(['mounted','disposed','mounted']) : [
     ['mounted', ...Array(launcher.cycles).fill(['disposed', 'mounted']).flat()],
     ['mounted', 'disposed'], ['disposed', 'mounted'],
   ];
   attempts.forEach((attempt, index) => {
     const rows = attempt.observations;
     const expected = ['host', 'client', ...sequences[index], 'done'];
-    requireThat(subset(attempt, { enabled: index !== 2, isolated: true, idle: true, finished: true, protocolSame: true,
+    requireThat(subset(attempt, { enabled: cold || index !== 2, isolated: true, idle: true, finished: true, protocolSame: true,
       primaryKilled: true, present: true, gpuMode: policy.gpuMode })
       && integer(attempt.killMs) && Math.abs(attempt.killMs - verdict.timeline[index].exitMs) <= 2500
       && isDeepStrictEqual(attempt.journal, ['started','workspace-ready'])
@@ -207,6 +225,8 @@ export function checkExit(record, policy) {
       if (!on && attempt.enabled) drains++;
       const count = on ? 10 : 0;
       requireThat(subset(row, { count, tools: count, projection: on, errors: 0, drains })
+        && row.panelErrors===0 && row.knowledge===on && isDeepStrictEqual(row.official,on?expectedOfficial:[])
+        && (!on || isDeepStrictEqual(row.themes,['light','dark']))
         && (row.style === Number(on) || (!on && !attempt.enabled && row.style === null)), 'cleanup-state');
     }
   });
@@ -305,13 +325,16 @@ function inspectSources(dir, request, policy, until) {
     && isDeepStrictEqual(faults.rows.map(r => r.boundary),['control','B08','B08-flush','B09','B04'])
     && faults.rows.every((r,i) => r.status === 'PASS' && r.cleaned === true && r.interrupted === (i !== 0)), 'failure');
   const [base, pending, flush, retry, spent] = faults.rows;
-  requireThat(base.outcome?.closed && pending.effect === 'uncertain' && flush.state === 'committed'
-    && retry.creates === 1 && retry.resumes === 1 && retry.oldAttempts === 2 && retry.forbiddenWrites === 0
-    && retry.childReads === 1 && isDeepStrictEqual(retry.outcome,base.outcome)
+  requireThat(base.outcome?.closed===true && base.outcome.childReads===1
+    && [base,pending,flush,retry].every(r=>r.creates===1 && r.oldAttempts===2 && r.forbiddenWrites===0)
+    && pending.effect==='uncertain' && pending.state==='issued' && pending.resumes===0
+    && [base,flush,retry].every(r=>r.state==='committed' && r.resumes===1
+      && r.childReads===1 && isDeepStrictEqual(r.outcome,base.outcome))
     && spent.spent === true && spent.commits === 0 && spent.repeatedApprovals === 0, 'failure');
   requireThat(checks.build === subject.build && checks.nonce === nonce && checks.exitCode === 0
     && Array.isArray(checks.cases) && checks.cases.length === policy.tests && checks.cases.every(hex)
     && new Set(checks.cases).size === checks.cases.length && checks.upstreamVerified === 14
+    && digest(encode([...checks.cases].sort()))===policy.casesSHA256
     && checks.locales === policy.locales && checks.packageVerified === true
     && [checks.fail,checks.cancelled,checks.skipped,checks.todo].every(v => v === 0), 'checks');
   requireThat(permissions?.statement?.at <= until, 'audit-clock');

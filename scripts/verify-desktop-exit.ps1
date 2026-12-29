@@ -5,6 +5,7 @@ param(
   [Parameter(Mandatory)][string]$Desktop,
   [switch]$IsolatedInstance,
   [switch]$Soak,
+  [switch]$Cold20,
   [switch]$NoAssist,
   [ValidatePattern('^[a-f0-9]{64}$')][string]$Challenge,
   [ValidateSet('default','skip-dx12-info')][string]$GpuMode='default',
@@ -33,6 +34,10 @@ $nonce = [guid]::NewGuid().ToString('N')
 $log = Join-Path $tempRoot "exit-$nonce.jsonl"
 $arguments = @('scripts/desktop-lifecycle.mjs', ('"'+$installation+'"'))
 if ($Soak) { $arguments += '--soak' }
+if ($Cold20) {
+  if ($Soak -or $Control -or $Challenge -or !$NoAssist -or $GpuMode -cne 'skip-dx12-info') {throw 'Invalid cold run'}
+  $arguments += '--cold-20'
+}
 if ($Challenge) {
   if (!$Soak -or !$NoAssist -or $GpuMode -cne 'skip-dx12-info') {throw 'Managed soak requires no assistance and approved GPU mode'}
   $arguments += "--challenge=$Challenge"
@@ -75,6 +80,9 @@ while ($true) {
   }
   $children = if (!$finished) { Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe' AND ParentProcessId=$($runner.Id)" }
   foreach ($child in $children) {
+    # CIM can return a partial record when the observed process is exiting.
+    # Never infer a match from an empty command line or an absent birth time.
+    if (!$child.CreationDate -or [string]::IsNullOrWhiteSpace($child.CommandLine)) { continue }
     if ($primaries.ContainsKey($child.ProcessId) -or $child.ExecutablePath -cne $exe -or
         $child.CreationDate -lt $runner.StartTime -or $child.CommandLine.Contains('--type=')) { continue }
     $argsLine = ' ' + $child.CommandLine + ' '
@@ -98,6 +106,7 @@ while ($true) {
     if ($null -eq $exitMs -and !$finished) {
       $gpuRows = Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe' AND ParentProcessId=$id"
       foreach ($row in $gpuRows) {
+        if (!$row.CreationDate -or [string]::IsNullOrWhiteSpace($row.CommandLine)) { continue }
         if ($row.ExecutablePath -cne $exe -or $row.CreationDate -lt $main.StartTime -or !$row.CommandLine.Contains(' --type=gpu-process ')) {continue}
         $argsLine=' '+$row.CommandLine+' '
         if (!($argsLine.Contains(" $quoted ") -or $argsLine.Contains(" $wrapped ") -or $argsLine.Contains(" $plain "))) {continue}
@@ -139,6 +148,7 @@ while ($true) {
     # Process handles, exact paths, creation times and the private userData bind this one orphan.
     $candidates = Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe' AND ParentProcessId=$id"
     foreach ($row in $candidates) {
+      if (!$row.CreationDate -or [string]::IsNullOrWhiteSpace($row.CommandLine)) { continue }
       if ($row.ExecutablePath -cne $exe -or $row.CreationDate -lt $main.StartTime -or
           $row.CreationDate -gt $main.ExitTime -or !$row.CommandLine.Contains(' --type=gpu-process ')) { continue }
       $argsLine = ' ' + $row.CommandLine + ' '
@@ -184,7 +194,7 @@ foreach ($phase in $timeline) {
   }
 }
 foreach ($entry in $open.Values) {$entry.handle.Dispose()}
-$expected=if($Control){1}else{3}
+$expected=if($Control){1}elseif($Cold20){20}else{3}
 $ok = $exitCode -eq 0 -and $observed -eq $expected -and $assists -eq 0 -and $nativeGpu -and $primaryOnly -and !$late -and !$open.Count -and (!$Soak -or $NoAssist)
 [ordered]@{challenge=$Challenge; gpuMode=$GpuMode; noAssist=[bool]$NoAssist; observedPrimaries=$observed; observedGpu=$count; nativeGpu=$nativeGpu; primaryOnly=$primaryOnly; late=$late; gpuAssists=$assists; launcherExit=$exitCode; unattendedClean=$ok; timeline=$timeline} | ConvertTo-Json -Depth 8 -Compress
 if (!$ok) { exit 2 }

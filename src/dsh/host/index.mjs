@@ -23,6 +23,9 @@ import { installIdleMaintenance } from '../memory/idle.mjs';
 import { createLearning } from '../memory/learning.mjs';
 import { createMemoryReview } from '../memory/review.mjs';
 import { createSkillService } from '../skills/service.mjs';
+import { installOfficialSkills } from '../skills/official.mjs';
+import { installKnowledge } from '../knowledge/tool.mjs';
+import { createKnowledgeReview } from '../knowledge/review.mjs';
 import { installWorkbenchRpc } from '../rpc/workbench-rpc.mjs';
 import { installContext, overviewHints, scopedVerification } from '../context/hooks.mjs';
 import { withPersonalSearch } from '../context/personal.mjs';
@@ -383,7 +386,8 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     const assistance=createAssistance();
     const maintenance = createMaintenance(common);
     review = createMemoryReview({ctx,...common,memoryService,maintenance,checkSource:(...args)=>engineering.checkSource(...args)});
-    const learning = createLearning(ctx,{store,dshHome,review,logger,onStep:(p,s)=>skills?.observe(p,s),tracker:sessionInputTracker});
+    const learning = createLearning(ctx,{store,dshHome,review,logger,onStep:(p,s)=>skills?.observe(p,s),
+      fence:(session,root)=>engineering.fence(session,root),tracker:sessionInputTracker});
     disposers.push(()=>learning.dispose());
     const commits = new WeakMap();
     engineering = createEngineeringService(ctx, { ...common, liveAuthority:safeConfig.liveAuthority,
@@ -398,7 +402,27 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       },
     });
     skills = createSkillService({ctx,...common,enabled:maintenance.enabled});
+    if (typeof ctx.inject === 'function') {
+      disposers.push(ctx.inject(['skills'], child => {
+        if (disposed) return () => {};
+        const cleanup = installOfficialSkills(child, store);
+        if (child !== ctx) child.effect?.(() => cleanup);
+        return cleanup;
+      }));
+    } else {
+      disposers.push(installOfficialSkills(ctx, store));
+    }
     const toolMemory = withPersonalSearch(memoryService, dshHome, store);
+    if (typeof ctx.inject === 'function') {
+      disposers.push(ctx.inject(['tools'], child => {
+        if (disposed) return () => {};
+        const cleanup = installKnowledge(child, { store, dshHome, skills, engineering });
+        if (child !== ctx) child.effect?.(() => cleanup);
+        return cleanup;
+      }));
+    } else {
+      disposers.push(installKnowledge(ctx, { store, dshHome, skills, engineering }));
+    }
     const workbench = { ...engineering, async resources(payload,signal) {
       const snapshot = await engineering.resources(payload,signal);
       return { ...snapshot, comparison: {
@@ -410,7 +434,9 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       if (!data.workspaceRoot || disposed || signal?.aborted) return data;
       return { ...data, hints: overviewHints(data.workspaceRoot) };
     }};
-    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering: workbench, review, skills, isDisposed: () => disposed }));
+    const knowledge=createKnowledgeReview(ctx,{store,dshHome});
+    disposers.push(knowledge.dispose);
+    disposers.push(installWorkbenchRpc(ctx, { audit: auditStore, engineering: workbench, review, skills, knowledge, isDisposed: () => disposed }));
 
     disposers.push(
       installMemoryAndSettingsRpc(ctx, {

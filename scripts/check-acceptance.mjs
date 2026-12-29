@@ -2,20 +2,22 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = file => readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
 const sizes = { U: 16, M: 16, A: 22, Q: 20, D: 10, P: 10, X: 12 };
 
-export function fingerprint() {
+export function fingerprint(rootPath = root) {
+  const root = rootPath;
   const hash = createHash('sha256');
   const fixed = ['package.json', 'cordis.patch.yml', 'docs/INHERITANCE.md', 'docs/ACCEPTANCE-106.md',
     'lib/index.js', 'lib/client.js'];
   for (const dir of ['src', 'test', 'scripts', 'locale']) {
     for (const item of readdirSync(join(root, dir), { recursive: true, withFileTypes: true })) {
-      if (item.isFile() && /\.(?:m?js|json|ps1)$/.test(item.name)) fixed.push(join(item.parentPath, item.name).slice(root.length).replaceAll('\\', '/'));
+      if (item.isFile() && (item.name === 'SKILL.md' || /\.(?:m?js|json|ps1)$/.test(item.name)))
+          fixed.push(relative(root,join(item.parentPath, item.name)).replaceAll('\\', '/'));
     }
   }
   for (const name of fixed.sort()) hash.update(name).update('\0').update(readFileSync(join(root, name))).update('\0');

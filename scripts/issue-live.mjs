@@ -35,7 +35,7 @@ export async function issueLive(input, policy, observe, signBytes) {
   const start = Date.now();
   assert.ok(Number.isSafeInteger(request.issuedAt) && Number.isSafeInteger(request.expiresAt)
     && request.issuedAt<=start && start<request.expiresAt && request.expiresAt-request.issuedAt<=3600000);
-  const names = scope==='desktop' ? [...hostChecks,'renderer','slots','theme'] : hostChecks;
+  const names = scope==='desktop' ? [...hostChecks,'renderer','slots','theme','keyboard','accessibility','responsive'] : hostChecks;
   // Only a nonce goes to a fixed, trusted suite. Never execute a command supplied by a requester.
   const result = await observe(request.nonce);
   for (const name of ['workspace','task','candidate','host','client','suite','environment','artifact','version'])

@@ -36,15 +36,17 @@ const call = (name,callId,args) => event(0,'tool/call',{name,callId,arguments:JS
 const output = (callId,content,meta) => event(1,'tool/result',{message:{source:{callId},isError:false,content},meta});
 const rejection = 'tiangong/conflict';
 
-function reviewEvents(root) {
+function reviewEvents(root,prompt) {
   const path = join(root,file);
   const lines = readFileSync(path,'utf8').trimEnd().split('\n').map((text,i)=>({number:i+1,text}));
   const text = lines.map(line=>line.number+': '+line.text).join('\n');
-  return [call('read','read1',{file_path:file}),
+  return [event(0,'user/message',{source:{kind:'agent-message',form:'relay',senderSessionId:'lead'},
+    content:[...body('Agent lead sent a message: '),...body(prompt)]}),
+    call('read','read1',{file_path:file}),
     output('read1',body('<path>'+path+'</path>\n<type>file</type>\n<content>\n'+text+'\n</content>'),
       {path,offset:1,totalLines:lines.length,lines}),
     event(2,'assistant/message',{message:{content:body('TG_REVIEW_PASS')}}),
-    event(3,'turn/end',{reason:{kind:'completed'}})];
+    event(3,'turn/end',{reason:{kind:'completed'}})].map((e,seq)=>({...e,seq}));
 }
 
 // The worker hooks actual tools/execute and tools/result. The parent runs the
@@ -53,7 +55,7 @@ async function worker({action,stop,input}) {
   const root = join(process.cwd(),'repo');
   const home = join(process.cwd(),'profile');
   const ledger = workspaceLedger(home,root);
-  const lead = {id:'lead',session:{id:'lead',header:{cwd:root}},model:{current:()=>({provider:'offline',model:'small'})}};
+  const lead = {id:'lead',session:{id:'lead',header:{cwd:root,createdAt:1}},model:{current:()=>({provider:'offline',model:'small'})}};
   const hooks = new Map();
   const on = (key,fn) => { hooks.set(key,fn); return ()=>hooks.delete(key); };
   const ask = async message => {
@@ -75,7 +77,7 @@ async function worker({action,stop,input}) {
       async startActivation({childId,prompt}) {
         trace('review');
         save('activation',{childId,prompt:prompt[0].text});
-        save('review-events',reviewEvents(root));
+        save('review-events',reviewEvents(root,prompt[0].text));
         return {childId,result:Promise.resolve({stopReason:'completed',output:body('TG_REVIEW_PASS')}),dispose(){}};
       },
     },
@@ -406,13 +408,15 @@ async function exercise(boundary,variant,base,facts) {
   assert.deepEqual(r.files,[file]);
   assert.deepEqual(team.writeScopes,[file]);
   assert.ok(activation.prompt.includes('允许文件 '+JSON.stringify([file])));
+  assert.equal(r.brief,sha(activation.prompt));
+  assert.ok(!activation.prompt.includes('需重新测试'));
   assert.equal(Object.keys(s.intents).length,1);
   assert.deepEqual(Object.values(s.intents)[0].children,[r.child]);
   if(boundary==='B02'||boundary==='B03') {
     const accepted=boundary==='B03';
     const claim=data.claims.value,run=data.runs[0],events=json('test-events');
     facts.accepted=claim.accepted;
-    assert.deepEqual(json('review-events'),reviewEvents(root));
+    assert.deepEqual(json('review-events'),reviewEvents(root,activation.prompt));
     assert.equal(facts.tests,race?2:1);
     assert.equal(count('publish'),facts.tests);
     assert.equal(run.callId,race?'newer':'first');
@@ -423,7 +427,7 @@ async function exercise(boundary,variant,base,facts) {
     assert.equal(data.accepted.value.receiptId,run.id);
     assert.equal(data.accepted.value.proof,proof);
     assert.equal(claim.candidate,proof);
-    assert.equal(claim.sources,hash([data.binding,s.generation,s.principal,r.child,r.start,r.at,r.end,r.returnProof,
+    assert.equal(claim.sources,hash([data.binding,s.generation,s.principal,r.child,r.start,r.at,r.end,r.returnProof,r.brief,
       run.id,run.at,run.outputDigest]));
     assert.equal(claim.review.actor,sha(r.child));
     assert.equal(claim.review.files[0].covered,2);

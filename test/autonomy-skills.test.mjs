@@ -64,6 +64,45 @@ function setup(t) {
     advance:ms=>{at+=ms;},stop:()=>{enabled=false;svc.suspend();}};
 }
 
+test('官方 P4 项目技能只读检查不提前启用，重试和同任务不增加使用成功',async t=>{
+  const f=setup(t),p=f.project('audit');
+  const inspect=()=>f.svc.inspect({workspaceRoot:p.scope.workspaceRoot,session:p.agent.session,check:()=>true});
+  await p.step('a');p.rotate();await p.step('b');
+  const ledger=p.ledger(),original=ledger.read();
+  const [first]=(await inspect()).items;
+  assert.equal(first.stage,'awaiting-idle');
+  assert.deepEqual(first.holdout,{positive:2,negative:6,hits:2,errors:0,passed:true});
+  assert.deepEqual(ledger.read(),original);
+  assert.equal(p.agent.map.size,0);
+  await p.idle();
+  await p.hint('c');await p.step('c',{taskRef:digest(['task','a'])});
+  assert.equal((await inspect()).items[0].successes,0);
+  await p.hint('d');await p.step('d',{attempts:2});
+  assert.equal(p.agent.map.size,0);
+  assert.equal((await inspect()).items[0].stage,'failed');
+});
+
+test('官方 P4 原始证据被淘汰或替换后撤回试用，重启不能恢复孤立的回放证书',async t=>{
+  const f=setup(t),p=f.project('audit');
+  await p.discover();
+  const ledger=p.ledger();
+  await ledger.transact((s,commit)=>{s.samples[0].run=digest('new');commit();});
+  assert.equal(await p.hint('changed'),'');
+  assert.equal(p.agent.map.size,0);
+  await f.restart();await p.idle();
+  assert.equal(p.agent.map.size,0);
+  assert.equal((await p.view()).versions[0].auto.stage,'failed');
+});
+
+test('官方 P4 跨会话重试曾失败的同一工程任务不充当新成功',async t=>{
+  const f=setup(t),p=f.project('retry'),taskRef=digest('same');
+  await p.step('failed',{outcome:'failure',taskRef});
+  p.rotate();await p.step('same-task',{taskRef});
+  p.rotate();await p.step('new-task');await p.idle();
+  assert.equal(p.agent.map.size,0);
+  assert.equal((await p.view()).automation.observed,1);
+});
+
 test('重复、重试、旧失败前证据、不同命令与同一会话不能凑齐独立成功',async t=>{
   const f=setup(t), p=f.project('a');
   await p.step('one');await p.step('one');await p.step('two');await p.idle();

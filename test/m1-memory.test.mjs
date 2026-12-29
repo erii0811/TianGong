@@ -893,7 +893,8 @@ describe('M1 Config Store (src/dsh/config/store.mjs)', () => {
     assert.equal(USAGE_SUMMARY_SCHEMA.safeParse({ sessionId: '' }).success, false);
   });
 
-  it('integrates with DSH storageDomain mock (.put/.delete/global.set/close) and handles already-open', async () => {
+  it('integrates with DSH storageDomain mock (.put/.delete/global.set/close) and handles already-open', async () =>
+    withTempDir('tiangong-domain-', async dshHome => {
     const mockDomain = createMockStorageDomainService();
     const ctx = {
       get(key) {
@@ -901,7 +902,7 @@ describe('M1 Config Store (src/dsh/config/store.mjs)', () => {
       },
     };
 
-    const store = await openTiangongStore(ctx);
+    const store = await openTiangongStore(ctx, { dshHome });
     assert.equal(store.backend, 'storageDomain');
     assert.equal(TIANGONG_STORAGE_SPEC.global.schema.safeParse(null).success, false);
 
@@ -956,11 +957,11 @@ describe('M1 Config Store (src/dsh/config/store.mjs)', () => {
         };
       },
     };
-    const reusedStore = await openTiangongStore(alreadyOpenCtx);
+    const reusedStore = await openTiangongStore(alreadyOpenCtx, { dshHome });
     assert.equal(reusedStore.backend, 'storageDomain');
     assert.equal(reusedStore.getSettings().ui.sidebarTrailing, 'memoryCount');
     await reusedStore.close();
-  });
+  }));
 
   it('persists atomically via JSON fallback across store restarts and rejects secret legacyTiangongPath', async () => {
     await withTempDir('tiangong-store-', async (dir) => {
@@ -3936,7 +3937,8 @@ describe('M1 Final Audit Regression Suite (C1-C3, M1-M2, Minor #1-#4)', () => {
       });
       for (const fn of delayedPending) fn();
 
-      assert.equal(delayedTools.size, 10);
+      assert.equal(delayedTools.size, 11);
+      assert.equal(delayedTools.has('project_knowledge'), true);
       assert.equal(delayedTools.has('memory_save'), true);
       assert.equal(delayedTools.has('dev_server_list'), true);
       assert.equal(delayedSections.has(MEMORY_PROMPT_SECTION_NAME), true);

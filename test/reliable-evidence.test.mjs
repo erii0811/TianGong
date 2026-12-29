@@ -24,13 +24,17 @@ function fixture(t) {
     ['assistant/message',{message:{content:[{type:'text',text:'TG_REVIEW_PASS'}]}}],
     ['turn/end',{reason:{kind:'completed'}}],
   ].map(([type,data],seq)=>({seq,type,data:{turn:1,step:1,...data}}));
+  record.brief=digest('按声明文件复核');
+  const prompt={seq:0,type:'user/message',data:{source:{kind:'agent-message',form:'relay',senderSessionId:'lead'},
+    content:[{type:'text',text:'Agent lead sent a message: '},{type:'text',text:'按声明文件复核'}]}};
   let closes=0;
+  const history={inheritedEventCount:0};
   const ctx={sessionPersistence:{open:async(id,access)=>{
     assert.equal(access,'read');
-    return {id,header:{cwd:root},inheritedEventCount:0,read:async()=>({events}),close:async()=>{closes++}};
+    return {id,header:{cwd:root},...history,read:async()=>({events:[{...prompt,seq:history.inheritedEventCount},...events.map(e=>({...e,seq:e.seq+1}))]}),close:async()=>{closes++}};
   }}};
   const inspect=()=>inspectReview(ctx,root,task,proof,record);
-  return {ctx,root,record,events,inspect,closes:()=>closes,proof,task};
+  return {ctx,history,root,record,events,inspect,closes:()=>closes,proof,task};
 }
 
 test('F03/F06 复查只认独立子项持久化的完整实际送达与结论',async t=>{
@@ -106,4 +110,25 @@ test('F03/F07 业务验收、放行与发布无法由局部回执替代',()=>{
   assert.equal(gate({...claims,liveRequired:true}).eligible,false);
   assert.equal(gate(claims).eligible,true);
   assert.equal(gate(claims).release,false);
+});
+test('盲审拒绝继承历史、附加消息、旧回合终态和替换后的指派',async t=>{
+  const h=fixture(t);
+  h.history.inheritedEventCount=8;
+  h.events.forEach(e=>e.seq+=8);
+  assert.equal((await h.inspect()).valid,false);
+  h.history.inheritedEventCount=0;
+  h.events.forEach(e=>e.seq-=8);
+  const msg=text=>({type:'user/message',data:{message:{content:[{type:'text',text}]}}});
+  const push=e=>{h.events.unshift(e);h.events.forEach((v,i)=>v.seq=i);};
+  push({type:'user/message',data:{source:{kind:'runtime-context',form:'snapshot'},content:[{type:'text',text:'<system-reminder>host'}]}});
+  h.record.brief=digest('按声明文件复核');
+  assert.equal((await h.inspect()).valid,true);
+  h.record.brief=digest('不同指派');
+  assert.equal((await h.inspect()).valid,false);
+  h.record.brief=digest('按声明文件复核');
+  push(msg('作者已经测过'));
+  assert.equal((await h.inspect()).valid,false);
+  h.events.shift();
+  h.events.push({type:'turn/start',seq:6,data:{turn:2}});
+  assert.equal((await h.inspect()).valid,false);
 });

@@ -81,7 +81,8 @@ export function apply(ctx){
         }
         if(signal.aborted)return;
         if(stable!==3)return report('unstable',Math.max(0,last));
-        if(enabled && !themes.length)await checkThemes(ui);
+        themes.length=0;
+        if(enabled)await checkThemes(ui);
         await report(enabled?'mounted':'disposed',last);
         if(i===mode.value.steps || signal.aborted)break;
         enabled=!enabled;

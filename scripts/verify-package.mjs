@@ -6,7 +6,8 @@
  * - 校验 locale/zh-CN.json 与 locale/en-US.json 合法且扁平键集合完全一致
  */
 
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { officialCatalog, officialRoot, readOfficial } from '../src/dsh/skills/official.mjs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -363,6 +364,17 @@ async function main() {
   const errors = [];
 
   const pkg = await verifyPackageJson(errors);
+  const ids = officialCatalog.map(item => item.id);
+  if (!pkg?.files?.includes('src') || !ids.length || new Set(ids).size !== ids.length ||
+      new Set(officialCatalog.map(item=>item.name)).size !== ids.length) errors.push('Invalid official skill catalog');
+  const entries = await readdir(officialRoot, {withFileTypes:true});
+  if (entries.length !== ids.length || entries.some(entry => !entry.isDirectory() || !ids.includes(entry.name)))
+    errors.push('Unexpected official skill directory or file');
+  for (const item of officialCatalog) {
+    const names = await readdir(resolve(officialRoot,item.id));
+    if (names.length !== 1 || names[0] !== 'SKILL.md' || !readOfficial(item))
+      errors.push('Unverified official skill: '+item.id);
+  }
   const filePresence = new Map();
   for (const relPath of REQUIRED_FILES) {
     filePresence.set(relPath, await checkRequiredFile(relPath, errors));
@@ -404,6 +416,8 @@ async function main() {
     + `${localeStats.keyCount} aligned locale keys, `
     + `lib/index.js (${hostStats.bytes} bytes) & lib/client.js (${clientStats.bytes} bytes) clean.`
   );
+  const { fingerprint } = await import('./check-acceptance.mjs');
+  console.log('[verified-build] ' + fingerprint());
 }
 
 main().catch((err) => {

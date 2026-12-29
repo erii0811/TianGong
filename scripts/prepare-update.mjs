@@ -25,6 +25,21 @@ export function assemble(archive, data, keys, issuer, approver) {
   return envelope;
 }
 
+// Verify the final attachment against the operator's approved package and the
+// public keys pinned in the intended controller. Never take keys from the feed.
+export function verifyDelivery(archive, approved, file, keys, current, channel) {
+  ensure(basename(file) === 'tiangong-update.json' && local(file).size <= 16_384);
+  const raw = readFileSync(file);
+  ensure(raw.length <= 16_384);
+  const envelope = parseLosslessJson(new TextDecoder('utf-8', {fatal:true}).decode(raw));
+  const s = verifyEnvelope(envelope, {keys, current, channel});
+  ensure(s.sha256 === approved && local(archive).size === s.bytes);
+  const expected = prepare(archive, approved, s.issuedAt, s.expiresAt);
+  ensure(JSON.stringify(expected) === JSON.stringify(s));
+  return { verified:true, scope:'offline-update', channel, current, version:s.version,
+    artifact:approved, expiresAt:s.expiresAt, release:false };
+}
+
 if (import.meta.main) {
   const read = file => {
     ensure(local(resolve(file)).size < 16_384);
@@ -34,15 +49,21 @@ if (import.meta.main) {
     const [mode, file, ...args] = process.argv.slice(2);
     const archive = resolve(file);
     let value;
-    if (mode === 'statement' && args.length === 3) {
+    if (mode === 'verify' && args.length === 5) {
+      const [approved, manifest, trust, current, channel] = args;
+      console.log(JSON.stringify(verifyDelivery(archive, approved, resolve(manifest),
+        parseLosslessJson(read(trust)), current, channel)));
+    } else if (mode === 'statement' && args.length === 3) {
       value = prepare(archive, args[0], Date.now(), Number(args[1]));
     } else if (mode === 'assemble' && args.length === 5) {
       value = assemble(archive, read(args[0]), parseLosslessJson(read(args[1])), read(args[2]).trim(), read(args[3]).trim());
     } else throw new Error();
-    const out = resolve(args.at(-1));
-    local(dirname(out), true);
-    writeFileSync(out, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
-    console.log('Local output only. No upload or release approval.');
+    if (mode !== 'verify') {
+      const out = resolve(args.at(-1));
+      local(dirname(out), true);
+      writeFileSync(out, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+      console.log('Local output only. No upload or release approval.');
+    }
   } catch {
     console.error('Update metadata rejected. Verify artifact, deadline, signatures and output location.');
     process.exitCode = 1;

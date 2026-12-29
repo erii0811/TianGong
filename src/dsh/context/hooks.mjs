@@ -179,18 +179,30 @@ export function installContext(ctx,{store,dshHome,tracker,audit,learning,mainten
           if (board) lines.push('任务看板 '+board.path+' · 已勾选 '+board.done+'，待办 '+board.pending+'\n'+board.items.join('\n'));
         }
         s.latestMessage=human?.id;
+        const watchEnabled=()=>{
+          const agents=ctx.get?.('agents')??ctx.agents;
+          return options().officialSkills?.repoWatch!==false && !input.host &&
+            (!agents?.get || agents.get(session.id)?.session===session);
+        };
         const explicit=human?.id && human===lastRequest(decision.messages,true) && human.id===incoming?.id
+          && watchEnabled() && incoming.session===session && incoming.root===root && incoming.original===claimed
+          && userText({type:'user/message',data:human},turn)===claimed
           && (!Array.isArray(content) || content.length===1) && publicComparison(claimed)
           && incoming.content===JSON.stringify(content);
         if (explicit && s.checked!==human.id) {
           s.checked=human.id;
+          const check=()=>!closed && !input.signal?.aborted && local(session)===root && state.get(session)===s &&
+            tracker.getCurrentTurn(session)===turn && s.latestMessage===human.id && watchEnabled() &&
+            options().guards?.protocolInjectEnabled!==false;
           const answer=await checkPublicReference(root,claimed,
-            AbortSignal.any([lifetime.signal,input.signal].filter(Boolean)));
-          if (closed || input.signal?.aborted || local(session)!==root || state.get(session)!==s ||
-              tracker.getCurrentTurn(session)!==turn || s.latestMessage!==human.id) return decision;
-          if (options().guards?.protocolInjectEnabled===false) return decision;
+            AbortSignal.any([lifetime.signal,input.signal].filter(Boolean)),globalThis.fetch,
+            {check,home:dshHome,event:[session.id,session.header?.createdAt,human.id]});
+          if (!check()) return decision;
           lines.push(answer);
-        } else if (!explicit && manual(query)) lines.push(commandHints(root,query,tracker.recent?.(session,root)));
+        } else if (!explicit && manual(query) && (!/\/repo-watch/i.test(query) ||
+          (watchEnabled() && claimed==='/repo-watch' && incoming?.original===claimed && human?.id===incoming?.id &&
+            human===lastRequest(decision.messages,true) && userText({type:'user/message',data:human},turn)===claimed)))
+          lines.push(commandHints(root,query,tracker.recent?.(session,root)));
       }
       const same=human?.id && human.id===incoming?.id && human===lastRequest(decision.messages,true)
         && incoming.original && incoming.original===claimed && incoming.content===JSON.stringify(content);

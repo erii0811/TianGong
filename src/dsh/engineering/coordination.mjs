@@ -2,10 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { resolve, relative } from 'node:path';
 import { digest, reject, readStable } from './ledger.mjs';
 import { workspaceOf } from './observers.mjs';
+import { boundWorkspace } from '../host/workspaces.mjs';
 import { evaluate } from './evidence.mjs';
 import { inspectProject } from './inspection.mjs';
+import { blindBrief, focusFor, priority } from './assurance.mjs';
 import { schedule } from './schedule.mjs';
-import { createRelay } from './relay.mjs';
+import { createRelay, learningFence, hasPausedTask } from './relay.mjs';
+import { jobInventory } from '../shared/job-inventory.mjs';
 import { inspectOperation } from './claims.mjs';
 import {
   assertPlanWritable, budget, dispatchIntent, entity, freeze, frozen, generation, initial, overview,
@@ -54,6 +57,8 @@ function roots(ctx, root, includeSolo = false) {
   for (const lead of agents.list()) {
     try {
       if (lead.id !== lead.session.id || lead.session.header.origin === 'subagent'
+        || lead.session.header.parentSessionId || lead.session.header.isSeeded
+        || (agents.get && (agents.get(lead.id)!==lead || !lead.session.header.createdAt))
         || workspaceOf(ctx, lead.session) !== root || lead.session.header.delegationDepth > 0
         || (sub?.rootOf && sub.rootOf(lead) !== lead)) continue;
       if (!team?.isEnabled?.(lead) || !sub?.rootOf) {
@@ -108,10 +113,10 @@ function inventory(ctx, root, source, state) {
       .map(t => [t.id, t.revision, t.ownerId, t.status]).sort()));
     facts.route = routeKey(ctx, source.lead);
     // 调度器没有启动后台服务的工具。根会话已有的 Job 只作盘点，绝不按 PID 或端口停止。
-    const jobs = get(ctx, 'jobs')?.list?.(source.lead.id) ?? [];
-    for (const job of jobs) if (job.owner === source.lead.id && ['running', 'stopping'].includes(job.status)) {
-      facts.jobs.push({ id: tag(String(job.id)), status: job.status, managed: false });
-    }
+    const owners = [source.lead.id, ...new Set(tracked.map(r => r.child).filter(Boolean))];
+    const jobs = jobInventory(get(ctx, 'jobs'), owners);
+    facts.unknownJobs = jobs.unknown;
+    facts.jobs = jobs.live.map(job => ({ id: tag(job.id), status: job.status, managed: false }));
   } catch { facts.unknownJobs = true; }
   return facts;
 }
@@ -239,11 +244,6 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     const job = live.get(id);
     if (!job) {
       if (managed.has(id) || quarantine.has(id)) reject('conflict');
-      if (ledgerFor && exec.agent?.session?.header?.origin === 'subagent') {
-        const root = workspaceOf(ctx, exec.agent.session);
-        const state = root && ledgerFor(root).read().coordination;
-        if (state?.records?.some(r => r.child === id) || state?.retired?.includes(id)) reject('conflict');
-      }
       return relay.execute(exec,next);
     }
     check(exec.signal);
@@ -394,8 +394,9 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
         const current = livePlan.tasks.find(x => x.id === task.id);
         if (!current || current.status === 'blocked' || (current.status === 'verified' && row.role !== 'review')
           || livePlan.proofs.get(task.id) !== record.proof) reject('conflict');
-        const prompt = ['本地协作任务，禁止越出声明文件，不得另派智能体。', row.role, task.title, task.acceptance,
-          row.role === 'review' ? '实际完整读取声明文件，逐项核对验收条件。有任何未解决问题须说明，全部通过时报告最后一行仅写 TG_REVIEW_PASS' : '',
+        const prompt = row.role==='review'
+          ? blindBrief(task,focusFor(root,task,currentData.reviewScope?.head),priority(currentData,task,livePlan))
+          : ['本地协作任务，禁止越出声明文件，不得另派智能体。', row.role, task.title, task.acceptance,
           '允许文件 ' + JSON.stringify(task.files), record.summary, row.role === 'verify' ? '复查已有回执 ' + task.receiptId + '，该回执不能用于本次验收' : '', '报告实际交付与待验证项，验收由用户完成。'].join('\n');
         timer = setTimeout(() => { void job.stop('stalled').catch(() => {}); }, deadline);
         timer.unref?.();
@@ -403,11 +404,12 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
           currentRecord(s, job);
           if (routeKey(ctx, lead) !== s.route || s.spent > s.tokenBudget - budget(s).reserve) reject('conflict');
           r.started = true;
+          if (row.role==='review') r.brief=digest(prompt);
         });
         if (last(admitted.coordination, task.id)?.child !== record.child || !last(admitted.coordination, task.id)?.started || last(admitted.coordination, task.id).end) reject('conflict');
         starting = true;
         handle = await sub.startActivation({ provider: 'spawn', parent: lead, childId: record.child,
-          label: task.title.slice(0, 80), prompt: [{ type: 'text', text: prompt }], delivery: 'caller',
+          label: row.role==='review'?'独立只读复核':task.title.slice(0, 80), prompt: [{ type: 'text', text: prompt }], delivery: 'caller',
           signal: combined, maxDepth: sub.resolveMaxDepth(), agentOptions: { provider: route.provider,
             model: route.model, ...(row.supportsEffort ? { reasoningEffort: row.effort } : {}) } });
         if (combined.aborted || handle.childId !== record.child) reject('cancelled');
@@ -450,6 +452,86 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
       }
     })();
     await job.finished;
+  }
+
+  // Shared, advisory view. No model lookup, Team creation or mutation. The real
+  // transaction rechecks all preconditions after the user confirms.
+  function inspectControl(root,data,state,tasks,source,refresh=true) {
+    const flow=overview(state,tasks,root);
+    const active=state.records.filter(unresolved);
+    const owner=source && (!state.owner || (source.key===state.owner && state.principal===principal(source.lead)));
+    // Implicit replies to dispatch/stop must not start another inventory, or
+    // observe a job before the stop transaction has actually reached its barrier.
+    const facts=owner && (refresh || flow.phase==='paused')
+      ? inventory(ctx,root,source,{...state,principal:principal(source.lead)}) : null;
+    const unknown=!facts?.native || !facts.route || facts.unknownJobs;
+    const jobs=facts?.jobs.length??0;
+    const busy=source?.lead.status!==undefined && source.lead.status!=='idle';
+    const operations=(state.rootLeases?.length??0)+(data.exceptionAudit??[]).filter(r=>r.effect==='uncertain').length;
+    const transfer=relay.describe(state);
+    const paused=hasPausedTask(state);
+    let valid=false;
+    if (flow.phase==='paused' && owner && !unknown && !jobs && !operations) {
+      try {
+        recover({...state},{...data,claims:{}},root,'restore',facts);
+        valid=true;
+      } catch { /* Git, receipts, routing or native state have changed. */ }
+    }
+    const blockers=[];
+    if (!owner) blockers.push('owner');
+    if (unknown) blockers.push('inventory');
+    if (jobs) blockers.push('jobs');
+    if (busy) blockers.push('busy');
+    if (operations) blockers.push('operations');
+    if (active.length) blockers.push('children');
+    if (flow.phase==='paused' && !valid && !unknown && !jobs && !operations) blockers.push('drift');
+    if (paused) blockers.push('pausedTasks');
+    if (flow.budget.available<=0) blockers.push('budget');
+    if (!source?.team || !data.binding || transfer.reason) blockers.push('team');
+    if (source?.running) blockers.push('capacity');
+    if (state.transfer && !transfer.reconnect) blockers.push('existing');
+    transfer.enabled=transfer.enabled && valid && !blockers.length;
+    const resources=new Set(tasks.filter(t=>active.some(r=>r.id===t.id)).flatMap(t=>t.resources??[]));
+    return {...flow, transfer, unresolvedOperations:operations, control:{
+      valid, canRestore:valid && !busy, jobs, unknown, resources:resources.size, active:active.length,
+      blockers, paused, limit:state.limit, spent:state.spent, tokenBudget:state.tokenBudget,
+    }};
+  }
+
+  function continuity({action,limit},{root,verify},session) {
+    verify();
+    const data=ledgerFor(root).read(),s=data.coordination??initial();
+    const registry=data.reviewScope?.registry??s.registry;
+    if (registry && (boundWorkspace(ctx,{workspaceId:registry,workspaceRoot:root})!==root
+      || entity(root,registry)!==data.binding)) reject('conflict');
+    if (s.entity && s.entity!==entity(root)) reject('conflict');
+    const hosts=roots(ctx,root,true);
+    const caller=hosts.find(row=>row.lead.session===session);
+    if (!caller || s.transfer?.from===caller.key && s.transfer.state==='committed') reject('conflict');
+    const source=s.owner ? hosts.find(row=>row.key===s.owner) : caller;
+    const review=evaluate(root,data);
+    const tasks=review.tasks.map(t=>({...t,proof:review.proofs.get(t.id)}));
+    const {phase,generation,checkpoint,transfer,budget,control}=inspectControl(root,data,s,tasks,source);
+    const role=!s.owner?'unassigned':source===caller && principal(caller.lead)===s.principal?'owner':'observer';
+    const next=transfer.reconnect || phase==='transferring' ? 'reconcileTransfer'
+      : ['pending','reconciling'].includes(phase) ? 'reconcile'
+      : phase==='paused' ? action==='resume' && control.canRestore ? 'restore'
+        : action==='handoff' && transfer.enabled ? 'transfer' : 'inspect'
+      : ['ready','running'].includes(phase) && action!=='resume' ? 'freeze' : 'inspect';
+    // Numbered positions preserve dependency links without returning titles, paths, IDs or raw resource names.
+    const index=new Map(tasks.map((t,i)=>[t.id,i+1]));
+    const items=tasks.slice(0,limit).map(t=>{
+      const r=last(s,t.id);
+      return {task:index.get(t.id),status:t.status,role:r?.role??null,paused:r?.end==='paused',
+        resources:t.resources?.length??0,blockedBy:t.blockedBy.slice(0,8).map(id=>index.get(id))};
+    });
+    verify();
+    return {level:1,map:'continuity',total:tasks.length,items,
+      partial:control.unknown || items.length<tasks.length || tasks.some(t=>t.blockedBy.length>8),
+      counts:{blocked:tasks.filter(t=>t.blockedBy.length).length,operations:s.rootLeases?.length??0},
+      summary:{action,role,phase,generation,budget,...control,checkpointAt:checkpoint?.at??null,
+        drift:checkpoint?.drift.length??0,transfer:transfer.state??'none',canTransfer:transfer.enabled,
+        next,confirmationRequired:true,executed:false}};
   }
 
   async function coordinate(root, ledger, input, signal) {
@@ -529,7 +611,14 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     }
     if (['freeze', 'finish'].includes(action)) {
       if (!input.lead || (!lead && state.owner !== input.lead)) reject('host-unavailable');
-      const saved = update(ledger, input, signal, s => {
+      const saved = update(ledger, input, signal, (s,current) => {
+        // A project without an engineering candidate can still be suspended.
+        // Bind only a pristine ledger to the authenticated workspace on first freeze.
+        if (!current.binding && !current.revision && !current.tasks.length && input.workspaceId
+          && action==='freeze' && get(ctx,'workspaceRegistry') && boundWorkspace(ctx,input)===root) {
+          current.binding=entity(root,input.workspaceId);
+          s.registry=input.workspaceId;
+        }
         if (lead) s.principal ??= principal(lead);
         freeze(s, root, input.lead, action);
         if (stopIntent) {
@@ -548,7 +637,9 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
       return view();
     }
     if (['restore', 'reopen'].includes(action)) {
-      if (!lead || !state.owner || input.lead !== state.owner) reject('conflict');
+      if (!lead || !state.owner || input.lead !== state.owner
+        || (action==='restore' && lead.status!==undefined && lead.status!=='idle')
+        || (input.checkpoint!==undefined && input.checkpoint!==state.checkpoint?.id)) reject('conflict');
       update(ledger, input, signal, (s, current) => recover(s, current, root, action, inventory(ctx, root, source, s)));
       return view();
     }
@@ -726,10 +817,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
         ...(!live.has(r.child) && (!r.end || r.end==='uncertain' || control || writes?.length)
           ? {disposition:'uncertain',lookup:'native-task-and-child'}:{}),
         status: live.has(r.child) ? 'running' : control ? 'uncertain' : r.end || 'interrupted' }));
-      const orchestration = overview(state, tasks, root);
-      orchestration.transfer=relay.describe(state);
-      orchestration.unresolvedOperations=(state.rootLeases?.length??0)
-        +(data.exceptionAudit??[]).filter(r=>r.effect==='uncertain').length;
+      const orchestration = inspectControl(root,data,state,tasks,source,input.action==='preview');
       if (!orchestration.frozen && active.some(r => !live.has(r.child))) {
         orchestration.phase = 'reconciling';
         orchestration.frozen = true;
@@ -741,7 +829,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     }
     if (!lead || !route || !input.lead || !input.model || source.key !== input.lead) reject('host-unavailable');
     if (action === 'resume' && (prior?.end !== 'paused' || prior.lead !== source.key || prior.key !== scopeKey(task) || requested?.length !== 1
-      || prior.pauseProof !== task.proof || prior.model !== route.id || requested[0] !== task.id)) reject('conflict');
+      || prior.role !== (input.role || 'review') || prior.pauseProof !== task.proof || prior.model !== route.id || requested[0] !== task.id)) reject('conflict');
     const selected = selection.items.filter(x => x.selected);
     if (!requested && (input.batch !== undefined || selected.length) && input.batch !== batch) reject('conflict');
     if (input.binding !== undefined && (selected.length !== 1 || selected[0].binding !== input.binding)) reject('conflict');
@@ -810,7 +898,8 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     } finally { release(); }
     return view();
   }
-  return { coordinate, execute, prepare:nativePre ? prepare : undefined, async dispose() {
+  const fence=(session,root)=>learningFence(ctx,ledgerFor,session,root);
+  return { coordinate, execute, fence, continuity, prepare:nativePre ? prepare : undefined, async dispose() {
     closed = true;
     await drain([...live.values()].map(job => job.stop('paused')));
     live.clear();

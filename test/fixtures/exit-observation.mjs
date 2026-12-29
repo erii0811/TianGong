@@ -1,3 +1,4 @@
+import {expectedOfficial} from '../../scripts/release-attestation.mjs';
 export function exitObservation(signature, gpuMode, wrapperSHA256) {
   const sequences = [
     [true, ...Array(20).fill([false, true]).flat()], [true, false], [false, true],
@@ -7,6 +8,7 @@ export function exitObservation(signature, gpuMode, wrapperSHA256) {
     const states = seq.map(on => {
       if (!on && i !== 2) drains++;
       return { step: on ? 'mounted' : 'disposed', count: on ? 10 : 0, tools: on ? 10 : 0,
+        knowledge:on, official:on?[...expectedOfficial]:[], panelErrors:0, ...(on&&{themes:['light','dark']}),
         style: on ? 1 : i === 2 ? null : 0, errors: 0, drains, projection: on };
     });
     return { gpuMode, primaryKilled:true, present:true, killMs:150000, journal:["started","workspace-ready"], enabled: i !== 2, finished: true, protocolSame: true, idle: true, isolated: true,

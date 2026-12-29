@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, realpathSync } from 'node:fs';
@@ -9,7 +11,7 @@ import { controller } from '../src/dsh/update/controller.mjs';
 import { acquire, distribution, snapshot, stage } from '../src/dsh/update/storage.mjs';
 import { PACKAGE_NAME } from '../src/dsh/shared/constants.mjs';
 import { mockReleases } from './fixtures/update-release.mjs';
-import { prepare, assemble } from '../scripts/prepare-update.mjs';
+import { prepare, assemble, verifyDelivery } from '../scripts/prepare-update.mjs';
 import { buildController } from '../scripts/build-updates.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -53,7 +55,7 @@ function lab(t) {
   const mock = { row: row(path, old), agents: [], busy: false, moves: [], clock: new Map() };
   const events = new Map();
   const manager = {
-    async listBundles() { return mock.row ? [mock.row] : []; },
+    async listBundles() { mock.onList?.(); return mock.row ? [mock.row] : []; },
     async removeBundle(name) {
       assert.equal(name, PACKAGE_NAME);
       mock.moves.push('remove');
@@ -70,8 +72,9 @@ function lab(t) {
       return { application: 'applied', changed: true };
     },
   };
+  mock.jobs = { list: () => [] };
   const ctx = {
-    get: key => ({ pluginManager: manager, hmr: true, agents: { list: () => mock.agents } })[key],
+    get: key => ({ pluginManager: manager, hmr: true, jobs: mock.jobs, agents: { list: () => mock.agents } })[key],
     emit: (key, report) => {
       if (key === 'tiangong-dsh/update-ready' && mock.row && mock.row.version !== mock.unhealthy)
         report({ version: mock.row.version, busy: mock.busy });
@@ -96,6 +99,40 @@ function lab(t) {
     rmSync(dir, { recursive: true, force: true });
   });
   return { dir, mock, ctx, events, policy, feed, open, row };
+}
+
+for (const kind of ['running','stopping','unowned','missing','throws','async','invalid','freeze','removed','install-wait']) {
+  test('后台作业未知或在途时保留候选并安全重试 ' + kind, async t => {
+    const { open, mock } = lab(t);
+    const app = open();
+    const owner = 'worker';
+    mock.agents = ['lead', owner].map(id => ({ id, status: 'idle', inbox: { nextStep: [], nextTurn: [] } }));
+    const live = () => { mock.jobs = { list: id => id === owner ?
+      [{ id: 'private', owner, status: kind === 'stopping' ? kind : 'running' }] : [] }; };
+    if (kind === 'unowned') {
+      mock.agents = [];
+      mock.jobs.list = () => [{ id: 'private', status: 'running' }];
+    } else if (kind === 'throws') mock.jobs.list = () => { throw Error('private'); };
+    else if (kind === 'missing') mock.jobs = undefined;
+    else if (kind === 'async') mock.jobs.list = async () => { throw Error('private'); };
+    else if (kind === 'invalid') mock.jobs.list = () => [{ id: 'private', status: 'unknown' }];
+    else if (kind === 'removed') mock.onRemove = live;
+    else if (kind === 'freeze' || kind === 'install-wait') mock.onList = () => {
+      if (app.view().status === 'applying' && (!!mock.row === (kind === 'freeze'))) live();
+    };
+    else live();
+    await app.run();
+    assert.equal(app.view().status, 'pending');
+    assert.equal(app.view().waitingFor, ['missing','async','throws','invalid'].includes(kind) ? 'unknown' : 'jobs');
+    assert.equal(app.view().target, next);
+    assert.equal(mock.row.version, old);
+    assert.deepEqual(mock.moves, ['removed','install-wait'].includes(kind) ? ['remove', old] : []);
+    assert.ok(!JSON.stringify(app.view()).includes('private'));
+    mock.onRemove = mock.onList = undefined;
+    mock.jobs = { list: () => [{ id: 'done', status: 'completed' }] };
+    await app.run();
+    assert.equal(app.view().status, 'updated');
+  });
 }
 
 test('启动和 24h 定时器、并发合并、待机后离线安装、重启后恢复已接受版本', async t => {
@@ -180,6 +217,7 @@ test('切换中断后从持久日志恢复旧包，恢复完成前不联网', as
   store.save({ ...store.state, pending, switching: true });
   store.close();
   mock.row = null;
+  mock.jobs = undefined; // A missing main bundle still needs restoration during native service startup.
   const app = open();
   assert.equal(app.view().status, 'recovery');
   await app.run();
@@ -225,6 +263,23 @@ test('重启发现用户另装了插件，绝不代为移除或覆盖', async t 
   assert.equal(snapshot(policy, null).version, old);
 });
 
+test('跨更新事务返回的旧工具批准失效，回滚后也不能复用', async t => {
+  for (const rollback of [false, true]) {
+    const { open, events, mock } = lab(t);
+    const app = open();
+    if (rollback) mock.unhealthy = next;
+    const deferred = Promise.withResolvers();
+    const gate = events.get('tools/pre-execute');
+    const stale = gate({}, () => deferred.promise);
+    await app.run();
+    assert.equal(app.view().status, rollback ? 'rolled-back' : 'updated');
+    deferred.resolve({kind:'allow'});
+    assert.equal((await stale).kind, 'deny');
+    assert.equal((await gate({}, () => ({kind:'allow'}))).kind,'allow');
+    await app.dispose();
+  }
+});
+
 test('卸载中断网络请求，释放定时器、路由、监听器和锁', async t => {
   const { open, mock, events } = lab(t);
   const started = Promise.withResolvers();
@@ -252,6 +307,40 @@ test('外部双签组装核对精确字节，拒绝复用签名与改包', t => 
   assert.throws(() => check(data + '\n', signed.approver));
   writeFileSync(file, archive(old));
   assert.throws(() => check(data, signed.approver));
+});
+
+test('发行前按控制器策略核验实物附件，拒绝错包、错渠道、错钥及缺签', t => {
+  const { dir, feed } = lab(t);
+  const bytes = archive(next), signed = feed.publish(next, bytes);
+  const pkg = join(dir, signed.statement.asset), file = join(dir, 'tiangong-update.json');
+  writeFileSync(pkg, bytes);
+  writeFileSync(file, JSON.stringify(signed));
+  const verify = (keys=feed.keys, channel='rc', approved=sha(bytes)) =>
+    verifyDelivery(pkg, approved, file, keys, old, channel);
+  assert.deepEqual(verify(), {verified:true,scope:'offline-update',channel:'rc',current:old,
+    version:next,artifact:sha(bytes),expiresAt:signed.statement.expiresAt,release:false});
+  const keysFile=join(dir,'public.json');
+  writeFileSync(keysFile,JSON.stringify(feed.keys));
+  const contents=readdirSync(dir);
+  const cli=channel=>spawnSync(process.execPath,[
+    fileURLToPath(new URL('../scripts/prepare-update.mjs',import.meta.url)),
+    'verify',pkg,sha(bytes),file,keysFile,old,channel,
+  ],{cwd:dir,windowsHide:true,encoding:'utf8'});
+  const ok=cli('rc'),invalid=cli('stable');
+  assert.equal(ok.status,0);
+  assert.deepEqual(JSON.parse(ok.stdout),verify());
+  assert.equal(invalid.status,1);
+  assert.equal(invalid.stdout,'');
+  assert.deepEqual(readdirSync(dir),contents);
+  assert.throws(() => verify(mockReleases().keys));
+  assert.throws(() => verify(feed.keys, 'stable'));
+  assert.throws(() => verify(feed.keys, 'rc', sha(archive(old))));
+  assert.throws(() => verifyDelivery(pkg,sha(bytes),file,feed.keys,next,'rc'));
+  writeFileSync(file, JSON.stringify({...signed,approver:undefined}));
+  assert.throws(() => verify());
+  writeFileSync(file, JSON.stringify(signed));
+  writeFileSync(pkg, archive(old));
+  assert.throws(() => verify());
 });
 
 test('构建独立 Cordis 控制器，拒绝相同公钥、重复构建和未受管初始目录', async t => {

@@ -12,6 +12,7 @@ import {build} from 'esbuild';
 import assert from 'node:assert/strict';
 import {fingerprint} from './check-acceptance.mjs';
 import {checkDeployment,dx12Switch} from './desktop-deployment.mjs';
+import {expectedOfficial} from './release-attestation.mjs';
 
 const root=realpathSync(fileURLToPath(new URL('..',import.meta.url)));
 const lab=dirname(root);
@@ -50,6 +51,8 @@ const hold=arm||process.argv.includes('--soak')?135000:0;
 const challenge=process.argv.find(x=>x.startsWith('--challenge='))?.slice(12);
 const guarded=process.argv.includes('--guarded-entry-test');
 const entries=guarded || process.argv.includes('--entry-test');
+const cold=process.argv.includes('--cold-20');
+if(cold)assert.ok(!entries && !arm && !challenge && !process.argv.includes('--soak') && gpuMode==='skip-dx12-info');
 const negative=process.argv.includes('--unmanaged-owner-test');
 if(guarded)assert.ok(!negative && !background.size && !process.argv.includes('--isolated-instance'));
 if(negative)assert.ok(entries && !background.size && !process.argv.includes('--isolated-instance'));
@@ -156,6 +159,8 @@ async function attempt(enabled,steps) {
     if(row.step==='disposed' && (enabled || drains>0)) drains++;
     assert.equal(row.count,row.step==='mounted'?10:0);
     assert.equal(row.tools,row.count);
+    assert.equal(row.knowledge,row.step==='mounted');
+    assert.deepEqual(row.official,row.step==='mounted'?expectedOfficial:[]);
     assert.equal(row.projection,row.step==='mounted');
     if(row.step==='mounted')assert.deepEqual(row.themes,['light','dark']);
     assert.equal(row.panelErrors,0);
@@ -199,10 +204,17 @@ if(entries) {
   for(const row of rows().filter(o=>o.step==='mounted')){
     assert.deepEqual(row.themes,['light','dark']);
     assert.ok(row.count===10 && row.tools===10 && row.projection===true && !row.errors && !row.panelErrors && row.style===1);
+    assert.equal(row.knowledge,true);
+    assert.deepEqual(row.official,expectedOfficial);
   }
   console.log(JSON.stringify({challenge,signature,entryTest:report,observations:rows()}));
 } else if(arm) {
   assert.deepEqual(steps(await attempt(active,0)),['host','client',active?'mounted':'disposed','done']);
+}else if(cold) {
+  for(let i=0;i<20;i++){
+    const sample=await attempt(true,2);
+    assert.deepEqual(steps(sample),['host','client','mounted','disposed','mounted','done']);
+  }
 }else{
 const first=await attempt(true,2*cycles);
 assert.deepEqual(steps(first),['host','client','mounted',...Array(cycles).fill(['disposed','mounted']).flat(),'done']);
@@ -219,6 +231,6 @@ for(const [id,target] of [[probe,extra],...installed?[[name,source]]:[]]){
 }
 rmSync(box,{recursive:true,maxRetries:4});
 assert.ok(!existsSync(box));
-console.log(JSON.stringify({signature,cycles:arm||entries?0:cycles,arm,gpuMode:negative?'default':gpuMode,desktop:true,crashRestart:!arm&&!entries,disabledRestart:!arm&&!entries,clean:true,
+console.log(JSON.stringify({signature,cycles:arm||entries||cold?0:cycles,coldCycles:cold?20:0,arm,gpuMode:negative?'default':gpuMode,desktop:true,crashRestart:!arm&&!entries,disabledRestart:!arm&&!entries&&!cold,clean:true,
   challenge,artifact:deployment?.artifact,host:deployment?.host,client:deployment?.client,environment:deployment?.environment,
   preexisting:background.size,remaining:pids().length}));

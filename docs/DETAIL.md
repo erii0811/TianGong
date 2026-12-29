@@ -6,9 +6,11 @@
 
 ## 中文简介
 
-### 当前版本能力（`0.2.0-rc.3`）
+### 当前版本能力（`0.3.0`）
 
-本预发布版供隔离环境手动安装。独立的 DSH 更新控制器支持稳定版与 RC 渠道、双签核验、空闲切换和失败回滚。本次附件未签入自动更新渠道。明确的项目偏好可在回合结束补记，一次性例外只作用于当次请求。纠正长期偏好需确认。可在「记忆评审」撤销空闲维护调整，查看或停用项目技能。全局共享和其他项目采纳分别确认。任务板勾选与正式验收分别处理。
+12 项官方技能按需提供知识检索、经验提炼、审查、测试、暂停和接力。普通开源发行保留工程安全检查与维护者授权。企业受管部署另验 Windows 权限与独立签认。自动更新需另装可信控制器并核验双签附件，手动安装不会自动接管现有配置。
+
+明确的项目偏好可在回合结束补记，一次性例外只作用于当次请求。纠正长期偏好需确认。可在「记忆评审」撤销空闲维护调整，查看或停用项目技能。全局共享和其他项目采纳分别确认。任务板勾选与正式验收分别处理。
 
 #### 项目清单和个人规则
 
@@ -84,9 +86,11 @@
 
 **TianGong (`@erii0811/tiangong-dsh`)** is a native DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`) plugin combining dual-root Markdown memory recall, context/usage analytics, cross-session search, balance alerts, runtime safety guards, and workspace dev server management.
 
-### Release Highlights (`0.2.0-rc.3`)
+### Release Highlights (`0.3.0`)
 
-This prerelease is for manual installation in an isolated profile. The optional native DSH updater supports stable and RC channels, two signatures, idle installation and rollback. This build is excluded from automatic deployment. Explicit project preferences can be saved at turn end. One-time exceptions apply to the current request. Changes to an existing preference require confirmation. In Memory Review you can undo maintenance and disable project skills. Sharing and adoption in another project require separate approvals. Checking a task does not grant delivery approval.
+Twelve built-in skills support project knowledge, review, testing and session continuity. Managed enterprise deployment adds independent approval and Windows policy checks. Automatic updates require a separately provisioned controller and two trusted signatures.
+
+Explicit project preferences can be saved at turn end. One-time exceptions apply to the current request. Changes to an existing preference require confirmation. In Memory Review you can undo maintenance and disable project skills. Sharing and adoption in another project require separate approvals. Checking a task does not grant delivery approval.
 
 Open the engineering tab to see Markdown checkboxes from `.tiangong-dsh/task-board.md`, design references and candidate live checks from `.tiangong-dsh/test-tiers.json`. Use `/plan`, `/review fast`, `/verify` or `/test-craft src/app.js` inside an ordinary message for contextual hints. The plugin never executes a declared command automatically. Checklist progress cannot grant acceptance or release.
 

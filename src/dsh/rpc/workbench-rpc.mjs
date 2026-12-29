@@ -1,6 +1,7 @@
 import { registerTiangongRpc } from './carrier.mjs';
 import { GUARD_RPC_METHODS, RPC_CHANNELS } from '../shared/constants.mjs';
 import { redactTextForOutput } from '../memory/types.mjs';
+import { officialCatalog } from '../skills/official.mjs';
 
 const error = (code, message) => ({ ok: false, error: { code, message, details: {} } });
 
@@ -24,7 +25,7 @@ function route(methods, isDisposed) {
   };
 }
 
-export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, isDisposed }) {
+export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, knowledge, isDisposed }) {
   const guards = Object.fromEntries([
     [GUARD_RPC_METHODS.auditList, p => ({ ...audit.list(p), backend: audit.backend, readOnly: audit.readOnly })],
     [GUARD_RPC_METHODS.auditClear, p => {
@@ -39,6 +40,10 @@ export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, i
     return run(payload);
   }]));
   const workbench = {
+    'skills.catalog': () => ({items:officialCatalog.map(({name,setting,version,origin,license,sha256})=>
+      ({name,setting,version,origin,license,sha256}))}),
+    'knowledge.audit': (p,signal) => knowledge.audit(p,signal),
+    'knowledge.decide': (p,signal) => knowledge.decide(p,signal),
     'skills.overview': (p,signal) => skills.overview(p,signal),
     'skills.manage': (p,signal) => skills.manage(p,signal),
     'skills.draft': (p,signal) => skills.draft(p,signal),

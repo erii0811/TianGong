@@ -1,0 +1,489 @@
+{
+  "scope": "open-source manual installation",
+  "tag": "dsh-v0.3.0",
+  "baseline": "dsh-v0.2.0-rc.3",
+  "node": "v24.15.0",
+  "platform": "Windows x64",
+  "sameMachine": true,
+  "packageBytes": 1265191,
+  "gate": {
+    "scope": "open",
+    "level": "full",
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "host": "8ff7c9daa21aeb26b12354cc132d80f4afb0c23007bb178ca96deb90e14b7427",
+    "client": "2a86d02898675d18c90a36097dfbdec81ec0e34b75619e152c946a0b908b27aa",
+    "version": "0.3.0",
+    "build": "e8a1bcbb16c5287f88b2e3fb68ae95d268844d0e4ea153085b0830b0abf407b4",
+    "files": 157,
+    "summary": {
+      "rows": 106,
+      "counts": {
+        "契约": 48,
+        "实录": 4,
+        "实机": 20,
+        "替代": 26,
+        "受限": 5,
+        "可选": 3
+      },
+      "passed": 930,
+      "linkedTests": 202
+    },
+    "casesSHA256": "b68d3a7cc35af924617b642b75ad3d7b3fad7e72b28288a2b4c064aa58db9510",
+    "behaviors": 217,
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "crossVolume": 18,
+    "physical": false,
+    "upgradeStages": 7,
+    "observations": [
+      {
+        "mode": "soak",
+        "primaries": 3,
+        "cycles": 20,
+        "cold": 0,
+        "gpuMaxMs": 38
+      },
+      {
+        "mode": "cold",
+        "primaries": 20,
+        "cycles": 0,
+        "cold": 20,
+        "gpuMaxMs": 46
+      }
+    ],
+    "inputs": {
+      "deployment.json": "fc89751372cab4815a37156af64ea429df74a2da236136019e87fd28f82f95ac",
+      "check.log": "a913030105a092715f5c85ba3086f0e027f41c824ca1d86344b2eb4ba8e83358",
+      "behaviors.json": "2c6dba097eb553c826acf61568a18a93888edc06277bec94ed901b9791358ad1",
+      "faults.json": "04fc113a108dd72c1063057f23f2793e86fe377285948a3b46fb05c2bbd13fb8",
+      "volumes.json": "9ae9c21fe4e1576d6559b8abc52e6a05ee5a1f77098cf7e242acebff8031bc09",
+      "upgrade.json": "d02d232e0f8daf7ec836f08481e85a90eeddd512118dec84ccaea61a86c40b7b",
+      "soak.jsonl": "829e5c5e98344e9e3958524f8bbceb3b47f81b8d59c4267df2e72b431fa0aa99",
+      "cold.jsonl": "55efe0fd8644f67e97dcf3af32cbb7bd2075b838b4c46c4fbed5f1a5006f8f31"
+    },
+    "readyForReview": true,
+    "enterpriseVerified": false,
+    "updateVerified": false,
+    "release": false
+  },
+  "plan": {
+    "profile": "tiangong.dsh.deployment.v1",
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "host": "8ff7c9daa21aeb26b12354cc132d80f4afb0c23007bb178ca96deb90e14b7427",
+    "client": "2a86d02898675d18c90a36097dfbdec81ec0e34b75619e152c946a0b908b27aa",
+    "version": "0.3.0",
+    "build": "e8a1bcbb16c5287f88b2e3fb68ae95d268844d0e4ea153085b0830b0abf407b4",
+    "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+    "platform": "win32",
+    "arch": "x64",
+    "gpuMode": "skip-dx12-info",
+    "args": [
+      "--disable-gpu-process-for-dx12-info-collection"
+    ]
+  },
+  "cycles": [
+    {
+      "mode": "soak",
+      "preexisting": 5,
+      "remaining": 5,
+      "primaries": 3,
+      "gpus": 3,
+      "lagMs": [
+        38,
+        23,
+        28
+      ],
+      "assists": 0,
+      "late": 0,
+      "unattendedClean": true
+    },
+    {
+      "mode": "cold",
+      "preexisting": 5,
+      "remaining": 5,
+      "primaries": 20,
+      "gpus": 20,
+      "lagMs": [
+        19,
+        26,
+        29,
+        28,
+        44,
+        31,
+        33,
+        25,
+        24,
+        24,
+        32,
+        28,
+        46,
+        30,
+        26,
+        26,
+        23,
+        30,
+        19,
+        20
+      ],
+      "assists": 0,
+      "late": 0,
+      "unattendedClean": true
+    }
+  ],
+  "manual": {
+    "version": "0.3.0",
+    "files": 157,
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "tree": "de983ee92e4dcd7b4859637dec8be73682434aa030a383cd86791c6eb60a4402",
+    "enabled": true,
+    "constants": "0.3.0"
+  },
+  "upgrade": [
+    {
+      "stage": "seed",
+      "records": 1,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "upgrade",
+      "records": 2,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "restart",
+      "records": 2,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "rollback",
+      "records": 2,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "rollback-restart",
+      "records": 2,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "reupgrade",
+      "records": 2,
+      "slots": 10,
+      "rpc": true,
+      "protocolSame": true,
+      "action": "stop-primary"
+    },
+    {
+      "stage": "removed",
+      "records": null,
+      "slots": 0,
+      "rpc": false,
+      "protocolSame": true,
+      "action": "stop-primary"
+    }
+  ],
+  "pauseDisabledPreserved": true,
+  "expectedOfficial": [
+    "tg-evolve",
+    "tg-handoff",
+    "tg-kb-audit",
+    "tg-kb-init",
+    "tg-kb-sync",
+    "tg-pause",
+    "tg-repo-watch",
+    "tg-resume",
+    "tg-review",
+    "tg-skill-craft",
+    "tg-test-craft",
+    "tg-ui-craft"
+  ],
+  "official": [
+    {
+      "mode": "candidate",
+      "loaded": [
+        "auto"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "knowledge",
+      "loaded": [
+        "auto"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "freshness",
+      "loaded": [
+        "auto",
+        "lookup"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "cycle",
+      "loaded": [
+        "evolve",
+        "skill-craft",
+        "repo-watch"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "assurance",
+      "loaded": [
+        "review",
+        "test-craft",
+        "ui-craft"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    },
+    {
+      "mode": "continuity",
+      "loaded": [
+        "pause",
+        "resume",
+        "handoff"
+      ],
+      "unmounted": 0,
+      "final": 0,
+      "idleCalls": 0
+    }
+  ],
+  "desktopFaults": {
+    "level": "desktop-bundled-host",
+    "provider": "offline",
+    "approval": "scripted",
+    "rows": [
+      {
+        "boundary": "control",
+        "status": "PASS",
+        "cleaned": true,
+        "creates": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "resumes": 1,
+        "state": "committed",
+        "commits": 1
+      },
+      {
+        "boundary": "B08",
+        "status": "PASS",
+        "cleaned": true,
+        "creates": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "resumes": 0,
+        "state": "issued",
+        "commits": 1
+      },
+      {
+        "boundary": "B08-flush",
+        "status": "PASS",
+        "cleaned": true,
+        "creates": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "resumes": 1,
+        "state": "committed",
+        "commits": 1
+      },
+      {
+        "boundary": "B09",
+        "status": "PASS",
+        "cleaned": true,
+        "creates": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "resumes": 1,
+        "state": "committed",
+        "commits": 1
+      },
+      {
+        "boundary": "B04",
+        "status": "PASS",
+        "cleaned": true,
+        "commits": 0,
+        "spent": true
+      }
+    ]
+  },
+  "unsignedEnterpriseRejected": true,
+  "negative": {
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "build": "e8a1bcbb16c5287f88b2e3fb68ae95d268844d0e4ea153085b0830b0abf407b4",
+    "refused": [
+      "enterprise-as-open",
+      "wrong-pin",
+      "same-build-root",
+      "same-archive",
+      "missing-stress",
+      "old-build",
+      "unrestored",
+      "missing-cell",
+      "false-physical",
+      "lost-record",
+      "still-mounted",
+      "host-swap",
+      "approval-by-count",
+      "missing-skill",
+      "assisted",
+      "late-exit",
+      "short-cold",
+      "assisted-cold"
+    ],
+    "restored": true,
+    "release": false
+  },
+  "offlineSignatures": {
+    "verified": true,
+    "scope": "offline-update",
+    "channel": "stable",
+    "current": "0.2.0-rc.3",
+    "version": "0.3.0",
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "expiresAt": 1798540828405,
+    "release": false,
+    "ephemeral": true,
+    "duplicateRejected": true,
+    "invalidChannelRejected": true,
+    "rcAlsoAccepted": true,
+    "replayRejected": true,
+    "controllerBuilt": true,
+    "production": false,
+    "clean": true
+  },
+  "offlineUpdate": {
+    "build": "e8a1bcbb16c5287f88b2e3fb68ae95d268844d0e4ea153085b0830b0abf407b4",
+    "artifact": "bd2139a14fa9b4c896e432c6c8b256b2997a228b914df31e57ef30b6c7d64bbb",
+    "version": "0.3.0",
+    "results": [
+      {
+        "scenario": "success",
+        "one": {
+          "step": "first",
+          "status": "updated",
+          "installed": "0.3.0",
+          "changes": [
+            "remove",
+            "0.3.0"
+          ],
+          "requests": 3,
+          "ready": "0.3.0"
+        },
+        "two": {
+          "step": "second",
+          "status": "current",
+          "installed": "0.3.0",
+          "changes": [],
+          "requests": 1,
+          "ready": "0.3.0"
+        },
+        "sentinels": 5,
+        "clean": true
+      },
+      {
+        "scenario": "lost",
+        "one": {
+          "step": "first",
+          "status": "rolled-back",
+          "installed": "0.2.0-rc.3",
+          "changes": [
+            "remove",
+            "0.3.0",
+            "remove",
+            "0.2.0-rc.3"
+          ],
+          "requests": 6,
+          "ready": "0.2.0-rc.3"
+        },
+        "two": {
+          "step": "second",
+          "status": "current",
+          "installed": "0.2.0-rc.3",
+          "changes": [],
+          "requests": 1,
+          "ready": "0.2.0-rc.3"
+        },
+        "sentinels": 5,
+        "clean": true
+      },
+      {
+        "scenario": "interrupt",
+        "one": {
+          "step": "first",
+          "changes": [
+            "remove"
+          ],
+          "installed": null,
+          "requests": 3,
+          "interrupted": true
+        },
+        "two": {
+          "step": "second",
+          "status": "rolled-back",
+          "installed": "0.2.0-rc.3",
+          "changes": [
+            "0.2.0-rc.3"
+          ],
+          "requests": 0,
+          "ready": "0.2.0-rc.3"
+        },
+        "sentinels": 5,
+        "clean": true
+      }
+    ],
+    "offline": true,
+    "ephemeral": true,
+    "release": false
+  },
+  "extraHashes": {
+    "open.json": "e3488a3b8667467ba2817f9d1b4d3476427d60f48bb9ba05860b6ddbf072cbbd",
+    "deployment.json": "fc89751372cab4815a37156af64ea429df74a2da236136019e87fd28f82f95ac",
+    "negative.json": "cad76d72905ec9dfa20bbbe57373ab5824e82065230ab4e57d1de983c53a53b1",
+    "upgrade.json": "d02d232e0f8daf7ec836f08481e85a90eeddd512118dec84ccaea61a86c40b7b",
+    "attachment.json": "88d26e2907fa82d72f6e54fb9b5fa12195372a09a8b11bde4f90e5b757c4ea7b",
+    "update.json": "b48a7021375b22865a797140301a66d54085929faef6f3c6c59637b58f3f0002",
+    "desktop.json": "067b3686e1be2e9f208a69749a628992b591c2480f8b75e0b61577c4ac1ac9f5",
+    "clean-install.json": "75f375f2c40113bf0be28cafb13f9bb9b8e84b19f53d3e823573c78d34a7724d",
+    "enterprise.err": "3fed235421e20e8b9de5bd420284b0e7bd78617367c80b69c9a77731618235c1",
+    "soak.jsonl": "829e5c5e98344e9e3958524f8bbceb3b47f81b8d59c4267df2e72b431fa0aa99",
+    "cold.jsonl": "55efe0fd8644f67e97dcf3af32cbb7bd2075b838b4c46c4fbed5f1a5006f8f31",
+    "candidate.json": "1b6acd0bc0a4f6bd8353fa067779b4e70c7e6983b3b08dca876ef9925b218fe6",
+    "knowledge.json": "da3eac54cfe41cb12a832e69ef952498fd6f0ea370dec012f730b920ccd13c18",
+    "freshness.json": "8940d8fd3a1b1db977ae3a11b8234cd915c859b06d6c6c85288b88541ee4ed2c",
+    "cycle.json": "149b7dee26b7cd01111ca8d589de5b5c617ce037027e774b85cb8b29d1ae2b4f",
+    "assurance.json": "4ac4d50a8bf709e5d2c0d1610ba2d791695bb2085ba9e19e10174f67e0fe4ad1",
+    "continuity.json": "b0b8c71b3cb9935ea2019f7765348ec38d50e7030898a504d35630ea610bff63"
+  }
+}

@@ -48,13 +48,13 @@ function resultDigest({value}) {
   return digest([value.exitCode,value.stdout.text,value.stderr.text]);
 }
 
-export function createLearning(ctx,{store,dshHome,review,logger,tracker,onStep}) {
+export function createLearning(ctx,{store,dshHome,review,logger,tracker,onStep,fence}) {
   const active = new WeakMap(), calls = new WeakMap(), pending = new Set();
   const lifetime = new AbortController();
   const tails = new Map();
   const enabled = () => !lifetime.signal.aborted && !store?.readOnly && getMemorySettings(store).enabled !== false;
   const current = state => enabled() && active.get(state.session) === state
-    && state.turn === tracker.getActiveTurn(state.session)
+    && state.turn === tracker.getActiveTurn(state.session) && (!state.fence || state.fence())
     && state.root === local(ctx,state.session) && state.identity === sourceRoot({workspaceRoot:state.root});
   const forExec = exec => {
     const session = exec?.agent?.session ?? exec?.session ?? service(ctx,'sessions')?.get?.(exec?.sessionId);
@@ -72,7 +72,7 @@ export function createLearning(ctx,{store,dshHome,review,logger,tracker,onStep})
       const turn = entry.data?.turn;
       if (!enabled() || !Number.isSafeInteger(turn) || turn<0) return;
       const root = local(ctx,session);
-      if (root) active.set(session,{ session,root,turn,identity:sourceRoot({workspaceRoot:root}),
+      if (root) active.set(session,{ session,root,turn,fence:fence?.(session,root),identity:sourceRoot({workspaceRoot:root}),
         tests:new Map(), attempts:new Map(), running:new Set(), overlap:new Set(), seen:new Set(), save:'', sealed:false });
       return;
     }
@@ -189,6 +189,7 @@ export function createLearning(ctx,{store,dshHome,review,logger,tracker,onStep})
           result = await review.remember({workspaceRoot,identity,...intent,check,
             source:(correction?'用户纠正':'用户偏好')+' · '+digest([event,version])},abort);
         }
+        if (!check()) return;
         rows.unshift({event,scope,version,result});
         rows.length = Math.min(rows.length,1024);
         commit();
@@ -200,10 +201,18 @@ export function createLearning(ctx,{store,dshHome,review,logger,tracker,onStep})
       // 无工程任务编号时用同会话标识约束独立性，另用用户事件保留跨轮观测。
       const step={workspaceRoot,check,taskRef:digest([event,command]),runRef:digest([identity,state.session.id,command]),
         sourceEventRef:digest([event,chain.failed,chain.callId]),command,...chain};
-      await review.recordStep(step,abort);
-      if (onStep && check() && !state.ambiguous) await onStep({...step,session:state.session,
-        taskRef:chain.bound??step.taskRef,attempts:state.attempts.get(command),
-        messageId:state.messageId,textDigest:state.version},abort);
+      // A locked proposal ledger must not suppress a failed trial. Never count success
+      // when collection was incomplete. Keep other commands in the turn independent.
+      let recorded=false;
+      try { await review.recordStep(step,abort); recorded=true; }
+      catch { safe(()=>logger?.warn?.('[tiangong] Test observation unavailable.'))(); }
+      const attempts=state.attempts.get(command);
+      if (onStep && check() && !state.ambiguous && (recorded || attempts!==1 || chain.outcome==='failure')) {
+        try {
+          await onStep({...step,session:state.session,taskRef:chain.bound??step.taskRef,attempts,
+            messageId:state.messageId,textDigest:state.version},abort);
+        } catch { safe(()=>logger?.warn?.('[tiangong] Trial observation unavailable.'))(); }
+      }
     }
   }
 

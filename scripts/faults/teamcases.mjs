@@ -99,7 +99,8 @@ async function child({ mode, action, target, variant, request, outside }) {
       createTask: async (parent, input) => host('create', { parent: parent.id, ...input }),
       updateTask: async (parent, input) => host('assign', { parent: parent.id, ...input }),
     },
-    jobs: { list: () => outside ? host('inventory') : [],
+    // The sentinel belongs to the lead. DSH never exposes that process to a child session.
+    jobs: { list: caller => outside && caller === lead.id ? host('inventory') : [],
       kill: () => rpc('forbidden-stop') },
   };
   const service = createCoordination(ctx, { ledgerFor: () => ledger, writable: () => true });

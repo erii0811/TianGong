@@ -32,6 +32,19 @@ export function staged(root) {
 
 export const indexVersion = index => digest(JSON.stringify(index));
 
+// Transient classifier input only. No pathspec, external diff driver, source text
+// or repository-supplied command reaches the model.
+export function stagedSignals(root,head,count) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) reject('conflict');
+  const bytes=git(root,['diff','--cached',head,'--no-color','--no-renames','--no-textconv',
+    '--no-ext-diff','--no-relative','--unified=0','--']);
+  const rows=new TextDecoder('utf8',{fatal:true}).decode(bytes).split('\n');
+  const hunks=rows.filter(line=>line.startsWith('@@ ')).length;
+  if (!hunks || rows.filter(line=>line.startsWith('diff --git ')).length!==count ||
+    rows.some(line=>line.startsWith('Binary files ') || line.startsWith('GIT binary patch'))) reject('conflict');
+  return {hunks,lines:rows.filter(line=>/^[-+]/.test(line)).map(line=>line.slice(1)).join('\n')};
+}
+
 // 范围来自暂存的真实文件，客户端没有传入任务图或自选验收状态的入口。
 export function indexScope(root, payload) {
   if (payload.confirmed !== true || Object.keys(payload).some(k =>

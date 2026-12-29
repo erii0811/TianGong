@@ -1509,7 +1509,7 @@ export function UsageTab({
             'div',
             {
               className: 'tg-dsh-rangeGroup',
-              role: 'tablist',
+              role: 'group',
               'aria-label': t('usage.range.ariaLabel'),
             },
             USAGE_RANGES.map((rangeKey) => {
@@ -1519,9 +1519,8 @@ export function UsageTab({
                 {
                   key: rangeKey,
                   type: 'button',
-                  role: 'tab',
                   className: 'tg-dsh-rangeBtn',
-                  'aria-selected': active ? 'true' : 'false',
+                  'aria-pressed': active,
                   'data-active': active ? 'true' : 'false',
                   onClick: () => setRange(rangeKey),
                 },

@@ -50,6 +50,15 @@ function fixture(t,onStep) {
   return {root,home,service,store,review,start,learn,list,view,decide};
 }
 
+test('官方 P4 提案库写入失败仍通知试用失败，不能登记未经核实的成功',async t=>{
+  const counts=[];
+  const f=fixture(t,step=>counts.push([step.outcome,step.attempts]));
+  f.review.recordStep=async()=>{throw new Error('locked');};
+  const first=f.start('核对测试报告');first.testRun('a',1);await first.stop();
+  const second=f.start('复查测试结果');second.testRun('b',0);await second.stop();
+  assert.deepEqual(counts,[['failure',1]]);
+});
+
 test('P3 真实用户来源绑定内容和版本，撤销后重投原事件不得复活',async t=>{
   const {start,list,view,decide,home}=fixture(t);
   const turn=start(remember,'same');

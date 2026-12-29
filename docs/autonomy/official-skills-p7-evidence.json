@@ -1,0 +1,3718 @@
+{
+  "phase": "P7",
+  "date": "2026-12-29",
+  "release": false,
+  "scope": "isolated Windows development",
+  "node": "v24.15.0",
+  "host": "Desktop 0.3.0-rc.1 x64",
+  "adapter": "offline deterministic",
+  "externalModelRequests": 0,
+  "rawSHA256": {
+    "entry.jsonl": "cf005855852e8266779b95280485a1f6293ba3c6e89ade307c13630d86b17598",
+    "old.log": "851de9a96c0ec85d80ad578c8f4ce04a9d2b9a878b9a8d900a493365a94e29c0",
+    "check.log": "87e776dec3e4ab2fdc9a679a8eb22cfeb025a7d130ad8b47de5739cea572d5e1",
+    "behaviors.json": "6dffed59b1312fbc8936fcbbcb5d25fcad80b5b53599dadf1cc84d0133e9e3af",
+    "faults.json": "af5c101733dfc63d629bcfaabeae36ae19f47bb52ab472b90094585bd2fa3629",
+    "faults2.json": "dbc6c78017a0c32600730b10d08a666f655ec1499dc72dc8f513cabdd49735e9",
+    "compare.json": "852e74367dc6902045b6ef9854dc30a50548932324c2bc1e90c84b366824f56b",
+    "compare-alt.json": "dd1ae5cf619637f095fd46c4c35047bcdf9df36758f034d8a9c6a802b9b30c31",
+    "desktop.json": "aff62bd7ce986142857f895904032fc7d2d4172a8ec88a0585b33df71288b688",
+    "relevance.json": "f73688383059497f74081abdca83baba6203db9231df61bd3adde3ab7c3b5d6f",
+    "upgrade.json": "f5b4f4b191d5f5e3c899317a31ea70890ecdd5eb6d4de7456eee5789d81e1fac",
+    "volumes.json": "8a1ce0542e3564b9bb74cec4f9c63cb01d321b7b6ff876d7f986cdfbff56ca78",
+    "stage.json": "d326f98cbd3b9809e4c7ae10362b4bc71714357e89c31c4a21d6679db530744c",
+    "entries.json": "55e9ac13f051658c5e5589344fcc535ab1cbdcdf681534228fb6910b4ffd96bd",
+    "session.json": "3c4ae51eebca0a06143bf7f1e09b911de2244f2c06ceeac16441aadd321aaa29",
+    "acl.json": "de9119fe355fbad3517dca25c5cce281f6b8b1c6ae949f8046a4293a2cc58ce6",
+    "sign.json": "15691dd26eceb1c14d238e2203aeff72bd5a51c0a3a586976dbe0c77750fa40d",
+    "soak.jsonl": "118a3392421a8e711051952ab2ce3897b14f3f8f234f1312537a69e62a248f40",
+    "cold.jsonl": "1612cc53e345a60401119acad889bd5b0c6fad9f9a660a984281f96fa4083cf8",
+    "p0.json": "4f4a24f6f1cc90a33fff9bd8badf58162e7ab527f0913142b77b3e44be804ca0",
+    "p1.json": "f902ddfca251caf41616553918d656d4b5ee8fdf6ee430e61ef03e07bce83017",
+    "p1b.json": "6246566df2231ebde89bf7cc17927bfb2b6509d7bad81f08955372b5b98593e6",
+    "p0b.json": "a0c2278a9be0816141e32431a464d50b9de4c047d4125b772b37f5ebed924c24",
+    "kb1.json": "91aa15ed55e046ad436ef70d317bc6f06362464886fa6741cb6510329d30715b",
+    "fresh1.json": "6d0d8c4a163a2d33e927d931383ade5f5428beb5f9da140d66a5a5449f554248",
+    "cycle1.json": "dbb3452e51d948acc7d6e2d5e145022da05a7a62e9a8613b7e36169781536422",
+    "assurance1.json": "177085163286ec3ffb10b90858f7021bcf6ee729115380481634aaf829c5a86c",
+    "controls.json": "0c9d08eaa2f7baa0a9fcd12e20da5a22c9dd959c93d73e0f101ba707af8570c5"
+  },
+  "build": {
+    "sourceCount": 300,
+    "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+    "host": "5205c3a772758a22cc1dbd69fa10a2640caec8c518a7b5e914a8a0229baa1fea",
+    "client": "af3639acce1c7dcea4609be69777d0221a0ce3d6f58c98fd1223f13ba5ccfce0",
+    "version": "0.3.0-rc.1",
+    "archiveBytes": 1264732,
+    "files": 157,
+    "skills": [
+      {
+        "path": "src/dsh/skills/official/evolve/SKILL.md",
+        "sha256": "2cbfcd16c9c9bf002418ec6c2aead56bd27b7ab642017928e8a595c5d56d33a0",
+        "bytes": 827
+      },
+      {
+        "path": "src/dsh/skills/official/handoff/SKILL.md",
+        "sha256": "afe97407ac49a472959f30830eece458714e314dbd36c81a9e367e5d5c02d2a6",
+        "bytes": 877
+      },
+      {
+        "path": "src/dsh/skills/official/kb-audit/SKILL.md",
+        "sha256": "80bd847adec4d129e12e8e94cefedf05d6cdc671af109633356a94d44460bb48",
+        "bytes": 998
+      },
+      {
+        "path": "src/dsh/skills/official/kb-init/SKILL.md",
+        "sha256": "211e2e3689d3e3c3a7f66028adc8e3d1e82da7c0d35f211dc7a658e37de6e7c0",
+        "bytes": 1521
+      },
+      {
+        "path": "src/dsh/skills/official/kb-sync/SKILL.md",
+        "sha256": "d5bc91855d7d545c49aa6b0c9d1e52181430694c2631cd114f59f55b40a2948d",
+        "bytes": 881
+      },
+      {
+        "path": "src/dsh/skills/official/pause/SKILL.md",
+        "sha256": "d0cda3042e3be3d4402214011de7f3a58fc22e12011093511bf652cebec3bdfd",
+        "bytes": 828
+      },
+      {
+        "path": "src/dsh/skills/official/repo-watch/SKILL.md",
+        "sha256": "2f66b98daac3237d578b5dc6e8864aa55b2cbd8c8045e84cdf95eee004b8a689",
+        "bytes": 979
+      },
+      {
+        "path": "src/dsh/skills/official/resume/SKILL.md",
+        "sha256": "b25c84d5ae8612c8ef1bc1a32a05798cfcd7e21588d8dde85dcd6634664ecc69",
+        "bytes": 851
+      },
+      {
+        "path": "src/dsh/skills/official/review/SKILL.md",
+        "sha256": "306aa5d2511e827c7d6cfd762fc25de870956887b27993e31ba2dd33b80d955a",
+        "bytes": 1173
+      },
+      {
+        "path": "src/dsh/skills/official/skill-craft/SKILL.md",
+        "sha256": "8897992b4abc95dc683ef618abe5f3d2dbbaa34ca986f4b82bfe28ac4f7d5602",
+        "bytes": 930
+      },
+      {
+        "path": "src/dsh/skills/official/test-craft/SKILL.md",
+        "sha256": "5b017aaedb1832a6901df8747e3dd14298de6f13fd2fa9b647540aaceb44a69f",
+        "bytes": 1844
+      },
+      {
+        "path": "src/dsh/skills/official/ui-craft/SKILL.md",
+        "sha256": "924f667522171bfa1c71392dd7dfac84beb07be2cbda79bdc5e4171da7b31a0a",
+        "bytes": 1229
+      }
+    ],
+    "fingerprint": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+    "independentCopyMatched": true,
+    "sameWindowsPrincipal": true,
+    "reference": {
+      "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+      "host": "532e2b6c1318a76f7b7e02b72f65796088d2915d8f2372d4cf56b62d3d7fc9a5",
+      "client": "ca5476380f3816d223e8caad46522acb34a4355dd4690ae11b29ecc651952c37",
+      "version": "0.2.0-rc.3"
+    },
+    "plan": {
+      "profile": "tiangong.dsh.deployment.v1",
+      "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+      "host": "5205c3a772758a22cc1dbd69fa10a2640caec8c518a7b5e914a8a0229baa1fea",
+      "client": "af3639acce1c7dcea4609be69777d0221a0ce3d6f58c98fd1223f13ba5ccfce0",
+      "version": "0.3.0-rc.1",
+      "build": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+      "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+      "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+      "platform": "win32",
+      "arch": "x64",
+      "gpuMode": "skip-dx12-info",
+      "args": [
+        "--disable-gpu-process-for-dx12-info-collection"
+      ]
+    }
+  },
+  "verification": {
+    "base": {
+      "logSHA256": "851de9a96c0ec85d80ad578c8f4ce04a9d2b9a878b9a8d900a493365a94e29c0",
+      "n": 860,
+      "casesSHA256": "92d4041884940ccec5ff290f514fcea5ab7742b24935d6094419dcf3e0c82c0d"
+    },
+    "rc": {
+      "logSHA256": "87e776dec3e4ab2fdc9a679a8eb22cfeb025a7d130ad8b47de5739cea572d5e1",
+      "n": 925,
+      "casesSHA256": "0cf5d436c77fe2ea3d66563f908876455e94cb4717690b5cd938ae6662ee33b9"
+    },
+    "added": [
+      "官方 P4 提案库写入失败仍通知试用失败，不能登记未经核实的成功",
+      "知识联合体检只在展开后查询，复核需二次确认，回读失败清除旧票",
+      "官方 P4 项目技能只读检查不提前启用，重试和同任务不增加使用成功",
+      "官方 P4 原始证据被淘汰或替换后撤回试用，重启不能恢复孤立的回放证书",
+      "官方 P4 跨会话重试曾失败的同一工程任务不充当新成功",
+      "P5 移除鉴权和新增界面行为按真实增删行归类。三项只读共用候选，拒绝传入回执、越权和跨工作区",
+      "P5 复核按同一基线跨候选编号排序，测试、HEAD、审批期限变化退回全量，旧证据不转移",
+      "P5 未暂存漂移、重新暂存和动态依赖均须提示，提示中不含作者意见、历史审查或测试状态",
+      "P4 新入口只读、逐项关闭，不允许伪造地址、采纳、手动试用或派生会话",
+      "P4 项目提炼只统计独立复发，未知不算采纳，不返回原件与全局记录",
+      "P4 六种流程额外留出集，空答、恒真、前缀误命中均不能通过",
+      "P4 来源比较只接受唯一登记与两端固定版本，错误来源、响应漂移、撤权和重复回执不交付",
+      "P4 请求丢失、重复投递或中途撤销时不重复联网，未决记录不当作已比较",
+      "P4 联网须核原始用户，伪造来源、合成消息、开关关闭和工作区漂移均不请求",
+      "官方目录只有轻量摘要，正文只在原生 get 按需提供，不获得工具权限",
+      "伪造定位符、同名替换、远程主机和取消请求不返回官方正文",
+      "禁用使旧目录失效，恢复后仍不能重放，重复卸载只清理一次",
+      "官方技能配置独立，旧设置可读，拒绝任意脚本路径和权限扩展",
+      "修改正文、超限文件和目录重定向不能通过校验",
+      "作业快照按会话归属去重，拒绝不一致状态及未知状态，不携带命令行",
+      "P6 暂停的只读审查不能在恢复时换为实现角色",
+      "收工时作业服务缺失或子会话盘点异常，必须保持未完成",
+      "P3 Git 同提交换分支、等长改写、暂存与删除，不把脏现场当作干净基线",
+      "P3 增量只读变动正文，移动唯一内容，重复文件不猜，待复核跨刷新保留",
+      "P3 体检定位断链、丢失章节、重复与冲突，不执行或回显资料，不建档",
+      "P3 工作台复核与撤销限当前版本、项目和操作，不复用旧确认，不修改冲突原件",
+      "P3 外源仅在授权项目隐藏，可恢复，重挂同名文件不沿用旧审批",
+      "P3 已关闭、取消、卸载和无效地图均不可写入，部分扫描不覆盖完整索引",
+      "P3 旧地图按需升级，审计不写，技能元数据与围栏不算业务规则",
+      "P3 联合体检汇合项目记忆、技能失败和待批纠正，只能回原流程裁决",
+      "P3 私有索引即使重算摘要也不能用伪造行号向模型注入正文",
+      "KB 三层按需加载，联合命中文档、规则、定义、调用和测试，未建档亦可查",
+      "KB 私有地图可重建，重复建档不改动手写地图，文件变更只在显式建档时落盘",
+      "KB 相同项目名、原路径重建、用户目录和禁用的记忆均隔离",
+      "KB 验证导航只返回允许的声明名，不把命令带入模型，忽略的清单不能绕过",
+      "KB 无中文词典别名的概念经文档符号关联，常见变量名不扩展为调用链",
+      "KB 只暴露安全指针，密钥、代码块命令、脚本、控制字符不会外泄",
+      "KB 忽略嵌套规则、目录链接、硬链接、子仓库、私有和依赖目录",
+      "KB 文件超限只给指针，结果有界，损坏的私有地图拒绝覆盖",
+      "KB 拒绝越权参数、远程会话、替换身份、过期请求和已禁用技能",
+      "KB 并发建档只接受一个，等待期间换根、取消或停用均不提交",
+      "KB Cordis 同名工具不覆盖，注销后旧句柄不能再查询",
+      "P7 有审计签名也要独立核对用例名单、真实收工状态与恢复结果",
+      "盲审拒绝继承历史、附加消息、旧回合终态和替换后的指派",
+      "P6 三项技能只读、无隐含授权，独立开关，原会话换代后旧回合失效",
+      "P6 已恢复并返回的任务不再被其历史暂停记录阻断接管",
+      "P6 原生创建期间重绑工作区，禁止提交新主，旧主保持冻结",
+      "P6 恢复必须等作业清空、主会话空闲并使用原断点",
+      "P6 已交接的原主会话不可通过自动学习或延迟测试回执写入",
+      "P6 已退休的子会话切换目录、缺少 agent 的旧主调用均拒绝",
+      "P6 种子会话或带父会话标识的根不能认领控制权",
+      "F13 接力前作业盘点阻断 running",
+      "F13 接力前作业盘点阻断 stopping",
+      "F13 接力前作业盘点阻断 failed-query",
+      "F13 接力前作业盘点阻断 unknown",
+      "后台作业未知或在途时保留候选并安全重试 running",
+      "后台作业未知或在途时保留候选并安全重试 stopping",
+      "后台作业未知或在途时保留候选并安全重试 unowned",
+      "后台作业未知或在途时保留候选并安全重试 missing",
+      "后台作业未知或在途时保留候选并安全重试 throws",
+      "后台作业未知或在途时保留候选并安全重试 async",
+      "后台作业未知或在途时保留候选并安全重试 invalid",
+      "后台作业未知或在途时保留候选并安全重试 freeze",
+      "后台作业未知或在途时保留候选并安全重试 removed",
+      "后台作业未知或在途时保留候选并安全重试 install-wait"
+    ],
+    "removed": [],
+    "environment": "dc8febf90a5dfc79c0cdf034290a04a467031a28bc01d73f7d5a0fb84571157a",
+    "wrapperSHA256": "04295da62fcc791ac88476ed1884e82b554eafd60c8d0d866ce7cc96499c4a42",
+    "soak": {
+      "source": "verified deployment",
+      "sha256": "118a3392421a8e711051952ab2ce3897b14f3f8f234f1312537a69e62a248f40",
+      "mounted": 23,
+      "disposed": 22,
+      "preexisting": 5,
+      "remaining": 5,
+      "nativeGpuCount": 3,
+      "maxLagMs": 28,
+      "noAssist": true,
+      "late": 0,
+      "runs": [
+        {
+          "primary": 1,
+          "killMs": 297092,
+          "exitMs": 297095,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "MDMDMDMDMDMDMDMDMDMDMDMDMDMDMDMDMDMDMDMDM"
+        },
+        {
+          "primary": 2,
+          "killMs": 20474,
+          "exitMs": 20474,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "MD"
+        },
+        {
+          "primary": 3,
+          "killMs": 19345,
+          "exitMs": 19345,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "DM"
+        }
+      ]
+    },
+    "cold": {
+      "source": "frozen build",
+      "sha256": "1612cc53e345a60401119acad889bd5b0c6fad9f9a660a984281f96fa4083cf8",
+      "mounted": 40,
+      "disposed": 20,
+      "preexisting": 5,
+      "remaining": 5,
+      "nativeGpuCount": 20,
+      "maxLagMs": 36,
+      "noAssist": true,
+      "late": 0,
+      "runs": [
+        {
+          "primary": 1,
+          "killMs": 29334,
+          "exitMs": 29338,
+          "gpuLagMs": [
+            26
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 2,
+          "killMs": 30224,
+          "exitMs": 30226,
+          "gpuLagMs": [
+            30
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 3,
+          "killMs": 29474,
+          "exitMs": 29489,
+          "gpuLagMs": [
+            26
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 4,
+          "killMs": 30278,
+          "exitMs": 30280,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 5,
+          "killMs": 28843,
+          "exitMs": 28847,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 6,
+          "killMs": 29764,
+          "exitMs": 29767,
+          "gpuLagMs": [
+            29
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 7,
+          "killMs": 29120,
+          "exitMs": 29123,
+          "gpuLagMs": [
+            28
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 8,
+          "killMs": 29752,
+          "exitMs": 29754,
+          "gpuLagMs": [
+            31
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 9,
+          "killMs": 29040,
+          "exitMs": 29043,
+          "gpuLagMs": [
+            33
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 10,
+          "killMs": 29580,
+          "exitMs": 29582,
+          "gpuLagMs": [
+            30
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 11,
+          "killMs": 29455,
+          "exitMs": 29461,
+          "gpuLagMs": [
+            25
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 12,
+          "killMs": 30053,
+          "exitMs": 30056,
+          "gpuLagMs": [
+            30
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 13,
+          "killMs": 30051,
+          "exitMs": 30061,
+          "gpuLagMs": [
+            36
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 14,
+          "killMs": 29872,
+          "exitMs": 29874,
+          "gpuLagMs": [
+            27
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 15,
+          "killMs": 29086,
+          "exitMs": 29087,
+          "gpuLagMs": [
+            29
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 16,
+          "killMs": 29549,
+          "exitMs": 29549,
+          "gpuLagMs": [
+            26
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 17,
+          "killMs": 29910,
+          "exitMs": 29914,
+          "gpuLagMs": [
+            26
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 18,
+          "killMs": 29747,
+          "exitMs": 29748,
+          "gpuLagMs": [
+            23
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 19,
+          "killMs": 30113,
+          "exitMs": 30115,
+          "gpuLagMs": [
+            21
+          ],
+          "states": "MDM"
+        },
+        {
+          "primary": 20,
+          "killMs": 30052,
+          "exitMs": 30057,
+          "gpuLagMs": [
+            26
+          ],
+          "states": "MDM"
+        }
+      ]
+    },
+    "production": false,
+    "release": false
+  },
+  "rollout": {
+    "arm": "rc",
+    "signature": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+    "episodes": [
+      {
+        "stage": "seed",
+        "key": "rc",
+        "before": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "after": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 1,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 904,
+        "protocolSame": true
+      },
+      {
+        "stage": "upgrade",
+        "key": "candidate",
+        "before": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "after": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 2,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 1323,
+        "protocolSame": true
+      },
+      {
+        "stage": "restart",
+        "key": "candidate",
+        "before": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "after": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 2,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 961,
+        "protocolSame": true
+      },
+      {
+        "stage": "rollback",
+        "key": "rc",
+        "before": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "after": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 2,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 1013,
+        "protocolSame": true
+      },
+      {
+        "stage": "rollback-restart",
+        "key": "rc",
+        "before": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "after": {
+          "artifact": "95c795905f8621d24ef143557de4e9e735e8bfc0cb304d47c2d831915ba5d434",
+          "version": "0.2.0-rc.3",
+          "tree": "1d66158f8c2956def3861c3f9764940f0201ea8b72caab9c5571647a9cc1d8c7",
+          "files": 133
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 2,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 1064,
+        "protocolSame": true
+      },
+      {
+        "stage": "reupgrade",
+        "key": "candidate",
+        "before": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "after": {
+          "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+          "version": "0.3.0-rc.1",
+          "tree": "b8b72988db61c8d0827063128ae36ad3045609058b404547e299ece3fe78ac8e",
+          "files": 157
+        },
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": 2,
+        "slots": 10,
+        "rpc": true,
+        "action": "stop-primary",
+        "idleObservedMs": 1007,
+        "protocolSame": true
+      },
+      {
+        "stage": "removed",
+        "key": null,
+        "before": null,
+        "after": null,
+        "events": [
+          "started",
+          "workspace-ready"
+        ],
+        "records": null,
+        "slots": 0,
+        "rpc": false,
+        "action": "stop-primary",
+        "idleObservedMs": 938,
+        "protocolSame": true
+      }
+    ],
+    "preexisting": 5,
+    "remaining": 5,
+    "pauseDisabledPreserved": true,
+    "clean": true,
+    "desktop": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+    "asar": "a9d03513bcd6028132cb9e8061715a0ffb42267d027aff42a4a87f4d1b38ced1",
+    "release": false
+  },
+  "probes": {
+    "p0": {
+      "mode": "baseline",
+      "calls": 4,
+      "auxiliary": 2,
+      "tools": [],
+      "phases": {
+        "irrelevant": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 18990,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 344
+        },
+        "auto": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19005,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 274
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 0,
+      "unmounted": 0,
+      "remounted": 0,
+      "final": 0,
+      "rssMiB": 277,
+      "peakMiB": 282
+    },
+    "p1": {
+      "mode": "candidate",
+      "calls": 10,
+      "auxiliary": 4,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 324
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21869,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24354,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 1,
+          "ms": 303
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24025,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 274
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21859,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 258
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 21620,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 263
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "unownedError": "JOB_CONTROLLER_UNAVAILABLE",
+      "inventory": {
+        "local": "running",
+        "hidden": "absent",
+        "afterCancel": "stopping",
+        "settled": 0
+      },
+      "shadow": true,
+      "restored": true,
+      "disposedJobs": 0,
+      "disabled": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "rssMiB": 282,
+      "peakMiB": 285
+    },
+    "p1b": {
+      "mode": "candidate",
+      "calls": 10,
+      "auxiliary": 4,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 329
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21869,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24354,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 1,
+          "ms": 307
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24025,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 282
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21859,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 254
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 21620,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 267
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "unownedError": "JOB_CONTROLLER_UNAVAILABLE",
+      "inventory": {
+        "local": "running",
+        "hidden": "absent",
+        "afterCancel": "stopping",
+        "settled": 0
+      },
+      "shadow": true,
+      "restored": true,
+      "disposedJobs": 0,
+      "disabled": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "rssMiB": 279,
+      "peakMiB": 283
+    },
+    "p0b": {
+      "mode": "baseline",
+      "calls": 4,
+      "auxiliary": 2,
+      "tools": [],
+      "phases": {
+        "irrelevant": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 18992,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 313
+        },
+        "auto": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 19007,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 270
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 0,
+      "unmounted": 0,
+      "remounted": 0,
+      "final": 0,
+      "rssMiB": 278,
+      "peakMiB": 283
+    },
+    "kb1": {
+      "mode": "knowledge",
+      "calls": 14,
+      "auxiliary": 5,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "memory_save",
+          "matched": false,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "auto",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "lookup",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 327
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21872,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24024,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 25245,
+              "skillTool": true
+            }
+          ],
+          "missing": [],
+          "verified": true,
+          "manual": 0,
+          "receipts": 0,
+          "ms": 528
+        },
+        "lookup": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21872,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 23175,
+              "skillTool": true
+            }
+          ],
+          "missing": [],
+          "verified": true,
+          "manual": 0,
+          "receipts": 0,
+          "ms": 352
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 23686,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 299
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21856,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 339
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 21620,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 271
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "memorySaved": true,
+      "disabled": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "toolResidual": false,
+      "rssMiB": 280,
+      "peakMiB": 282
+    },
+    "fresh1": {
+      "mode": "freshness",
+      "calls": 15,
+      "auxiliary": 5,
+      "tools": [
+        {
+          "phase": "auto",
+          "name": "memory_save",
+          "matched": false,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "auto",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "auto",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "lookup",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "lookup",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 342
+        },
+        "auto": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21860,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 23375,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24640,
+              "skillTool": true
+            }
+          ],
+          "missing": [],
+          "verified": true,
+          "manual": 0,
+          "receipts": 0,
+          "ms": 451
+        },
+        "lookup": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 23472,
+              "skillTool": true
+            },
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 24877,
+              "skillTool": true
+            }
+          ],
+          "missing": [],
+          "verified": true,
+          "manual": 0,
+          "receipts": 0,
+          "ms": 342
+        },
+        "manual": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": true,
+              "bytes": 23154,
+              "skillTool": true
+            }
+          ],
+          "manual": 1,
+          "receipts": 0,
+          "ms": 283
+        },
+        "forged": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21857,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 268
+        },
+        "disabled": {
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": false,
+              "body": false,
+              "bytes": 21363,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 298
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "memorySaved": true,
+      "syncMounted": 1,
+      "review": true,
+      "disabled": 0,
+      "disabledSync": 0,
+      "disabledAfterReload": 0,
+      "enabled": 1,
+      "enabledSync": 1,
+      "unmounted": 0,
+      "remounted": 1,
+      "final": 0,
+      "syncFinal": 0,
+      "toolResidual": false,
+      "rssMiB": 286,
+      "peakMiB": 288
+    },
+    "cycle1": {
+      "mode": "cycle",
+      "calls": 26,
+      "auxiliary": 4,
+      "tools": [
+        {
+          "phase": "control",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "independent",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "use1",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "use2",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "retry",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 1,
+          "complete": true,
+          "failedTests": true,
+          "passedTests": false,
+          "body": false
+        },
+        {
+          "phase": "retry",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "evolve",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "evolve",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "skill-craft",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "skill-craft",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "repo-watch",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "repo-watch",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 329
+        },
+        "control": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": false
+        },
+        "independent": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": false
+        },
+        "use1": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": true
+        },
+        "use2": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": true
+        },
+        "retry": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": true
+        },
+        "comparison": {
+          "requests": 1,
+          "results": [],
+          "notice": false
+        },
+        "evolve": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "skill-craft": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "repo-watch": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "catalog": [
+        "tg-evolve",
+        "tg-handoff",
+        "tg-kb-audit",
+        "tg-kb-init",
+        "tg-kb-sync",
+        "tg-pause",
+        "tg-repo-watch",
+        "tg-resume",
+        "tg-review",
+        "tg-skill-craft",
+        "tg-test-craft",
+        "tg-ui-craft"
+      ],
+      "idle": {
+        "wait": 15323,
+        "calls": 0,
+        "mounted": true,
+        "global": false,
+        "model": false
+      },
+      "restored": {
+        "ms": 15303,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "upgrade": {
+        "ms": 15268,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "withdrawn": true,
+      "rollback": {
+        "ms": 15258,
+        "extraCalls": 0,
+        "matched": true
+      },
+      "disabled": 9,
+      "enabled": 12,
+      "unmounted": 0,
+      "remounted": 12,
+      "final": 0,
+      "toolResidual": false,
+      "peakMiB": 281
+    },
+    "assurance1": {
+      "mode": "assurance",
+      "calls": 18,
+      "auxiliary": 2,
+      "tools": [
+        {
+          "phase": "off",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": false,
+          "body": false
+        },
+        {
+          "phase": "test",
+          "name": "pwsh",
+          "matched": true,
+          "success": true,
+          "exitCode": 0,
+          "complete": true,
+          "failedTests": false,
+          "passedTests": true,
+          "body": false
+        },
+        {
+          "phase": "review",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "review",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "test-craft",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "test-craft",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "ui-craft",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "ui-craft",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "changed",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21854,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 990
+        },
+        "off": {
+          "requests": 2,
+          "results": [
+            false
+          ],
+          "notice": false
+        },
+        "test": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": false
+        },
+        "review": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "test-craft": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "ui-craft": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "changed": {
+          "requests": 2,
+          "results": [
+            true
+          ],
+          "notice": false
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "catalog": [
+        "tg-evolve",
+        "tg-handoff",
+        "tg-kb-audit",
+        "tg-kb-init",
+        "tg-kb-sync",
+        "tg-pause",
+        "tg-repo-watch",
+        "tg-resume",
+        "tg-review",
+        "tg-skill-craft",
+        "tg-test-craft",
+        "tg-ui-craft"
+      ],
+      "prepare": 12,
+      "disabled": 9,
+      "rejected": true,
+      "enabled": 12,
+      "current": true,
+      "stale": true,
+      "unmounted": 0,
+      "remounted": 12,
+      "final": 0,
+      "toolResidual": false,
+      "peakMiB": 282
+    },
+    "controls": {
+      "mode": "continuity",
+      "calls": 16,
+      "auxiliary": 2,
+      "tools": [
+        {
+          "phase": "off",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": false,
+          "body": false
+        },
+        {
+          "phase": "pause",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "pause",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "resume",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "resume",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "handoff",
+          "name": "skill",
+          "matched": true,
+          "success": true,
+          "body": true
+        },
+        {
+          "phase": "handoff",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": true,
+          "body": false
+        },
+        {
+          "phase": "oldOwner",
+          "name": "project_knowledge",
+          "matched": true,
+          "success": false,
+          "body": false
+        }
+      ],
+      "phases": {
+        "irrelevant": {
+          "provider": "tiangong-official",
+          "summaryOnly": true,
+          "turn": [
+            {
+              "catalog": true,
+              "body": false,
+              "bytes": 21856,
+              "skillTool": true
+            }
+          ],
+          "manual": 0,
+          "receipts": 0,
+          "ms": 327
+        },
+        "off": {
+          "requests": 2,
+          "results": [
+            false
+          ],
+          "notice": false
+        },
+        "pause": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "resume": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "handoff": {
+          "requests": 3,
+          "results": [
+            true,
+            true
+          ],
+          "notice": false,
+          "missing": []
+        },
+        "oldOwner": {
+          "requests": 2,
+          "results": [
+            false
+          ],
+          "notice": false
+        }
+      },
+      "jobs": true,
+      "idleCalls": 0,
+      "mounted": 1,
+      "catalog": [
+        "tg-evolve",
+        "tg-handoff",
+        "tg-kb-audit",
+        "tg-kb-init",
+        "tg-kb-sync",
+        "tg-pause",
+        "tg-repo-watch",
+        "tg-resume",
+        "tg-review",
+        "tg-skill-craft",
+        "tg-test-craft",
+        "tg-ui-craft"
+      ],
+      "disabled": 9,
+      "rejected": true,
+      "enabled": 12,
+      "fenced": true,
+      "unmounted": 0,
+      "remounted": 12,
+      "final": 0,
+      "toolResidual": false,
+      "peakMiB": 284,
+      "transitions": [
+        {
+          "action": "freeze",
+          "phase": "paused",
+          "generation": 1,
+          "checkpoint": true,
+          "ownerChanged": false
+        },
+        {
+          "action": "restore",
+          "phase": "running",
+          "generation": 2,
+          "checkpoint": false,
+          "ownerChanged": false
+        },
+        {
+          "action": "freeze",
+          "phase": "paused",
+          "generation": 2,
+          "checkpoint": true,
+          "ownerChanged": false
+        },
+        {
+          "action": "transfer",
+          "phase": "running",
+          "generation": 3,
+          "checkpoint": false,
+          "ownerChanged": true
+        }
+      ]
+    }
+  },
+  "compared": [
+    {
+      "stable": true,
+      "sources": {
+        "rc": {
+          "version": "0.2.0-rc.3",
+          "srcFiles": 119,
+          "srcDigest": "161e4e4188766cfb46e3080744d4d98697db57ace894497ef71d6f398a7f2110"
+        },
+        "candidate": {
+          "version": "0.3.0-rc.1",
+          "srcFiles": 143,
+          "srcDigest": "c00593b83fb72e87c57cca1ec868b204b43e9519d0eb96600c458e827fd0909c"
+        }
+      },
+      "alternate": false,
+      "scriptSha256": "d04f7dba1ad28995fc752c47a6eedd0f3ff1a774e44eb3e8c116e6243f9be9f2",
+      "results": [
+        {
+          "round": 1,
+          "group": "rc",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 313,
+          "maxRssAtEnd": 87195648
+        },
+        {
+          "round": 1,
+          "group": "candidate",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 341,
+          "maxRssAtEnd": 88076288
+        },
+        {
+          "round": 1,
+          "group": "rc",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 421,
+          "maxRssAtEnd": 87654400
+        },
+        {
+          "round": 1,
+          "group": "candidate",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 419,
+          "maxRssAtEnd": 88342528
+        },
+        {
+          "round": 2,
+          "group": "candidate",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 365,
+          "maxRssAtEnd": 87977984
+        },
+        {
+          "round": 2,
+          "group": "rc",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 345,
+          "maxRssAtEnd": 87371776
+        },
+        {
+          "round": 2,
+          "group": "candidate",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 400,
+          "maxRssAtEnd": 88215552
+        },
+        {
+          "round": 2,
+          "group": "rc",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 407,
+          "maxRssAtEnd": 87515136
+        }
+      ]
+    },
+    {
+      "stable": true,
+      "sources": {
+        "rc": {
+          "version": "0.2.0-rc.3",
+          "srcFiles": 119,
+          "srcDigest": "161e4e4188766cfb46e3080744d4d98697db57ace894497ef71d6f398a7f2110"
+        },
+        "candidate": {
+          "version": "0.3.0-rc.1",
+          "srcFiles": 143,
+          "srcDigest": "c00593b83fb72e87c57cca1ec868b204b43e9519d0eb96600c458e827fd0909c"
+        }
+      },
+      "alternate": true,
+      "scriptSha256": "d04f7dba1ad28995fc752c47a6eedd0f3ff1a774e44eb3e8c116e6243f9be9f2",
+      "results": [
+        {
+          "round": 1,
+          "group": "rc",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 332,
+          "maxRssAtEnd": 86892544
+        },
+        {
+          "round": 1,
+          "group": "candidate",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 379,
+          "maxRssAtEnd": 87965696
+        },
+        {
+          "round": 1,
+          "group": "rc",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 405,
+          "maxRssAtEnd": 87310336
+        },
+        {
+          "round": 1,
+          "group": "candidate",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 440,
+          "maxRssAtEnd": 88289280
+        },
+        {
+          "round": 2,
+          "group": "candidate",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 392,
+          "maxRssAtEnd": 88309760
+        },
+        {
+          "round": 2,
+          "group": "rc",
+          "mode": "zero",
+          "passed": 5,
+          "failed": [
+            "W3",
+            "W5"
+          ],
+          "manual": 0,
+          "confirmation": 0,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 371,
+          "maxRssAtEnd": 87486464
+        },
+        {
+          "round": 2,
+          "group": "candidate",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 397,
+          "maxRssAtEnd": 88379392
+        },
+        {
+          "round": 2,
+          "group": "rc",
+          "mode": "repair",
+          "passed": 7,
+          "failed": [],
+          "manual": 0,
+          "confirmation": 1,
+          "repeated": 0,
+          "registrationResidue": 0,
+          "elapsedMs": 429,
+          "maxRssAtEnd": 87793664
+        }
+      ]
+    }
+  ],
+  "ui": [
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "e320aff4b139a2d80fc18396d256cfc69967b99c581a9358608258c7540b6225",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "13fbc77f229f0e862614b15b23c02a7c6a7f838173ab785e3e60c136ce5d6eec"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "88e3dd693ddcb47c0d2af802fcba5a6e7eecc2dac567b353b11b5a642cbbf9cf"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "1097ce368b4b3b71889bbc5fa652fc6f74017fcf7b553e9d8e9dfa20c8f61986"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "f5057c097d25bf42d42c625da7cbe77cad3f40f66a444c6ffd05a88d5aecdf35"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "0aa27aae9a6dbf6b4463fb123208fec022efc14befa345bae05aaf42f527e1e7"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "a160537f2251027ceb537f04e43b6c2e24663936265d5c96560901bf2b822332"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "538d514dc5ec5db98a3b37816a82636cc3aeaeffeb7b6cd639db6b864d82109c"
+          }
+        ],
+        "management": [
+          {
+            "width": 1360,
+            "entries": 12,
+            "restored": true,
+            "audit": true,
+            "control": true
+          },
+          {
+            "width": 760,
+            "entries": 12
+          },
+          {
+            "width": 410,
+            "entries": 12
+          }
+        ],
+        "proposalLink": true,
+        "passed": true
+      }
+    },
+    {
+      "driver": "playwright-core 1.66.1",
+      "hostLogSha256": "e93f9d4d8b8c62abfe6eeafd81968e5eef491c11d2c00e33269cab396e364325",
+      "evidenceProbe": {
+        "persistence": true,
+        "child": true,
+        "paired": true,
+        "numbered": true,
+        "meta": true,
+        "directLogged": false,
+        "loggedTest": true,
+        "assurance": true,
+        "candidate": "c0ef3080b794424e1418ca5bae09a0ebbb5c5acd290688e6996a1b24e4450614"
+      },
+      "proof": {
+        "review": null,
+        "read": 1,
+        "eligible": true,
+        "release": false
+      },
+      "acceptance": {
+        "accepted": true,
+        "release": false,
+        "distinctActors": true,
+        "passed": 1
+      },
+      "controls": [
+        {
+          "handoff": {
+            "accepted": 1,
+            "localOnly": 0,
+            "unfinished": 0,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        },
+        {
+          "projectControl": "freeze",
+          "phase": "paused"
+        },
+        {
+          "projectControl": "restore",
+          "phase": "running"
+        },
+        {
+          "handoff": {
+            "accepted": 0,
+            "localOnly": 1,
+            "unfinished": 1,
+            "inventory": "scoped"
+          }
+        },
+        {
+          "projectControl": "finish",
+          "phase": "closed"
+        },
+        {
+          "expiredOnReopen": true
+        },
+        {
+          "projectControl": "reopen",
+          "phase": "ready"
+        }
+      ],
+      "ui": {
+        "build": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+        "browser": "159.0.4402.78",
+        "errors": 0,
+        "keyboard": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "screens": [
+          {
+            "width": 1360,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "5f8c8656066f24f4fb6c1ae263655be4801b122e53d4d1513e2433952e129776"
+          },
+          {
+            "width": 1360,
+            "id": "engineering",
+            "violations": [],
+            "rules": 20,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "23aad7e20b51f07f79aa8e936e231690331549ca0a5872eca33b593aa8a2f9c4"
+          },
+          {
+            "width": 760,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "1d96cedd708c25c5bd2acbd3d1aaad3f88cb5f872986cb4a3f55e196a0396ac2"
+          },
+          {
+            "width": 760,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "847826fcd8619651683bd86b08fced268d80cbe7a9b66809819a8d2bf473ce90"
+          },
+          {
+            "width": 410,
+            "id": "review",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "a160537f2251027ceb537f04e43b6c2e24663936265d5c96560901bf2b822332"
+          },
+          {
+            "width": 410,
+            "id": "engineering",
+            "violations": [],
+            "rules": 19,
+            "tabContrast": 5.79,
+            "incomplete": [
+              "color-contrast"
+            ],
+            "overflow": 0,
+            "linked": true,
+            "sha256": "538d514dc5ec5db98a3b37816a82636cc3aeaeffeb7b6cd639db6b864d82109c"
+          }
+        ],
+        "management": [
+          {
+            "width": 1360,
+            "entries": 12,
+            "restored": true,
+            "audit": true,
+            "control": true
+          },
+          {
+            "width": 760,
+            "entries": 12
+          },
+          {
+            "width": 410,
+            "entries": 12
+          }
+        ],
+        "proposalLink": true,
+        "passed": true
+      }
+    }
+  ],
+  "firstUiAttempt": {
+    "build": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+    "browser": "159.0.4402.78",
+    "errors": 0,
+    "keyboard": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "screens": [],
+    "error": "TimeoutError",
+    "accepted": false
+  },
+  "desktopFaults": {
+    "runtime": {
+      "node": "v24.22.3",
+      "dsh": "0.3.0-rc.1"
+    },
+    "stable": true,
+    "rows": [
+      {
+        "boundary": "control",
+        "kind": "control",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "before": {
+          "state": "committed",
+          "generation": 3,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": false,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 26905
+      },
+      {
+        "boundary": "B08",
+        "kind": "uncertain",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "registered-before-create-return",
+        "before": {
+          "state": "issued",
+          "generation": 2,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 0,
+          "persisted": false,
+          "materialized": false
+        },
+        "generation": 2,
+        "state": "issued",
+        "effect": "uncertain",
+        "replays": 2,
+        "commits": 1,
+        "creates": 1,
+        "resumes": 0,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 22523
+      },
+      {
+        "boundary": "B08-flush",
+        "kind": "recover",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "registered-before-create-return",
+        "before": {
+          "state": "issued",
+          "generation": 2,
+          "sessions": 3,
+          "materializedAtRegistration": true
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 28585
+      },
+      {
+        "boundary": "B09",
+        "kind": "recover",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "transport": "ECONNRESET",
+        "barrier": "committed-before-http-headers",
+        "before": {
+          "state": "committed",
+          "generation": 3,
+          "sessions": 3,
+          "materializedAtRegistration": false
+        },
+        "interrupted": true,
+        "lookup": {
+          "listed": 1,
+          "persisted": true,
+          "materialized": true
+        },
+        "generation": 3,
+        "state": "committed",
+        "signedAck": true,
+        "replays": 2,
+        "childReads": 1,
+        "commits": 1,
+        "outcome": {
+          "closed": true,
+          "file": "e827d5959808ecde2c186371996d64c88b009cc7a86e86d8579aea0fc43095ad",
+          "spent": 1536,
+          "budget": {
+            "reserve": 3200,
+            "committed": 1536,
+            "available": 27264
+          },
+          "childReads": 1
+        },
+        "creates": 1,
+        "resumes": 1,
+        "oldAttempts": 2,
+        "forbiddenWrites": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 26919
+      },
+      {
+        "boundary": "B04",
+        "kind": "uncertain",
+        "status": "PASS",
+        "baselineWrites": 1,
+        "approval": {
+          "asked": 19,
+          "decided": 20
+        },
+        "interrupted": true,
+        "barrier": "spent-before-tool-body",
+        "commits": 0,
+        "spent": true,
+        "effect": "uncertain",
+        "unresolved": 2,
+        "repeatedApprovals": 0,
+        "signedLedger": true,
+        "cleaned": true,
+        "elapsedMs": 16188
+      }
+    ]
+  },
+  "regression": {
+    "check": [
+      "ℹ tests 925",
+      "ℹ pass 925",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "[verify:upstream] OK: 14 verbatim upstream files verified.",
+      "[verify:package] OK: @erii0811/tiangong-dsh@0.3.0-rc.1 (GPL-3.0-only) — 12 required files verified, 1074 aligned locale keys, lib/index.js (1544318 bytes) & lib/client.js (774229 bytes) clean."
+    ],
+    "behaviorCount": 217,
+    "verified": 217,
+    "behaviorIds": [
+      "A01",
+      "A02",
+      "A03",
+      "A04",
+      "A05",
+      "A06",
+      "A07",
+      "A08",
+      "A09",
+      "A10",
+      "A11",
+      "A12",
+      "A13",
+      "A14",
+      "A15",
+      "A16",
+      "A17",
+      "A18",
+      "A19",
+      "A20",
+      "A21",
+      "A22",
+      "M01",
+      "M02",
+      "M03",
+      "M04",
+      "M05",
+      "M06",
+      "M07",
+      "M08",
+      "M09",
+      "M10",
+      "M11",
+      "M12",
+      "M13",
+      "M14",
+      "M15",
+      "M16",
+      "C01",
+      "C02",
+      "C03",
+      "C04",
+      "C05",
+      "C06",
+      "C07",
+      "C08",
+      "C09",
+      "C10",
+      "C11",
+      "C12",
+      "C13",
+      "C14",
+      "C15",
+      "C16",
+      "C17",
+      "C18",
+      "C19",
+      "C20",
+      "C21",
+      "C22",
+      "C23",
+      "C24",
+      "C25",
+      "C26",
+      "C27",
+      "C28",
+      "C29",
+      "C30",
+      "C31",
+      "C32",
+      "C33",
+      "C34",
+      "C35",
+      "C36",
+      "C37",
+      "C38",
+      "C39",
+      "C40",
+      "E62",
+      "E51",
+      "E52",
+      "E53",
+      "E54",
+      "E55",
+      "E56",
+      "E57",
+      "E58",
+      "E59",
+      "E60",
+      "E61",
+      "G64",
+      "G63",
+      "G61",
+      "G62",
+      "G51",
+      "G52",
+      "G53",
+      "G54",
+      "G55",
+      "G56",
+      "G57",
+      "G58",
+      "G59",
+      "G59.2",
+      "G59.3",
+      "G60",
+      "G60.2",
+      "H57",
+      "H56",
+      "H53",
+      "H54",
+      "H55",
+      "H51",
+      "H52",
+      "P09",
+      "M66",
+      "M51",
+      "M52",
+      "M53",
+      "M54",
+      "M55",
+      "M56",
+      "M57",
+      "M58",
+      "M59",
+      "M60",
+      "M61",
+      "M62",
+      "M63",
+      "M64",
+      "M65",
+      "Q01",
+      "Q02",
+      "Q03",
+      "Q03.2",
+      "Q04",
+      "Q04.2",
+      "Q05",
+      "Q06",
+      "Q07",
+      "Q08",
+      "Q09",
+      "Q10",
+      "Q11",
+      "Q12",
+      "Q12.2",
+      "Q13",
+      "Q14",
+      "Q15",
+      "Q16",
+      "Q16.2",
+      "Q17",
+      "Q18",
+      "Q19",
+      "Q20",
+      "P01",
+      "P01.2",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P05.2",
+      "P06",
+      "P07",
+      "P08",
+      "P10",
+      "X01",
+      "X02",
+      "X03",
+      "X03.2",
+      "X04",
+      "X04.2",
+      "X05",
+      "X06",
+      "X07",
+      "X08",
+      "X09",
+      "X10",
+      "X11",
+      "X12",
+      "U01",
+      "U01.2",
+      "U01.3",
+      "U02",
+      "U03",
+      "U04",
+      "U04.2",
+      "U05",
+      "U06",
+      "U07",
+      "U08",
+      "U08.2",
+      "U09",
+      "U10",
+      "U11",
+      "U11.2",
+      "U12",
+      "U13",
+      "U14",
+      "U14.2",
+      "U15",
+      "U16",
+      "D01",
+      "D02",
+      "D03",
+      "D03.2",
+      "D03.3",
+      "D04",
+      "D05",
+      "D05.2",
+      "D06",
+      "D07",
+      "D07.2",
+      "D08",
+      "D08.2",
+      "D09",
+      "D10"
+    ],
+    "faults": {
+      "controls": 12,
+      "injections": 48,
+      "recover": 19,
+      "uncertain": 14,
+      "reject": 15
+    },
+    "cells": [
+      {
+        "caseId": "B01.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B01.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B01.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B01.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B01.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B02.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B02.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B02.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B02.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B02.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B03.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B03.1",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B03.2",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B03.3",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B03.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B04.0",
+        "observer": "proofcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B04.1",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B04.2",
+        "observer": "proofcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B04.3",
+        "observer": "proofcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B04.4",
+        "observer": "proofcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B05.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B05.1",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B05.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B05.3",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B05.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B06.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B06.1",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B06.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B06.3",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B06.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B07.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B07.1",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B07.2",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B07.3",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B07.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B08.0",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B08.1",
+        "observer": "relaycases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B08.2",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B08.3",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B08.4",
+        "observer": "relaycases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B09.0",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B09.1",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B09.2",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B09.3",
+        "observer": "relaycases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B09.4",
+        "observer": "relaycases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B10.0",
+        "observer": "teamcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B10.1",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B10.2",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B10.3",
+        "observer": "teamcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B10.4",
+        "observer": "teamcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B11.0",
+        "observer": "assetcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B11.1",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B11.2",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B11.3",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B11.4",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B12.0",
+        "observer": "assetcases",
+        "kind": "recover",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B12.1",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B12.2",
+        "observer": "assetcases",
+        "kind": "uncertain",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B12.3",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS"
+      },
+      {
+        "caseId": "B12.4",
+        "observer": "assetcases",
+        "kind": "reject",
+        "status": "PASS"
+      }
+    ],
+    "secondRunMatched": true,
+    "relevance": {
+      "correct": 18,
+      "count": 18,
+      "messages": 8,
+      "registrationsAfterStop": 0
+    }
+  },
+  "windows": {
+    "entry": {
+      "routes": [
+        {
+          "route": "managed",
+          "launchUtcMs": 1798533974301,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798533991218,
+          "gpuDelayMs": 24,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "managed-restart",
+          "launchUtcMs": 1798533992818,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798534008256,
+          "gpuDelayMs": 27,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "startup-copy",
+          "launchUtcMs": 1798534009867,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798534025256,
+          "gpuDelayMs": 25,
+          "updatedParameter": false,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        },
+        {
+          "route": "updated-argument",
+          "launchUtcMs": 1798534026889,
+          "deploymentVerified": true,
+          "journalAfterExit": true,
+          "exitUtcMs": 1798534042248,
+          "gpuDelayMs": 29,
+          "updatedParameter": true,
+          "shortcutVerified": true,
+          "observedFlag": true,
+          "workspaceReady": true,
+          "profileIsolated": true
+        }
+      ],
+      "entrySHA256": "d2ab967d7f0feecd735bb0a334b67b3438b00915768e3c09b412ce1c285b00cf",
+      "secondLaunchSingleOwner": true,
+      "repeat": {
+        "exitCode": 0,
+        "ownerRechecked": true,
+        "ownerArgsUnchanged": true,
+        "ownerManaged": true,
+        "activationObserved": false
+      },
+      "logonObserved": false,
+      "realUpdaterObserved": false,
+      "complete": true,
+      "production": false,
+      "release": false
+    },
+    "volumes": {
+      "signature": "7ef785494042ba8e0b1b4e7c31a751d69250654eac3d03560056a1fc8ae9c1f2",
+      "volumes": [
+        {
+          "disk": 0,
+          "bus": "NVMe",
+          "partition": 3,
+          "fs": "NTFS",
+          "offline": false,
+          "readOnly": false
+        },
+        {
+          "disk": 0,
+          "bus": "NVMe",
+          "partition": 5,
+          "fs": "NTFS",
+          "offline": false,
+          "readOnly": false
+        }
+      ],
+      "physical": false,
+      "rows": [
+        {
+          "id": "AB.both.control",
+          "stage": "both",
+          "mode": "control",
+          "nativeError": "EXDEV",
+          "outcome": "restored-once",
+          "clean": true
+        },
+        {
+          "id": "AB.backup.before",
+          "stage": "backup",
+          "mode": "before",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "AB.backup.after",
+          "stage": "backup",
+          "mode": "after",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "AB.backup.lost",
+          "stage": "backup",
+          "mode": "lost",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "AB.backup.race",
+          "stage": "backup",
+          "mode": "race",
+          "outcome": "manual-preserved",
+          "clean": true
+        },
+        {
+          "id": "AB.board.before",
+          "stage": "board",
+          "mode": "before",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "AB.board.after",
+          "stage": "board",
+          "mode": "after",
+          "outcome": "stale-rejected",
+          "clean": true
+        },
+        {
+          "id": "AB.board.lost",
+          "stage": "board",
+          "mode": "lost",
+          "outcome": "stale-rejected",
+          "clean": true
+        },
+        {
+          "id": "AB.board.race",
+          "stage": "board",
+          "mode": "race",
+          "outcome": "manual-preserved",
+          "clean": true
+        },
+        {
+          "id": "BA.both.control",
+          "stage": "both",
+          "mode": "control",
+          "nativeError": "EXDEV",
+          "outcome": "restored-once",
+          "clean": true
+        },
+        {
+          "id": "BA.backup.before",
+          "stage": "backup",
+          "mode": "before",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "BA.backup.after",
+          "stage": "backup",
+          "mode": "after",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "BA.backup.lost",
+          "stage": "backup",
+          "mode": "lost",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "BA.backup.race",
+          "stage": "backup",
+          "mode": "race",
+          "outcome": "manual-preserved",
+          "clean": true
+        },
+        {
+          "id": "BA.board.before",
+          "stage": "board",
+          "mode": "before",
+          "outcome": "retry-once",
+          "clean": true
+        },
+        {
+          "id": "BA.board.after",
+          "stage": "board",
+          "mode": "after",
+          "outcome": "stale-rejected",
+          "clean": true
+        },
+        {
+          "id": "BA.board.lost",
+          "stage": "board",
+          "mode": "lost",
+          "outcome": "stale-rejected",
+          "clean": true
+        },
+        {
+          "id": "BA.board.race",
+          "stage": "board",
+          "mode": "race",
+          "outcome": "manual-preserved",
+          "clean": true
+        }
+      ]
+    },
+    "acl": {
+      "ok": true,
+      "scope": "windows-acl-temporary-sample",
+      "limitation": "The same identity can change the sample ACL. Production isolation is unverified.",
+      "baselineReadWrite": true,
+      "readDenied": true,
+      "writeDenied": true,
+      "contentUnchanged": true,
+      "restoredReadWrite": true,
+      "cleaned": true,
+      "failedStage": null
+    },
+    "session": {
+      "observedAt": "2026-12-29T16:26:49.2161391+08:00",
+      "foregroundAvailable": true,
+      "readDesktop": true,
+      "readInput": true,
+      "sameDesktop": true,
+      "onDefault": true,
+      "inputOnDefault": true,
+      "release": false
+    },
+    "entries": {
+      "scope": "local-named-entries-only",
+      "folders": {
+        "DesktopDirectory": {
+          "examined": true,
+          "links": [
+            {
+              "target": true,
+              "arguments": false,
+              "workingDirectory": true,
+              "pinned": false
+            }
+          ]
+        },
+        "CommonDesktopDirectory": {
+          "examined": true,
+          "links": []
+        },
+        "Programs": {
+          "examined": true,
+          "links": [
+            {
+              "target": true,
+              "arguments": false,
+              "workingDirectory": true,
+              "pinned": false
+            }
+          ]
+        },
+        "CommonPrograms": {
+          "examined": true,
+          "links": []
+        },
+        "Startup": {
+          "examined": true,
+          "links": []
+        },
+        "CommonStartup": {
+          "examined": true,
+          "links": []
+        }
+      },
+      "runNamed": {
+        "HKCU": 0,
+        "HKLM": 0
+      },
+      "protocol": {
+        "registered": true,
+        "directDefault": true,
+        "directManaged": false
+      },
+      "exe": "73f88a9b5d75e915d3931f149205508e252cabd6782989115b10c2f9eeed9da5",
+      "exhaustive": false,
+      "activated": false,
+      "release": false
+    },
+    "shortcut": [
+      {
+        "shortcut": true,
+        "created": true,
+        "gpuMode": "skip-dx12-info",
+        "environment": "dc8febf90a5dfc79c0cdf034290a04a467031a28bc01d73f7d5a0fb84571157a",
+        "digest": "d2ab967d7f0feecd735bb0a334b67b3438b00915768e3c09b412ce1c285b00cf",
+        "pinned": false,
+        "activated": false,
+        "release": false
+      },
+      {
+        "shortcut": true,
+        "created": false,
+        "gpuMode": "skip-dx12-info",
+        "environment": "dc8febf90a5dfc79c0cdf034290a04a467031a28bc01d73f7d5a0fb84571157a",
+        "digest": "d2ab967d7f0feecd735bb0a334b67b3438b00915768e3c09b412ce1c285b00cf",
+        "pinned": true,
+        "activated": false,
+        "release": false
+      }
+    ]
+  },
+  "rehearsal": {
+    "rehearsalOnly": true,
+    "release": false,
+    "mode": "offline-protocol-replay",
+    "processes": 3,
+    "artifact": "607c2cb195d1278401c173faf9e8390e923efc18b66fbbd59996b6447371a90b",
+    "host": "5205c3a772758a22cc1dbd69fa10a2640caec8c518a7b5e914a8a0229baa1fea",
+    "client": "af3639acce1c7dcea4609be69777d0221a0ce3d6f58c98fd1223f13ba5ccfce0",
+    "exitSHA256": "46ebb0368bee58be413ef98295fce9968bf17b16c406d98f86a6724690642132",
+    "inventoryMatched": false,
+    "cycles": 20,
+    "gpuMode": "skip-dx12-info",
+    "cleanup": "historical-replay",
+    "syntheticGates": [
+      "entry",
+      "restart",
+      "failure",
+      "renderer",
+      "slots",
+      "theme",
+      "checks",
+      "permissions"
+    ],
+    "doubleSignatureVerified": true,
+    "productionRejected": true,
+    "artifactSwapRejected": true,
+    "signatureChangeRejected": true,
+    "evidenceChangeRejected": true,
+    "consumedOnce": true,
+    "replayRejected": true,
+    "revokedConsumptionRejected": true
+  },
+  "production": {
+    "physical": false,
+    "windowsEvents": 0,
+    "verifiedSignatures": 0,
+    "release": false
+  }
+}

@@ -2,8 +2,9 @@
 
 面向 **DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`)** 原生重写的天工插件包，提供双根目录 Markdown 记忆管理与按需召回、单会话/跨会话用量洞察与全文检索、账号余额与一次性预算提醒、事中安全围栏与非阻断命令纠偏，以及写隔离的工作区开发服务器管理能力。
 
-- **GitHub 预发布版** `0.2.0-rc.3`，仅供隔离验证，生产准入待核。
-- **自动更新** 本版提供[独立更新控制器与发布附件流程](docs/autonomy/UPDATE.md)。本次提供手动安装包，不含自动投放所需的双签声明。独立控制器需从本标签源码构建。
+- **稳定版** `0.3.0`，随包提供 12 项官方技能。[下载手动安装包与校验文件](https://github.com/erii0811/TianGong/releases/tag/dsh-v0.3.0)。
+- **发布标准** [普通开源发行与企业受管部署](docs/autonomy/RELEASE.md)分开验收。普通发行保留构建复核、实机与升级回滚，最终由维护者授权。手动安装包不会自动获得更新信任。
+- **自动更新** 详见[独立更新控制器与发布附件流程](docs/autonomy/UPDATE.md)。默认不接管当前安装，完成受管部署后可在天工设置中选择稳定版或 RC。
 - **许可证**：`GPL-3.0-only`（完整文本见 [LICENSE](LICENSE)）
 - **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），已同步至上游 **`v0.29.0`**（`upstream/main@a0df6c9`），仅零修改复用其与宿主无关的 **14 个**核心模块源码（见 [docs/REUSE.md](docs/REUSE.md)）。
 
@@ -13,7 +14,7 @@
 
 日常工程不需要建立计划。保留原生门禁、工程验收、暂停与接力、记忆复核和项目技能库。跨主会话接力需逐次确认，每个工程限一次。未启用无人值守派工或自动发布。
 
-高风险任务的实机证明绑定候选包和环境，缺少可信签发方时保持待验。真人批准一次低风险本地提交不改变工程验收和发布状态。详见仓库的[第七轮隔离预验](docs/reliability/ROUND-7.md)、[任务实机证明](docs/reliability/LIVE-PROOF.md)和[独立发行签认](docs/reliability/RELEASE-SIGNING.md)。
+高风险任务的实机证明绑定候选包和环境，缺少可信签发方时保持待验。真人批准一次低风险本地提交不改变工程验收和发布状态。详见仓库的[任务实机证明](docs/reliability/LIVE-PROOF.md)和[企业受管部署签认](docs/reliability/RELEASE-SIGNING.md)。
 
 此前功能及验证边界见[阶段二至四](docs/PHASES-2-4.md)、[阶段五至七](docs/PHASES-5-7.md)、[继承矩阵](docs/INHERITANCE.md)和[逐项验收依据](docs/ACCEPTANCE-106.md)。矩阵以 v1.10.1 为行为依据。
 

@@ -158,10 +158,11 @@ export function snapshot(root, tasks, command = '') {
     const tests = entriesFor(task.command);
     return tests ? { ...task, files: [...task.files, ...tests] } : task;
   });
+  const uncertain=new Set();
   const local = projectInputs(root, scopes, name => {
     if (hash(name) === '') reject('evidence-unavailable');
     return content.get(name) ?? null;
-  });
+  },uncertain);
   content.clear();
   function proof(task) {
     if (proofs.has(task.id)) return proofs.get(task.id);
@@ -180,11 +181,11 @@ export function snapshot(root, tasks, command = '') {
     return value;
   }
   for (const task of tasks) if (!command || command === task.command) proof(task);
-  return { files, proofs };
+  return { files, proofs, uncertain };
 }
 
 export function evaluate(root, data, now = Date.now()) {
-  const { files, proofs } = snapshot(root, data.tasks);
+  const { files, proofs, uncertain } = snapshot(root, data.tasks);
   const byId = new Map(data.tasks.map((task) => [task.id, task]));
   const rows = new Map();
   const receipts = data.runs.filter((item) => item.at).map((run) => ({
@@ -249,5 +250,5 @@ export function evaluate(root, data, now = Date.now()) {
     rows.set(id, row);
     return row;
   }
-  return { tasks: data.tasks.map(evaluateTask), receipts, files, proofs };
+  return { tasks: data.tasks.map(evaluateTask), receipts, files, proofs, uncertain };
 }

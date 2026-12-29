@@ -29,6 +29,7 @@ function summary(data, t) {
     ? date.toLocaleString(t('$locale') === 'zh' ? 'zh-CN' : 'en-US', { dateStyle: 'short', timeStyle: 'short' })
     : '—';
   return [
+    data.status === 'pending' && ['jobs','agents','unknown'].includes(data.waitingFor) && t('updates.wait.'+data.waitingFor),
     current && t('updates.current', { version: current }),
     target && t('updates.target', { version: target }),
     t('updates.lastCheck', { time }),

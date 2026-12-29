@@ -40,6 +40,7 @@ async function fixture(t) {
   const updates = [];
   let sequence = 0;
   const ctx = {
+    jobs: { list: () => [] },
     on, tools: { guard: fn => on('guard', fn) },
     agents: { list: () => [lead] },
     workingDirectory: { get: session => session.header.cwd },
@@ -225,6 +226,15 @@ test('F11 任务断点不允许改用另一根恢复', async t => {
   assert.equal(h.activations.length, 1);
 });
 
+test('P6 暂停的只读审查不能在恢复时换为实现角色', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch', { role: 'review' });
+  await h.act('freeze');
+  await h.act('restore');
+  await assert.rejects(h.act('resume', {role:'implement'}), error('conflict'));
+  assert.equal(h.activations.length,1);
+});
+
 test('F10 暂停恢复换代不重置同轮尝试上限，只有明确收工开新轮才重新计次', async t => {
   const h = await fixture(t);
   await h.act('dispatch');
@@ -374,6 +384,22 @@ test('F11/F13 重载后仍绑定原根、路由与原生任务版本，无安全
   assert.equal(h.activations.length, 1);
   const expired = { agent: h.activations[0].agent, name: 'edit', arguments: { file_path: 'source.js' } };
   await assert.rejects(h.hooks.get('tools/execute')(expired, () => assert.fail('旧子会话重新获权')), error('conflict'));
+});
+
+test('收工时作业服务缺失或子会话盘点异常，必须保持未完成', async t => {
+  const h = await fixture(t);
+  await h.act('dispatch');
+  h.activations[0].finish({ stopReason: 'completed' });
+  await turn();
+  for (const jobs of [undefined, { list: id => id === 'lead' ? [] : null }]) {
+    h.ctx.jobs = jobs;
+    const result = (await h.act('finish')).orchestration;
+    assert.equal(result.phase, 'pending');
+    assert.equal(result.report.unknownJobs, true);
+    assert.equal(result.report.inventoryComplete, false);
+  }
+  h.ctx.jobs = { list: () => [] };
+  assert.equal((await h.act('finish')).orchestration.phase, 'closed');
 });
 
 test('F14 收工清点与真实验收分开，不干预外部作业，明确开新轮次才可继续', async t => {

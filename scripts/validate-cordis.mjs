@@ -527,6 +527,11 @@ export function apply(ctx) {
               signal.removeEventListener('abort',cancel);
               await tester.dispose();
             }
+            const report=await ctx.tools.execute({agent:parent.agent,signal:AbortSignal.timeout(8000),
+              calls:[{type:'toolCall',id:randomUUID(),name:'project_knowledge',arguments:JSON.stringify({action:'review'})}]});
+            const summary=report.results[0]?.result?.value?.summary;
+            facts.assurance=!!(summary?.review && summary.test && !summary.release);
+            if (facts.assurance) facts.candidate=summary.candidate;
           }
         }
       } finally { writeFileSync(join(home, key + '.retested'), JSON.stringify(done), { flag: 'wx' }); }

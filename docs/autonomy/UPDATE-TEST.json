@@ -1,0 +1,171 @@
+{
+  "environment": "Windows / DSH Desktop 0.3.0-rc.1 CLI / isolated Web profile",
+  "recordedAt": "2026-12-29T11:51:12.9489018+08:00",
+  "production": false,
+  "signing": "ephemeral Ed25519 test pairs, offline assets",
+  "sourceSha256": {
+    "src/dsh/update/controller.mjs": "9c3870a41c69036126da73945df46c664bce44d7e5170bcbc515fae5e9785941",
+    "src/dsh/update/storage.mjs": "7b709f1df29dbcbe63d769ebd0aaad314cb621bb811b34b701b7101b6f7de752",
+    "src/dsh/update/feed.mjs": "feca74645f964fabe5c3ec93b2c3ef617ea980c13b4290ce1e0ef7757de6eac0",
+    "src/dsh/rpc/carrier.mjs": "9668885e27e0b0c1587666864b13fd4216c74b9ddf8312a9d87baf1c865e2945",
+    "src/dsh/guards/safety-guard.mjs": "a8a1eaf2284fa26640269ef675388693512d48658b3ee3ec39d71d52e778f206",
+    "src/dsh/host/index.mjs": "8feb9046d34cf2088aef86a0d140e909777d574b4ba45f3604ccf32795cc7382",
+    "src/dsh/dev-servers/supervisor.mjs": "3428f7d7a1e1fee147fefbf15f57436b7017f2f28b86823a3fef90eb17228192",
+    "src/dsh/client/panels/SettingsSection.js": "020c2bb78dff47d847dba367bd06f82232bdcc2f03be826101f60fe1ad440653",
+    "src/dsh/client/panels/Updates.js": "b48a16dc2bb3cd8538309028bcc3094ea6169db6a7887d7902c1ab06c878064a",
+    "scripts/build-updates.mjs": "c4b6034871923f3d77f79e7f0dbb091c5d875ae345da163b1ed437e127a4bcb5",
+    "scripts/prepare-update.mjs": "f46b746d792175824ef43654b96c6ddaeb6544ddb7b16268d481c372288beeaa",
+    "test/fixtures/update-release.mjs": "68b80846031ca33e7609b73ee71833637cd2709127f9b57691ab9ad0c8e061b8",
+    "test/update-feed.test.mjs": "8f6db00bc2ee412541942068eb04240b372caf191e2de13e5cbd1cb2c8538180",
+    "test/update-controller.test.mjs": "4b160494f57858780bbf59624bfa21e3e42592ff2d19481131a7251eb0665d87",
+    "test/update-ui.test.mjs": "decfe9c97af720bbfd5b1b3ef65fd229983386002ad3923e1f5090fa9698e594",
+    "locale/en-US.json": "42e4cbd24e605909a4b324baccca545f68aec8156a89ba132b7d84df669ced42",
+    "locale/zh-CN.json": "93b3d09c7b8f76152adbe99fa8098c5f80805c753a0cb832e5cc0f66a81a8dd7",
+    "package.json": "d112179a802aef696937289ee0d060d32a3238413ea94870c9817bf22dc2d089"
+  },
+  "fixtureSha256": {
+    "erii0811-tiangong-dsh-0.2.0-rc.2.tgz": "1634a86a70f16f5d7e85fbfdffabd7b14b4f44ce464a4f08fc7048e3788adb77",
+    "erii0811-tiangong-dsh-0.2.0-rc.9901.tgz": "6bd2aba82a3e96cea9d478841aab731fd4cfd0a5d0d1137ca19e26af6c6658e3",
+    "erii0811-tiangong-dsh-0.2.0-rc.9902.tgz": "2cd5a6e3aced4274d0f93994f9f837594a49cd10cbd1fabb9e39d3d7818c67a5"
+  },
+  "check": [
+    "ℹ tests 860",
+    "ℹ pass 860",
+    "ℹ fail 0",
+    "ℹ cancelled 0",
+    "ℹ skipped 0",
+    "[verify:upstream] OK: 14 verbatim upstream files verified.",
+    "[verify:package] OK: @erii0811/tiangong-dsh@0.2.0-rc.2 (GPL-3.0-only) — 12 required files verified, 997 aligned locale keys, lib/index.js (1443926 bytes) & lib/client.js (750785 bytes) clean."
+  ],
+  "discovery": [
+    {
+      "stage": "install",
+      "app": "failed",
+      "changed": false,
+      "error": "invalid-spec"
+    },
+    {
+      "stage": "install",
+      "app": "failed",
+      "changed": false,
+      "error": "already-installed"
+    }
+  ],
+  "switch": [
+    {
+      "remove": "applied"
+    },
+    {
+      "install": "applied",
+      "v": "0.2.0-rc.9901"
+    },
+    {
+      "remove": "applied"
+    },
+    {
+      "install": "applied",
+      "v": "0.2.0-rc.2"
+    },
+    {
+      "n": 9901,
+      "enabled": true,
+      "channel": "rc",
+      "status": "rolled-back",
+      "current": "0.2.0-rc.2",
+      "target": null,
+      "lastCheck": 1798516149479,
+      "installed": "0.2.0-rc.2",
+      "answers": [
+        {
+          "version": "0.2.0-rc.2",
+          "busy": false
+        }
+      ],
+      "requests": 3
+    },
+    {
+      "remove": "applied"
+    },
+    {
+      "install": "applied",
+      "v": "0.2.0-rc.9902"
+    },
+    {
+      "n": 9902,
+      "enabled": true,
+      "channel": "rc",
+      "status": "updated",
+      "current": "0.2.0-rc.9902",
+      "target": null,
+      "lastCheck": 1798516154736,
+      "installed": "0.2.0-rc.9902",
+      "answers": [
+        {
+          "version": "0.2.0-rc.9902",
+          "busy": false
+        }
+      ],
+      "requests": 6
+    }
+  ],
+  "interruption": [
+    {
+      "remove": "applied"
+    },
+    {
+      "exitDuring": "applying"
+    },
+    {
+      "install": "applied",
+      "v": "0.2.0-rc.2"
+    },
+    {
+      "n": 9901,
+      "enabled": true,
+      "channel": "rc",
+      "status": "rolled-back",
+      "current": "0.2.0-rc.2",
+      "target": null,
+      "lastCheck": 1798516163554,
+      "installed": "0.2.0-rc.2",
+      "answers": [
+        {
+          "version": "0.2.0-rc.2",
+          "busy": false
+        }
+      ],
+      "requests": 0
+    }
+  ],
+  "startup": [
+    {
+      "answers": [
+        {
+          "version": "0.2.0-rc.2",
+          "busy": false
+        }
+      ],
+      "installed": [
+        [
+          "@erii0811/tiangong-dsh",
+          true,
+          "0.2.0-rc.2"
+        ],
+        [
+          "@erii0811/tiangong-dsh-updates",
+          true,
+          "0.1.0"
+        ]
+      ],
+      "hasJournal": true
+    },
+    {
+      "checkingStarted": true,
+      "channel": "rc",
+      "enabled": true,
+      "pending": false,
+      "switching": false
+    }
+  ],
+  "unchangedCanaries": 5
+}

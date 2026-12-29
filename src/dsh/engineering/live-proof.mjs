@@ -14,7 +14,7 @@ const fields = (value,keys) => value && !Array.isArray(value) && typeof value===
   && Object.keys(value).length===keys.length && keys.every(k=>Object.hasOwn(value,k));
 const profile='tiangong.dsh.live.v2';
 const common=['entry','restart','failure','cleanup'];
-const suites={host:common,desktop:[...common,'renderer','slots','theme']};
+const suites={host:common,desktop:[...common,'renderer','slots','theme','keyboard','accessibility','responsive']};
 const installation=dirname(fileURLToPath(import.meta.url));
 
 // Always sample the actual installed build. The operator separately pins the
@@ -70,7 +70,7 @@ export function createLiveVerifier(home,config,build=installedBuild) {
       const {candidate,workspace,sources,review,test}=claim;
       const session=data.coordination;
       if (data.binding!==workspace || pin.workspace!==workspace || pin.task!==digest(task.id)
-        || (task.files.some(x=>/^src\/dsh\/client\//i.test(x)) && pin.scope!=='desktop')) return missing('scope');
+        || (task.files.some(x=>/^(?:src\/dsh\/client|locale)\//i.test(x.replaceAll('\\','/'))) && pin.scope!=='desktop')) return missing('scope');
       if (!review?.valid || !test?.valid || !session?.principal || !hex(candidate) || !hex(sources)
         || [review.actor,test.actor,session.principal,digest(session.owner??'')].includes(pin.principal)
         || !hex(review.actor) || !hex(test.actor) || !hex(session.principal)

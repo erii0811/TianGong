@@ -211,7 +211,7 @@ export function CollabPanel({ connection, t, data, refresh, busy: refreshing }) 
       const controls = record ? { taskId: id, child: record.child, lead: record.lead } : {};
       const control = name => action(name, controls, c('control.' + name, { id, lead: record.lead }));
       const canDispatch = info.complete && manual.includes(item.reason) && !unavailable && (selection.availableSlots || item.selected)
-        && (!paused || record.lead === lead);
+        && (!paused || (record.lead === lead && record.role===choice.role && record.model===model));
       const canClose = !completed && state === 'returned' && record.verified && task.status === 'verified'
         && record.receipt === task.receiptId;
       const reason = !info.complete ? 'scope' : item.reason;
@@ -237,6 +237,7 @@ export function CollabPanel({ connection, t, data, refresh, busy: refreshing }) 
           info.reviewFiles.length ? hint(c('review') + ' · ' + info.reviewFiles.join(', ')) : null,
           info.reusedFiles.length ? hint(t('engineering.reused') + ' · ' + info.reusedFiles.join(', ')) : null),
         record?.report ? h('p', { className: 'tg-dsh-workText' }, record.report) : null,
+        paused ? hint(c('resumeAs',{role:c('role.'+record.role),model:record.model})) : null,
         needsTest ? hint(task.canVerify ? c('verifyHint') : c('testHint', { command: task.command })) : null,
         row(offerDispatch
           ? action(paused ? 'resume' : 'dispatch', { ...route, taskId: id, binding: item.binding }, dispatchHint(id, item.estimatedTokens),
@@ -260,8 +261,13 @@ export function CollabPanel({ connection, t, data, refresh, busy: refreshing }) 
           chip(c('budgetLeft',{n:number(flow.budget.available),reserve:number(flow.budget.reserve)}))),
         flow.checkpoint ? hint(c('point',{at:new Date(flow.checkpoint.at).toLocaleString(),
           ids:flow.checkpoint.drift.join(', ')||'—'})) : null,
+        flow.control ? hint(c('inventoryNow',{...flow.control,jobs:flow.control.unknown?c('jobsUnknown'):flow.control.jobs,
+          owner:flow.owner??'—',operations:flow.unresolvedOperations})) : null,
+        flow.phase==='paused' && flow.control?.blockers.length ? hint(c('blockedTransfer',{
+          reasons:flow.control.blockers.map(key=>c('block.'+key)).join(' · ')})) : null,
         flow.report ? hint(c('report',{done:flow.report.done.join(', ')||'—',remaining:flow.report.unfinished.join(', ')||'—',
-          unknown:flow.report.unknown.length,local:flow.report.localOnly?.join(', ')||'—',jobs:flow.report.jobs.length})) : null,
+          unknown:flow.report.unknown.length,local:flow.report.localOnly?.join(', ')||'—',
+          jobs:flow.report.unknownJobs ? c('jobsUnknown') : flow.report.jobs.length})) : null,
         flow.board ? hint(c('boardNow',{path:flow.board.path,done:flow.board.done,pending:flow.board.pending})) : null,
         flow.checkpoint?.board ? hint(c('boardThen',{
           path:flow.checkpoint.board.path,done:flow.checkpoint.board.done,pending:flow.checkpoint.board.pending,
@@ -271,13 +277,14 @@ export function CollabPanel({ connection, t, data, refresh, busy: refreshing }) 
         flow.report?.inventory ? hint(c('inventory.'+flow.report.inventory.kind,flow.report.inventory)) : null,
         row(...(flow.phase==='closed'?['reopen']:flow.phase==='paused'?['restore','finish']:
           ['pending','transferring'].includes(flow.phase)?['finish']:['freeze','finish']).map(name=>
-          h(React.Fragment,{key:name},action(name,{lead},c('control.'+name),!lead || !!draft)))),
+          h(React.Fragment,{key:name},action(name,{lead,...(['restore','reopen'].includes(name) && {checkpoint:flow.checkpoint?.id})},
+            c('control.'+name),!lead || !!draft || (name==='restore' && flow.control?.canRestore===false))))),
         team && flow.transfer?.enabled ? action('transfer',{lead,enableTeam:true,checkpoint:flow.checkpoint.id},
           c('control.transfer'),lead!==flow.owner || !!draft) : null,
         flow.unresolvedOperations && ['pending','reconciling'].includes(flow.phase)
           ? action('reconcileOperations',{lead},c('control.reconcileOperations',{n:flow.unresolvedOperations}),lead!==flow.owner) : null,
         flow.transfer?.disposition==='uncertain' ? hint(c('uncertainTransfer',{target:flow.transfer.target})) : null,
-        team && (flow.phase==='transferring' || flow.transfer?.reconnect)
+        ((team && flow.phase==='transferring') || flow.transfer?.reconnect)
           ? action('reconcileTransfer',{lead:flow.owner,enableTeam:true,checkpoint:flow.transfer.checkpoint},
             c('control.reconcileTransfer'),!!draft) : null,
         flow.transfer?.state==='committed' ? hint(c('transferred',{target:flow.transfer.target}))
