@@ -1,17 +1,30 @@
 import { isAbsolute, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { registerTiangongRpc } from '../rpc/carrier.mjs';
 import { PACKAGE_NAME } from '../shared/constants.mjs';
-import { acquire, ensure, snapshot, stage } from './storage.mjs';
+import { acquire, ensure, primaryTree, snapshot, stage, verifyInstalled } from './storage.mjs';
 import { fetchUpdate } from './feed.mjs';
 import { jobInventory } from '../shared/job-inventory.mjs';
 
 const day = 86_400_000;
 const invalid = () => ({ ok: false, error: { code: 'tiangong/update-blocked', message: 'Update request blocked.' } });
-function matches(row, item) {
-  return row?.name === PACKAGE_NAME && row.source?.startsWith('link:') && isAbsolute(row.source.slice(5)) &&
-    resolve(row.source.slice(5)) === item.path && row.version === item.version &&
-    row.installed && row.removable && row.availability === 'profile' &&
-    !Object.keys(row.overrides ?? {}).length;
+function sourceId(row) {
+  ensure(row?.name === PACKAGE_NAME && row.installed && row.removable && row.availability === 'profile' &&
+    !Object.keys(row.overrides ?? {}).length && typeof row.source === 'string' &&
+    row.source.startsWith('file:') && isAbsolute(row.source.slice(5)) && row.source.endsWith('.tgz'));
+  // The original download can have moved. Never read, remove or reinstall from this path.
+  return createHash('sha256').update(resolve(row.source.slice(5))).digest('hex');
+}
+
+function matches(row, item, policy) {
+  if (row?.name !== PACKAGE_NAME || row.version !== item.version || !row.installed || !row.removable ||
+    row.availability !== 'profile' || Object.keys(row.overrides ?? {}).length) return false;
+  if (row.source?.startsWith('link:')) {
+    return isAbsolute(row.source.slice(5)) && resolve(row.source.slice(5)) === item.path;
+  }
+  if (!item.sourceId || policy.mode !== 'github' || sourceId(row) !== item.sourceId) return false;
+  verifyInstalled(policy.profile, item);
+  return true;
 }
 
 async function installed(manager) {
@@ -66,17 +79,40 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     if (next.switching && !state.switching) generation++;
     state = next;
   };
-  const view = () => ({ enabled: state.enabled, channel: state.channel, status, current,
+  const view = () => ({ enabled: state.enabled, channel: state.channel, status, current, mode: policy.mode ?? 'signed',
     ...(status === 'pending' && waitingFor ? { waitingFor } : {}),
     target: state.pending?.envelope.statement.version ?? null, lastCheck: state.lastCheck });
   const active = () => snapshot(policy, state.active);
   const trust = () => ({ current, channel: state.channel });
+  const fetchRelease = options => fetchUpdate({ ...trust(), ...options, mode: policy.mode,
+    keys: policy.keys, request, signal: stop.signal });
   const candidate = () => snapshot(policy, state.pending, trust());
   const ready = async item => {
     const row = await installed(manager);
-    ensure(matches(row, item) && row.enabled);
+    ensure(matches(row, item, policy) && row.enabled);
     return health(ctx, item.version);
   };
+
+  // Adopt only an unchanged native tarball installation. Retain an independently
+  // verified copy before the first removal, even if Downloads is later emptied.
+  async function bootstrap() {
+    const row = await installed(manager);
+    const id = sourceId(row);
+    ensure(row.enabled && typeof row.version === 'string');
+    primaryTree(policy.profile);
+    health(ctx, row.version);
+    current = row.version;
+    status = 'checking';
+    save({ lastCheck: Date.now(), retryAt: null });
+    const base = { current: '0.0.0-alpha.0', channel: 'rc' };
+    const result = await fetchRelease({ ...base, baseline: row.version });
+    stop.signal.throwIfAborted();
+    ensure(result && result.envelope.statement.version === row.version);
+    const ref = { ...stage(policy, result, base), sourceId: id };
+    await ready(snapshot(policy, ref));
+    stop.signal.throwIfAborted();
+    save({ active: ref });
+  }
   const install = async read => {
     ensure(!await installed(manager));
     const item = read();
@@ -95,12 +131,13 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     status = 'recovery';
     const old = active();
     const row = await installed(manager);
-    if (row && !matches(row, old)) {
+    const previous = row && matches(row, old, policy);
+    if (row && !previous) {
       const failed = snapshot(policy, state.pending);
-      ensure(matches(row, failed) && idle());
+      ensure(matches(row, failed, policy) && idle());
       await applied(manager.removeBundle(PACKAGE_NAME));
     }
-    if (!row || !matches(row, old)) {
+    if (!previous) {
       await install(active);
     }
     await ready(active());
@@ -114,9 +151,21 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     status = 'rolled-back';
   }
 
-  async function applyPending() {
+  async function applyPending(recheck) {
     status = 'pending';
     if (!idle() || !await ready(active()) || !idle()) return;
+    if (recheck && policy.mode === 'github') {
+      if (limited()) { status = 'limited'; return; }
+      status = 'checking';
+      const available = await fetchRelease({ recheck: state.pending.envelope });
+      stop.signal.throwIfAborted();
+      if (!available || available.changed) {
+        save({ pending: null });
+        status = available ? 'failed' : 'current';
+        return;
+      }
+      status = 'pending';
+    }
     const next = candidate();
     stop.signal.throwIfAborted();
     // 同步设置栅栏，随后二次读取 agent、RPC、进程和安装目录，消除等待期间的状态变化。
@@ -148,10 +197,15 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     ensure(manager && ctx.get('hmr') && typeof ctx.emit === 'function');
     if (state.switching) return recover();
     if (!state.enabled) return;
-    if (!state.pending && limited()) { status = 'limited'; return; }
+    if ((!state.pending || policy.mode === 'github') && limited()) { status = 'limited'; return; }
+    if (!state.active && !policy.initial) {
+      status = 'idle';
+      await bootstrap();
+    }
     const old = active();
     current = old.version;
     await ready(old);
+    const recheck = Boolean(state.pending);
     if (state.pending) {
       try { candidate(); } catch {
         save({ pending: null });
@@ -161,20 +215,21 @@ export function controller(ctx, policy, { request, startup = 5000, schedule = se
     } else {
       status = 'checking';
       save({ lastCheck: Date.now(), retryAt: null });
-      const result = await fetchUpdate({ ...trust(), keys: policy.keys, request, signal: stop.signal });
+      const result = await fetchRelease();
       stop.signal.throwIfAborted();
       if (!result) { status = 'current'; return; }
       if (result.envelope.statement.sha256 === state.rejected) { status = 'blocked'; return; }
       save({ pending: stage(policy, result, trust()) });
     }
-    await applyPending();
+    await applyPending(recheck);
   }
 
   const arm = delay => {
     if (timer !== undefined) cancel(timer);
     timer = undefined;
     if (!closed && (state.enabled || state.switching)) {
-      const wait = !state.switching && !state.pending && limited() ? state.retryAt - Date.now() : delay;
+      const wait = !state.switching && (!state.pending || policy.mode === 'github') && limited()
+        ? state.retryAt - Date.now() : delay;
       timer = schedule(run, Math.min(day, Math.max(0, wait)));
       timer?.unref?.();
     }

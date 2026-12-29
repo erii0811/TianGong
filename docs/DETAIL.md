@@ -8,7 +8,7 @@
 
 ### 当前版本能力（`0.3.0`）
 
-12 项官方技能按需提供知识检索、经验提炼、审查、测试、暂停和接力。普通开源发行保留工程安全检查与维护者授权。企业受管部署另验 Windows 权限与独立签认。自动更新需另装可信控制器并核验双签附件，手动安装不会自动接管现有配置。
+12 项官方技能按需提供知识检索、经验提炼、审查、测试、暂停和接力。普通开源发行保留工程安全检查与维护者授权。企业受管部署另验 Windows 权限与独立签认。普通自动更新需一次安装独立的 GitHub 更新器，校验公开发行附件，空闲后切换，失败回退。企业更新器继续要求双签。
 
 明确的项目偏好可在回合结束补记，一次性例外只作用于当次请求。纠正长期偏好需确认。可在「记忆评审」撤销空闲维护调整，查看或停用项目技能。全局共享和其他项目采纳分别确认。任务板勾选与正式验收分别处理。
 
@@ -88,7 +88,7 @@
 
 ### Release Highlights (`0.3.0`)
 
-Twelve built-in skills support project knowledge, review, testing and session continuity. Managed enterprise deployment adds independent approval and Windows policy checks. Automatic updates require a separately provisioned controller and two trusted signatures.
+Twelve built-in skills support project knowledge, review, testing and session continuity. Managed enterprise deployment adds independent approval and Windows policy checks. Install the standalone updater once to check GitHub assets and update the main package when idle. Managed deployments still require two trusted signatures.
 
 Explicit project preferences can be saved at turn end. One-time exceptions apply to the current request. Changes to an existing preference require confirmation. In Memory Review you can undo maintenance and disable project skills. Sharing and adoption in another project require separate approvals. Checking a task does not grant delivery approval.
 

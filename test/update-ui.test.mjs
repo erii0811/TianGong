@@ -208,6 +208,10 @@ test('两种语言覆盖所有状态，检查、安装和恢复期间禁止写�
   for (const key of keys(zh)) assert.deepEqual(zh[key].match(/\{\w+\}/g), en[key].match(/\{\w+\}/g), key);
   for (const locale of [zh, en]) {
     let status = 'idle';
+    for (const mode of ['github','signed']) {
+      const trust = await mount(context, () => ({ ...initial, status, mode }), locale.$locale);
+      assert.ok(trust.text().includes(locale['updates.trust.' + mode]));
+    }
     const view = await mount(context, () => ({ ...initial, status, enabled: true }), locale.$locale);
     for (status of ['checking', 'applying', 'recovery', 'current', 'updated', 'rolled-back', 'blocked', 'failed', 'limited']) {
       await view.click('updates.refresh');

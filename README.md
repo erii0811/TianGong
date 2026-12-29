@@ -4,7 +4,7 @@
 
 - **稳定版** `0.3.0`，随包提供 12 项官方技能。[下载手动安装包与校验文件](https://github.com/erii0811/TianGong/releases/tag/dsh-v0.3.0)。
 - **发布标准** [普通开源发行与企业受管部署](docs/autonomy/RELEASE.md)分开验收。普通发行保留构建复核、实机与升级回滚，最终由维护者授权。手动安装包不会自动获得更新信任。
-- **自动更新** 详见[独立更新控制器与发布附件流程](docs/autonomy/UPDATE.md)。默认不接管当前安装，完成受管部署后可在天工设置中选择稳定版或 RC。
+- **自动更新** 在同一 DSH 配置中安装一次 [开源更新器 0.2.0](https://github.com/erii0811/TianGong/releases/tag/dsh-updates-v0.2.0)，即可自动检查 GitHub Release、校验附件、空闲切换主包并在失败时回退。默认稳定版，可选 RC。企业受管更新继续要求双签。[安装与恢复](docs/autonomy/UPDATE.md)
 - **许可证**：`GPL-3.0-only`（完整文本见 [LICENSE](LICENSE)）
 - **上游致谢**：本项目为 [jlxzl/TianGong](https://github.com/jlxzl/TianGong)（Antigravity 插件）面向 DeepSeek Harness 原生扩展点的独立重写分支（`erii0811/TianGong#dsh`），已同步至上游 **`v0.29.0`**（`upstream/main@a0df6c9`），仅零修改复用其与宿主无关的 **14 个**核心模块源码（见 [docs/REUSE.md](docs/REUSE.md)）。
 

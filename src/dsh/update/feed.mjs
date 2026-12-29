@@ -1,4 +1,4 @@
-/** 公开发行源。公钥来自本地信任配置，发行列表只用于发现版本。 */
+/** 固定发行源。普通版信任 GitHub，受管版另验本地固定的两份签名。 */
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { parseLosslessJson } from '../../upstream/checked-json.mjs';
 import { PACKAGE_NAME } from '../shared/constants.mjs';
@@ -62,6 +62,13 @@ function policy(current, channel, keys) {
   const issuer = pinnedKey(keys?.issuer), approver = pinnedKey(keys?.approver);
   check(!issuer.equals(approver), '发行与审批必须使用两把不同的公钥');
   return { current, channel, issuer, approver };
+}
+
+// Only an explicitly selected, keyless controller may trust GitHub alone.
+// Missing or invalid enterprise keys never select this policy.
+export function updateMode({ mode = 'signed', keys }) {
+  check(mode === 'signed' || (mode === 'github' && keys === undefined), '更新信任配置无效');
+  return mode;
 }
 
 export function validateKeys(keys) {
@@ -130,6 +137,41 @@ function asset(release, name, limit) {
     (digest == null || (typeof digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(digest))) &&
     (size === undefined || (Number.isSafeInteger(size) && size > 0 && size <= limit)), '更新附件地址或元数据无效');
   return { url, limit, size, sha256: digest?.slice(7) };
+}
+
+function githubAsset(release, name, limit) {
+  const result = asset(release, name, limit);
+  const entry = release.assets.find(a => a.name === name);
+  check(entry.state === 'uploaded' && result.size && result.sha256 &&
+    Number.isSafeInteger(entry.id) && entry.id > 0, 'GitHub 附件元数据不完整');
+  return { ...result, id: entry.id };
+}
+
+function githubStatement(version, release, checkedAt) {
+  const name = archiveName(version);
+  const pkg = githubAsset(release, name, maxPackage);
+  const sum = githubAsset(release, name + '.sha256', 512);
+  const statement = { schema: 'tiangong-github-v1', repository, name: PACKAGE_NAME, version,
+    tag: release.tag_name, asset: name, bytes: pkg.size, sha256: pkg.sha256,
+    releaseId: release.id, packageId: pkg.id, checksumId: sum.id, checksum: sum.sha256, checkedAt };
+  return { pkg, sum, statement };
+}
+
+// Local receipt only. Never accepted by verifyEnvelope or the signing CLI.
+export function verifyReceipt(envelope, options) {
+  if (updateMode(options) === 'signed') return verifyEnvelope(envelope, options);
+  const { current, channel, now = Date.now(), archived = false } = options;
+  const s = envelope?.statement;
+  check(s && Object.keys(envelope).length === 1 && Object.hasOwn(envelope, 'statement') &&
+    s.schema === 'tiangong-github-v1' && s.repository === repository && s.name === PACKAGE_NAME &&
+    versionParts(current) && ['stable', 'rc'].includes(channel) && candidate(s.version, current, channel) &&
+    s.tag === 'dsh-v' + s.version && s.asset === archiveName(s.version) &&
+    Number.isSafeInteger(s.bytes) && s.bytes > 0 && s.bytes <= maxPackage &&
+    [s.sha256, s.checksum].every(h => typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)) &&
+    [s.releaseId, s.packageId, s.checksumId].every(n => Number.isSafeInteger(n) && n > 0) &&
+    s.packageId !== s.checksumId && Number.isSafeInteger(s.checkedAt) && s.checkedAt > 0 &&
+    (archived || (s.checkedAt <= now && now - s.checkedAt < 86_400_000)), 'GitHub 更新记录无效或过期');
+  return s;
 }
 
 // 只允许已核对的 GitHub 附件跳转一次，绝不跟随 API 分页或重定向到其他地址。
@@ -205,8 +247,12 @@ function json(bytes) {
   return parseLosslessJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
-export async function fetchUpdate({ current, channel, keys, signal, request = fetch, now }) {
-  const trust = policy(current, channel, keys);
+export async function fetchUpdate({ current, channel, keys, mode, signal, request = fetch, now,
+  baseline, recheck }) {
+  const github = updateMode({ mode, keys }) === 'github';
+  check(versionParts(current) && ['stable','rc'].includes(channel), '当前版本或更新渠道无效');
+  check((baseline === undefined && recheck === undefined) || github, '受管更新不能切换验证方式');
+  const trust = github ? { current, channel, mode } : policy(current, channel, keys);
   const deadline = AbortSignal.timeout(30_000);
   const abort = signal ? AbortSignal.any([signal, deadline]) : deadline;
   // 即使请求实现未及时处理 signal，也让宿主能结束等待并卸载插件。
@@ -220,9 +266,27 @@ export async function fetchUpdate({ current, channel, keys, signal, request = fe
       abort.removeEventListener('abort', stop);
     }
   };
-  const selected = latest(json(await get({ url: listUrl, limit: 4 * 1024 * 1024 })), trust);
+  const releases = json(await get({ url: listUrl, limit: 4 * 1024 * 1024 }));
+  check(Array.isArray(releases) && releases.length <= 100, '发行列表无效');
+  const selected = latest(baseline === undefined ? releases :
+    releases.filter(r => r?.tag_name === 'dsh-v' + baseline), trust);
   if (!selected) return null;
   const { release, version } = selected;
+  if (github) {
+    const { pkg, sum, statement } = githubStatement(version, release, recheck?.statement?.checkedAt ?? now ?? Date.now());
+    const envelope = { statement };
+    verifyReceipt(envelope, { ...trust, now });
+    if (recheck) {
+      if (JSON.stringify(recheck) !== JSON.stringify(envelope)) return { changed: true };
+      return { envelope };
+    }
+    const checksum = await get(sum);
+    const expected = statement.sha256 + '  ' + statement.asset;
+    check(['', '\n', '\r\n'].some(eol => checksum.equals(Buffer.from(expected + eol))),
+      'GitHub 校验文件与安装包不一致');
+    const bytes = await get(pkg);
+    return { bytes, envelope };
+  }
   const manifest = asset(release, signatureFile, maxStatement);
   const archive = asset(release, archiveName(version), maxPackage);
   const envelope = json(await get(manifest));

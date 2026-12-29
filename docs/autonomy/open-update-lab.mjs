@@ -7,6 +7,7 @@ import {join,dirname,resolve,basename} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {mockReleases} from '../../test/fixtures/update-release.mjs';
+import {githubReleases} from '../../test/fixtures/github-releases.mjs';
 import {controller} from '../../src/dsh/update/controller.mjs';
 import {distribution,snapshot} from '../../src/dsh/update/storage.mjs';
 import {verifyDelivery} from '../../scripts/prepare-update.mjs';
@@ -34,12 +35,19 @@ export function apply(ctx){
       const step=process.env.TG_OPEN_STEP;
       const log=value=>write(join(box,step+'.json'),value);
       try{
-        const cfg=read(join(box,'config.json')), {version,archive,approved,initial,scenario}=cfg;
+        const {version,archive,approved,initial,scenario,github}=read(join(box,'config.json'));
         const manager=ctx.get('pluginManager');
         const installed=async()=>(await manager.listBundles({names:[pkg]}))[0];
-        const feed=mockReleases();
+        const feed=github ? githubReleases() : mockReleases();
+        if(github && step==='first'){
+          feed.publish('0.2.0-rc.3',readFileSync(initial.archive));
+          feed.publish(version,readFileSync(archive));
+        }
         const policyFile=join(box,'public-policy.json');
-        if(step==='first'){
+        if(step==='first' && github){
+          write(policyFile,{mode:'github',root:join(box,'state'),profile:join(box,'home','profiles',profile),channel:'stable'});
+          assert.ok((await installed()).source.startsWith('file:'));
+        }else if(step==='first'){
           write(policyFile,{keys:feed.keys,root:join(box,'state'),initial,channel:'stable'});
           const envelope=feed.publish(version,readFileSync(archive));
           const file=join(box,'tiangong-update.json');
@@ -74,6 +82,17 @@ export function apply(ctx){
         const services={connection:ctx.connection,on:ctx.on.bind(ctx),emit:ctx.emit.bind(ctx),
           get:key=>key==='pluginManager'?facade:ctx.get(key)};
         const app=controller(services,policy,{request:feed.request,schedule:()=>null,cancel:()=>{}});
+        if(scenario==='isolated'){
+          await app.run();
+          assert.equal(app.view().status,'blocked');
+          assert.equal(feed.count(),0);
+          assert.deepEqual(changes,[]);
+          const active=await installed();
+          assert.ok(active.source.startsWith('file:') && active.enabled && active.version==='0.2.0-rc.3');
+          await app.dispose();
+          log({step,status:'blocked',installed:active.version,changes,requests:0});
+          process.exit(0);
+        }
         if(step==='first'&&version.includes('-rc.')){
           await app.run();
           assert.equal(app.view().status,'current');
@@ -109,14 +128,17 @@ export function apply(ctx){
 }
 if(import.meta.main){
   checkRoot();
-  const [desktop,base,archive,approved]=process.argv.slice(2);
+  const [desktop,base,archive,approved,mode='signed']=process.argv.slice(2);
+  assert.ok(['github','signed'].includes(mode));
+  const github=mode==='github';
   const {version}=distribution(archive,approved),before=fingerprint();
   const baseline=distribution(base,prior);
   const results=[];
-  for(const scenario of ['success','lost','interrupt']){
+  for(const scenario of ['success','lost','interrupt',...github?['isolated']:[]]){
     const box=mkdtempSync(join(tmpdir(),'tg-release-')),id=randomUUID();
     const home=join(box,'home'),work=join(box,'project'),path=join(box,'base'),dir=join(home,'profiles',profile);
-    for(const d of [work,dir,join(box,'state'),join(box,'local'),join(box,'roam')])mkdirSync(d,{recursive:true});
+    const native=github && scenario!=='isolated';
+    for(const d of [work,native?home:dir,join(box,'state'),join(box,'local'),join(box,'roam')])mkdirSync(d,{recursive:true});
     write(join(box,'owner'),id);
     const initial={path,archive:base,sha256:prior};
     for(const [file,data] of baseline.entries){
@@ -124,10 +146,12 @@ if(import.meta.main){
       writeFileSync(join(path,file),data,{flag:'wx'});
     }
     snapshot({initial},null);
-    write(join(box,'config.json'),{version,archive,approved,initial,scenario});
-    write(join(dir,'package.json'),{name:'dsh-profile-tgopen',private:true,dependencies:{},
-      dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']}}});
-    for(const f of ['cordis.yml','cordis.patch.yml'])write(join(dir,f),'[]\n');
+    write(join(box,'config.json'),{version,archive,approved,initial,scenario,github});
+    if(!native){
+      write(join(dir,'package.json'),{name:'dsh-profile-tgopen',private:true,dependencies:{},
+        dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']}}});
+      for(const f of ['cordis.yml','cordis.patch.yml'])write(join(dir,f),'[]\n');
+    }
     const sentinels=['home/tiangong/memory','home/tiangong/skills','project/.tiangong-dsh/memory',
       'project/.tiangong-dsh/engineering','project/.tiangong-dsh/settings'].map(d=>join(box,d,'sentinel.txt'));
     for(const f of sentinels){mkdirSync(dirname(f),{recursive:true});write(f,id);}
@@ -141,14 +165,22 @@ if(import.meta.main){
     function run(step,args,expected=0){
       const result=spawnSync(join(desktop,'DeepSeek Harness.exe'),['--expose-internals',
         join(desktop,'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'),...args],
-        {env:{...env,TG_OPEN_STEP:step},cwd:work,windowsHide:true,timeout:65000,stdio:'pipe'});
+        {env:{...env,TG_OPEN_STEP:step},cwd:work,windowsHide:true,timeout:65000,stdio:'ignore'});
       const log=join(box,step+'.json');
       if(result.status!==expected&&existsSync(log))console.error(read(log).at??'unexpected stage');
       assert.equal(result.status,expected,scenario+' '+step);
       for(const f of sentinels)assert.equal(readFileSync(f,'utf8'),id);
       return step==='add'?null:read(log);
     }
-    run('add',['plugin','--profile',profile,'add',path,'--offline','--ignore-scripts']);
+    run('add',['plugin','--profile',profile,'add',github?base:path,'--offline','--ignore-scripts']);
+    if(native){
+      // Let the CLI choose its own package layout. Only enable Web in this
+      // disposable profile after the native installer has initialized it.
+      const file=join(dir,'package.json'),manifest=read(file);
+      const bundles=manifest.dsh.profile.bundles;
+      if(!bundles.includes('@deepseek-ai/dsh-web-app'))bundles.splice(1,0,'@deepseek-ai/dsh-web-app');
+      writeFileSync(file,JSON.stringify(manifest));
+    }
     const args=['--profile',profile,'--patch',patch,'--host','127.0.0.1','--port','0','--no-open'];
     const one=run('first',args,scenario==='interrupt'?86:0),two=run('second',args);
     assert.ok(!one.error&&!two.error);
@@ -157,5 +189,5 @@ if(import.meta.main){
     rmSync(box,{recursive:true,maxRetries:4});
     results.push({scenario,one,two,sentinels:sentinels.length,clean:!existsSync(box)});
   }
-  console.log(JSON.stringify({build:before,artifact:approved,version,results,offline:true,ephemeral:true,release:false},null,2));
+  console.log(JSON.stringify({build:before,artifact:approved,version,results,offline:true,mode,ephemeral:!github,release:false},null,2));
 }

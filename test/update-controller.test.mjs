@@ -6,11 +6,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, realpathSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, realpathSync } from 'node:fs';
 import { controller } from '../src/dsh/update/controller.mjs';
 import { acquire, distribution, snapshot, stage } from '../src/dsh/update/storage.mjs';
 import { PACKAGE_NAME } from '../src/dsh/shared/constants.mjs';
 import { mockReleases } from './fixtures/update-release.mjs';
+import { githubReleases } from './fixtures/github-releases.mjs';
 import { prepare, assemble, verifyDelivery } from '../scripts/prepare-update.mjs';
 import { buildController } from '../scripts/build-updates.mjs';
 
@@ -100,6 +101,97 @@ function lab(t) {
   });
   return { dir, mock, ctx, events, policy, feed, open, row };
 }
+
+function nativeLab(t) {
+  const unit = lab(t);
+  const { policy, mock, dir } = unit;
+  const profile = join(dir, 'profile');
+  const files = join(profile, 'node_modules', PACKAGE_NAME);
+  cpSync(policy.initial.path, files, { recursive: true });
+  mock.row.source = 'file:' + join(dir, 'removed-download.tgz');
+  delete policy.initial;
+  delete policy.keys;
+  Object.assign(policy, { profile, mode: 'github' });
+  const feed = githubReleases();
+  feed.publish(old, archive(old));
+  const release = feed.publish(next, archive(next));
+  return { ...unit, files, feed, release, start: () => unit.open(feed.request) };
+}
+
+test('普通安装首次校验已装文件，等待空闲后复核并自动更新，重启不重复安装', async t => {
+  const { start, mock, feed, files } = nativeLab(t);
+  const app = start();
+  mock.busy = true;
+  await app.run();
+  assert.equal(app.view().mode, 'github');
+  assert.equal(app.view().status, 'pending');
+  assert.equal(feed.count(), 6);
+  assert.equal(app.rpc('updates.configure', {confirmed:true, enabled:true, channel:'rc', mode:'signed'}).ok, false);
+  await app.run();
+  assert.equal(feed.count(), 6);
+  mock.busy = false;
+  await app.run();
+  assert.equal(feed.count(), 7);
+  assert.equal(app.view().status, 'updated');
+  assert.deepEqual(mock.moves, ['remove',next]);
+  assert.equal(JSON.parse(readFileSync(join(files,'package.json'))).version,old);
+  await app.dispose();
+  const second = start();
+  await second.run();
+  assert.equal(second.view().status, 'current');
+  assert.deepEqual(mock.moves, ['remove',next]);
+});
+
+test('普通更新拒绝开发链接、覆盖配置、本地改动及等待期间被替换的同版本附件', async t => {
+  for (const reason of ['link','override','edited','extra','replaced','after-check']) {
+    const { start, mock, release, files, feed } = nativeLab(t);
+    if (reason === 'link') mock.row.source = 'link:' + files;
+    if (reason === 'override') mock.row.overrides = ['patch'];
+    if (reason === 'edited') writeFileSync(join(files,'lib/index.js'),'edits');
+    if (reason === 'extra') writeFileSync(join(files,'uncommitted'),'edits');
+    const app = start();
+    mock.busy = true;
+    await app.run();
+    if (['link','override'].includes(reason)) assert.equal(feed.count(), 0);
+    if (['after-check','replaced'].includes(reason)) {
+      assert.equal(app.view().status,'pending');
+      if (reason === 'replaced') release.assets[1].id += 10;
+      else writeFileSync(join(files,'lib/index.js'),'edits');
+      mock.busy = false;
+      await app.run();
+    }
+    assert.ok(['blocked','failed'].includes(app.view().status));
+    assert.deepEqual(mock.moves,[]);
+    await app.dispose();
+  }
+});
+
+test('普通更新回执丢失时从验过的快照恢复，旧下载已删除也能回滚，隔离失败版本', async t => {
+  const { start, mock } = nativeLab(t);
+  mock.onInstall = version => { if (version === next) throw new Error('reply lost'); };
+  const app = start();
+  await app.run();
+  assert.equal(app.view().status,'rolled-back');
+  assert.deepEqual(mock.moves,['remove',next,'remove',old]);
+  await app.run();
+  assert.equal(app.view().status,'blocked');
+  assert.equal(mock.moves.length,4);
+});
+
+test('普通版首次接入遇到 GitHub 限流，重启后不抢跑也不接管其他策略日志', async t => {
+  const { open, mock, policy, feed } = nativeLab(t);
+  const app = open(async () => new Response('',{status:403,headers:{'x-ratelimit-remaining':'0','retry-after':'120'}}));
+  await app.run();
+  assert.equal(app.view().status,'limited');
+  await app.dispose();
+  const other = { ...policy, mode:'signed', keys:mockReleases().keys, initial:{sha256:'a'.repeat(64)} };
+  assert.throws(()=>acquire(other));
+  const second = open(feed.request);
+  await second.run();
+  assert.equal(second.view().status,'limited');
+  assert.equal(feed.count(),0);
+  assert.deepEqual(mock.moves,[]);
+});
 
 for (const kind of ['running','stopping','unowned','missing','throws','async','invalid','freeze','removed','install-wait']) {
   test('后台作业未知或在途时保留候选并安全重试 ' + kind, async t => {
