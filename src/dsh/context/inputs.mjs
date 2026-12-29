@@ -46,10 +46,13 @@ export function discover(root, base, accept, depth = 4, limit = 40) {
   return files.sort();
 }
 
-export function parseBoard(markdown) {
+export function parseBoard(markdown, checks, activeLines) {
+  let next = 0;
   let fence, done = 0, pending = 0;
   const items = [];
   for (const line of markdown.split(/\r?\n/)) {
+    const start = next;
+    next += line.length + (markdown[start + line.length] === '\r' ? 2 : 1);
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
     if (delimiter) {
       if (!fence) fence = delimiter[1];
@@ -59,6 +62,10 @@ export function parseBoard(markdown) {
     if (fence) continue;
     const task = /^\s*(?:[-+*]|\d+\.)\s+\[([ xX])\]\s+(.+)/.exec(line);
     if (!task) continue;
+    activeLines?.add(line);
+    task[2] = task[2].replace(/\s*<!-- tg-recovery-[0-9a-f]{64} -->\s*$/, '');
+    if (checks && checks.length < 100) checks.push({ offset:start + line.indexOf('[') + 1,
+      done:task[1] !== ' ', title:clean(task[2]).slice(0,160) });
     if (task[1] !== ' ') { done++; continue; }
     pending++;
     if (items.length < 6) items.push(clean(task[2]).slice(0,120));

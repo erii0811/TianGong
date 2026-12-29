@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
-import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 import { workspaceLedger } from '../src/dsh/engineering/ledger.mjs';
 
 const task = { id: 'one', title: '调整导出值', files: ['source.js'], dependsOn: [],
@@ -14,7 +16,7 @@ const plan = { revision: 0, title: '本地计划', tasks: [task] };
 const route = { provider: 'local', model: 'small' };
 const error = code => ({ code: 'tiangong/' + code });
 
-// 使用真实工程服务、蓝图取证、投影和文件账本。只替换 DSH 宿主的服务边界。
+// 使用真实工程服务、候选取证、投影和文件账本。只替换 DSH 宿主的服务边界。
 async function fixture(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'tg-coord-')));
   const root = join(base, 'project');
@@ -104,7 +106,7 @@ async function fixture(t) {
     await service.dispose();
     rmSync(base, { recursive: true, force: true });
   });
-  await service.save(plan);
+  await service.prepare(plan);
   const view = extra => service.coordinate({ action: 'preview', ...extra });
   const request = (s, action, extra) => ({
     action, revision: s.revision, epoch: s.epoch, confirmed: true,
@@ -190,7 +192,7 @@ test('F09 首批串行，两个验收窗口后独立任务可以同时持有写�
     writeFileSync(join(h.root, file), 'export const n = 1;');
     return { ...task, id, files: [file] };
   })];
-  await h.service.save({ ...plan, revision: 1, tasks });
+  await h.service.prepare({ ...plan, revision: 1, tasks });
   const pair = { taskId: undefined, requested: ['three', 'four'], role: 'implement' };
   await assert.rejects(h.act('dispatch', pair), error('not-selected'));
   for (const taskId of ['one', 'two']) {
@@ -330,7 +332,7 @@ test('F11/F12 执行中编辑排空后才有断点，冻结中及同根新代拒
   assert.deepEqual(paused.checkpoint.drift, []);
   await assert.rejects(h.act('checkpoint'), error('conflict'));
   await assert.rejects(h.act('dispatch'), error('conflict'));
-  await assert.rejects(h.service.save({ ...plan, revision: 1 }), error('conflict'));
+  await assert.rejects(h.service.prepare({ ...plan, revision: 1 }), error('conflict'));
   h.change(3);
   assert.deepEqual((await h.view()).orchestration.checkpoint.drift, ['one']);
   await assert.rejects(h.act('restore'), error('conflict'));
@@ -515,7 +517,7 @@ test('A17 并发重复派单仅成功一次，写权限限本地已分配文件�
   assert.ok(h.tool('read', '../external'));
   assert.ok(h.tool('read', 'source.js', { host: { id: 'other' } }));
   assert.ok(h.tool('edit', '', { arguments: { file_path: 'source.js', path: 'entry.test.mjs' } }));
-  await assert.rejects(h.service.save({ ...plan, revision: 1 }), error('conflict'));
+  await assert.rejects(h.service.prepare({ ...plan, revision: 1 }), error('conflict'));
   await assert.rejects(h.act('dispatch'), error('not-selected'));
   await h.act('cancel');
   assert.equal(job.disposed, true);
@@ -685,11 +687,11 @@ test('A19 同号任务改写不能挪用旧派单、操作或单人起点，暂�
   const revised = { ...plan, revision: 1, tasks: [{ ...task, title: '新目标' }] };
   await h.act('dispatch');
   await h.act('pause');
-  await assert.rejects(h.service.save(revised), error('conflict'));
+  await assert.rejects(h.service.prepare(revised), error('conflict'));
   await h.act('takeover');
   await h.act('solo');
   assert.equal((await h.view()).solo, task.id);
-  await h.service.save(revised);
+  await h.service.prepare(revised);
   const s = await h.view();
   assert.equal(s.records[0].current, false);
   assert.equal(s.solo, undefined);
@@ -741,7 +743,7 @@ test('A17 宿主异常码和分块报告不能把凭据写入账本或返回面�
 test('A17 单项派发不可替换为另一目标、扩充列表或绕开批次校验', async t => {
   const h = await fixture(t);
   const other = { ...task, id:'two', files:['entry.test.mjs'] };
-  await h.service.save({ ...plan, revision:1, tasks:[task,other] });
+  await h.service.prepare({ ...plan, revision:1, tasks:[task,other] });
   for (const extra of [{requested:['two']}, {requested:['one','two']}, {batch:'stale'},
     {taskId:undefined, requested:['two'], batch:'stale'}]) {
     await assert.rejects(h.act('dispatch',extra),error('conflict'));

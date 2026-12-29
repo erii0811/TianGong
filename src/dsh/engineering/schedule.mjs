@@ -7,7 +7,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const amount = value => Number.isFinite(value) && value >= 0;
 const allows = (list, value) => list === undefined || (Array.isArray(list) && list.includes(value));
 
-// 输入为蓝图已校验的工作区相对路径。保守合并 Windows 大小写、分隔符和 Unicode 别名。
+// 输入为证据范围已校验的工作区相对路径。保守合并 Windows 大小写、分隔符和 Unicode 别名。
 function scope(files) {
   if (!Array.isArray(files) || !files.length) return null;
   const paths = new Set();
@@ -20,7 +20,7 @@ function scope(files) {
   return paths;
 }
 
-// files 是蓝图允许的最大范围，仅经调度器判为只读的角色才可共享它。
+// files 是证据范围允许的最大范围，仅经调度器判为只读的角色才可共享它。
 function occupancy(task, role) {
   const declared = scope(task?.files);
   const reads = task?.readFiles ?? [];
@@ -141,8 +141,9 @@ function route(task, options, remainingTokens, remainingCost) {
 }
 
 function exclusion(item, task, paths, { byId, active, mode, requested, serial, limit }) {
-  if (task.status === 'verified') return 'verified';
-  if (!['ready', 'stale'].includes(task.status) || task.blockedBy?.length
+  const recheck = task.status === 'verified' && item.role === 'review' && requested?.includes(task.id);
+  if (task.status === 'verified' && !recheck) return 'verified';
+  if ((!recheck && !['ready', 'stale'].includes(task.status)) || task.blockedBy?.length
     || task.dependsOn?.some(id => byId.get(id)?.status !== 'verified' || active.some(job => job.id === id))) return 'blocked';
   if (!paths) return 'scope';
   if (item.conflicts.includes(item.id)) return 'active';

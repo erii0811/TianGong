@@ -103,3 +103,27 @@ test('F05 rejects cross-root replay, switched index or changed files, including 
   assert.notDeepEqual(staged(h.root),a);
   assert.equal(inventory().changed,0);
 });
+
+test('P7 B04 停止、沙箱失败及矛盾终态均保留未决，不能重领',async t=>{
+  for(const fields of [{stopped:true},{sandbox:{denied:true}},{sandbox:{runnerFailed:true}},
+    {exitCode:1},{exitCode:-1},{timedOut:true},{aborted:true},{signal:'SIGTERM'},{isError:true},{isError:undefined},
+    {outer:{stopped:true}},{outer:{sandbox:{denied:true}}},{outer:{aborted:true}},{outer:{exitCode:1}},
+    {cancelled:true},{ok:false},{error:'stopped'},{failed:true},{status:'cancelled'},
+    {exitCode:1,isError:true,outer:{sandbox:{denied:true}}},{exitCode:1,isError:true,ok:true},
+    {exitCode:1,isError:true,status:'cancelled'},{exitCode:1,isError:true,outer:{exitCode:0}},
+    {exitCode:1,isError:true,failed:false},{exitCode:1,isError:true,outer:{failed:false}},
+    {ok:0},{status:['success']},{outer:{isError:0}},{outer:{success:'true'}},{failed:0},
+    {exitCode:1,isError:true,outer:{ok:0}},{exitCode:1,isError:true,status:['failed']},
+    {sandbox:{denied:0}},{outer:{timedOut:0}},{sandbox:'denied'},{outer:{cancelled:''}}]) {
+    const h=fixture(t);
+    h.arm();
+    assert.ok(h.service.reserve(h.input));
+    await h.service.consume(h.exec);
+    const {isError,outer,...changes}=fields;
+    h.service.finalize(h.exec,{isError:'isError' in fields?isError:false,...outer,
+      value:{kind:'foreground',aborted:false,timedOut:false,signal:null,exitCode:0,...changes}});
+    assert.equal(h.ledger.read().exception.effect,'uncertain',JSON.stringify(fields));
+    assert.throws(h.arm,{code:'tiangong/conflict'});
+    h.service.dispose();
+  }
+});

@@ -49,6 +49,28 @@ export const TIANGONG_STYLES_CSS = String.raw`
 .tg-dsh-workField .tg-dsh-input { width: 100%; box-sizing: border-box; min-width: 0; }
 .tg-dsh-workField textarea { resize: vertical; min-height: 96px; }
 .tg-dsh-workText { white-space: pre-wrap; margin: 0; }
+.tg-dsh-boardPreview > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--dsw-alias-label-secondary);
+}
+.tg-dsh-boardPreview > summary:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); }
+.tg-dsh-boardPreview[open] > summary { margin-bottom: 10px; }
+.tg-dsh-boardText {
+  overflow: auto;
+  max-height: 22rem;
+  font: 13px/1.6 ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.tg-dsh-boardCheck {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  line-height: 1.45;
+  font-size: 14px;
+}
+.tg-dsh-boardCheck input { accent-color: var(--dsw-alias-brand-primary); }
+.tg-dsh-boardCheck:has(input:checked) { color: var(--dsw-alias-label-secondary); }
 .tg-dsh-sidebarIcon {
   display: block;
   flex: none;

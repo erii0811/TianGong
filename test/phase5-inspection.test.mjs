@@ -4,7 +4,8 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { evaluate, plan } from '../src/dsh/engineering/blueprint.mjs';
+import { validateScopes as plan } from '../src/dsh/engineering/scopes.mjs';
+import { evaluate } from '../src/dsh/engineering/evidence.mjs';
 import { inspectProject, projectInputs } from '../src/dsh/engineering/inspection.mjs';
 import { digest } from '../src/dsh/engineering/ledger.mjs';
 
@@ -107,7 +108,7 @@ test('增量复核与全量重算对照，共享变更取并集，跨多级前�
   assert.deepEqual(scan(delta.snapshot).items[3].reviewFiles, ['main.mjs', 'check.test.mjs', 'shared.js']);
 });
 
-test('真实蓝图求值使局部依赖与测试辅助文件的旧回执失效，保留无额外依赖的原有凭据', t => {
+test('真实范围求值使局部依赖与测试辅助文件的旧回执失效，保留无额外依赖的原有凭据', t => {
   const { root, put } = fixture(t);
   put('main.mjs', "export * from './nested.js';");
   put('nested.js', "import './extra.js';");

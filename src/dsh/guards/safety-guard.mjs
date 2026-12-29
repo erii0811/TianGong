@@ -2346,7 +2346,7 @@ function normalizeDecisionKind(rawKind) {
  * @param {{ store?: object, sessionInputTracker?: object, auditStore?: object, logger?: object, defaultWorkspaceRoot?: string | Function, reviewPolicy?: Function, beforeCommit?: Function }} [options]
  * @returns {() => void}
  */
-export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStore, logger, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive } = {}) {
+export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStore, logger, defaultWorkspaceRoot, reviewPolicy, beforeCommit, requiresLive, onReady } = {}) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-safety-guard') : ctx?.logger);
   let disposed = false;
   let offPreExecute = null;
@@ -2408,6 +2408,7 @@ export function installSafetyGuards(ctx, { store, sessionInputTracker, auditStor
     } else if (typeof ctx?.off === 'function') {
       offPreExecute = () => ctx.off('tools/pre-execute', onPreExecute);
     }
+    if (offPreExecute) onReady?.();
   } catch (err) {
     activeLogger?.warn?.(`[tiangong-safety-guard] failed to subscribe tools/pre-execute: ${err?.message ?? err}`);
   }

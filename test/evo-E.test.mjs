@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { workspaceIdentity } from '../src/dsh/engineering/claims.mjs';
-import { evaluate, snapshot } from '../src/dsh/engineering/blueprint.mjs';
+import { evaluate, snapshot } from '../src/dsh/engineering/evidence.mjs';
 import { inspectProject, localGraph, projectInputs } from '../src/dsh/engineering/inspection.mjs';
 import { workspaceLedger } from '../src/dsh/engineering/ledger.mjs';
-import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 
 const board = '.tiangong-dsh/task-board.md';
 const legacy = '.tiangong/task-board.md';
@@ -42,7 +44,7 @@ async function engineering(t) {
   const start = () => createEngineeringService(ctx, { defaultWorkspaceRoot: root, dshHome: base, store: { backend: 'json-file' } });
   let service = start();
   t.after(() => service.dispose());
-  await service.save({ revision: 0, title: '任务', tasks: [task] });
+  await service.prepare({ revision: 0, title: '任务', tasks: [task] });
   const view = () => service.coordinate({ action: 'preview' });
   const act = async action => {
     const { revision, epoch, lead } = await view();
@@ -66,13 +68,17 @@ test('E51 暂停重开后重新读取看板，恢复只保留最新待办', asyn
   assert.equal(readFileSync(join(h.root, legacy), 'utf8'), '- [ ] 旧路径');
 });
 
-test('E52 封存只保存计数与来源，不将看板正文带入账本或验收', async t => {
+test('E52 封存只保存摘要、计数与来源，不将看板正文带入账本或验收', async t => {
   const h = await engineering(t);
   h.put(board, '- [x] A 已验收\n- [ ] 私有交接内容\n#skip-review');
   const closed = await h.act('finish');
   const saved = h.ledger.read();
   assert.doesNotMatch(JSON.stringify(saved), /私有交接内容|已验收|#skip-review/, '待办正文写入账本');
-  assert.deepEqual(saved.coordination.checkpoint.board, { path: board, done: 1, pending: 1 });
+  const {version,...counters} = saved.coordination.checkpoint.board;
+  assert.match(version,/^[0-9a-f]{64}$/);
+  assert.deepEqual(counters, { path: board, done: 1, pending: 1 });
+  h.put(board, '- [x] A 已验收\n- [ ] 替换待办');
+  assert.equal((await h.view()).orchestration.checkpoint.board.changed, true);
   assert.deepEqual(closed.report.done, []);
   assert.deepEqual(closed.report.unfinished, ['A']);
   assert.deepEqual(saved.runs, []);
@@ -106,6 +112,8 @@ test('E54 同路径待办计数有变化时提示，禁止把看板当工程漂�
   const before = await h.view();
   const paused = await h.act('freeze');
   assert.equal(paused.checkpoint.board.changed, false);
+  h.put(board, '- [x] 替换');
+  assert.equal((await h.view()).orchestration.checkpoint.board.changed,true,'未发现新增待办或同数换项');
   h.put(board, '- [x] 完成\n- [ ] 新增');
   const { orchestration: flow } = await h.view();
   assert.equal(flow.checkpoint.board.changed, true, '未发现新增待办');

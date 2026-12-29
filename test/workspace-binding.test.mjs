@@ -136,19 +136,19 @@ test('注册表失效、冲突路径、远程和失效会话均不得回落到�
   for (const id of ['A', 'B', 'C']) assert.equal(existsSync(dir(id + '/.tiangong-dsh')), false);
 });
 
-test('开发服务、评审与蓝图按显式项目读取并写入，移除注册后拒绝重试', async t => {
+test('开发服务、评审与看板按显式项目读取并写入，移除注册后拒绝重试', async t => {
   const { call, registry, dir } = fixture(t);
   const target = { workspaceId: 'C' };
   for (const method of ['devServers.list', 'review.overview', 'engineering.overview']) {
     const result = await call(method, target);
     assert.equal(relative(dir('C'), result.value?.workspaceRoot), '', method);
   }
-  const plan = { ...target, title: '计划', revision: 0, tasks: [
-    { id: 'first', title: '任务', command: 'npm test', files: ['test.js'], acceptance: '通过', dependsOn: [] },
-  ] };
+  const { board } = (await call('engineering.overview',target)).value;
+  const plan = { ...target, version:board.version, text:'- [ ] 示例' };
+  assert.equal((await call('engineering.save', target)).error.code,'tiangong/unknown-method');
   const proposal = { ...target, kind: 'experience', ...note };
   const dev = { ...target, action: 'upsert', server: { id: 'app', command: 'node', args: ['app.js'] } };
-  for (const [name, input] of [['engineering.save', plan], ['review.propose', proposal], ['devServers.configure', dev]]) {
+  for (const [name, input] of [['engineering.boardWrite', plan], ['review.propose', proposal], ['devServers.configure', dev]]) {
     const r = await call(name, input);
     assert.equal(r.ok, true, name + ' ' + r.error?.message);
   }
@@ -162,7 +162,7 @@ test('开发服务、评审与蓝图按显式项目读取并写入，移除注�
   assert.equal((await call('engineering.overview', { workspaceId: 'B' })).value.revision, 0);
   assert.equal((await call('review.overview', { workspaceId: 'B' })).value.proposals.length, 0);
   registry.delete('C');
-  for (const [name, input] of [['engineering.save', plan], ['review.propose', proposal], ['devServers.configure', dev]]) {
+  for (const [name, input] of [['engineering.boardWrite', plan], ['review.propose', proposal], ['devServers.configure', dev]]) {
     assert.equal((await call(name, input)).ok, false);
   }
   assert.equal(existsSync(dir('B/.tiangong-dsh')), false);

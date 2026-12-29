@@ -152,13 +152,12 @@ if(previous){
   output({signature,cycles:20,storageDomain:true,restarts:3});
   process.exit(0);
 }
-let target,checkpoint;
+let target,checkpoint,reviewId;
 await host(async(rpc,step)=>{
   const capabilities=await step('start');
   assert.ok(capabilities.persisted && capabilities.commit && !capabilities.published && capabilities.masked && capabilities.denied &&
     capabilities.duplicate && capabilities.same && capabilities.idle && capabilities.approval);
-  const plan=await rpc('save',{title:'offline',revision:0,tasks:[{id:'sample',title:'example',files:['src/example.js'],
-    dependsOn:[],acceptance:'fixture',command:'node --test fixture.test.mjs'}]});
+  const plan = await rpc('prepare', { revision:0, confirmed:true, command:'node --test fixture.test.mjs' });
   let view=await rpc('coordinate',{lead:original});
   assert.equal(view.lead,original);
   view=await control(rpc,view,'freeze');
@@ -166,7 +165,7 @@ await host(async(rpc,step)=>{
   assert.ok((await step('baseline')).wrote);
   for(const action of ['reject','permit','reuse']){
     if(action!=='reuse'){
-      const preview=await rpc('previewException',{taskId:'sample',lead:original,revision:plan.revision});
+      const preview=await rpc('previewException',{taskId:plan.tasks[0].id,lead:original,revision:plan.revision});
       await rpc('armException',{confirmed:true,id:preview.id,candidate:preview.candidate});
       await rpc('armException',{confirmed:true,id:preview.id,candidate:preview.candidate},true);
     }else stage(2);
@@ -179,6 +178,10 @@ await host(async(rpc,step)=>{
     assert.equal(reply.success,action==='permit');
     assert.equal(count,action==='reject'?0:1);
   }
+  // 新提交改变 HEAD。后继必须使用新暂存区的证明范围。
+  const review=await rpc('prepare',{revision:plan.revision,confirmed:true,command:'node --test fixture.test.mjs'});
+  reviewId=review.tasks[0].id;
+  assert.notEqual(reviewId,plan.tasks[0].id);
   const disk=workspaceLedger(dsh,root);
   const {exceptionAudit:audit}=disk.read();
   assert.deepEqual(audit.map(x=>[x.state,x.effect]),[['spent','observed-success'],['denied','not-run']]);
@@ -226,7 +229,7 @@ await host(async(rpc,step)=>{
   const current=await control(rpc,prior,'reconcileTransfer',target,{checkpoint,enableTeam:true});
   assert.equal(current.lead,target);
   await step('child');
-  let batch=await control(rpc,current,'dispatch',target,{model:'tg-probe/offline',effort:'low',role:'review',taskId:'sample'});
+  let batch=await control(rpc,current,'dispatch',target,{model:'tg-probe/offline',effort:'low',role:'review',taskId:reviewId});
   for(let i=0;batch.records[0]?.status==='running' && i<120;i++){
     await wait(80);
     batch=await rpc('coordinate',{lead:target});

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { plan } from '../../src/dsh/engineering/blueprint.mjs';
+import { validateScopes as plan } from '../../src/dsh/engineering/scopes.mjs';
 import { createCoordination } from '../../src/dsh/engineering/coordination.mjs';
 import { digest, workspaceLedger } from '../../src/dsh/engineering/ledger.mjs';
 import { initial } from '../../src/dsh/engineering/orchestration.mjs';
@@ -190,7 +190,7 @@ function fixture(dir, action) {
   disk.update(data => {
     Object.assign(data, plan(root, { title: 'Trial', tasks: [task] }), { revision: 1, coordination: initial() });
   }, { create: true });
-  const folder = join(dir, 'tiangong', 'engineering');
+  const folder = join(dir, 'tiangong', 'delivery');
   const file = join(folder, readdirSync(folder).find(name => name.endsWith('.json')));
   const board = join(dir, 'board.json');
   write(board, []);

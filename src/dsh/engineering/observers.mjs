@@ -6,7 +6,7 @@ import { redactSensitiveText } from '../../upstream/privacy-redact.mjs';
 import { digest, reject } from './ledger.mjs';
 import { toolFailure } from '../guards/tool-result.mjs';
 import { workspaceIdentity } from './claims.mjs';
-import { snapshot, testCommand } from './blueprint.mjs';
+import { snapshot, testCommand } from './evidence.mjs';
 
 export { workspaceOf };
 
@@ -78,7 +78,7 @@ export function observe(ctx, root) {
   return { teams, jobs };
 }
 
-function passingCount(command, root, result) {
+export function passingCount(command, root, result) {
   const value = result?.value;
   if (toolFailure(null, result)
     || value?.kind !== 'foreground' || value.exitCode !== 0
@@ -123,7 +123,7 @@ function passingCount(command, root, result) {
   return named ? Math.max(0, Number(pass[0][1]) - filesOnly) : 0;
 }
 
-export function installEvidence(ctx, { ledgerFor, writable, logger, coordination, beforeDispatch, feedback, finalCheck, observeResult }) {
+export function installEvidence(ctx, { ledgerFor, writable, logger, coordination, beforeDispatch, feedback, finalCheck, observeResult, learning }) {
   const handles = [];
   const calls = new WeakMap();
   let closed = false;
@@ -158,7 +158,9 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
     let attempt;
     try { attempt = begin(exec); }
     catch { warn('[tiangong] Test evidence capture unavailable.'); }
+    learning?.begin(exec);
     const result = await next();
+    learning?.capture(exec,result);
     try {
       if (attempt && !closed) {
         const passed = passingCount(attempt.command, attempt.root, result);
@@ -179,6 +181,7 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
 
   function finalized(exec, result) {
     if (!closed) try { observeResult?.(exec,result); } catch { warn('[tiangong] Operation result remains uncertain.'); }
+    const step = learning?.final(exec,result);
     const attempt = calls.get(exec);
     if (!attempt || closed) return;
     calls.delete(exec);
@@ -212,6 +215,7 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
         run.passed = passed;
         run.proofs = Object.fromEntries(matched.map(({ id }) => [id, before.get(id)]));
       });
+      if (step && observations.length) step.bound = observations[0].taskRef;
       if (feedback) for (const row of observations) {
         Promise.resolve(feedback(row)).catch(()=>warn('[tiangong] Feedback unavailable.'));
       }
@@ -227,7 +231,10 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
   try {
     if (typeof ctx.on === 'function') {
       const hooks=[['tools/execute', execute], ['tools/result', finalized]];
-      if (coordination?.prepare) hooks.unshift(['tools/pre-execute',coordination.prepare]);
+      if (coordination?.prepare || learning?.prepare) hooks.unshift(['tools/pre-execute',(exec,next)=>{
+        learning?.prepare?.(exec);
+        return coordination?.prepare ? coordination.prepare(exec,next) : next();
+      }]);
       for (const [name, callback] of hooks) {
         const off = ctx.on(name, callback, name==='tools/pre-execute' ? {prepend:true} : undefined);
         handles.push(typeof off === 'function' ? off
@@ -235,6 +242,6 @@ export function installEvidence(ctx, { ledgerFor, writable, logger, coordination
       }
     }
   } catch { dispose(); }
-  dispose.registered = !closed && handles.length===(coordination?.prepare?3:2);
+  dispose.registered = !closed && handles.length===((coordination?.prepare || learning?.prepare)?3:2);
   return dispose;
 }

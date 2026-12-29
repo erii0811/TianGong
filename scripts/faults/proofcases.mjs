@@ -14,7 +14,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
 import { workspaceLedger } from '../../src/dsh/engineering/ledger.mjs';
-import { createEngineeringService } from '../../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 
 const file = 'src/value.mjs';
 const entry = 'value.test.mjs';
@@ -171,7 +173,7 @@ async function worker({action,stop,input}) {
   }
   try {
     if(action.startsWith('prepare')) {
-      await service.save({...scope,revision:0,title:'Checks',tasks:[task]});
+      await service.prepare({...scope,revision:0,title:'Checks',tasks:[task]});
       const req=await preview();
       save('request',req);
       if(action==='prepareB01') return;

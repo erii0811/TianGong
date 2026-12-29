@@ -94,7 +94,11 @@ function assertSafeRootAndAncestors(rootAbs, allowMissing) {
 /**
  * 断言 targetPath 严格位于 rootDir 安全边界内，拒绝空字节、脱敏回灌路径、`..` 越界、符号链接与硬链接。
  */
-export function assertSafeMemoryPath(rootDir, targetPath, { allowMissing = true, expectDirectory = false } = {}) {
+export function assertSafeMemoryPath(rootDir, targetPath, options = {}) {
+  return verifyPath(rootDir,targetPath,options,3);
+}
+
+function verifyPath(rootDir,targetPath,{allowMissing=true,expectDirectory=false},remaining) {
   if (typeof rootDir !== 'string' || !rootDir.trim() || hasNullOrBidiOrUnsafe(rootDir)) {
     throw createMemoryError(MEMORY_ERROR_CODES.PATH_VIOLATION, 'Invalid memory root directory.');
   }
@@ -185,6 +189,13 @@ export function assertSafeMemoryPath(rootDir, targetPath, { allowMissing = true,
     const allowEqual = expectDirectory
       || (parts.length > 0 && (lastExisting === rootAbs || (fellBackToParent && dirname(targetAbs) === rootAbs)));
     if (!isRealPathInside(realRoot, realLast, { allowEqual })) {
+      // Windows 释放锁时，原文件句柄可能短暂解析到 NTFS 删除队列。不能接受那个路径。
+      // 只对可缺失的锁文件从根重新逐段核验。普通文件、持久越界和链接仍拒绝。
+      if (remaining>0 && process.platform==='win32' && allowMissing && !expectDirectory
+        && lastExisting===targetAbs && targetAbs.endsWith('.lock')
+        && /^[a-z]:\\\$Extend\\\$Deleted\\[a-f0-9]+$/i.test(realLast)) {
+        return verifyPath(rootDir,targetPath,{allowMissing,expectDirectory},remaining-1);
+      }
       throw createMemoryError(
         MEMORY_ERROR_CODES.PATH_VIOLATION,
         'Resolved memory path escapes the memory root boundary.',

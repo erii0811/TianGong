@@ -5,9 +5,10 @@
 import assert from 'node:assert/strict';
 import { fingerprint } from './check-acceptance.mjs';
 import { fixtureObserver } from './live-observer.mjs';
-import { spawn } from 'node:child_process';
+import { indexScope } from '../src/dsh/engineering/index-scope.mjs';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { lstatSync, realpathSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, watch, renameSync } from 'node:fs';
+import { readdirSync, lstatSync, realpathSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, watch, renameSync } from 'node:fs';
 import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
@@ -30,6 +31,13 @@ assert.equal(resolve(process.env.DSH_HOME), home);
 assert.equal(resolve(process.env.USERPROFILE), isolated);
 assert.equal(resolve(process.env.HOME), isolated);
 const exercise = process.argv.includes('--exercise');
+const maintenanceTest = process.argv.includes('--maintenance');
+const trials=process.argv.includes('--skill-trials');
+const relevanceTest=process.argv.includes('--relevance');
+if (relevanceTest) assert.ok(trials);
+const learning = process.argv.includes('--learning');
+if (maintenanceTest || trials) assert.ok(learning);
+if (learning) assert.ok(profile === 'tgstage4' && exercise);
 const evolution = process.argv.includes('--evolution');
 const resolveGaps = process.argv.includes('--resolve-gaps');
 if (resolveGaps) assert.ok(evolution);
@@ -68,11 +76,37 @@ const positive=process.argv.includes('--proof-positive');
 if (positive) assert.ok(compare);
 const verdict=positive?'TG_REVIEW_PASS':'TG_OFFLINE_OK';
 const run = randomUUID();
-const observer=process.argv.includes('--live-proof') && fixtureObserver({home,workspace,root,desktop,run,taskId:'entry-'+run.slice(0,8)});
+// 只在专用夹具中暂存固定样例。已有仓库必须带本实验标识，不改动现有索引。
+const fixtureCommand = 'node --test --test-isolation=none fixture.test.mjs';
+let fixtureScope;
+if (/^tgstage[4567]/.test(profile)) {
+  const source = join(workspace,'fixture.js');
+  const marker = join(workspace,'.git','tg-isolated');
+  const runGit = (...args) => execFileSync('git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
+    '-c','core.autocrlf=false','-c','commit.gpgsign=false',...args],{cwd:workspace,windowsHide:true,stdio:'pipe',
+    env:{...Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^GIT_/i.test(k))),GIT_CONFIG_GLOBAL:'/dev/null',
+      GIT_CONFIG_NOSYSTEM:'1',GIT_AUTHOR_NAME:'Fixture',GIT_COMMITTER_NAME:'Fixture',
+      GIT_AUTHOR_EMAIL:'fixture@example.invalid',GIT_COMMITTER_EMAIL:'fixture@example.invalid'}});
+  if (!existsSync(source)) writeFileSync(source,'export const sample = 1;\n',{flag:'wx'});
+  assert.equal(realpathSync(source),source);
+  assert.equal(lstatSync(source).nlink,1);
+  assert.equal(readFileSync(source,'utf8').replaceAll('\r\n','\n'),'export const sample = 1;\n');
+  if (!existsSync(join(workspace,'.git'))) {
+    runGit('init','--quiet');
+    writeFileSync(marker,'P2',{flag:'wx'});
+    runGit('commit','--allow-empty','-qm','isolated');
+    runGit('add','--','fixture.js');
+  }
+  assert.equal(realpathSync(marker),marker);
+  assert.equal(readFileSync(marker,'utf8'),'P2');
+  fixtureScope=indexScope(workspace,{confirmed:true,command:fixtureCommand}).tasks[0];
+  assert.deepEqual(fixtureScope.files,['fixture.js']);
+}
+const observer=process.argv.includes('--live-proof') && fixtureObserver({home,workspace,root,desktop,run,taskId:fixtureScope.id});
 if (observer) assert.ok(positive);
 const resume = process.argv.find(arg => arg.startsWith('--resume='))?.slice(9);
 if (resume) assert.match(resume, /^[a-f0-9-]{36}$/);
-// Blueprints and their native Team owner must be restored together. Never create
+// Evidence and its native Team owner must be restored together. Never create
 // a replacement owner when the old session cannot be resumed.
 const reconnect = process.argv.find(arg => arg.startsWith('--resume-root='))?.slice(14);
 assert.ok(!resume || !reconnect);
@@ -92,6 +126,13 @@ if (exercise) {
   assert.equal(realpathSync(fixture), fixture);
   assert.ok(lstatSync(fixture).isFile() && lstatSync(fixture).nlink === 1);
   assert.equal(readFileSync(fixture, 'utf8'), program);
+  if (learning) {
+    // 仅在全新的隔离夹具目录运行。首次准备标记并失败，第二次在相同工作区通过。
+    const program = "import {test} from 'node:test';import {existsSync,writeFileSync} from 'node:fs';" +
+      "test('recovery',()=>{const p=new URL('./recovery.ready',import.meta.url);" +
+      "if(!existsSync(p)){writeFileSync(p,'ok',{flag:'wx'});throw Error('first run')}});\n";
+    writeFileSync(join(workspace,'recovery.test.mjs'),program,{flag:'wx'});
+  }
   const dir = join(isolated, run);
   mkdirSync(dir);
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'tg-validation', type: 'module', version: '0.0.0' }));
@@ -109,7 +150,7 @@ const host = spawn(join(desktop, 'DeepSeek Harness.exe'), [
   ...(process.argv.includes('--index') ? ['--patch', join(isolated, 'index.yml')] : []), '--host', '127.0.0.1', '--port', '0', '--no-open',
 ], {
   cwd: workspace, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  env: { ...process.env, TG_VERIFY_GAPS:resolveGaps?'1':'0', TG_VERIFY_CONTEXT:evolution?'1':'0', TG_VALIDATION_ROOT: rootRun, TG_VALIDATION_PROOF:positive?'1':'0', ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
+  env: { ...process.env, TG_VALIDATE_RELEVANCE:relevanceTest?'1':'0', TG_VALIDATE_TRIALS:trials?'1':'0', TG_VALIDATE_MAINTENANCE:maintenanceTest?'1':'0', TG_VALIDATION_LEARNING:learning?'1':'0', TG_VERIFY_GAPS:resolveGaps?'1':'0', TG_VERIFY_CONTEXT:evolution?'1':'0', TG_VALIDATION_ROOT: rootRun, TG_VALIDATION_PROOF:positive?'1':'0', ...(exercise ? { TG_VALIDATION_RUN: run, TG_VALIDATION_TEAM: withTeam ? '1' : '0', TG_VALIDATION_PAUSE: pauseProbe ? '1' : '0', TG_VALIDATION_COMPARE: compare ? '1' : '0' } : {}), ELECTRON_RUN_AS_NODE: '1' },
 });
 const exit = once(host, 'exit');
 let log = '';
@@ -117,7 +158,7 @@ let origin, cookie;
 const calls = [];
 const signature = fingerprint();
 let linkedReview = false;
-async function call(channel, method, payload = {}) {
+async function call(channel, method, payload = {}, deny=false) {
   const endpoint = 'tiangong-dsh/' + channel;
   const rpcId = randomUUID();
   const response = await fetch(origin + '/api/' + endpoint, {
@@ -128,6 +169,11 @@ async function call(channel, method, payload = {}) {
   assert.equal(response.status, 200, method + ' HTTP ' + response.status);
   const data = await response.json();
   assert.equal(data.rpcId, rpcId);
+  if (deny) {
+    assert.equal(data.result.ok,false);
+    assert.equal(data.result.error?.code,'tiangong/conflict');
+    return;
+  }
   if (!data.result.ok) console.error({method,code:String(data.result.error?.code).match(/^tiangong\/[a-z-]+$/)?.[0]??'unknown'});
   assert.equal(data.result.ok, true, method);
   calls.push(method);
@@ -178,7 +224,8 @@ try {
   const title = '隔离验收 ' + randomUUID();
   const input = { workspaceRoot: workspace };
   // Only the synthetic registry in the isolated validation HOME may be read here.
-  if (compare && existsSync(join(home,'storages','workspace.json'))) {
+  const prior=resume && JSON.parse(readFileSync(join(isolated,resume+'.checkpoint'),'utf8'));
+  if ((compare || maintenanceTest || trials || prior?.maintenanceTest || prior?.trials || process.argv.includes('--board-ui')) && existsSync(join(home,'storages','workspace.json'))) {
     const registry = JSON.parse(readFileSync(join(home,'storages','workspace.json'),'utf8').replace(/^\uFEFF/, ''));
     const matches = Object.entries(registry.tables.workspaces).filter(([,value])=>!relative(value.path,workspace));
     if (matches.length===1) input.workspaceId=matches[0][0];
@@ -204,6 +251,8 @@ try {
       const { items } = await call('memory', 'memory.list', input);
       assert.equal(items.some(x => x.title === proposal.title), action === 'approve');
     }
+    let learnedVersions;
+    const versions = items => items.map(i=>[i.key,i.contentHash]).sort(([a],[b])=>a.localeCompare(b));
     const plan = await read('engineering.overview');
     if (evolution) {
       assert.deepEqual(plan.hints.board,{path:'.tiangong-dsh/task-board.md',done:1,pending:1,items:['检查任务恢复']});
@@ -211,19 +260,39 @@ try {
       assert.deepEqual(plan.hints.principles,['docs/DESIGN.md']);
     }
     assert.equal(relative(plan.workspaceRoot, workspace), '');
+    if (process.argv.includes('--board-ui')) {
+      assert.ok(input.workspaceId);
+      assert.equal(plan.board.done,1);
+      assert.equal(plan.board.pending,0);
+      if (!resume) assert.deepEqual(plan.tasks,[]);
+    }
     if (resume) {
       const expected = JSON.parse(readFileSync(join(isolated, resume + '.checkpoint'), 'utf8'));
+      if (expected.learnedVersions) {
+        const items = (await call('memory','memory.list',{...input,source:'native'})).items;
+        assert.deepEqual(versions(items),expected.learnedVersions);
+        if (expected.trials) {
+          const lib=await read('skills.overview');
+          const skill=lib.versions.find(v=>v.name==='check-node-file');
+          assert.ok(input.workspaceId && skill.current && skill.status==='inactive' && skill.auto.successes===1);
+          console.log(JSON.stringify({restoredTrial:true,unmounted:true}));
+        }
+        if (expected.maintenanceTest) {
+          assert.equal(review.maintenance.enabled,false);
+          console.log(JSON.stringify({restoredDisabled:true}));
+        }
+        console.log(JSON.stringify({restoredMemories:items.length}));
+      }
       const prior = plan.tasks.find(task => task.id === expected.taskId);
       assert.equal(plan.revision, expected.revision);
       assert.equal(prior?.receiptId, expected.receiptId);
       assert.equal(prior?.status, 'verified');
       console.log(JSON.stringify({ restored: true, from: resume, revision: plan.revision }));
     }
-    const taskId = 'entry-' + run.slice(0, 8);
-    const next = await call('engineering', 'engineering.save', { ...input, revision: plan.revision,
-      title: '入口测试', tasks: [{ id: taskId, title: '核对工程入口', files: ['fixture.js'],
-        ...(observer?{liveRequired:true}:{}),
-        dependsOn: [], command: 'node --test --test-isolation=none fixture.test.mjs', acceptance: '测试需要真实执行并且零失败' }] });
+    const taskId = fixtureScope.id;
+    const next = await call('engineering', 'engineering.prepare', { ...input, revision: plan.revision,
+      command:fixtureCommand, confirmed:true, ...(observer ? {liveRequired:true} : {}) });
+    assert.equal(next.tasks[0].id,taskId);
     assert.equal(next.revision, plan.revision + 1);
     assert.equal(next.tasks[0].canVerify, false);
     assert.equal((await read('engineering.overview')).revision, next.revision);
@@ -231,7 +300,7 @@ try {
       const watcher = watch(isolated);
       try {
         await new Promise((done, fail) => {
-          const timer = setTimeout(() => fail(Error('Cordis 测试工具未返回')), compare ? 45000 : 20000);
+          const timer = setTimeout(() => fail(Error('Cordis 测试工具未返回')), compare || maintenanceTest || trials ? 60000 : 20000);
           watcher.on('change', (event, path) => {
             if (path === run + '.result' && event === 'change') { clearTimeout(timer); done(); }
           });
@@ -250,6 +319,98 @@ try {
         delete raw.contextCheck;
       }
       console.log(JSON.stringify({ execution: raw }));
+      if (learning) {
+        console.log(JSON.stringify({idleProbe:raw.idleProbe}));
+        let items = (await call('memory','memory.list',{...input,source:'native'})).items;
+        const learned = items.filter(i=>i.description?.startsWith('用户纠正 · ') || i.description?.startsWith('用户偏好 · '));
+        const tool = items.filter(i=>i.title==='工具已保存');
+        const overview = await read('review.overview');
+        if (maintenanceTest) {
+          const m=overview.maintenance,probe=raw.idleProbe;
+          console.log(JSON.stringify({maintenance:{available:m?.available,enabled:m?.enabled,
+            idleWait:m?.lastRunMs-probe.quietSince,stats:m?.stats}}));
+          assert.ok(input.workspaceId && m.available && m.enabled && m.lastRunMs>=probe.quietSince+14900);
+          assert.ok(probe.before && probe.after && probe.cancelled && probe.stillIdle && probe.listed);
+          assert.deepEqual([probe.running,probe.idle,probe.queued,probe.invalidIdle,probe.agentCount,probe.created,probe.streams],
+            [7,7,7,0,1,0,0]);
+          assert.equal(m.adjustments.length,1);
+          const [row]=m.adjustments,copy=items.find(i=>i.title==='隔离人工副本');
+          assert.ok(row.canUndo && row.current==='merged' && copy && items.length===5);
+          const search=async()=> (await call('memory','memory.search',{...input,query:'pnpm'})).items;
+          assert.equal((await search()).length,1);
+          const ui=process.argv.includes('--maintenance-ui');
+          if (ui) {
+            const {verifyUI}=await import('./validate-ui.mjs');
+            await verifyUI(link.href,lab,profile);
+          } else await call('engineering','review.maintain',{...input,action:'disable',version:m.version,confirmed:true});
+          const stopped=(await read('review.overview')).maintenance;
+          assert.equal(stopped.enabled,false);
+          if (!ui) await call('engineering','review.maintain',{...input,action:'undo',version:stopped.version,id:row.id,confirmed:true});
+          assert.equal((await search()).length,2);
+          const after=(await call('memory','memory.list',{...input,source:'native'})).items;
+          assert.deepEqual(versions(after),versions(items));
+          console.log(JSON.stringify({maintenanceDisabled:true,merged:1,afterUndo:2,unchanged:after.length}));
+          await call('memory','memory.forget',{...input,key:copy.key,id:copy.id,reason:'隔离夹具复原'});
+          items=(await call('memory','memory.list',{...input,source:'native'})).items;
+        }
+        const observed = {auto:learned.length,tool:tool.length,project:items.filter(i=>i.scope==='project').length,
+          proposals:overview.proposals.filter(p=>p.status==='approved').length};
+        console.log(JSON.stringify({learning:observed}));
+        assert.deepEqual(raw.learning,{users:7,native:6,runs:2,saves:1,turns:7});
+        const {isolated:scoped,complete,scoped:visible,global,user,model,cleaned}=raw.skillProbe;
+        assert.deepEqual([scoped,complete,visible,global,user,model,cleaned],[true,true,true,false,true,false,true]);
+        if (trials) {
+          if (relevanceTest) {
+            console.log(JSON.stringify({relevance:raw.relevance}));
+            assert.deepEqual(raw.relevance,{repeated:0,quiet:0,muted:0,resumed:0,preference:1,
+              correct:true,duplicate:0,quote:0,feedback:0,stats:true});
+          }
+          const lib=await read('skills.overview');
+          const skill=lib.versions.find(v=>v.name==='check-node-file');
+          console.log(JSON.stringify({trial:raw.trial,observed:lib.automation.observed,skill:skill?.auto}));
+          assert.equal(lib.automation.observed,2);
+          assert.ok(raw.trial.mounted);
+          assert.deepEqual(raw.trial.control,{advice:false,success:true});
+          assert.deepEqual(raw.trial.assisted,{advice:true,success:true});
+          assert.ok(raw.trial.wait>=14500 && !raw.trial.global && !raw.trial.model && !raw.trial.created && !raw.trial.streams);
+          assert.equal(skill.auto.successes,1);
+          assert.equal(skill.status,'active');
+          assert.equal(skill.auto.promotable,true);
+          const approval={...input,selectedKey:lib.target,version:lib.automation.version,
+            id:skill.id,action:'promote',confirmed:true};
+          const manage=(p,deny=false)=>call('engineering','skills.manage',p,deny);
+          await manage({...approval,confirmed:false},true);
+          if (process.argv.includes('--skill-ui')) {
+            const {verifyUI}=await import('./validate-ui.mjs');
+            await verifyUI(link.href,lab,profile);
+          } else {
+            await manage(approval);
+            const promoted=await read('skills.overview');
+            const [shared]=promoted.automation.shared;
+            assert.ok(shared.own && shared.body===skill.body);
+            await manage({...approval,action:'revoke',id:shared.id,version:promoted.automation.version});
+          }
+          await manage(approval,true);
+          assert.deepEqual((await read('skills.overview')).automation.shared,[]);
+          console.log(JSON.stringify({unconfirmedDenied:true,fixtureGrantRevoked:true,replayDenied:true}));
+        }
+        const ledgerDir = join(home,'tiangong','learning');
+        const files = readdirSync(ledgerDir).filter(f=>/^[a-f0-9]{64}\.json$/.test(f));
+        assert.equal(files.length,1);
+        const results = JSON.parse(readFileSync(join(ledgerDir,files[0]),'utf8')).state.map(r=>r.result).sort();
+        assert.deepEqual(results,['saved','saved','saved','tool']);
+        console.log(JSON.stringify({learningResults:results}));
+        const recoveries = overview.proposals.filter(p=>p.source.startsWith('复测记录 · ') && p.status==='pending' && p.sourceInvalid===false);
+        console.log(JSON.stringify({recoveries:recoveries.length,recurrences:overview.evolution.stats.recurrences}));
+        assert.equal(recoveries.length,1);
+        assert.equal(overview.evolution.stats.recurrences,0);
+        learnedVersions = versions(items);
+        assert.ok(learnedVersions.every(([,v])=>/^[a-f0-9]{16}$/.test(v)));
+        assert.deepEqual(observed,{auto:3,tool:1,project:4,proposals:3});
+        assert.equal(items.length,4);
+        for (const text of ['pnpm','vitest','中文','Prettier']) assert.equal(items.filter(i=>i.body.includes(text)).length,1);
+        assert.equal(items.some(i=>/yarn|英文总结/.test(i.body)),false);
+      }
       assert.ok(raw.protocol);
       assert.equal(raw.decision, 'deny');
       assert.ok(raw.success && raw.foreground && raw.exit === 0 && raw.summary);
@@ -465,7 +626,7 @@ try {
         title: '回执校验 ' + run, scope: 'project', body: '核对关联任务。', source: receiptId });
       assert.equal(lesson.proposal.source, taskId + ' · ' + receiptId);
       await call('engineering', 'review.decide', { ...input, action: 'reject', id: lesson.proposal.id, confirmed: true });
-      writeFileSync(join(isolated, run + '.checkpoint'), JSON.stringify({ rootRun,taskId, receiptId, revision: verified.revision }), { flag: 'wx' });
+      writeFileSync(join(isolated, run + '.checkpoint'), JSON.stringify({ rootRun,taskId, receiptId, revision: verified.revision, learnedVersions, maintenanceTest, trials }), { flag: 'wx' });
       console.log(JSON.stringify({ checkpoint: run, revision: verified.revision }));
     }
     const decisions = await call('guards', 'guards.auditList');

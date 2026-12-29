@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { evaluate } from '../src/dsh/engineering/blueprint.mjs';
+import { evaluate } from '../src/dsh/engineering/evidence.mjs';
 import { schedule } from '../src/dsh/engineering/schedule.mjs';
 
 const task = (id, extra) => ({

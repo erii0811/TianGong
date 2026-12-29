@@ -103,7 +103,7 @@ test('工程提示随开关更新，远端目录及未知宿主禁止推断为�
 });
 
 
-test('仅远端会话时蓝图与提案不可写，卸载无需等待下一微任务即可注销监听', async t => {
+test('仅远端会话时验收与提案不可写，卸载无需等待下一微任务即可注销监听', async t => {
   const { installDefaultMemoryRuntime } = await import('../src/dsh/host/index.mjs');
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -137,7 +137,7 @@ test('仅远端会话时蓝图与提案不可写，卸载无需等待下一微�
       assert.equal(result.value.workspaceRoot, '');
       assert.equal(result.value.readOnly, true);
     }
-    assert.equal((await call('engineering.save', { workspaceRoot: root, title: 'plan', revision: 0, tasks: [] })).ok, false);
+    assert.equal((await call('engineering.prepare', { workspaceRoot: root, title: 'plan', revision: 0, tasks: [] })).ok, false);
     assert.equal((await call('review.propose', { workspaceRoot: root, kind: 'experience',
       scope: 'project', title: 'demo', body: 'sample' })).ok, false);
   } finally {

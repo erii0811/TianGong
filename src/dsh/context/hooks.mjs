@@ -1,3 +1,4 @@
+import { userText } from '../memory/intent.mjs';
 import { randomUUID } from 'node:crypto';
 import { relative, resolve } from 'node:path';
 import { workspaceOf } from '../host/workspaces.mjs';
@@ -99,7 +100,7 @@ export function scopedVerification(ctx, tracker) {
   }};
 }
 
-export function installContext(ctx,{store,dshHome,tracker,audit}) {
+export function installContext(ctx,{store,dshHome,tracker,audit,learning,maintenance,skills,assistance}) {
   if (typeof ctx.on!=='function') return ()=>{};
   let closed=false;
   const stops=[], state=new WeakMap(), started=new WeakMap();
@@ -107,12 +108,14 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
   const lifetime=new AbortController();
   const options=()=>store.getSettingsSnapshot?.()??{};
   const local = session => {
-    if (closed || store.readOnly || !session?.id || session.header?.origin==='subagent' ||
+    if (closed || store.readOnly || !session?.id || session.header?.isSeeded || session.header?.parentSessionId || session.header?.origin==='subagent' ||
         session.header?.delegationDepth>0) return '';
     try { return workspaceOf(ctx,session); } catch { return ''; }
   };
   function current(session,root) {
-    if (state.get(session)?.root!==root) state.set(session,{root,initial:true});
+    const binding=assistance?.scope(session,root);
+    if (state.get(session)?.root!==root || state.get(session)?.binding!==binding)
+      state.set(session,{root,initial:true,binding});
     return state.get(session);
   }
   const anchor = exec => {
@@ -120,7 +123,11 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
     return [tracker.getCurrentTurn(exec),activity.writeAnchor,activity.writeSeq].join('/');
   };
   function event(session,entry) {
+    learning?.event(session,entry);
+    if (assistance && ['user/message','compaction/end','workspace-root/change','working-directory/change'].includes(entry?.type))
+      assistance.event(session,local(session),entry);
     if (entry?.type==='workspace-root/change' || entry?.type==='working-directory/change') {
+      maintenance?.workspaceChanged();
       state.delete(session);
       tracker.resetWorkspace?.(session);
       return;
@@ -135,10 +142,16 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
     try {
       const original=lastRequest(input.messages);
       const content=original?.content;
+      if (assistance) {
+        const session=sessionOf(input);
+        assistance.observeInput(session,local(session),original,tracker.getCurrentTurn(session));
+      }
       if (original?.role==='user' && original.source?.kind==='user' && original.source.form!=='notice'
           && ((typeof content==='string' && content.length<=8000)
             || (Array.isArray(content) && content.length===1 && content[0]?.text?.length<=8000))) {
-        incoming={id:original.id, content:JSON.stringify(content)};
+        const session=sessionOf(input),root=local(session);
+        incoming={id:original.id, content:JSON.stringify(content),session,root,scope:assistance?.scope(session,root),
+          original:userText({type:'user/message',data:original},tracker.getCurrentTurn(session))};
       }
     } catch { /* A malformed message is never an explicit comparison. */ }
     const decision=await next();
@@ -147,6 +160,8 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
     try {
       const session=sessionOf(input),root=local(session);
       if (!root) return decision;
+      if (assistance && incoming && (session!==incoming.session || incoming.root!==root
+        || incoming.scope!==assistance.scope(session,root))) return decision;
       const s=current(session,root);
       const turn=tracker.getCurrentTurn(session);
       // DSH emits user/message after pre-step. This text is for hints only. Never
@@ -177,18 +192,56 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
           lines.push(answer);
         } else if (!explicit && manual(query)) lines.push(commandHints(root,query,tracker.recent?.(session,root)));
       }
+      const same=human?.id && human.id===incoming?.id && human===lastRequest(decision.messages,true)
+        && incoming.original && incoming.original===claimed && incoming.content===JSON.stringify(content);
+      const request=same ? assistance?.start(session,root,human,turn) : null;
+      const control=request?.query.mode;
+      if (control==='stats') lines.push(assistance.summary(request.state));
+      const allow=!assistance || request?.allowed;
+      const refs=[];
       const memory=options().memory;
-      if (memory?.enabled!==false && memory?.remindersEnabled!==false) {
+      if (allow && memory?.enabled!==false && memory?.remindersEnabled!==false) {
         const index=personalIndex(dshHome);
-        if (s.compacted) s.rules={};
-        lines.push(ruleContext(index,query,s.initial || s.compacted,s.rules??={}));
+        if (s.compacted || request && request.state.epoch!==s.epoch) {
+          s.rules={};
+          s.epoch=request?.state.epoch;
+        }
+        if (request) {
+          s.rules??={};
+          s.rules.dismissed=request.state.dismissed;
+          s.rules.delivered=refs;
+        }
+        const catalog=!assistance ? s.initial || s.compacted : /^\/(?:review|personal-audit)\b/i.test(query);
+        lines.push(ruleContext(index,request?.query.text??query,catalog,s.rules??={}));
         if (wantsRuleAudit(query) && !hasActiveEscapeMarker(query,'#skip-personal-audit')) {
           lines.unshift(formatRuleAudit(index));
         }
       }
+      if (allow && skills && guards?.protocolInjectEnabled!==false && memory?.enabled!==false
+        && memory?.remindersEnabled!==false && human?.id && human.id===incoming?.id
+        && human===lastRequest(decision.messages,true) && incoming.content===JSON.stringify(content)
+        && userText({type:'user/message',data:human},turn)===claimed && claimed) {
+        const check=()=>!closed && !input.signal?.aborted && local(session)===root && state.get(session)===s
+          && tracker.getCurrentTurn(session)===turn && s.latestMessage===human.id;
+        const accept=id=>{
+          if (!request) return true;
+          if (request.state.dismissed.has(id) || request.state.seen.has(id) || request.key!==request.state.current) return false;
+          request.state.seen.set(id,true);
+          refs.push(id);
+          return true;
+        };
+        const suggestion=await skills.hint({session,workspaceRoot:root,messageId:human.id,query:claimed,check,accept},input.signal);
+        if (!check()) return decision;
+        if (suggestion) lines.unshift(suggestion);
+      }
       Object.assign(s,{turn,message:human?.id,compacted:false,initial:false});
       const text=lines.filter(Boolean).join('\n');
-      if (text) return {...decision,messages:[...decision.messages,notice(text)]};
+      if (text) {
+        const message=notice(text);
+        if (request && request.key!==request.state.current) return decision;
+        if (request && !control && !manual(query)) assistance.mark(request.state,message,refs);
+        return {...decision,messages:[...decision.messages,message]};
+      }
     } catch { /* Optional context never replaces a downstream decision. */ }
     return decision;
   }
@@ -200,7 +253,10 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
     try {
       const root=local(sessionOf(exec));
       const scope=root && !exec.signal?.aborted ? current(sessionOf(exec),root) : null;
-      if (scope) dispatchRoots.set(exec,scope);
+      if (scope) {
+        dispatchRoots.set(exec,scope);
+        assistance?.beginTool(exec,sessionOf(exec),root);
+      }
       if (scope && ['pwsh','bash'].includes(exec.name) && options().guards?.liveVerificationEnabled!==false) {
         const command=declaredCommand(root,exec);
         if (command) {
@@ -209,7 +265,10 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
         }
       }
     } catch { /* Invalid configuration is not evidence. */ }
-    return next();
+    const release=maintenance?.foreground();
+    if (!release) return next();
+    try { return Promise.resolve(next()).finally(release); }
+    catch (error) { release(); throw error; }
   }
   async function post(exec,result,next) {
     const response=await next();
@@ -233,7 +292,14 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
         .map(m=>m.content?.[0]?.text??'');
       const info=[];
       const memory=options().memory;
-      if (dispatched===scope && memory?.enabled!==false && memory?.remindersEnabled!==false) {
+      const advice=assistance?.scope(session,root);
+      const refs=[];
+      if ((!assistance || advice && !advice.quiet && !advice.skip && assistance.toolMatches(exec,advice,result)) && dispatched===scope && memory?.enabled!==false && memory?.remindersEnabled!==false) {
+        if (advice) {
+          scope.rules??={};
+          scope.rules.dismissed=advice.dismissed;
+          scope.rules.delivered=refs;
+        }
         const text=toolRules(dshHome,exec,result,root,scope.rules??={});
         if (text) info.push(text);
       }
@@ -241,7 +307,11 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
       if (notifications.some(msg=>msg.startsWith('【天工实机验证】'))) {
         info.push(...projectEntries(root),...verifyPaths(root,tracker.recent?.(sessionOf(exec),root)));
       }
-      if (info.length) return {...response,additionalContexts:[...extras,notice('项目参考 · '+info.join(' · '))]};
+      if (info.length) {
+        const message=notice('项目参考 · '+info.join(' · '));
+        if (advice && !notifications.length) assistance.mark(advice,message,refs);
+        return {...response,additionalContexts:[...extras,message]};
+      }
     } catch { /* Keep the original reminder. */ }
     return response;
   }
@@ -263,6 +333,7 @@ export function installContext(ctx,{store,dshHome,tracker,audit}) {
     if (!/\bplaywright test\b/i.test(prior.command) && verificationLevel(exec,result)!=='secondary') tracker.recordVerification(exec,'live');
   }
   async function ending({agent,turn,signal}={}) {
+    if (learning) await learning.end({agent,turn,signal});
     try {
       const session=agent?.session,root=local(session);
       if (!root || signal?.aborted || options().guards?.protocolInjectEnabled===false ||

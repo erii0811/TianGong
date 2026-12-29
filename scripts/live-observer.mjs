@@ -10,7 +10,7 @@ import { issueLive } from './issue-live.mjs';
 import { digest, workspaceLedger } from '../src/dsh/engineering/ledger.mjs';
 import { workspaceIdentity } from '../src/dsh/engineering/claims.mjs';
 import { installedBuild } from '../src/dsh/engineering/live-proof.mjs';
-import { snapshot } from '../src/dsh/engineering/blueprint.mjs';
+import { snapshot } from '../src/dsh/engineering/evidence.mjs';
 
 export function fixtureObserver({home,workspace,root,taskId,desktop,run}) {
   const {publicKey,privateKey} = generateKeyPairSync('ed25519');

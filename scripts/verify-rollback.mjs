@@ -116,7 +116,13 @@ async function testReceipt(engineering, { hooks, lead }, root, { id, command }) 
 
 async function verifyData(engineering, memory, store, count) {
   const plan = await engineering.overview();
-  for (const { id } of tasks.slice(0, Math.min(count, 2))) {
+  // 降级只读老账本，重新升级继续自己的证明。两个版本都不能沿用对方的回执。
+  const selected = plan.board ? (count < 2 ? [] : [tasks[1]]) : [tasks[0]];
+  if (plan.board) {
+    assert.equal(plan.tasks.find(t => t.id === 'first')?.receiptId ?? null, null);
+    assert.ok(plan.board.legacy.some(t=>t.id==='first'));
+  }
+  for (const { id } of selected) {
     const row = plan.tasks.find(t => t.id === id);
     assert.equal(row.status, 'verified');
     assert.equal(row.receiptId, read(id + '.receipt'));
@@ -157,7 +163,7 @@ async function checkpoint(engineering, h, step) {
     await assert.rejects(act('dispatch', { binding: undefined }), { code: 'tiangong/not-selected' });
     await assert.rejects(act('checkpoint'), conflict);
     await assert.rejects(act('close'), conflict);
-    await assert.rejects(engineering.save({ revision: state.revision, title: '覆盖', tasks }), conflict);
+    await assert.rejects(engineering.prepare({ revision: state.revision, title: '覆盖', tasks }), conflict);
     if (step === 'recover') {
       assert.equal(r.started, true);
       assert.equal(board[0].ownerId, r.child);
@@ -218,9 +224,9 @@ async function phase(previous, step) {
   assert.equal(store.backend, 'json-file');
   const options = { store, dshHome, defaultWorkspaceRoot: root };
   const memory = createMemoryService(options);
-  const engineering = createEngineeringService(h.ctx, options);
+  const engineering = createEngineeringService(h.ctx, options, (_, input) => input);
   try {
-    assert.equal(typeof engineering.coordinate, legacy ? 'undefined' : 'function');
+    assert.equal(typeof (legacy ? engineering.save : engineering.prepare), 'function');
     const i = steps.indexOf(step);
     if (i) await verifyData(engineering, memory, store, Math.min(3, i));
     if (i < 3) {
@@ -233,7 +239,13 @@ async function phase(previous, step) {
         memoryType: 'lesson', body: '测试内容 ' + n, pinned: true, triggers: { keywords: ['sample' + n] } });
       write(n + '.key', JSON.stringify(item.key));
       const plan = await engineering.overview();
-      await engineering.save({ revision: plan.revision, title: '版本 ' + n, tasks: i ? tasks : tasks.slice(0, 1) });
+      if (step === 'baseline') await engineering.save({ revision: plan.revision, title: '旧任务', tasks: tasks.slice(0, 1) });
+      if (step === 'upgrade') {
+        assert.deepEqual(plan.tasks, []);
+        await engineering.boardRecover({workspaceRoot:root,version:plan.board.version,ids:['first'],confirmed:true});
+        await engineering.prepare({revision:plan.revision,title:'新候选',tasks});
+      }
+      if (step === 'rollback') assert.equal(plan.title,'旧任务');
       if (i < 2) await testReceipt(engineering, h, root, tasks[i]);
       await verifyData(engineering, memory, store, n);
       if (step === 'upgrade') {

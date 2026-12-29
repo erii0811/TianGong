@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 import { digest } from '../src/dsh/engineering/ledger.mjs';
 
 function fixture(t) {
@@ -66,7 +68,7 @@ test('X11 本地引用图按需读取，处理循环、失效、凭据和不完�
   file('a.js', "import './b.js';");
   file('b.js', "export * from './a.js';");
   const task={id:'read',title:'依赖',acceptance:'不运行',files:['a.js'],command:'node --test',dependsOn:[]};
-  await service.save({title:'项目',revision:0,tasks:[task]});
+  await service.prepare({title:'项目',revision:0,tasks:[task]});
   const inspect=async ()=>(await service.resources({graph:true})).local;
   assert.deepEqual(await inspect(),{nodes:2,edges:[['a.js','b.js'],['b.js','a.js']],limited:false});
   file('b.js',"import '../hidden.js';");

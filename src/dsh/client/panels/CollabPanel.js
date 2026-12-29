@@ -1,4 +1,4 @@
-/** 工程蓝图中的按需协作视图。调度、检查点和验收判定全部由 Host 提供。 */
+/** 仅在展开后预览原生 Team。派工、恢复与放行都须逐次确认。 */
 import * as React from 'react';
 import { RPC_CHANNELS } from '../../shared/constants.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
@@ -25,7 +25,7 @@ async function request(connection, payload, signal) {
     'engineering.coordinate', payload, signal));
 }
 
-export function CollabPanel({ connection, t, data, refresh }) {
+export function CollabPanel({ connection, t, data, refresh, busy: refreshing }) {
   const [open, setOpen] = React.useState(false);
   const [view, setView] = React.useState(null);
   const [choice, setChoice] = React.useState({ role: 'review' });
@@ -37,13 +37,17 @@ export function CollabPanel({ connection, t, data, refresh }) {
   const [version, reload] = React.useState(0);
   const write = React.useRef(null);
   const { workspaceId, workspaceRoot, revision, tasks } = data;
-  const available = Boolean(workspaceRoot && tasks.length);
+  const available = Boolean(workspaceId && workspaceRoot);
   const c = (key, vars) => t('coop.' + key, vars);
   const errorText = err => {
     const code = String(err?.code || '').split('/').at(-1);
     return errors.includes(code) ? c('error.' + code) : c('error.failed');
   };
   const query = { workspaceId, workspaceRoot, ...choice };
+  // 本地回执已确认的 Git 候选不会出现在批量建议中。只预览这一项的独审资格。
+  if (choice.role === 'review' && tasks.length === 1 && tasks[0].status === 'verified') {
+    query.taskId = tasks[0].id;
+  }
   const taskState = JSON.stringify(tasks.map(item => [item.id, item.status, item.receiptId]));
 
   React.useEffect(() => {
@@ -57,7 +61,7 @@ export function CollabPanel({ connection, t, data, refresh }) {
       write.current?.abort();
       write.current = null;
     };
-  }, [connection, workspaceRoot]);
+  }, [connection, workspaceId, workspaceRoot]);
 
   React.useEffect(() => {
     if (!write.current) setPending(null);
@@ -90,11 +94,11 @@ export function CollabPanel({ connection, t, data, refresh }) {
     setLoading(true);
     void load();
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [open, available, connection, workspaceRoot, revision, taskState, choice, version, pending]);
+  }, [open, available, connection, workspaceId, workspaceRoot, revision, taskState, choice, version, pending]);
 
   // 确认使用首次点击时的任务、会话、子项和版本。重复点击及旧版本均不得另发一单。
   async function confirm() {
-    if (!pending || write.current || pending.body.revision !== revision || data.readOnly) return;
+    if (!pending || locked || write.current || pending.body.revision !== revision) return;
     const controller = new AbortController();
     write.current = controller;
     setWriting(true);
@@ -125,7 +129,7 @@ export function CollabPanel({ connection, t, data, refresh }) {
     }
   }
 
-  const locked = loading || writing || data.readOnly || view?.readOnly || view?.revision !== revision;
+  const locked = refreshing || loading || writing || data.readOnly || view?.readOnly || view?.revision !== revision;
   async function previewException(taskId,lead) {
     if (locked || write.current || pending) return;
     const controller = new AbortController();
@@ -170,6 +174,8 @@ export function CollabPanel({ connection, t, data, refresh }) {
     if (!view) return null;
     const { hosts, routes, records, selection, inspection, spent, orchestration: flow } = view;
     const lead = view.lead || '';
+    const host = hosts.find(item => item.key === lead);
+    const team = host && host.team !== false;
     const model = choice.model ?? routes[0] ?? '';
     const route = { ...choice, lead, model };
     const config = draft ?? view;
@@ -183,7 +189,7 @@ export function CollabPanel({ connection, t, data, refresh }) {
     const numeric = (key, max) => field(c(key), h('input', { type: 'number', className: 'tg-dsh-input',
       value: config[key], min: 1, max, step: 1, disabled: !!pending || active || data.readOnly || view.readOnly,
       onChange: e => change(key, e.target.value) }));
-    const selected = selection.items.filter(item => item.selected);
+    const selected = selection.items.filter(item => item.selected && item.reason !== 'manual');
     const batch = selected.map(item => item.id).join(', ');
     const stale = revision !== view.revision;
     const unavailable = !lead || !routes.includes(model) || Boolean(draft);
@@ -204,18 +210,22 @@ export function CollabPanel({ connection, t, data, refresh }) {
       const interrupted = state === 'interrupted' || state === 'uncertain';
       const controls = record ? { taskId: id, child: record.child, lead: record.lead } : {};
       const control = name => action(name, controls, c('control.' + name, { id, lead: record.lead }));
-      const canDispatch = info.complete && manual.includes(item.reason) && !unavailable && (selection.availableSlots || batch)
+      const canDispatch = info.complete && manual.includes(item.reason) && !unavailable && (selection.availableSlots || item.selected)
         && (!paused || record.lead === lead);
       const canClose = !completed && state === 'returned' && record.verified && task.status === 'verified'
         && record.receipt === task.receiptId;
       const reason = !info.complete ? 'scope' : item.reason;
       const needsTest = !completed && state === 'returned' && !canClose;
+      const reviewPending = !task.delivery || task.delivery.stale
+        || task.delivery.reasons?.some(reason => reason === 'review' || reason === 'separation');
+      const offerDispatch = team && !busy && !interrupted && (task.status !== 'verified'
+        || choice.role === 'review' && reviewPending && item.reason !== 'verified');
       return h('article', { key: id, className: 'tg-dsh-workItem' },
         row(h('strong', null, (task.dependsOn.length ? task.dependsOn.join(' + ') + ' → ' : '') + id + ' · ' + task.title),
           chip(t('engineering.' + task.status)), record ? chip(completed ? t('engineering.status.completed') : c('status.' + state)) : null,
           view.solo === id ? chip(c('timing')) : null),
         record ? hint(c('owner', { lead: record.lead, child: record.child, native: record.native ?? '—' })) : null,
-        !busy && task.status !== 'verified' ? row(chip(c('risk.' + item.risk)),
+        offerDispatch ? row(chip(c('risk.' + item.risk)),
           item.model ? chip(t('reasoning.effort.' + item.effort)) : null,
           item.estimatedTokens ? chip(c('estimate', { n: number(item.estimatedTokens) })) : null,
           item.netGainMs != null ? chip(c('gain', { ms: number(item.netGainMs) })) : null,
@@ -228,19 +238,19 @@ export function CollabPanel({ connection, t, data, refresh }) {
           info.reusedFiles.length ? hint(t('engineering.reused') + ' · ' + info.reusedFiles.join(', ')) : null),
         record?.report ? h('p', { className: 'tg-dsh-workText' }, record.report) : null,
         needsTest ? hint(task.canVerify ? c('verifyHint') : c('testHint', { command: task.command })) : null,
-        row(!busy && !interrupted && task.status !== 'verified'
+        row(offerDispatch
           ? action(paused ? 'resume' : 'dispatch', { ...route, taskId: id, binding: item.binding }, dispatchHint(id, item.estimatedTokens),
             !canDispatch, 'Primary') : null,
-        !active && !paused && !interrupted && task.status === 'ready' && info.complete && !view.solo
+        team && !active && !paused && !interrupted && task.status === 'ready' && info.complete && !view.solo
           ? action('solo', { taskId: id }, c('soloHint', { id })) : null,
-        busy ? control('pause') : null,
-        busy || paused || interrupted || needsTest || ['failed', 'budget', 'stalled'].includes(state) ? control('takeover') : null,
-        busy || paused ? control('cancel') : null,
-        flow?.owner===lead && lead && !flow.frozen && workspaceId && !active && !task.liveRequired && !task.resources?.length
+        team && busy ? control('pause') : null,
+        team && (busy || paused || interrupted || needsTest || ['failed', 'budget', 'stalled'].includes(state)) ? control('takeover') : null,
+        team && (busy || paused) ? control('cancel') : null,
+        flow && (!flow.owner || flow.owner===lead) && host && !flow.frozen && workspaceId && !active && !task.liveRequired && !task.resources?.length
           && task.files.length<=2 && item.risk!=='high'
           ? pending?.key==='exception/'+id ? action('exception',{taskId:id},pending.description)
             : button(c('action.exception'),()=>previewException(id,lead),locked||!!pending) : null,
-        canClose && record.nativeStatus === 'in_progress' ? control('close') : null));
+        team && canClose && record.nativeStatus === 'in_progress' ? control('close') : null));
     }
 
     return h(React.Fragment, null,
@@ -262,16 +272,21 @@ export function CollabPanel({ connection, t, data, refresh }) {
         row(...(flow.phase==='closed'?['reopen']:flow.phase==='paused'?['restore','finish']:
           ['pending','transferring'].includes(flow.phase)?['finish']:['freeze','finish']).map(name=>
           h(React.Fragment,{key:name},action(name,{lead},c('control.'+name),!lead || !!draft)))),
-        flow.transfer?.enabled ? action('transfer',{lead,enableTeam:true,checkpoint:flow.checkpoint.id},
+        team && flow.transfer?.enabled ? action('transfer',{lead,enableTeam:true,checkpoint:flow.checkpoint.id},
           c('control.transfer'),lead!==flow.owner || !!draft) : null,
         flow.unresolvedOperations && ['pending','reconciling'].includes(flow.phase)
           ? action('reconcileOperations',{lead},c('control.reconcileOperations',{n:flow.unresolvedOperations}),lead!==flow.owner) : null,
         flow.transfer?.disposition==='uncertain' ? hint(c('uncertainTransfer',{target:flow.transfer.target})) : null,
-        flow.phase==='transferring' || flow.transfer?.reconnect
+        team && (flow.phase==='transferring' || flow.transfer?.reconnect)
           ? action('reconcileTransfer',{lead:flow.owner,enableTeam:true,checkpoint:flow.transfer.checkpoint},
             c('control.reconcileTransfer'),!!draft) : null,
         flow.transfer?.state==='committed' ? hint(c('transferred',{target:flow.transfer.target}))
           : flow.phase==='paused' && !flow.transfer?.enabled ? hint(c('transferDisabled')) : null) : null,
+      grid(select(c('lead'), lead, [...(!lead ? [['', c('choose')]] : []),
+        ...hosts.map(x => [x.key, x.team === false ? x.key : x.key + ' · ' + x.running + '/' + x.limit])],
+      value => { setDraft(null); setChoice({ role: choice.role, lead: value }); })),
+      !hosts.length ? hint(c('noHost')) : !lead ? hint(c('choose')) : !team ? hint(c('noTeam')) : null,
+      team && tasks.length ? h(React.Fragment, null,
       row(chip(c('mode.' + view.mode)), chip(c('spent', { used: number(spent), max: number(view.tokenBudget) })),
         chip(c('slots', { n: selection.availableSlots }))),
       grid(select(c('mode'), mode, modes.map(id => [id, c('mode.' + id)]), value => change('mode', value),
@@ -281,16 +296,14 @@ export function CollabPanel({ connection, t, data, refresh }) {
         mode: c('mode.' + mode), limit, budget: number(tokenBudget),
       }), active || invalid), draft ? button(t('work.cancel'), () => setDraft(null), !!pending) : null,
       hint(invalid ? c('invalid') : draft ? c('unsaved') : c('policy.' + mode))),
-      grid(select(c('lead'), lead, [...(!lead ? [['', c('choose')]] : []),
-        ...hosts.map(x => [x.key, x.key + ' · ' + x.running + '/' + x.limit])],
-      value => setChoice({ role: choice.role, lead: value })),
-      select(c('model'), model, routes.map(id => [id, id]), value => setChoice({ ...choice, model: value, effort: undefined })),
+      grid(select(c('model'), model, routes.map(id => [id, id]), value => setChoice({ ...choice, model: value, effort: undefined })),
       select(c('role'), choice.role, roles.map(id => [id, c('role.' + id)]), role => setChoice({ ...choice, role })),
       select(c('effort'), choice.effort ?? '', [['', c('autoEffort')],
         ...['low', 'medium', 'high'].map(id => [id, t('reasoning.effort.' + id)])],
       effort => setChoice({ ...choice, effort: effort || undefined }))),
-      !hosts.length ? hint(c('noTeam')) : !lead ? hint(c('choose')) : !routes.length ? hint(c('noModel')) : null,
-      batch ? row(action('batch', { ...route, batch: view.batch }, dispatchHint(batch, selection.estimatedTokens), unavailable, 'Primary'), hint(batch)) : null,
+      !routes.length ? hint(c('noModel')) : null,
+      batch ? row(action('batch', { ...route, batch: view.batch }, dispatchHint(batch, selection.estimatedTokens), unavailable, 'Primary'), hint(batch)) : null) : null,
+      !tasks.length ? hint(c('empty')) : null,
       tasks.map(taskRow),
       records.length ? h('details', null,
         h('summary', null, c('history', { n: records.length })),

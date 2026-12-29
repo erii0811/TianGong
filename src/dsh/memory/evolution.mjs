@@ -21,6 +21,7 @@ function validate(rows) {
   if (!Array.isArray(rows) || rows.length > 1000) throw conflict();
   for (const row of rows) {
     if (![row.observationId, row.taskRef, row.sourceEventRef, row.memoryVersion, row.fingerprint].every(hash)
+      || (row.recovery !== undefined && !hash(row.recovery))
       || (row.runRef !== undefined && !hash(row.runRef))
       || !/^[0-9a-f]{16}$/.test(row.workspaceRef) || !Number.isSafeInteger(row.observedAt)
       || typeof row.exposure !== 'boolean' || !uses.includes(row.use) || !outcomes.includes(row.outcome)
@@ -60,6 +61,25 @@ export function evolutionFor(dshHome, root) {
       commit();
       return { observationId, duplicate: false };
     });
+  }
+
+  // 仅供内部收尾绑定真实失败和复测的摘要，不能让单次恢复获得复发或全局资格。
+  function recovered(taskRef, fingerprint, source) {
+    return events.transact((rows,commit)=>{
+      const row = rows.find(r => r.workspaceRef === workspaceRef && r.taskRef === taskRef
+        && r.fingerprint === fingerprint && r.observedAt >= Date.now() - WINDOW);
+      if (!row || row.use === 'dismissed' || row.recovery) return false;
+      row.recovery = ref(source);
+      commit();
+      return true;
+    });
+  }
+  function recoveryProof(fingerprint, source) {
+    const now = Date.now();
+    const row = events.read().find(r=>r.workspaceRef === workspaceRef && r.fingerprint === fingerprint
+      && r.recovery === ref(source) && r.use !== 'dismissed' && r.observedAt >= now-WINDOW && r.observedAt <= now);
+    if (!row) throw conflict();
+    return {fingerprint,evidence:digest(['recovered-v1',row.observationId,row.recovery,row.observedAt])};
   }
 
   function feedback({ action, fingerprint, taskRef }) {
@@ -147,5 +167,16 @@ export function evolutionFor(dshHome, root) {
     if (!group?.eligible || (scope === 'global' && !group.globalEligible)) throw conflict();
     return { fingerprint: group.fingerprint, evidence: scope === 'global' ? group.globalProof : group.proof };
   }
-  return { summarize, observe, feedback, share, proof };
+  // 全局窗口绑定有效的共享授权集合，不把当前工作区的私有观测混入全局键。
+  function sharedEvidence(now=Date.now()) {
+    const groups=new Map();
+    for (const row of grants.read()) {
+      if (row.expires<=now) continue;
+      if (!groups.has(row.fingerprint)) groups.set(row.fingerprint,new Map());
+      groups.get(row.fingerprint).set(row.workspaceRef,row.grant);
+    }
+    return [...groups].filter(([,sources])=>sources.size>=2)
+      .map(([key,sources])=>digest([key,[...sources.values()].sort()])).sort();
+  }
+  return { summarize, observe, feedback, share, proof, recovered, recoveryProof, sharedEvidence };
 }

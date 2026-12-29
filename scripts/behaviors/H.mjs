@@ -2,8 +2,9 @@ const probe=(id,title,file,from,to,reason,upstream)=>({
   id,title,file:'src/dsh/'+file+'.mjs',from,to,reason,upstream,test:'test/evo-H.test.mjs',match:'^'+id+' ',
 });
 export default [
-  probe('H57','宿主在原始消息后追加运行快照时误丢请求','context/hooks','human===lastRequest(decision.messages,true)',
-    'human===decision.messages.at(-1)','missed snapshot comparison','src/modules/repo-watch/checker.mjs'),
+  probe('H57','宿主在原始消息后追加运行快照时误丢请求','context/hooks',
+    'const explicit=human?.id && human===lastRequest(decision.messages,true)',
+    'const explicit=human?.id && human===decision.messages.at(-1)','missed snapshot comparison','src/modules/repo-watch/checker.mjs'),
   probe('H56','执行回执目录与工作区不一致仍获承认','context/hooks','cwd!=null && (typeof cwd','false && (typeof cwd',
     'wrong directory promoted','src/modules/quota-guard/live-verification-guard.mjs'),
   probe('H53','参考仓库比较遗漏排除条件','context/references','!matches(path,exclude) && ','',

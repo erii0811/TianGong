@@ -2,10 +2,11 @@
  * No grant survives a process change. Only the native decision for this exact
  * tool call can consume the armed request. The signed ledger fences races. */
 import { randomUUID } from 'node:crypto';
+import { toolFailure } from '../guards/tool-result.mjs';
 import { boundWorkspace, workspaceOf } from '../host/workspaces.mjs';
 import { digest, reject } from './ledger.mjs';
-import { evaluate } from './blueprint.mjs';
-import { assertPlanWritable } from './orchestration.mjs';
+import { evaluate } from './evidence.mjs';
+import { assertPlanWritable, initial } from './orchestration.mjs';
 import { workspaceIdentity, needsLive } from './claims.mjs';
 
 const hash = x => digest(JSON.stringify(x));
@@ -14,6 +15,32 @@ const rule='daily-review-before-local-commit';
 const keyOf = exec => hash([exec.agent?.id,exec.name,exec.callId,exec.arguments]);
 const safeFile = f => /^(?:src|test|tests|docs)\/[a-z0-9_./-]+\.(?:[cm]?[jt]sx?|css|md)$/i.test(f)
   && !/(?:guard|auth|permiss|deploy|rpc|privac|credential|secret|token|config|secur|migrat|payment|release|hook|workflow|\.env|\.git|dsh\/host)/i.test(f);
+
+// Only a coherent foreground result can settle a consumed exception. An interrupted
+// operation can have side effects even when one layer reports a zero exit code.
+function observedEffect(exec,result) {
+  const value=result?.value;
+  if (value?.kind!=='foreground' || value.aborted!==false || value.timedOut!==false
+    || !Number.isSafeInteger(value.exitCode) || value.exitCode<0 || exec.signal?.aborted) return;
+  const failed=value.exitCode!==0;
+  if (result.isError!==failed || (!failed && toolFailure(exec,result))) return;
+  const matches=(x,expected)=>x===undefined || x===expected;
+  for (const part of [result,value]) {
+    if (!matches(part.isError,failed) || !matches(part.failed,failed)
+      || !matches(part.ok,!failed) || !matches(part.success,!failed)
+      || !matches(part.exitCode,value.exitCode) || part.signal!=null || part.error!=null
+      || !matches(part.kind,'foreground')) return;
+    if (part.status!==undefined) {
+      const allowed=failed ? ['failed','failure','error'] : ['ok','success','succeeded','completed'];
+      if (typeof part.status!=='string' || !allowed.includes(part.status.toLowerCase())) return;
+    }
+    const sandbox=part.sandbox;
+    if (sandbox!=null && (typeof sandbox!=='object' || Array.isArray(sandbox))) return;
+    if ([part.aborted,part.cancelled,part.canceled,part.stopped,part.timedOut,
+      sandbox?.denied,sandbox?.runnerFailed].some(flag=>!matches(flag,false))) return;
+  }
+  return failed?'observed-failure':'observed-success';
+}
 
 export function createExceptions(ctx,ledgerFor,writable,staged,getActiveTurn) {
   const previews=new Map(), armed=new Map(), pending=new WeakMap();
@@ -24,8 +51,23 @@ export function createExceptions(ctx,ledgerFor,writable,staged,getActiveTurn) {
     if (!entry || now<entry.at || now>=entry.expires || lifecycle.signal.aborted || !writable()) reject('conflict');
   };
   function describe(root,scope,data) {
-    const s=data.coordination;
+    let s=data.coordination;
     assertPlanWritable(s);
+    // 原生提交的结果未知时，不向同一工作区重发例外。覆盖预览、激活、预留
+    // 及审批返回后的锁内复查。普通取证和原生终态核对仍可继续。
+    if (data.exceptionAudit?.some(row=>row.effect==='uncertain')) reject('conflict');
+    // 单人模式无需先组队或暂停。只允许宿主登记、范围明确的原主会话预览。
+    if (!s?.owner) {
+      const agents=api('agents');
+      const roots=agents?.list?.().filter(a => a?.id && digest(a.id).slice(0,16)===scope.lead
+        && a.session?.id===a.id && a.session.header?.createdAt && a.session.header.origin!=='subagent'
+        && !a.session.header.delegationDepth && agents.get?.(a.id)===a && workspaceOf(ctx,a.session)===root);
+      if (roots?.length!==1 || s?.records?.length || s?.rootLeases?.length) reject('evidence-required');
+      const [agent]=roots;
+      const sub=api('subagents');
+      if (sub?.rootOf && sub.rootOf(agent)!==agent) reject('evidence-required');
+      s={...(s??initial()),owner:scope.lead,principal:hash([agent.id,agent.session.header.createdAt])};
+    }
     if (!scope.workspaceId || boundWorkspace(ctx,{workspaceId:scope.workspaceId})!==root
       || data.binding!==workspaceIdentity(root,scope.workspaceId) || data.revision!==scope.revision
       || !s?.owner || s.owner!==scope.lead || !s.generation || !s.principal || !api('approval')?.request)
@@ -58,6 +100,10 @@ export function createExceptions(ctx,ledgerFor,writable,staged,getActiveTurn) {
     previews.delete(id);
     ledgerFor(root).update(data=>{
       if (describe(root,entry.scope,data).candidate!==candidate) reject('conflict');
+      if (!data.coordination?.owner) {
+        data.coordination={...(data.coordination??initial()),owner:entry.scope.lead,
+          principal:entry.principal,entity:workspaceIdentity(root)};
+      }
       data.exception={id,candidate,rule,until:entry.expires,state:'armed',at:entry.at,reason:'urgent-local-fix'};
     });
     armed.set(root,entry);
@@ -117,14 +163,13 @@ export function createExceptions(ctx,ledgerFor,writable,staged,getActiveTurn) {
     if (!request?.used || request.finalized || lifecycle.signal.aborted || !writable()) return;
     request.finalized=true;
     const {entry,operation}=request;
-    const v=result?.value;
-    if (keyOf(exec)!==operation || v?.kind!=='foreground' || v.aborted!==false || v.timedOut!==false || v.signal!=null
-        || !Number.isSafeInteger(v.exitCode) || result.error || result.cancelled || exec.signal?.aborted) return;
+    const effect=observedEffect(exec,result);
+    if (keyOf(exec)!==operation || !effect) return;
     ledgerFor(entry.root).update(data=>{
       const row=data.exceptionAudit?.find(r=>r.id===entry.id && r.operation===operation);
       if (row?.state!=='spent' || row.effect!=='uncertain' || row.generation!==data.coordination?.generation
           || row.actor!==data.coordination?.principal) return false;
-      row.effect=result.isError===false && v.exitCode===0?'observed-success':'observed-failure';
+      row.effect=effect;
       row.observedAt=Date.now();
       if(data.exception?.id===row.id)data.exception={...row};
     });

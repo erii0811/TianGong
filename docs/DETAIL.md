@@ -6,9 +6,9 @@
 
 ## 中文简介
 
-### 当前版本能力（`0.2.0-rc.1`）
+### 当前版本能力（`0.2.0-rc.3`）
 
-GitHub 预发布版，供隔离试用。首次打开用量页将重建本地摘要缓存，原会话日志保持不变。缺少工作区身份的旧工程回执需要重新验证。Windows 生产环境的登录、升级与双签尚待验收。
+本预发布版供隔离环境手动安装。独立的 DSH 更新控制器支持稳定版与 RC 渠道、双签核验、空闲切换和失败回滚。本次附件未签入自动更新渠道。明确的项目偏好可在回合结束补记，一次性例外只作用于当次请求。纠正长期偏好需确认。可在「记忆评审」撤销空闲维护调整，查看或停用项目技能。全局共享和其他项目采纳分别确认。任务板勾选与正式验收分别处理。
 
 #### 项目清单和个人规则
 
@@ -65,7 +65,7 @@ GitHub 预发布版，供隔离试用。首次打开用量页将重建本地摘�
    - **账号余额与预算提醒**：接入 `deepseekAccount`（60 秒缓存），在「用量洞察」顶部展示账户余额与预算卡，并在超过用户设定低水位阈值时按「每会话每币种 1 次」温和提醒（余额不可知或未登录时绝不按 0 处理、绝不阻断对话）。
 
 3. **P3 事中安全围栏与非阻断命令纠偏**
-   - **安全与审查**默认拒绝高危递归删除、明文凭据读取和破坏性 SQL。危险 Git 首次询问，超过同轮上限拒绝。达到源码变更阈值时须核验独立审查，静默和聊天标记不能解除欠审。例外只适用于经原生单次批准的低风险本地提交。记忆评审提供复发分析、纠错、采纳、撤销和项目技能库。工程蓝图区分本地测试与交付验收，支持原主会话暂停、恢复和安全收工。在已登记的工作区暂停并排空后，可确认一次跨主会话接力。后继仅承接调度，旧根经 DSH 工具管线的写入受限。重启后请先核对并重连后继。交接结果不明时保持冻结，禁止重新创建或自动提交。
+   - **安全与审查**默认拒绝高危递归删除、明文凭据读取和破坏性 SQL。危险 Git 首次询问，超过同轮上限拒绝。达到源码变更阈值时须核验独立审查，静默和聊天标记不能解除欠审。例外只适用于经原生单次批准的低风险本地提交。记忆评审提供复发分析、纠错、采纳、撤销和项目技能库。工作台区分本地测试与交付验收，支持原主会话暂停、恢复和安全收工。在已登记的工作区暂停并排空后，可确认一次跨主会话接力。后继仅承接调度，旧根经 DSH 工具管线的写入受限。重启后请先核对并重连后继。交接结果不明时保持冻结，禁止重新创建或自动提交。
    - **实机证明**由管理员在 Host 配置 `liveAuthority` 中固定验收方公钥、工作区、任务、套件、DSH 版本和实测范围。v2 另需 `artifact` 和 `environment` 两项 SHA-256 摘要。Desktop 须选择 `gpuMode`，默认启动对应 `default`，经批准仅跳过 DX12 信息采集时对应 `skip-dx12-info`。插件不会改变启动参数。旧版证明须重签。高风险任务完成本地测试及独立审查后，交付核验会生成最多 1 小时有效的请求。独立方实测签发后再次核验并明确确认。签发私钥不进入插件。审后变化、换代、缺证、过期或上游高风险任务失效时停止计入交付，紧急批准不能豁免。正式发行另需独立双签。
    - **命令纠偏（`tools/post-execute`）**：对已校准的引号/heredoc 语法错误或连续两次同类诊断失败（`option` / `package` / `path`）非阻断追加脱敏写法建议。
 
@@ -74,7 +74,7 @@ GitHub 预发布版，供隔离试用。首次打开用量页将重建本地摘�
    - **严格配置写隔离**：新增、编辑、采纳与删除**仅写入** `<workspace>/.tiangong-dsh/launch.json`；可只读继承 `<workspace>/.tiangong/launch.json` 与只读探测 `package.json` / `pyproject.toml` / `manage.py` 候选，**绝不**写入或删除 `<workspace>/.tiangong/` 内的任何文件。
 
 5. **全量原生 UI 槽位与安全基座**
-   - **主面板 7 页签**（`main` + `sidebar.panellist`）：用量洞察（含余额卡）、记忆管理、会话检索、开发服务、记忆评审、工程蓝图与守卫审计，底部附 Host 探针连通与脱敏自检卡。
+   - **主面板 7 页签**（`main` + `sidebar.panellist`）：用量洞察（含余额卡）、记忆管理、会话检索、开发服务、记忆评审、工作台与守卫审计，底部附 Host 探针连通与脱敏自检卡。
    - **对话内槽位**：输入框右侧记忆速览浮层（`conversation.input.right`）、单会话面板记忆分栏（`conversation.session.panel.section`）、右侧上下文页签（`sidebar.right.pane.tab`）、轮次行内用量条（`conversation.chat.turnTail`）、侧栏行尾角标（`sidebar.panellist.trailing`）、插件详情页按钮（`plugins.detail.actions`）与完整设置页（`settings.section`）。
    - **工程与隐私基线**：零修改复用 14 个上游白名单模块（同步至 `jlxzl/TianGong` `v0.29.0` `a0df6c9`），7 条 Loopback 限制 RPC 通道，全链路 `--dsw-alias-*` 亮暗主题自适应、中英双语切换与 Bidi 切点感知凭据脱敏；禁用或卸载零残留。
 
@@ -84,9 +84,9 @@ GitHub 预发布版，供隔离试用。首次打开用量页将重建本地摘�
 
 **TianGong (`@erii0811/tiangong-dsh`)** is a native DeepSeek Harness (`>=0.3.0-rc.1 <0.4.0`) plugin combining dual-root Markdown memory recall, context/usage analytics, cross-session search, balance alerts, runtime safety guards, and workspace dev server management.
 
-### Release Highlights (`0.2.0-rc.1`)
+### Release Highlights (`0.2.0-rc.3`)
 
-GitHub prerelease for isolated evaluation. Usage summaries are rebuilt from the original session records. Legacy engineering receipts without workspace identity require a fresh test. Windows sign-in, upgrade and independent production approval remain unverified.
+This prerelease is for manual installation in an isolated profile. The optional native DSH updater supports stable and RC channels, two signatures, idle installation and rollback. This build is excluded from automatic deployment. Explicit project preferences can be saved at turn end. One-time exceptions apply to the current request. Changes to an existing preference require confirmation. In Memory Review you can undo maintenance and disable project skills. Sharing and adoption in another project require separate approvals. Checking a task does not grant delivery approval.
 
 Open the engineering tab to see Markdown checkboxes from `.tiangong-dsh/task-board.md`, design references and candidate live checks from `.tiangong-dsh/test-tiers.json`. Use `/plan`, `/review fast`, `/verify` or `/test-craft src/app.js` inside an ordinary message for contextual hints. The plugin never executes a declared command automatically. Checklist progress cannot grant acceptance or release.
 
@@ -108,7 +108,7 @@ Use the usage panel to filter by the session's initial directory and switch the 
    - Integrates `deepseekAccount` (60s TTL cache) for an Account Balance & Budget card and opt-in once-per-session-per-currency low-balance notices (unavailable balances are never treated as zero or allowed to block chat).
 
 3. **P3 Runtime Safety Guards & Command Retry Hints**
-   - Blocks destructive deletes, plain credential reads and destructive SQL. Dangerous Git actions prompt once per turn by default. The guard log can mute quality reminders. Review memory proposals and undo accepted changes in Memory review. The blueprint matches test results to file versions before manual acceptance.
+   - Blocks destructive deletes, plain credential reads and destructive SQL. Dangerous Git actions prompt once per turn by default. The guard log can mute quality reminders. Review memory proposals and undo accepted changes in Memory review. The workbench keeps the optional Markdown board separate from evidence for staged changes.
    - Hooks `tools/post-execute` to append non-blocking, redacted hints on calibrated quoting/heredoc syntax errors or repeated diagnostics (`option`, `package`, `path`).
 
 4. **P4 Workspace Dev Servers (5 `dev_server_*` Tools)**
@@ -116,7 +116,7 @@ Use the usage panel to filter by the session's initial directory and switch the 
    - **Strict Write Isolation**: All UI and tool writes/deletes target `<workspace>/.tiangong-dsh/launch.json` exclusively; legacy `<workspace>/.tiangong/launch.json` entries and workspace project scripts (`package.json` / `pyproject.toml` / `manage.py`) are read-only inherited and never mutated.
 
 5. **Native UI Slots & Security Guarantees**
-   - **7 Main Panel Tabs**: Usage Insights (with Balance Card), Memory, Search, Dev Servers, Memory Review, Blueprint and Guard Log, paired with the Host Probe diagnostics card.
+   - **7 Main Panel Tabs**: Usage Insights (with Balance Card), Memory, Search, Dev Servers, Memory Review, Workbench and Guard Log, paired with the Host Probe diagnostics card.
    - **In-Conversation & Host Slots**: `conversation.input.right` quick memory overlay, `conversation.session.panel.section` session memory list, `sidebar.right.pane.tab`, `conversation.chat.turnTail`, `sidebar.panellist.trailing`, `plugins.detail.actions`, and `settings.section`.
    - Built atop 14 verbatim whitelisted upstream modules (`jlxzl/TianGong` `v0.29.0` `@ a0df6c9`), 7 loopback-restricted RPC channels, `--dsw-alias-*` light/dark theme tokens, `zh-CN`/`en-US` locales, and Bidi-aware credential redaction with zero residue on disable or uninstall.
 

@@ -5,11 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openTiangongStore } from '../src/dsh/config/store.mjs';
-import { evaluate, plan, snapshot } from '../src/dsh/engineering/blueprint.mjs';
+import { validateScopes as plan } from '../src/dsh/engineering/scopes.mjs';
+import { evaluate, snapshot } from '../src/dsh/engineering/evidence.mjs';
 import { inspectProject } from '../src/dsh/engineering/inspection.mjs';
 import { observe } from '../src/dsh/engineering/observers.mjs';
 import { schedule } from '../src/dsh/engineering/schedule.mjs';
-import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 import { installMemoryPromptSection } from '../src/dsh/memory/injection.mjs';
 import { resolveMemoryMetaKey } from '../src/dsh/memory/paths.mjs';
 import { evaluateKeywordTriggers, evaluatePathTriggers } from '../src/dsh/memory/reminders.mjs';
@@ -43,7 +46,7 @@ function fixture(t) {
 const command = 'node --test entry.test.mjs';
 const task = { id: 'main', title: 'Render', acceptance: 'Preview opens', command, files: ['main.js'], dependsOn: [] };
 const theme = { ...task, id: 'theme', files: ['theme.css'] };
-const blueprint = { revision: 0, title: 'Preview', tasks: [task] };
+const scopeFixture = { revision: 0, title: 'Preview', tasks: [task] };
 
 function engineering(t) {
   const h = fixture(t);
@@ -76,11 +79,11 @@ function engineering(t) {
   return { ...h, open, begin };
 }
 
-test('A01 edited blueprint revision survives reopening', async t => {
+test('A01 edited scope revision survives reopening', async t => {
   const h = engineering(t);
   const service = h.open();
-  const saved = await service.save(blueprint);
-  await service.save({ ...blueprint, revision: saved.revision, title: 'Edited' });
+  const saved = await service.prepare(scopeFixture);
+  await service.prepare({ ...scopeFixture, revision: saved.revision, title: 'Edited' });
   await service.dispose();
   const next = await h.open().overview();
   assert.deepEqual([next.title, next.revision], ['Edited', 2], 'edited plan lost its revision');
@@ -89,15 +92,15 @@ test('A01 edited blueprint revision survives reopening', async t => {
 test('A02 duplicate task identifiers are rejected', t => {
   const { root } = fixture(t);
   const tasks = [task, { ...theme, id: task.id }];
-  assert.throws(() => plan(root, { ...blueprint, tasks }), { code: 'tiangong/invalid-argument' },
+  assert.throws(() => plan(root, { ...scopeFixture, tasks }), { code: 'tiangong/invalid-argument' },
     'duplicate task identifier was accepted');
-  assert.throws(() => plan(root, { ...blueprint, tasks: [{ ...task, dependsOn: ['main'] }] }),
+  assert.throws(() => plan(root, { ...scopeFixture, tasks: [{ ...task, dependsOn: ['main'] }] }),
     { code: 'tiangong/invalid-dependency' });
 });
 
 async function accepted(h) {
   const service = h.open();
-  await service.save({ ...blueprint, tasks: [{ ...task, files: ['main.js', 'theme.css'] }, theme] });
+  await service.prepare({ ...scopeFixture, tasks: [{ ...task, files: ['main.js', 'theme.css'] }, theme] });
   (await h.begin())();
   const { receipts: [receipt] } = await service.overview();
   await service.verify({ revision: 1, taskId: task.id, receiptId: receipt.id });
@@ -116,7 +119,7 @@ test('A03 changed source expires only its own acceptance', async t => {
 test('A04 confirmation must name the current receipt', async t => {
   const h = engineering(t);
   const service = h.open();
-  await service.save(blueprint);
+  await service.prepare(scopeFixture);
   (await h.begin())();
   const view = await service.overview();
   assert.equal(view.tasks[0].canVerify, true);
@@ -127,10 +130,10 @@ test('A04 confirmation must name the current receipt', async t => {
 
 test('A05 delayed save cannot replace newer ledger state', async t => {
   const service = engineering(t).open();
-  await service.save(blueprint);
-  await assert.rejects(service.save({ ...blueprint, title: 'Late draft' }),
+  await service.prepare(scopeFixture);
+  await assert.rejects(service.prepare({ ...scopeFixture, title: 'Late draft' }),
     { code: 'tiangong/conflict' }, 'stale plan overwrote a new revision');
-  assert.equal((await service.overview()).title, blueprint.title);
+  assert.equal((await service.overview()).title, scopeFixture.title);
 });
 
 test('A06 revision comparison distinguishes changed and reused files', async t => {
@@ -153,7 +156,7 @@ test('A07 missing input prevents evidence while independent tasks remain usable'
 test('A08 content changes between invocation and result prevent sealing', async t => {
   const h = engineering(t);
   const service = h.open();
-  await service.save(blueprint);
+  await service.prepare(scopeFixture);
   const finalize = await h.begin({ during: () => h.write('main.js', 'export default 2') });
   finalize();
   assert.deepEqual((await service.overview()).receipts, [], 'sealed a receipt across a mid-run edit');
@@ -164,7 +167,7 @@ test('A08 content changes between invocation and result prevent sealing', async 
 test('A09 truncated output invalidates an otherwise successful summary', async t => {
   const h = engineering(t);
   const service = h.open();
-  await service.save(blueprint);
+  await service.prepare(scopeFixture);
   (await h.begin({ truncated: true }))();
   assert.equal((await service.overview()).tasks[0].canVerify, false, 'truncated output opened acceptance');
 });
@@ -190,7 +193,7 @@ test('A11 lockfile changes invalidate a previously accepted result', async t => 
 test('A12 late success cannot supersede a newer failure', async t => {
   const h = engineering(t);
   const service = h.open();
-  await service.save(blueprint);
+  await service.prepare(scopeFixture);
   const late = await h.begin();
   (await h.begin({ exitCode: 1 }))();
   late();
@@ -200,12 +203,12 @@ test('A12 late success cannot supersede a newer failure', async t => {
 test('A13 restart loads only the selected workspace', async t => {
   const h = engineering(t);
   const service = h.open();
-  await service.save(blueprint);
+  await service.prepare(scopeFixture);
   await service.dispose();
   const other = h.open(h.other);
   assert.equal((await other.overview()).revision, 0, 'second project inherited first project ledger');
   await other.dispose();
-  assert.equal((await h.open().overview()).title, blueprint.title);
+  assert.equal((await h.open().overview()).title, scopeFixture.title);
 });
 
 test('A14 team lead must belong to the local workspace', t => {
@@ -245,7 +248,7 @@ test('A19 paused checkpoint cannot restore after task inputs drift', async t => 
   const { root, write } = fixture(t);
   const state = initial();
   const facts = { native: 'team-v1', route: 'local', unknownJobs: false };
-  const data = { ...blueprint, coordination: state, accepted: {}, runs: [] };
+  const data = { ...scopeFixture, coordination: state, accepted: {}, runs: [] };
   freeze(state, root, 'owner', 'freeze');
   seal(data, root, state.freezeId, facts);
   assert.equal(state.phase, 'paused');

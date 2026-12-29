@@ -70,7 +70,7 @@ test('验收拒绝缺失版本、重复回执和未实际递增的宿主重启�
   const receipt = { signature: 'fixture', profile: 'tgstage4', linkedReview: true, search: 'active',
     status: { storageBackend: 'storageDomain', ready: true, readOnly: false, projectionVersion: 3 },
     calls: ['memory.save', 'memory.forget', 'guards.auditList', 'guards.auditClear', 'guards.silenceSet',
-      'engineering.save', 'engineering.verify', 'review.propose', 'review.decide', 'usage.search', 'usage.overview'] };
+      'engineering.prepare', 'engineering.verify', 'review.propose', 'review.decide', 'usage.search', 'usage.overview'] };
   const check = (...rows) => validateHost([receipt, usage, { execution: run },
     { browser: { errors: [], tabs: 7, indexHit: true } }, ...rows].map(x => JSON.stringify(x)).join('\n'), 'fixture', previous);
   assert.deepEqual(check(next, resume), next);

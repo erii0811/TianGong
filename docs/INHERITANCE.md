@@ -60,27 +60,27 @@ sessionProjections、sessionProjectionCache 和 sessionQuery 负责事实及检�
 | M15 | `src/core/evolution-feedback.mjs` | `memory/proposals` | 替代 | 采纳、驳回、撤销留存本地，尚无跨任务效果因果校准 |
 | M16 | `src/core/repo-memory-sync.mjs` | `memory/paths` | 受限 | 共用工作树归属键，无跨仓库自动写回，需单独授权来源与冲突策略 |
 
-## 工程蓝图、团队与恢复
+## 工作台、团队与恢复
 
-本地蓝图绑定原生工具终态，按需读取 agentTeams、jobs 和 subagents。快照上限 16 MiB，单文件上限 4 MiB。未取得工作区归属或真实成功摘要不放行。协作记录只关联原生任务和子会话。相同编号修改目标后不复用旧指派，暂停项先接管或取消。升级时复跑 phase4-engineering、phase5-coordination 与 validate-host 的标准预设测试。多人调度需要另行测算干预次数和重试成本。
+暂存候选绑定原生工具终态，按需读取 agentTeams、jobs 和 subagents。快照上限 16 MiB，单文件上限 4 MiB。未取得工作区归属或真实成功摘要不放行。协作记录只关联原生任务和子会话。相同编号修改目标后不复用旧指派，暂停项先接管或取消。升级时复跑 phase4-engineering、phase5-coordination 与 validate-host 的标准预设测试。多人调度需要另行测算干预次数和重试成本。
 
 | ID | 上游依据 | DSH 实现或承接位置 | 证据或处理 | 使用场景、最小判据与差距 |
 | --- | --- | --- | --- | --- |
-| A01 | `src/core/blueprint.mjs` | `engineering/service` | 实机 | 编辑计划后刷新版本递增，重启仍可回读 |
-| A02 | `src/core/blueprint-graph.mjs` | `engineering/blueprint` | 契约 | 依赖缺失、环和重复编号拒绝保存 |
-| A03 | `src/core/blueprint-snapshot.mjs` | `engineering/blueprint` | 契约 | 文件改变后关联任务过期，独立任务仍有效 |
+| A01 | `src/core/blueprint.mjs` | `engineering/service` | 实机 | 显式取证更新版本，重启回读，进度另存可选 Markdown |
+| A02 | `src/core/blueprint-graph.mjs` | `engineering/scopes` | 契约 | 旧任务依赖缺失、环和重复编号拒绝恢复 |
+| A03 | `src/core/blueprint-snapshot.mjs` | `engineering/evidence` | 契约 | 文件改变后关联任务过期，独立任务仍有效 |
 | A04 | `src/core/blueprint-acceptance.mjs` | `engineering/service` | 实机 | 观察真实测试终态后还要人工确认，没有回执禁止验收 |
-| A05 | `src/core/blueprint-evidence.mjs` | `engineering/ledger` | 契约 | 拒绝被改写的本地记录，旧版本不能覆盖新计划 |
-| A06 | `src/core/blueprint-review-reads.mjs` | `engineering/blueprint` | 替代 | 列出变更与未变文件，尚未证明审查员实际阅读了差异 |
-| A07 | `src/core/blueprint-degrade.mjs` | `engineering/blueprint` | 替代 | 文件过大、缺失、符号链接无有效证据，要求缩小范围 |
+| A05 | `src/core/blueprint-evidence.mjs` | `engineering/ledger` | 契约 | 拒绝被改写的本地记录，旧版本不能覆盖新候选 |
+| A06 | `src/core/blueprint-review-reads.mjs` | `engineering/evidence` | 替代 | 列出变更与未变文件，尚未证明审查员实际阅读了差异 |
+| A07 | `src/core/blueprint-degrade.mjs` | `engineering/evidence` | 替代 | 文件过大、缺失、符号链接无有效证据，要求缩小范围 |
 | A08 | `src/core/test-receipts.mjs` | `engineering/observers` | 实机 | 真实前台运行显式 Node 入口，宿主成功摘要与文件指纹同时满足 |
 | A09 | `src/core/test-results.mjs` | `engineering/observers` | 契约 | 排除失败、取消、后台、截断和 Node 空文件的文件级兜底通过 |
-| A10 | `src/core/test-tiers.mjs` | `engineering/blueprint` | 替代 | 复用限当前工作区当前快照 24 小时，未开放跨项目证明 |
-| A11 | `src/core/verification-scope.mjs` | `engineering/blueprint` | 契约 | 测试入口、支持的根配置、依赖清单与前置任务改变时撤销对应验收 |
+| A10 | `src/core/test-tiers.mjs` | `engineering/evidence` | 替代 | 复用限当前工作区当前快照 24 小时，未开放跨项目证明 |
+| A11 | `src/core/verification-scope.mjs` | `engineering/evidence` | 契约 | 测试入口、支持的根配置、依赖清单与前置任务改变时撤销对应验收 |
 | A12 | `src/core/verification-tasks.mjs` | `engineering/service` | 契约 | 旧尝试不得覆盖新回执，验收必须带当前回执编号，重跑须再确认 |
 | A13 | `src/core/engineering-recovery.mjs` | `engineering/ledger` | 实机 | 计划按工作区恢复，无自动重派或重启外部服务 |
 | A14 | `src/core/fleet-view.mjs` | `engineering/observers` | 契约 | 只列同工作区原生 Team 任务，未安装不构造虚拟团队 |
-| A15 | `src/modules/quota-guard/engineering-ownership.mjs` | `engineering/blueprint` | 替代 | 提示无先后依赖的文件职责交叉，允许依赖重用，不强制跨代理写锁 |
+| A15 | `src/modules/quota-guard/engineering-ownership.mjs` | `engineering/evidence` | 替代 | 提示无先后依赖的文件职责交叉，允许依赖重用，不强制跨代理写锁 |
 | A16 | `src/core/engineering-policy.mjs` | `client/panels/CollabPanel` | 实机 | 辅助、编排、自主三种模式及按收益切换，展开面板后保存并重读模式；启动批次需明确确认 |
 | A17 | `src/core/engineering-runtime.mjs` | `engineering/coordination` | 实机 | 同根 Team 派单、限定工具及文件、暂停与重新分配，检查实际读取和关闭；预算在上报时停止 |
 | A18 | `src/core/models.mjs` | `engineering/schedule` | 契约 | 仅允许宿主提供的模型路由和档位，手动覆盖受可用性及预算约束。实机为单离线路由，价格仅估算 |
@@ -166,7 +166,7 @@ tools/pre-execute 只收紧决定。execute、post-execute 与 result 按调用�
 | X08 | `src/core/antigravity-db.mjs` | `usage/native-cache` | 替代 | 由 DSH 日志投影和查询提供数据，不读取 AG 数据库 |
 | X09 | `src/core/skill-library.mjs` | `无` | 受限 | 技能管理交还宿主，第三方安装需要来源和版本许可 |
 | X10 | `src/core/data-relocation.mjs` | `config/store` | 受限 | 使用 DSH 自有根目录，未启用跨宿主整库搬移 |
-| X11 | `src/core/codegraph-detect.mjs` | `engineering/inspection` | 替代 | 手动查看蓝图局部依赖图，按显式 JS/TS 相对引用计算，无常驻索引 |
+| X11 | `src/core/codegraph-detect.mjs` | `engineering/inspection` | 替代 | 按需查看候选局部依赖图，按显式 JS/TS 相对引用计算，无常驻索引 |
 | X12 | `src/core/resident-rules.mjs` | `guards/verification` | 替代 | 常驻规则收敛为可关闭提示，不自动改写项目规则文件 |
 
 ## 下一次跟进

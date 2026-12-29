@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve, relative } from 'node:path';
 import { digest, reject, readStable } from './ledger.mjs';
 import { workspaceOf } from './observers.mjs';
-import { evaluate } from './blueprint.mjs';
+import { evaluate } from './evidence.mjs';
 import { inspectProject } from './inspection.mjs';
 import { schedule } from './schedule.mjs';
 import { createRelay } from './relay.mjs';
@@ -45,19 +45,25 @@ async function drain(stopping) {
 }
 
 // 只把已开启团队的本地根交给调度器。受限后继仅由独立接力流程创建。
-function roots(ctx, root) {
+function roots(ctx, root, includeSolo = false) {
   const team = get(ctx, 'agentTeams');
   const sub = get(ctx, 'subagents');
   const agents = get(ctx, 'agents');
-  if (!team?.isEnabled || !sub?.rootOf || !agents?.list) return [];
+  if (!agents?.list) return [];
   const rows = [];
   for (const lead of agents.list()) {
     try {
       if (lead.id !== lead.session.id || lead.session.header.origin === 'subagent'
-        || workspaceOf(ctx, lead.session) !== root || sub.rootOf(lead) !== lead || !team.isEnabled(lead)) continue;
+        || workspaceOf(ctx, lead.session) !== root || lead.session.header.delegationDepth > 0
+        || (sub?.rootOf && sub.rootOf(lead) !== lead)) continue;
+      if (!team?.isEnabled?.(lead) || !sub?.rootOf) {
+        if (includeSolo && lead.session.header.createdAt && agents.get?.(lead.id) === lead)
+          rows.push({ lead, key: tag(lead.id), running:0, limit:0, team:false });
+        continue;
+      }
       const { running, limit } = sub.capacityOf(lead);
       if (!positive(limit, 100000) || !Number.isSafeInteger(running) || running < 0) continue;
-      rows.push({ lead, key: tag(lead.id), running, limit });
+      rows.push({ lead, key: tag(lead.id), running, limit, team:true });
     } catch { /* 已在卸载的会话不参与选择 */ }
   }
   return rows;
@@ -87,9 +93,9 @@ function routeKey(ctx, lead) {
 function inventory(ctx, root, source, state) {
   const facts = { native: null, route: null, jobs: [], unknownJobs: false };
   try {
-    if (!source || !roots(ctx, root).some(x => x.lead === source.lead)
+    if (!source || !roots(ctx, root, true).some(x => x.lead === source.lead && x.team === source.team)
       || state.principal !== principal(source.lead)) return facts;
-    const board = get(ctx, 'agentTeams').listTasks(source.lead);
+    const board = source.team ? get(ctx, 'agentTeams').listTasks(source.lead) : [];
     const tracked = state.records.filter(r => r.lead === source.key && r.native);
     const ids = new Set(tracked.map(r => r.native));
     for (const id of ids) {
@@ -339,7 +345,15 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
           r.end = r.writes?.length ? 'uncertain' : reason || (result?.stopReason === 'completed' ? 'returned' : 'failed');
           if (failure) r.failure = failure;
           r.at = Date.now();
-          if (r.end === 'returned') r.returnProof = evaluate(root, ledger.read()).proofs.get(r.id) || '';
+          if (r.end === 'returned') {
+            const result = evaluate(root, ledger.read());
+            r.returnProof = result.proofs.get(r.id) || '';
+            const local = result.tasks.find(t => t.id === r.id);
+            if (row.role === 'review' && local?.status === 'verified' && r.returnProof && r.returnProof === r.proof) {
+              r.receipt = local.receiptId;
+              r.verified = r.at;
+            }
+          }
           if (r.end === 'paused') r.pauseProof = evaluate(root, ledger.read()).proofs.get(r.id) || '';
           r.tokens = tokens || null;
           r.tools = job.tools;
@@ -378,7 +392,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
         currentRecord(currentData.coordination, job);
         const livePlan = evaluate(root, currentData);
         const current = livePlan.tasks.find(x => x.id === task.id);
-        if (!current || current.status === 'blocked' || current.status === 'verified'
+        if (!current || current.status === 'blocked' || (current.status === 'verified' && row.role !== 'review')
           || livePlan.proofs.get(task.id) !== record.proof) reject('conflict');
         const prompt = ['本地协作任务，禁止越出声明文件，不得另派智能体。', row.role, task.title, task.acceptance,
           row.role === 'review' ? '实际完整读取声明文件，逐项核对验收条件。有任何未解决问题须说明，全部通过时报告最后一行仅写 TG_REVIEW_PASS' : '',
@@ -444,7 +458,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     const state = data.coordination ?? initial();
     const review = evaluate(root, data);
     const tasks = review.tasks.map(t => ({ ...t, proof: review.proofs.get(t.id) }));
-    const hosts = roots(ctx, root);
+    const hosts = roots(ctx, root, true);
     const chosen=input.lead ?? (state.transfer?.state==='committed' ? state.owner : undefined);
     const source = hosts.find(x => x.key === chosen) ?? (!chosen && hosts.length === 1 ? hosts[0] : null);
     const lead = source?.lead;
@@ -461,6 +475,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     if (action !== 'preview') {
       check(signal);
       if (input.confirmed !== true) reject('confirmation-required');
+      if (source?.team === false && !['freeze','finish','restore','reopen','reconcileOperations'].includes(action)) reject('host-unavailable');
       if (['transfer','reconcileTransfer'].includes(action)) {
         const owner=await relay.run(root,ledger,input,source,signal);
         return coordinate(root,ledger,{lead:owner},signal);
@@ -677,7 +692,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     if (requested !== undefined && (!Array.isArray(requested) || !requested.length || new Set(requested).size !== requested.length
       || requested.some(id => !tasks.some(t => t.id === id)))) reject();
     const safeLimit = (state.successes ?? 0) >= 2 ? 2 : 1;
-    const canStart = !frozen(state) && source && policy && (!state.owner || state.owner === source.key)
+    const canStart = !frozen(state) && source?.team && policy && (!state.owner || state.owner === source.key)
       && (!state.route || policy === state.route) && (!state.entity || state.entity === workspace)
       && (!state.principal || state.principal === subject)
       && !active.some(r => !live.has(r.child) || live.get(r.child).closed || r.end === 'uncertain' || r.control);
@@ -699,6 +714,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
     if (action === 'preview') {
       const linked = new Map();
       for (const host of hosts) {
+        if (!host.team) continue;
         try {
           for (const task of team.listTasks(host.lead)) linked.set(host.key + '/' + task.id, task.status);
         } catch { /* 无法核对的原生状态不展示为已完成。 */ }
@@ -775,7 +791,7 @@ export function createCoordination(ctx, { writable, ledgerFor, durable, liveCurr
         const now = evaluate(root, current);
         if (plans.some(({ t }) => now.proofs.get(t.id) !== t.proof || now.tasks.find(x => x.id === t.id).status !== t.status)) reject('conflict');
         for (const run of current.runs) {
-          for (const p of plans) if (run.proofs) delete run.proofs[p.t.id];
+          for (const p of plans) if (run.proofs && !(p.row.role === 'review' && p.t.status === 'verified')) delete run.proofs[p.t.id];
         }
         s.snapshot = snapshot;
         s.spent += selection.estimatedTokens;

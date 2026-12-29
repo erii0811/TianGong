@@ -120,7 +120,7 @@ export function verificationLevel(exec, result) {
   }
   const command = shellCommand(exec);
   if (!command || foregroundFailure(exec, result)) return 'none';
-  // 仅识别直接运行的浏览器套件及完整成功摘要。仅作提醒分级，蓝图验收另核文件快照。
+  // 仅识别直接运行的浏览器套件及完整成功摘要。仅作提醒分级，证据范围验收另核文件快照。
   if (browserCommand(command) && !browserFailure(exec, result)) return 'live';
   if (/^(?:node|python3?|pwsh) [\w./\\-]*(?:tmp|temp|scratch)[/\\][\w./\\-]+\.(?:[cm]?js|py|ps1)$/i.test(command)) return 'secondary';
   return TEST_COMMAND.test(command) ? 'build_or_unit' : 'none';

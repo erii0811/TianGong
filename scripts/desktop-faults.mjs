@@ -50,7 +50,7 @@ let stage;
 // Check the envelope independently of the plugin's own ledger reader.
 function signedReader(dsh, root) {
   const scope = digest(root.toLowerCase());
-  const base = join(dsh, 'tiangong', 'engineering', scope);
+  const base = join(dsh, 'tiangong', 'delivery', scope);
   return { read() {
     const { data, tag } = read(base + '.json');
     const key = readFileSync(base + '.key');
@@ -104,7 +104,7 @@ function prepare(home, id) {
   write(join(root, 'fixture.test.mjs'), "import {test} from 'node:test';test('fixture',()=>{});\n");
   git('add', 'fixture.test.mjs');
   git('commit', '-m', 'initial');
-  write(join(root, 'src/example.js'), Array.from({ length: 75 }, (_, n) => 'export const n' + n + '=2;\n').join(''));
+  write(join(root, 'src/example.js'), Array.from({ length: 75 }, (_, n) => 'export const n' + n + '=1;\n').join(''));
   git('add', 'src/example.js');
   return { home, id, root, env, scope, link, disk: signedReader(dsh, root), git, original: tag('session-' + id) };
 }
@@ -209,7 +209,7 @@ async function exercise(f, row) {
   const { boundary } = row;
   const commits = () => Number(git('rev-list', '--count', 'HEAD')) - 1;
   const registrations = () => lines(join(home, 'registrations'));
-  let transfer, target, before, approved;
+  let transfer, target, before, approved, reviewId;
   const verify = state => {
     const { coordination: c } = disk.read(); // Verifies the HMAC in a separate process.
     const t = c.transfer;
@@ -235,17 +235,14 @@ async function exercise(f, row) {
   await host(f, boundary, async ({ rpc, step, start, interrupt }) => {
     const checks = await step('start');
     assert.ok(checks.approval && checks.idle && checks.persisted && checks.same && checks.duplicate);
-    const plan = await rpc('save', { title: 'offline', revision: 0, tasks: [{
-      id: 'sample', title: 'example', files: ['src/example.js'], dependsOn: [],
-      acceptance: 'fixture', command: 'node --test fixture.test.mjs',
-    }] });
+    const plan = await rpc('prepare', { revision:0, confirmed:true, command:'node --test fixture.test.mjs' });
     let view = await rpc('coordinate', { lead: original });
     view = await rpc('coordinate', control(view, 'freeze', original));
     view = await rpc('coordinate', control(view, 'restore', original));
     assert.ok((await step('baseline')).wrote);
     assert.equal(readFileSync(join(root, 'baseline.txt'), 'utf8').trim(), 'current');
     row.baselineWrites = 1;
-    const preview = await rpc('previewException', { lead: original, taskId: 'sample', revision: plan.revision });
+    const preview = await rpc('previewException', { lead: original, taskId:plan.tasks[0].id, revision: plan.revision });
     await rpc('armException', { confirmed: true, id: preview.id, candidate: preview.candidate });
     const tree = git('write-tree');
     if (boundary === 'B04') {
@@ -266,6 +263,11 @@ async function exercise(f, row) {
     assert.ok(result.logged && result.success && result.decision === 'allowed-once' && result.decisions === 1);
     assert.equal(commits(), 1);
     assert.equal(git('rev-parse', 'HEAD^{tree}'), tree);
+    writeFileSync(join(root, 'src/example.js'), Array.from({ length: 75 }, (_, n) => 'export const n' + n + '=2;\n').join(''));
+    git('add', 'src/example.js');
+    const review = await rpc('prepare', { revision:plan.revision, confirmed:true, command:'node --test fixture.test.mjs' });
+    reviewId = review.tasks[0].id;
+    assert.notEqual(reviewId, plan.tasks[0].id);
     view = await rpc('coordinate', { lead: original });
     view = await rpc('coordinate', control(view, 'freeze', original));
     assert.equal(view.orchestration.transfer.enabled, true);
@@ -354,7 +356,7 @@ async function exercise(f, row) {
     Object.assign(row, { generation: c.generation, state: c.transfer.state, signedAck: true, replays: 2 });
     await step('child');
     let work = await rpc('coordinate', control(same, 'dispatch', target, {
-      model: 'tg-probe/offline', effort: 'low', role: 'review', taskId: 'sample',
+      model: 'tg-probe/offline', effort: 'low', role: 'review', taskId:reviewId,
     }));
     for (let i = 0; work.records[0]?.status === 'running' && i < 150; i++) {
       await wait(80);

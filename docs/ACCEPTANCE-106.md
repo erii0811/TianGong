@@ -44,11 +44,11 @@
 | M14 | 替代 | 打开评审页按需计算，不在空闲后台扫描或调用模型 | `只读检查不建目录，提案重启后仍待审，明确批准才创建，撤销删除并`<br>`346 次空提醒不请求正文，未配置触发器的记忆仍进入首轮索引` |
 | M15 | 替代 | 采纳、驳回、撤销留存本地，尚无跨任务效果因果校准 | `只读检查不建目录，提案重启后仍待审，明确批准才创建，撤销删除并`<br>`全局纠错保留元数据和旧文，批准与撤销均阻止版本冲突`<br>`并发裁决只生效一次，后续元数据或正文修改阻止撤销新增` |
 | M16 | 受限 | 共用工作树归属键，无跨仓库自动写回，需单独授权来源与冲突策略 | `resolves dual roots and enforces traversal, symlink/`<br>`严格绑定工作区，无工作区仅展示全局，禁用、外部记忆、已关闭实例` |
-| A01 | 实机 | 编辑计划后刷新版本递增，重启仍可回读 | `DSH foreground test evidence, explicit acceptance, r` |
-| A02 | 契约 | 依赖缺失、环和重复编号拒绝保存 | `reject forged blueprint facts, cycles, path traversa` |
+| A01 | 实机 | 显式取证更新版本，重启回读，进度另存可选 Markdown | `P2 真 Git 候选拒绝伪造`<br>`P2 冲突后刷新保留两份内容`<br>`DSH foreground test evidence, explicit acceptance, r` |
+| A02 | 契约 | 旧任务依赖缺失、环和重复编号拒绝恢复 | `reject forged evidence facts, cycles, path traversa` |
 | A03 | 契约 | 文件改变后关联任务过期，独立任务仍有效 | `DSH foreground test evidence, explicit acceptance, r`<br>`late successful completions cannot override newer fa` |
 | A04 | 实机 | 观察真实测试终态后还要人工确认，没有回执禁止验收 | `DSH foreground test evidence, explicit acceptance, r`<br>`同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务` |
-| A05 | 契约 | 拒绝被改写的本地记录，旧版本不能覆盖新计划 | `reject forged blueprint facts, cycles, path traversa`<br>`corrupt storage and observer registration failures c` |
+| A05 | 契约 | 拒绝被改写的本地记录，旧版本不能覆盖新候选 | `reject forged evidence facts, cycles, path traversa`<br>`corrupt storage and observer registration failures c` |
 | A06 | 替代 | 列出变更与未变文件，尚未证明审查员实际阅读了差异 | `DSH foreground test evidence, explicit acceptance, r`<br>`同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务` |
 | A07 | 替代 | 文件过大、缺失、符号链接无有效证据，要求缩小范围 | `同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务` |
 | A08 | 实机 | 真实前台运行显式 Node 入口，宿主成功摘要与文件指纹同时满足 | `DSH foreground test evidence, explicit acceptance, r`<br>`自动发现和包脚本锁定入口，重跑需要重新验收，中止排队写不递增版` |
@@ -63,7 +63,7 @@
 | A17 | 实机 | 同根 Team 派单、限定工具及文件、暂停与重新分配，检查实际读取和关闭；预算在上报时停止 | `workspace ownership and native Team/job views exclud`<br>`A17 只读、取消、未确认`<br>`A17 并发重复派单`<br>`A17 并发与预算在派发前`<br>`A17 原生团队撤销归属`<br>`A17 原生任务尚未确认`<br>`A17 取消后才返回`<br>`A17 宿主监听器挂载`<br>`A17 活动中卸载`<br>`A17 清理拒绝时`<br>`A17 宿主异常码`<br>`A17 单项派发不可`<br>`A17 离线对照须有` |
 | A18 | 契约 | 仅允许宿主提供的模型路由和档位，手动覆盖受可用性及预算约束。实机为单离线路由，价格仅估算 | `tracks modelSelection, adapterDefaults, reasoningEff`<br>`renders synced modelSelection, pending switch notice`<br>`A18 单模型调整角色`<br>`A18 多模型避开不可用`<br>`A18 已花与本轮预留`<br>`A18 同批预留后重选` |
 | A19 | 实机 | 持久化检查点，暂停后换子会话接手同一任务，恢复已验收任务；不明终态阻止重发 | `DSH foreground test evidence, explicit acceptance, r`<br>`A19 暂停后仅由原任务`<br>`A19 同号任务改写`<br>`A20 返回报告不能关闭` |
-| A20 | 契约 | 复核切片去重和前置传递，变更使回执失效；失败历史阻止自动重派，重测后再确认 | `DSH foreground test evidence, explicit acceptance, r`<br>`同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务`<br>`增量复核与全量重算对照`<br>`真实蓝图求值使局部依赖`<br>`复核缓存不能授予验收`<br>`A20 复核角色须有原回执` |
+| A20 | 契约 | 复核切片去重和前置传递，变更使回执失效；失败历史阻止自动重派，重测后再确认 | `DSH foreground test evidence, explicit acceptance, r`<br>`同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务`<br>`增量复核与全量重算对照`<br>`真实范围求值使局部依赖`<br>`复核缓存不能授予验收`<br>`A20 复核角色须有原回执` |
 | A21 | 契约 | 用同任务、角色和配置的对照计算净收益，缺证不自动选派。未证明真实模型费用和工程净收益 | `并发工具累计时长与经过时间分离`<br>`daily model and reasoning intersections drive rankin`<br>`A21 同任务关键路径`<br>`A21 自适应模式有同配置` |
 | A22 | 替代 | 为新子会话按需构建有界复核摘要，预算耗尽退回人工；不自动压缩或替换用户主会话 | `缺报占用量时不展示零压力和剩余空间，真实零值与未知窗口分别处理`<br>`分类有缺失或与上报总量不一致时保留计数，避免将局部构成绘成完整`<br>`按显式入口探索本地引用`<br>`局部探索不泄露正文`<br>`超预算、二进制和非法编码` |
 | Q01 | 契约 | 识别破坏性目录操作并拒绝，优先级不低于宿主决定 | `FS、明文读凭据、SQL 拒绝优先于下游确认，静默和伪造工具字段不能越过围栏`<br>`1) 递归强删目录/文件树：正例命中与安全删除/dry-run` |
@@ -116,5 +116,5 @@
 | X08 | 替代 | 由 DSH 日志投影和查询提供数据，不读取 AG 数据库 | `X08 分发边界未接入上游模块 antigravity-db`<br>`native cold / hot / one / refresh use 3 / 0 / 1 / 3`<br>`contains zero zstd/brotli/zlib/.jsonl decompression` |
 | X09 | 受限 | 技能管理交还宿主，第三方安装需要来源和版本许可 | `X09 分发边界未接入上游模块 skill-library` |
 | X10 | 受限 | 使用 DSH 自有根目录，未启用跨宿主整库搬移 | `X10 分发边界未接入上游模块 data-relocation`<br>`resolves dual roots and enforces traversal, symlink/`<br>`v1 JSON remains readable for rollback, imports autho` |
-| X11 | 替代 | 手动查看蓝图局部依赖图，按显式 JS/TS 相对引用计算，无常驻索引 | `X11 分发边界未接入上游模块 codegraph-detect`<br>`X11 本地引用图按需读取` |
+| X11 | 替代 | 按需查看候选局部依赖图，按显式 JS/TS 相对引用计算，无常驻索引 | `X11 分发边界未接入上游模块 codegraph-detect`<br>`X11 本地引用图按需读取` |
 | X12 | 替代 | 常驻规则收敛为可关闭提示，不自动改写项目规则文件 | `X12 分发边界未接入上游模块 resident-rules`<br>`工程提示随开关更新，远端目录及未知宿主禁止推断为本机` |

@@ -8,7 +8,8 @@
  */
 
 import { remoteWorkspace } from '../shared/workspace.mjs';
-import { HOST_PLUGIN_NAME } from '../shared/constants.mjs';
+import { HOST_PLUGIN_NAME, PLUGIN_VERSION } from '../shared/constants.mjs';
+import { rpcBusy } from '../rpc/carrier.mjs';
 import { unsafeMemoryPath } from '../../upstream/tiangong-home.mjs';
 import { createTiangongStoreController, resolveDshHome } from '../config/store.mjs';
 import { createDevServerSupervisor } from '../dev-servers/supervisor.mjs';
@@ -17,6 +18,9 @@ import { installCommandRetryHints } from '../guards/command-retry.mjs';
 import { createGuardAuditStore } from '../guards/audit-store.mjs';
 import { installProtocol, installVerification } from '../guards/verification.mjs';
 import { createEngineeringService } from '../engineering/service.mjs';
+import { createMaintenance } from '../memory/maintenance.mjs';
+import { installIdleMaintenance } from '../memory/idle.mjs';
+import { createLearning } from '../memory/learning.mjs';
 import { createMemoryReview } from '../memory/review.mjs';
 import { createSkillService } from '../skills/service.mjs';
 import { installWorkbenchRpc } from '../rpc/workbench-rpc.mjs';
@@ -25,6 +29,7 @@ import { withPersonalSearch } from '../context/personal.mjs';
 import { installSafetyGuards, recheckCommit } from '../guards/safety-guard.mjs';
 import { createSessionInputTracker } from '../guards/session-input.mjs';
 import { installMemoryPromptSection } from '../memory/injection.mjs';
+import { createAssistance } from '../context/assistance.mjs';
 import { installMemoryReminders } from '../memory/reminders.mjs';
 import { createMemoryService } from '../memory/service.mjs';
 import { installMemoryTools } from '../memory/tools.mjs';
@@ -375,9 +380,14 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     auditStore = createGuardAuditStore(ctx, {
       dshHome, memoryOnly: Boolean(safeConfig.memoryOnly), forceJsonFallback: Boolean(safeConfig.forceJsonFallback), logger,
     });
+    const assistance=createAssistance();
+    const maintenance = createMaintenance(common);
+    review = createMemoryReview({ctx,...common,memoryService,maintenance,checkSource:(...args)=>engineering.checkSource(...args)});
+    const learning = createLearning(ctx,{store,dshHome,review,logger,onStep:(p,s)=>skills?.observe(p,s),tracker:sessionInputTracker});
+    disposers.push(()=>learning.dispose());
     const commits = new WeakMap();
     engineering = createEngineeringService(ctx, { ...common, liveAuthority:safeConfig.liveAuthority,
-      feedback: row => review?.observe(row),
+      learning, feedback: row => review?.observe(row),
       getActiveTurn: sessionInputTracker.getActiveTurn,
       finalCheck(exec) {
         const previous = commits.get(exec);
@@ -387,8 +397,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         if (!result.approved) throw Object.assign(new Error(result.reason),{code:'tiangong/conflict'});
       },
     });
-    review = createMemoryReview({ ctx, ...common, memoryService, checkSource: engineering.checkSource });
-    skills = createSkillService({ctx,...common});
+    skills = createSkillService({ctx,...common,enabled:maintenance.enabled});
     const toolMemory = withPersonalSearch(memoryService, dshHome, store);
     const workbench = { ...engineering, async resources(payload,signal) {
       const snapshot = await engineering.resources(payload,signal);
@@ -428,7 +437,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
           if (disposed) return () => {};
           const cleanup = installMemoryTools(tCtx, {
             store,
-            memoryService: toolMemory,
+            memoryService: toolMemory, onSaveResult: learning.saveResult,
             defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
             onWorkspaceResolved: rememberWorkspaceRoot,
             fallbackCtx: ctx,
@@ -459,7 +468,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       disposers.push(
         ctx.inject(['systemPrompt'], (spCtx) => {
           if (disposed) return () => {};
-          const promptHandle = installMemoryPromptSection(spCtx, {
+          const promptHandle = installMemoryPromptSection(spCtx, { focused:true,
             store,
             dshHome,
             defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
@@ -481,7 +490,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
       disposers.push(
         installMemoryTools(ctx, {
           store,
-          memoryService: toolMemory,
+          memoryService: toolMemory, onSaveResult: learning.saveResult,
           defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
           onWorkspaceResolved: rememberWorkspaceRoot,
           logger,
@@ -495,7 +504,7 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
           logger,
         }),
       );
-      const promptHandle = installMemoryPromptSection(ctx, {
+      const promptHandle = installMemoryPromptSection(ctx, { focused:true,
         store,
         dshHome,
         defaultWorkspaceRoot: resolveActiveWorkspaceRoot,
@@ -509,6 +518,8 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
 
     disposers.push(
       installMemoryReminders(ctx, {
+        assistance,
+        approvedForDelivery: review.approvedForDelivery,
         feedback: row => review?.observe(row),
         store,
         memoryService,
@@ -528,10 +539,13 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
     );
 
     const verificationTracker = scopedVerification(ctx, sessionInputTracker);
-    disposers.push(installContext(ctx, { store, dshHome, tracker: verificationTracker, audit: auditStore }));
+    disposers.push(installIdleMaintenance(ctx,{store,maintenance,logger,skills}));
+    disposers.push(installContext(ctx, { store, dshHome, tracker: verificationTracker, audit: auditStore, learning, maintenance, skills, assistance }));
     disposers.push(installVerification(ctx, { store, auditStore, sessionInputTracker: verificationTracker }));
+    let safetyReady = false;
     disposers.push(
       installSafetyGuards(ctx, {
+        onReady: () => { safetyReady = true; },
         reviewPolicy: engineering.reviewPolicy,
         requiresLive: engineering.requiresLive,
         beforeCommit: args => commits.set(args.exec,args),
@@ -552,6 +566,12 @@ export function installDefaultMemoryRuntime(ctx, config = {}) {
         isDisposed: () => disposed,
       }),
     );
+    // 仅在安装完运行时和围栏后响应本机更新器，永不向会话日志写入事件。
+    if (safetyReady && typeof ctx.emit === 'function' && typeof ctx.on === 'function') {
+      disposers.push(ctx.on('tiangong-dsh/update-ready', report => {
+        if (!disposed) report({ version: PLUGIN_VERSION, busy: rpcBusy(ctx) || devServerSupervisor.busy() });
+      }));
+    }
   } catch (err) {
     disposed = true;
     rollbackSyncDisposers();

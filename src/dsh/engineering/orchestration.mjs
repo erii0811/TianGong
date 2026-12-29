@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { digest, readStable, reject } from './ledger.mjs';
-import { evaluate } from './blueprint.mjs';
+import { evaluate } from './evidence.mjs';
 import { workspaceIdentity, evidenceVersion, needsLive, liveDependencies } from './claims.mjs';
 import { handoffInventory } from '../guards/repo-hygiene.mjs';
-import { taskBoard } from '../context/inputs.mjs';
+import { taskBoard, readLocal } from '../context/inputs.mjs';
 
 const hash = value => digest(JSON.stringify(value));
 export const unresolved = r => !r.end || r.end === 'uncertain' || !!r.writes?.length || !!r.control;
@@ -93,8 +93,9 @@ function boardAt(root) {
   catch { return null; }
 }
 
-function boardProgress(board) {
-  return board && { path: board.path, done: board.done, pending: board.pending };
+function boardProgress(board, root) {
+  return board && { path: board.path, done: board.done, pending: board.pending,
+    version: digest(readLocal(root, board.path) ?? '') };
 }
 
 export function overview(s, tasks, root) {
@@ -102,13 +103,13 @@ export function overview(s, tasks, root) {
   const board = boardAt(root);
   const prior = cp?.board;
   // 更换了来源、读取失败或旧断点缺少看板时，不推断进度变化。
-  const changed = prior && prior.path === board?.path
-    ? prior.done !== board.done || prior.pending !== board.pending : null;
+  const changed = prior?.version && prior.path === board?.path
+    ? prior.version !== boardProgress(board,root).version : null;
   return {
     phase: s.phase ?? 'ready', generation: generation(s), owner: s.owner ?? null, frozen: frozen(s),
     board,
     checkpoint: cp ? { id: cp.id, at: cp.at, reason: cp.reason, drift: drift(cp, tasks),
-      board: prior ? { ...boardProgress(prior), changed } : null } : null,
+      board: prior ? { path:prior.path,done:prior.done,pending:prior.pending, changed } : null } : null,
     report: s.report ?? null, budget: budget(s),
     // Only a live Host with the required public services can enable transfer.
     transfer: { enabled: false, reason: 'host-unavailable' },
@@ -173,7 +174,7 @@ export function seal(data, root, id, facts, liveCurrent) {
   const pending = unknown.length || !facts.native || !facts.route || facts.unknownJobs || inventory?.kind==='unknown';
   s.checkpoint = {
     schema: 1, id, at: now, owner: s.owner, generation: s.generation, revision: data.revision,
-    board: boardProgress(boardAt(root)),
+    board: boardProgress(boardAt(root),root),
     reason: closing ? 'finish' : 'freeze', git: gitState(root), native: facts.native, route: facts.route,
     proofs: Object.fromEntries(review.proofs), receipts: Object.fromEntries(review.tasks.map(t => [t.id, t.receiptId])),
   };

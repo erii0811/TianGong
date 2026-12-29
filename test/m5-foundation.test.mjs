@@ -169,7 +169,10 @@ function createMockGuardStorageDomain({ failPut = false } = {}) {
 describe('M5 W0-S2 Constants & Settings Schema', () => {
   it('freezes M5 constants and aligns PLUGIN_VERSION with package.json', () => {
     const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(PLUGIN_VERSION, '0.2.0-rc.1');
+    const lock = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package-lock.json'), 'utf8'));
+    assert.equal(PLUGIN_VERSION, '0.2.0-rc.3');
+    assert.equal(lock.version, PLUGIN_VERSION);
+    assert.equal(lock.packages[''].version, PLUGIN_VERSION);
     assert.equal(PLUGIN_VERSION, pkg.version);
 
     assert.equal(RPC_CHANNELS.guards, '/guards');

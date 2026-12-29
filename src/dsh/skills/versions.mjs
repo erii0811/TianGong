@@ -47,6 +47,7 @@ export function prepare(state, input, evidence) {
   let body = incoming;
   let preview;
   if (licensed && prior) {
+    if (input.baseId!==undefined && input.baseId!==prior.id) conflicts.push('missing-base');
     if (prior.source !== source) conflicts.push('different-source');
     if (mode === 'local') {
       upstream = prior.upstream;
@@ -68,6 +69,7 @@ export function prepare(state, input, evidence) {
   }
   if (state.versions.some(v => v.name === name && v.source === source && v.revision === revision
     && v.licensed && v.manifest !== manifest)) conflicts.push('changed-revision');
+  if (prior && conflicts.length && licensed) preview={base:prior.upstream,local:prior.body,remote:incoming};
   if (licensed) text(body, 16_384);
   const entry = { name, source, revision, license, licensed, body, tools, description, manifest, policy,
     ...((evidence || prior?.feedbackProof) && { feedbackProof: evidence ?? prior.feedbackProof }),
@@ -80,9 +82,12 @@ export function library(dshHome, workspace) {
   return assetLedger(dshHome, 'skills', workspace, () => ({ versions: [], bindings: [], rejected: [], intent: null }), state => {
     if (!Array.isArray(state.versions) || !Array.isArray(state.bindings)
       || !Array.isArray(state.rejected) || state.versions.length > 100) throw conflict();
+    if (state.samples && (!Array.isArray(state.samples) || state.samples.length>128)
+      || state.metrics && (!Array.isArray(state.metrics) || state.metrics.length>100)) throw conflict();
     for (const { id, ...entry } of state.versions) {
       if (id !== digest(entry) || entry.policy !== policy || !ident.test(entry.name) || !Array.isArray(entry.conflicts)
         || !Array.isArray(entry.tools) || (entry.parentId && !version(state, entry.parentId))) throw conflict();
+      if (entry.preview) for (const key of ['base','local','remote']) text(entry.preview[key],16_384,false);
       for (const field of ['description', 'source', 'revision', 'license', 'body', 'upstream']) text(entry[field], 16_384, false);
     }
     for (const row of state.bindings) {

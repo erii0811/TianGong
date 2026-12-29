@@ -40,10 +40,10 @@ export function readStable(root, path, budget) {
 }
 
 // 工作树不可提供或覆写验收记录。按真实根目录隔离，受信任边界为当前 DSH profile。
-// 密钥只在显式保存蓝图时新建。密钥或旧账本损坏时保持原件并拒绝覆盖。
-export function workspaceLedger(home, root) {
+// 密钥只在显式取证或协作时新建。密钥或旧账本损坏时保持原件并拒绝覆盖。
+function signedStore(home, root, area) {
   const scope = digest(process.platform === 'win32' ? root.toLowerCase() : root);
-  const directory = join(home, 'tiangong', 'engineering');
+  const directory = join(home, 'tiangong', area);
   const file = join(directory, scope + '.json');
   const keyPath = join(directory, scope + '.key');
   const maxSize = 1024 * 1024;
@@ -91,4 +91,52 @@ export function workspaceLedger(home, root) {
   }
 
   return { read, update };
+}
+
+export function readHistory(home, root) {
+  return signedStore(home, root, 'engineering').read();
+}
+
+// 新证据与旧记录物理隔离。只续接旧所有权、写入隔离和未决事务，不转移验收权。
+export function workspaceLedger(home, root) {
+  const current = signedStore(home, root, 'delivery');
+  function recover(data) {
+    const old = readHistory(home, root);
+    // 旧宿主仍在写或记录已经换代时，不能让两套调度器各自继续。
+    const ref = digest(JSON.stringify(old));
+    if (data.historyRef) {
+      if (data.historyRef !== ref) reject('conflict');
+      return;
+    }
+    if (data.revision || data.coordination) {
+      if (old.coordination) reject('conflict');
+      return;
+    }
+    data.historyRef = ref;
+    const control = old.coordination;
+    if (!control) return;
+    data.binding = old.binding;
+    data.coordination = control;
+    data.revision = old.revision;
+    data.exceptionAudit = old.exceptionAudit;
+    // 未完成的原生操作必须保留原任务和代次，不能根据看板文本解冻。
+    if (control.records?.some(r => !r.end || ['paused','uncertain'].includes(r.end) || r.writes?.length || r.control)
+      || control.checkpoint || control.transfer || control.rootLeases?.length) data.tasks = old.tasks;
+    for (const r of control.records ?? []) {
+      delete r.verified;
+      delete r.returnProof;
+    }
+  }
+  const read = () => {
+    const data = current.read();
+    recover(data);
+    return data;
+  };
+  function update(change, options = {}) {
+    return current.update(data => {
+      recover(data);
+      return change(data);
+    }, {create: true, ...options});
+  }
+  return {read, update};
 }

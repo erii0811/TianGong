@@ -1,3 +1,4 @@
+import { classify, relevance } from '../context/relevance.mjs';
 import { createHash } from 'node:crypto';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { classifyErrorCategory, isNoiseErrorCategory } from '../../upstream/error-fingerprint.mjs';
@@ -133,16 +134,18 @@ function rank(index, { query = '', search = false, paths = [], command = '', err
   const text = query.slice(0, 4000).trim().toLowerCase();
   const locator = search && /^(personal:[\da-f]{16})(?::\d+-\d+)?$/.exec(text);
   if (locator) return index.filter(item => searchKey(item) === locator[1]).map(item => ({ item }));
+  const request=!search && text ? classify(text) : null;
   const heads = command ? commandHeads(command.slice(0, 4096)) : [];
   const matches = [];
   for (const item of index) {
-    if (!search && state?.seen?.has(item.revision)) continue;
+    if (!search && (state?.seen?.has(item.revision) || state?.dismissed?.has(item.revision))) continue;
     const triggers = item.triggers;
     const byError = error && triggers.errors.includes(error);
     const byCommand = heads.some(head => triggers.commands.some(parts =>
       parts.length <= head.length && parts.every((part, i) => part === '*' || part === head[i])));
     const byPath = paths.some(file => triggers.paths.some(pattern => matchGlob(pattern, file)));
-    const score = (byError ? 90 : 0) + (byCommand ? 80 : 0) + (byPath ? 55 : 0) + userScore(item, text, search);
+    const score = (byError ? 90 : 0) + (byCommand ? 80 : 0) + (byPath ? 55 : 0) + (search ? userScore(item,text,true)
+      : request?.text ? userScore(item,request.text,false) || (triggers.words.some(w=>relevance(request,w)===1)?14:0) : 0);
     if (score) matches.push({ item, score, reason: byError ? '报错' : byCommand ? '命令' : byPath ? '路径' : '主题' });
   }
   return matches.sort((a, b) => b.score - a.score);
@@ -171,7 +174,10 @@ export function renderRules(index, options) {
       if (labels.size) lines.push((pointer ? '环境档案（仅指针）' : '情景规则') + ' · ' + [...labels].join('、').slice(0, 240));
     }
   }
+  const bodies=new Set();
   for (const { item, reason } of rank(index, options).slice(0, options.tool ? 2 : 3)) {
+    if (item.bodyKey && bodies.has(item.bodyKey)) continue;
+    bodies.add(item.bodyKey);
     const room = 1500 - lines.join('\n').length - (lines.length ? 1 : 0);
     const label = reason + '命中 · ' + item.title + ' [' + noticeReference(item) + ']';
     if (room < label.length + (item.pointer ? 0 : 20)) break;
@@ -179,6 +185,7 @@ export function renderRules(index, options) {
     if (state) {
       const seen = state.seen ??= new Set();
       seen.add(item.revision);
+      state.delivered?.push(item.revision);
       if (seen.size > 240) seen.delete(seen.values().next().value);
     }
   }

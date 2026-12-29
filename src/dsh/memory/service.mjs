@@ -6,6 +6,7 @@
  * - 强制写入凭据拒绝、读出统一脱敏、只读外部源拦截与同作用域标题查重
  */
 
+import { candidateKey, relevance } from '../context/relevance.mjs';
 import { boundWorkspace } from '../host/workspaces.mjs';
 import { lstatSync } from 'node:fs';
 import { MEMORY_LIMITS, createDefaultSettings } from '../shared/constants.mjs';
@@ -23,6 +24,7 @@ import {
   updateRootMemory,
 } from './markdown-repo.mjs';
 import { assertSafeMemoryPath, resolveGlobalMemoryDir, resolveMemoryMetaKey, resolveProjectMemoryDir } from './paths.mjs';
+import { deliveryModes } from './maintenance-store.mjs';
 import { createMetaReader, getMemorySettings } from './store-access.mjs';
 import {
   MEMORY_ERROR_CODES,
@@ -272,7 +274,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
     return { raw, normalized, projectDir };
   };
 
-  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false, memory = getMemorySettings(activeStore), reminderFields } = {}) => {
+  const loadAggregated = (workspaceRoot, { forceIncludeLegacy = false, memory = getMemorySettings(activeStore), reminderFields, query } = {}) => {
     const wsInfo = resolveEffectiveWorkspace(workspaceRoot);
     const legacyMounted = Boolean(memory.mountLegacyTiangong);
     const legacyPathSetting = String(memory.legacyTiangongPath || '');
@@ -285,7 +287,9 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
     let partial = false;
     const select = reminderFields ? key => {
       const meta=readMeta({key});
-      if (!meta?.disabled && reminderFields.some(field=>meta?.triggers?.[field]?.length)) return true;
+      if (!meta?.disabled && (candidateKey(key,query) || reminderFields.some(field=>
+        field==='keywords' && query ? meta?.triggers?.keywords?.some(term=>relevance(query,term))
+          : meta?.triggers?.[field]?.length))) return true;
       partial=true;
       return false;
     } : null;
@@ -468,14 +472,15 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       }
     },
 
-    async listActiveForDelivery({ workspaceRoot, reminderFields } = {}) {
+    async listActiveForDelivery({ workspaceRoot, reminderFields, query } = {}) {
       await ensureReady();
       if (activeStore?.readOnly) return [];
       const memory = getMemorySettings(activeStore);
       if (memory.enabled === false) return [];
-      const loaded = loadAggregated(workspaceRoot, { memory, reminderFields });
+      const loaded = loadAggregated(workspaceRoot, { memory, reminderFields, query });
+      const modes=deliveryModes(dshHome,loaded.wsInfo.normalized,loaded.items,activeStore);
       return loaded.items
-        .filter((item) => !item.disabled)
+        .filter((item) => !item.disabled && !modes.has(item.key))
         .sort(compareMemoryDeliveryPriority)
         .map((item) => redactMemoryRecord(item));
     },
@@ -550,7 +555,9 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
         Math.max(1, Math.trunc(Number(limit) || MEMORY_LIMITS.defaultSearchLimit)),
       );
 
+      const modes=deliveryModes(dshHome,loaded.wsInfo.normalized,loaded.items,activeStore);
       const candidates = loaded.items
+        .filter(item=>!modes.has(item.key) || (cleanQuery && modes.get(item.key)==='demand'))
         .filter((item) => matchesScopeFilter(item, scope))
         .filter((item) => (!cleanType || cleanType === 'all' ? true : item.memoryType === cleanType))
         .filter((item) => (includeDisabled ? true : !item.disabled));
@@ -904,7 +911,7 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
       });
     },
 
-    async recordHits(keys, { nowMs = Date.now(), workspaceRoot, expectedByKey } = {}) {
+    async recordHits(keys, { nowMs = Date.now(), workspaceRoot, expectedByKey, explicit = false, verifyUse } = {}) {
       await ensureReady();
       if (!Array.isArray(keys) || keys.length === 0) {
         return { updatedKeys: [], count: 0 };
@@ -938,8 +945,9 @@ export function createMemoryService({ ctx, store, dshHome, defaultWorkspaceRoot 
         for (const key of uniqueKeys) {
           if (expectedByKey) {
             const memory = getMemorySettings(activeStore);
-            if (memory.enabled === false || memory.remindersEnabled === false || !expectedByKey.has(key)) continue;
+            if (memory.enabled === false || (!explicit && memory.remindersEnabled === false) || !expectedByKey.has(key)) continue;
           }
+          verifyUse?.();
           const item = check(key, expectedByKey?.get(key));
           if (!item) continue;
           const metaKey = resolveMemoryMetaKey(key, item.metaWorkspace);

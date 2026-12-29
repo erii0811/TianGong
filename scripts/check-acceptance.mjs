@@ -160,7 +160,7 @@ export function validateHost(log, signature, previous) {
   assert.ok(usage.hot.cacheHits >= 1010);
   assert.ok(checkpoint?.checkpoint);
   for (const method of ['memory.save', 'memory.forget', 'guards.auditList', 'guards.auditClear', 'guards.silenceSet',
-    'engineering.save', 'engineering.verify', 'review.propose', 'review.decide', 'usage.search', 'usage.overview']) {
+    'engineering.prepare', 'engineering.verify', 'review.propose', 'review.decide', 'usage.search', 'usage.overview']) {
     assert.ok(receipt.calls.includes(method), method);
   }
   if (previous) {

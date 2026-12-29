@@ -5,6 +5,11 @@
  * - 单会话首轮冻结（WeakMap<session> + 有界 LRU Map<sessionId>），保护 Prompt 前缀 KV Cache 零失效
  */
 
+import { classify, relevance, identity as physicalIdentity } from '../context/relevance.mjs';
+import { matchGlob } from '../../upstream/path-glob.mjs';
+import { isReadOnlyQuestionPrompt } from '../guards/escape-hatch.mjs';
+import { deliveryModes } from './maintenance-store.mjs';
+import { explicitIntent } from './intent.mjs';
 import { sessionWorkspaceById } from '../host/workspaces.mjs';
 import { remoteWorkspace } from '../shared/workspace.mjs';
 import {
@@ -93,10 +98,7 @@ function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspa
     || extractPathString(context?.cwd)
     || extractPathString(context?.workingDirectory)
   );
-  if (direct) {
-    notifyWorkspaceResolved(onWorkspaceResolved, direct);
-    return direct;
-  }
+  // 当前原生会话目录优先。旧消息快照中的 cwd 可能已经过期。
 
   const wdService = getService(ctx, 'workingDirectory') ?? getService(fallbackCtx, 'workingDirectory');
   if (wdService && typeof wdService.get === 'function') {
@@ -107,10 +109,13 @@ function resolveWorkspaceForPrompt(ctx, context, defaultWorkspaceRoot, onWorkspa
           notifyWorkspaceResolved(onWorkspaceResolved, val);
           return val;
         }
-      } catch {
-        // ignore
-      }
+      } catch { /* 不使用先前会话的后备目录 */ }
+      return '';
     }
+  }
+  if (direct) {
+    notifyWorkspaceResolved(onWorkspaceResolved,direct);
+    return direct;
   }
 
   const agentCwd = extractPathString(context?.agent?.cwd) || extractPathString(session?.header?.cwd);
@@ -271,7 +276,7 @@ function resolvePromptTaskText(context, sessionInputTracker) {
 /**
  * 完全同步地构建单会话首轮天工记忆索引文本（无记忆或关闭注入时返回空串 ''；冷索引命中约定查找意图时返回边界提示）。
  */
-export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = '', taskText = '' } = {}) {
+export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = '', taskText = '', focused=false } = {}) {
   try {
     if (store?.readOnly) return '';
     const memory = getMemorySettings(store);
@@ -321,6 +326,9 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
     }
 
     const cleanTaskText = typeof taskText === 'string' ? stripControlAndBidi(taskText) : '';
+    const request=classify(cleanTaskText);
+    const paths=request.text && !isReadOnlyQuestionPrompt(request.text)
+      ? (request.text.match(/[\w.-]+(?:\/[\w.-]+)+/g)??[]).slice(0,12) : [];
     const maxTokens = clampTokenBudget(memory.maxIndexTokens);
     const orderedRaw = [...nativeProject, ...nativeGlobal, ...legacyProject, ...legacyGlobal];
     const activeEntries = [];
@@ -329,7 +337,9 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
       const assignedIds = assignDeterministicIds(orderedRaw);
       const readMeta = createMetaReader(store, normalizedWs || cleanWs);
 
+      const modes=deliveryModes(dshHome,normalizedWs,orderedRaw,store);
       for (const rec of orderedRaw) {
+        if (modes.has(rec.key)) continue;
         const meta = readMeta(rec);
         if (!rec.readOnly && meta?.disabled) continue;
         const mergedTriggers = !rec.readOnly && meta?.triggers
@@ -347,9 +357,25 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
           triggers: mergedTriggers,
           lastHitMs: !rec.readOnly ? Number(meta?.lastHitMs || 0) : 0,
         });
+        // 补记的描述是审计来源，只在索引投影中替换为本轮仍符合低风险规则的约定。
+        // 人工改写后的任意正文不能借原有来源标记进入索引。
+        let description = redacted.description;
+        if (!redacted.readOnly && /^(用户纠正|用户偏好) · [a-f0-9]{64}$/.test(description)) {
+          const current = explicitIntent('记住，' + redacted.body);
+          description = current?.scope === redacted.scope ? current.body : '请按编号核对当前约定';
+        }
+        if (focused) {
+          // 可随时撤回的偏好只在当前步骤复核，避免把旧正文固化在首轮前缀。
+          if (/^(用户纠正|用户偏好|复测记录|测试记录) · [a-f0-9]{64}$/.test(redacted.description)) continue;
+          if (!redacted.pinned && !asksForProjectConventions(request.text)
+            && !relevance(request,redacted.title)
+            && !redacted.triggers?.keywords?.some(word=>relevance(request,word))
+            && !redacted.triggers?.paths?.some(glob=>paths.some(p=>matchGlob(glob,p)))) continue;
+        }
         const mappedScope = redacted.scope === 'project' ? 'project_private' : redacted.scope;
         activeEntries.push({
           ...redacted,
+          description,
           sourceType: redacted.readOnly ? 'external' : 'local',
           scope: mappedScope,
           pathGlobs: Array.isArray(redacted.triggers?.paths) ? redacted.triggers.paths : [],
@@ -361,7 +387,7 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
     }
 
     if (activeEntries.length === 0) {
-      if (normalizedWs && asksForProjectConventions(cleanTaskText)) {
+      if (normalizedWs && asksForProjectConventions(focused?request.text:cleanTaskText)) {
         return enforceTokenCap(COLD_INDEX_LOOKUP_NOTICE, maxTokens);
       }
       return '';
@@ -369,7 +395,7 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
 
     activeEntries.sort(compareMemoryDeliveryPriority);
 
-    const rendered = renderSessionStartIndex(activeEntries, {
+    const rendered = renderSessionStartIndex(focused?activeEntries.slice(0,8):activeEntries, {
       tokenTarget: maxTokens,
       taskText: cleanTaskText,
     });
@@ -389,7 +415,7 @@ export function buildSessionMemoryIndexText({ store, dshHome, workspaceRoot = ''
  */
 export function installMemoryPromptSection(
   ctx,
-  { store, dshHome, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, sessionInputTracker, logger } = {},
+  { store, dshHome, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, sessionInputTracker, logger, focused=false } = {},
 ) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-injection') : ctx?.logger);
   let sessionObjCache = new WeakMap();
@@ -397,9 +423,9 @@ export function installMemoryPromptSection(
   let disposed = false;
 
   // 原生 Session 按对象隔离。同一对象也可能换目录；只有旧版缺对象的调用才按 ID 回退。
-  // 这里只检查同步宿主值，不在冻结命中时访问工作树、Markdown 或旧源。
+  // 冻结命中时只核验根目录身份，不重扫记忆、工作树文件或旧源。
   const identity = (session, id, workspaceRoot, memory) => JSON.stringify([
-    id, workspaceRoot, session?.header?.createdAt, session?.header?.cwd,
+    id, workspaceRoot, physicalIdentity(workspaceRoot), session?.header?.createdAt, session?.header?.cwd,
     memory.mountLegacyTiangong === true ? String(memory.legacyTiangongPath || '') : null,
   ]);
 
@@ -410,7 +436,14 @@ export function installMemoryPromptSection(
     if (typeof sessionOrId === 'string') {
       const sid = sessionOrId.trim();
       if (!sid) return undefined;
-      return lruGet(sessionIdCache, sid)?.text;
+      const cached=lruGet(sessionIdCache,sid);
+      const owner=cached?.sessionRef?.deref();
+      if (owner) return getFrozenIndexForSession(owner);
+      if (focused) {
+        const root=resolveWorkspaceForPrompt(ctx,{sessionId:sid},defaultWorkspaceRoot,null,fallbackCtx);
+        if (!root || cached?.identity!==identity(null,sid,root,getMemorySettings(store))) return undefined;
+      }
+      return cached?.text;
     }
     if (typeof sessionOrId === 'object') {
       const sid = extractSessionId(sessionOrId);
@@ -467,6 +500,7 @@ export function installMemoryPromptSection(
       null,
       fallbackCtx,
     );
+    if (focused && !physicalIdentity(workspaceRoot,sessionObj)) return '';
     const stamp = identity(sessionObj, sessionId, workspaceRoot, memory);
     const cached = sessionObj ? sessionObjCache.get(sessionObj) : lruGet(sessionIdCache, sessionId);
     if (cached?.identity === stamp) return cached.text;
@@ -476,7 +510,7 @@ export function installMemoryPromptSection(
       store,
       dshHome,
       workspaceRoot,
-      taskText,
+      taskText, focused:focused && (!!sessionObj || !!taskText),
     });
 
     if (renderedText === COLD_INDEX_LOOKUP_NOTICE) {

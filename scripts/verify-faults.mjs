@@ -7,11 +7,13 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fingerprint } from './check-acceptance.mjs';
 
+import { checkCell, checkReport, contract } from './fault-contract.mjs';
+
 const groups={proofcases:[1,2,3,4],teamcases:[5,6,7,10],relaycases:[8,9],assetcases:[11,12]};
 const prefix=n=>'B'+String(n).padStart(2,'0');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const signature=fingerprint();
-const report={version:1,signature,environment:{node:process.version,os:process.platform,arch:process.arch},
+const report={version:1,contract,signature,environment:{node:process.version,os:process.platform,arch:process.arch},
   started:new Date().toISOString(),realModelRequests:0,level:'process-and-disk-with-service-fixtures',observers:{},rows:[]};
 
 function inspect(row) {
@@ -65,7 +67,10 @@ for(const [name,ids] of Object.entries(groups)) {
     const matches=rows.filter(x=>x?.boundary===boundary&&x.variant===variant);
     const row=matches.length===1 ? matches[0] : {boundary,variant,status:'NOT-RUN'};
     if(row.status==='PASS') {
-      try { inspect(row); }
+      try {
+        inspect(row);
+        checkCell({...row,caseId:boundary+'.'+variant,observer:name});
+      }
       catch (e) { row.status='FAIL';row.check=Number(e.stack?.match(/verify-faults\.mjs:(\d+)/)?.[1]); }
     }
     if(variant && row.status==='PASS' && !report.rows.some(x=>x.boundary===boundary && !x.variant && x.status==='PASS')) row.status='BLOCKED';
@@ -79,5 +84,9 @@ for(const kind of ['recover','uncertain','reject']) report.summary[kind]=passed(
 report.stable=fingerprint()===signature;
 report.ok=report.stable && report.summary.controls===12 && report.summary.injections===48 &&
   Object.values(report.observers).every(x=>x.status===0 && !x.invalid);
+if (report.ok) {
+  try { checkReport(report); }
+  catch { report.ok=false;report.contractMismatch=true; }
+}
 console.log(JSON.stringify(report,null,2));
 if(!report.ok)process.exitCode=1;

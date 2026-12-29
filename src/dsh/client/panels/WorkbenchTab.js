@@ -29,12 +29,13 @@ function select(label, value, items, change) {
       items.map(([key, title]) => h('option', { key, value: key }, title))));
 }
 
-function Confirm({ label, confirm, t, disabled }) {
+function Confirm({ label, confirm, t, disabled, approval = true, detail }) {
   const [pending, set] = React.useState(false);
-  return pending
-    ? row(button(t('work.confirm') + ' · ' + label, () => { set(false); confirm(); }, disabled, 'Danger'),
+  return pending === approval
+    ? row(detail ? hint(detail) : null,
+        button(t('work.confirm') + ' · ' + label, () => { set(false); confirm(); }, disabled, 'Danger'),
         button(t('work.cancel'), () => set(false)))
-    : button(label, () => set(true), disabled);
+    : button(label, () => set(approval), disabled);
 }
 
 function useResource(connection, channel, method, t, onMemoriesMutated, target) {
@@ -43,7 +44,7 @@ function useResource(connection, channel, method, t, onMemoriesMutated, target) 
   const [busy, setBusy] = React.useState(false);
   const request = React.useRef(null);
   const writing = React.useRef(false);
-  const run = async (action, payload = {}) => {
+  const run = async (action, payload = {}, onCommit) => {
     if (writing.current) return false;
     writing.current = Boolean(action);
     request.current?.abort();
@@ -57,9 +58,11 @@ function useResource(connection, channel, method, t, onMemoriesMutated, target) 
     let committed = false;
     try {
       if (action) {
-        await invoke(action, payload);
+        const response = await invoke(action, payload);
         committed = true;
-        if (action === 'review.decide' && payload.action !== 'reject') onMemoriesMutated?.();
+        if (!controller.signal.aborted) onCommit?.(response);
+        if ((action === 'review.decide' && payload.action !== 'reject')
+          || (action === 'review.maintain' && payload.action === 'undo')) onMemoriesMutated?.();
       }
       if (controller.signal.aborted) return false;
       const result = await invoke(method, {});
@@ -69,7 +72,27 @@ function useResource(connection, channel, method, t, onMemoriesMutated, target) 
       return true;
     } catch (err) {
       if (!controller.signal.aborted) {
-        setMessage(committed ? t('work.reloadFailed') : String(err?.message || t('work.failed')));
+        if (action === 'review.maintain' || (method === 'review.overview' && (!action || committed))) {
+          // 提交结果不明或回读失败时，先刷新再允许操作，避免重用旧版确认。
+          setData(prev => prev?.maintenance ? { ...prev, maintenance: { ...prev.maintenance, version: null } } : prev);
+        }
+        if (method === 'skills.overview') {
+          const invalid = !committed && action && ['tiangong/invalid-argument', 'tiangong/secret-detected'].includes(err?.code);
+          // 保留本地草稿和三方内容。写入结果不明或刷新失败时，先回读再允许操作。
+          setData(prev => prev && { ...prev, stale: !invalid });
+          setMessage(t(committed ? 'work.reloadFailed' : invalid ? 'asset.invalid'
+            : err?.code === 'tiangong/conflict' ? 'asset.changed' : 'asset.reload'));
+          return committed;
+        }
+        const boardWrite = action === 'engineering.boardWrite' || action === 'engineering.boardRecover';
+        const issue = boardWrite && err?.code === 'tiangong/conflict' ? 'board.reload'
+          : boardWrite && err?.code === 'tiangong/unsafe-board' ? 'board.unsafe'
+          : action === 'review.maintain' && err?.code === 'tiangong/conflict' ? 'maintenance.conflict'
+          : action === 'review.maintain' ? 'maintenance.reload'
+          : action === 'engineering.prepare' && err?.code === 'tiangong/conflict' ? 'evidence.conflict'
+          : action === 'engineering.prepare' && err?.code === 'tiangong/evidence-unavailable' ? 'engineering.unavailable'
+          : null;
+        setMessage(committed ? t('work.reloadFailed') : issue ? t(issue) : String(err?.message || t('work.failed')));
       }
       return committed;
     } finally {
@@ -124,60 +147,157 @@ function GuardAudit({ data, run, locked, t }) {
       hint([x.hook, x.target, x.reason].filter(Boolean).join(' · '))))));
 }
 
-function SkillLibrary({ connection, t, workspaceId, workspaceRoot }) {
-  const [scopeKey,setScopeKey] = React.useState('');
-  const { data, run, locked, message } = useResource(connection, RPC_CHANNELS.engineering,
-    'skills.overview', t, null, {workspaceId,workspaceRoot,scopeKey:scopeKey||undefined});
-  const [form,setForm] = React.useState(null);
-  const [permission,setPermission] = React.useState('');
-  const change = k => value => setForm(prev=>({...prev,[k]:value}));
-  const start = (v={},mode='source') => {
-    setPermission('');
-    setForm({name:v.name??'',source:v.source??'local',license:v.license??'',description:v.description??'',
-      tools:v.tools?.join(', ')??'',body:v.body??'',mode,conflictId:mode==='resolve'?v.id:undefined});
+function SkillExport({ text, t }) {
+  const [status, setStatus] = React.useState('');
+  const copy = async () => {
+    try {
+      await globalThis.navigator.clipboard.writeText(text);
+      setStatus('asset.copied');
+    } catch {
+      setStatus('asset.copyManual');
+    }
+  };
+  return h('details', { className: 'tg-dsh-boardPreview' },
+    h('summary', null, t('asset.export')),
+    h('label', { className: 'tg-dsh-workField' },
+      h('textarea', { className: 'tg-dsh-input', 'aria-label': t('asset.export'), readOnly: true, value: text })),
+    row(button(t('asset.copy'), copy), h('span', { role: 'status' }, status && t(status))));
+}
+
+function SkillAutomation({ data, manage, t }) {
+  const { enabled, observed, shared = [] } = data.automation;
+  const session = data.scopes?.find(scope => scope.key === data.activeScope)?.label;
+  return h('section', { className: 'tg-dsh-workStack' },
+    row(heading(t('asset.auto.title')), badge(t('asset.auto.observed', { count: observed })),
+      manage(enabled ? 'disable' : 'enable')),
+    hint(t('asset.auto.policy')),
+    shared.length ? h('details', { className: 'tg-dsh-boardPreview' },
+      h('summary', null, t('asset.auto.shared') + ' · ' + shared.length),
+      shared.map(item => h('article', { className: 'tg-dsh-workItem', key: item.id },
+        row(h('strong', null, item.name), badge(item.revision), item.license),
+        h('p', { className: 'tg-dsh-workText' }, item.body),
+        row(item.own ? manage('revoke', item)
+          : manage('adopt', item, !enabled || !data.nativeAvailable || !session,
+            t('asset.auto.adoptDetail', { ...item, session })))))) : null);
+}
+
+function SkillLibrary({ connection, t, workspaceId, workspaceRoot, parentLocked }) {
+  const [scopeKey, setScopeKey] = React.useState('');
+  const { data, run, busy, locked, message } = useResource(connection, RPC_CHANNELS.engineering,
+    'skills.overview', t, null, { workspaceId, workspaceRoot, scopeKey: scopeKey || undefined });
+  const [form, setForm] = React.useState(null);
+  const [permission, setPermission] = React.useState(null);
+  const automation = data?.automation;
+  const disabled = locked || parentLocked || !workspaceId || !workspaceRoot || !data?.target
+    || data.stale || data.scopeKey !== (scopeKey || undefined);
+  const manageDisabled = disabled || automation?.version == null || automation.version === '';
+  const change = key => value => setForm(prev => ({ ...prev, [key]: value }));
+  const start = (v = {}, mode = 'source') => {
+    setPermission(null);
+    setForm({ name: v.name ?? '', source: v.source ?? 'local', license: v.license ?? '', description: v.description ?? '',
+      tools: v.tools?.join(', ') ?? '', body: v.body ?? '', mode, conflictId: mode === 'resolve' ? v.id : undefined,
+      baseId: mode === 'resolve' ? v.parentId : v.id });
   };
   const save = async () => {
-    if (await run('skills.draft',{...form,description:form.description||form.name,revision:form.revision||undefined,
-      tools:splitList(form.tools)})) setForm(null);
+    if (await run('skills.draft', { ...form, description: form.description || form.name, revision: form.revision || undefined,
+      tools: splitList(form.tools) })) setForm(null);
   };
-  const decide = (v,action) => h(Confirm,{key:action,t,label:t('asset.'+action),
-    disabled:locked || (action==='publish' || action==='rollback') && (!data.nativeAvailable
-      || (v.permissionsChanged || action==='rollback') && permission!==v.id),
-    confirm: async () => {
-      await run('skills.decide',{id:v.id,action,confirmed:true,confirmPermissions:permission===v.id,selectedKey:data.target});
-      setPermission('');
-    }});
-  return card(row(heading(t('asset.title')),button(t('asset.new'),()=>start(),!data||locked||!!form),
-      button(t('work.reload'),()=>run(),locked)),
-    hint(t('asset.boundary')),message?hint(message):null,
-    data?.scopes?.length ? row(select(t('asset.target'),data.activeScope||'',
-      [['',t('asset.choose')],...data.scopes.map(x=>[x.key,x.label])],
-      value=>{if(!locked){setPermission('');setScopeKey(value);}})) : null,
-    data&&!data.nativeAvailable?hint(t('asset.unavailable')):null,
-    form ? h('div',{className:'tg-dsh-workStack'},
-      ...['name','description','source','license','revision','tools','body'].map(k=>
-        h(React.Fragment,{key:k},field(t('asset.'+k),form[k],change(k),k==='body'))),
-      row(button(t('asset.draft'),save,locked||!form.name.trim()||!form.license.trim()||!form.body.trim(),'Primary'),
-        button(t('work.cancel'),()=>setForm(null),locked))) : null,
-    ...(data?.versions??[]).map(v=>h('article',{className:'tg-dsh-workItem',key:v.id},
-      row(h('strong',null,v.name),badge(t('asset.status.'+v.status)),badge(v.revision)),
-      v.mountedIn ? hint(t('asset.target')+' '+v.mountedIn) : null,
-      hint([v.description,v.source,v.license,v.tools.join(', ')].filter(Boolean).join(' · ')),
-      v.body ? h('details',null,h('summary',null,t('asset.body')),h('p',{className:'tg-dsh-workText'},v.body)):null,
-      v.conflicts.length ? hint(t('asset.conflict')+' · '+v.conflicts.join(', ')):null,
-      v.preview ? h('details',null,h('summary',null,t('asset.diff')),
-        ...['base','local','remote'].map(k=>h('p',{key:k,className:'tg-dsh-workText'},t('asset.'+k)+' · '+v.preview[k]))) : null,
-      v.rollbackId ? hint(t('asset.rollback')+' · '+(data.versions.find(x=>x.id===v.rollbackId)?.revision??'—')) : null,
-      (v.permissionsChanged && (v.status==='draft'||v.current) || v.rollbackId) ? h('label',null,
-        h('input',{type:'checkbox',checked:permission===v.id,onChange:e=>setPermission(e.target.checked?v.id:'')}),
-        t('asset.permissions')) : null,
-      row(v.status==='draft'||v.current&&v.status==='inactive'?decide(v,'publish'):null,
-        ['draft','conflict'].includes(v.status)?decide(v,'reject'):null,
-        v.status==='active'||v.interrupted?decide(v,'disable'):null,
-        v.rollbackId?decide(v,'rollback'):null,
-        v.status==='active'?button(t('asset.local'),()=>start(v,'local'),!!form||locked):null,
-        v.status==='active'?button(t('asset.remote'),()=>start(v),!!form||locked):null,
-        v.conflicts.includes('overlap')?button(t('asset.resolve'),()=>start(v,'resolve'),!!form||locked):null))));
+  // 每次回读都会产生新的快照，哪怕版本号未变也必须重新核对目标与权限。
+  const manage = (action, item, blocked = false, detail) => h(Confirm, {
+    key: action, t, approval: data, detail, label: t('asset.auto.' + action),
+    disabled: manageDisabled || blocked,
+    confirm: () => run('skills.manage', { action, version: automation.version, confirmed: true,
+      ...(item ? { id: item.id } : {}), selectedKey: data.target }),
+  });
+  const decide = (v, action, checked) => h(Confirm, {
+    key: action + checked, t, approval: data, label: t('asset.' + action),
+    disabled: disabled || (action === 'publish' || action === 'rollback') && (!data.nativeAvailable
+      || (v.permissionsChanged || action === 'rollback') && !checked),
+    confirm: () => run('skills.decide', { id: v.id, action, confirmed: true, confirmPermissions: checked, selectedKey: data.target }),
+  });
+  return card(row(heading(t('asset.title')), button(t('asset.new'), () => start(), disabled || !!form),
+      automation ? button(t('asset.import'), () => setForm({ mode: 'import', text: '', edit: 0 }), manageDisabled || !!form) : null,
+      button(t('work.reload'), () => run(), busy), data?.readOnly ? badge(t('work.readOnly')) : null),
+    hint(t('asset.boundary')), h('span', { role: 'status' }, busy ? t('work.loading') : message),
+    data?.scopes?.length ? row(select(t('asset.target'), data.activeScope || '',
+      [['', t('asset.choose')], ...data.scopes.map(x => [x.key, x.label])],
+      value => { if (!busy) setScopeKey(value); })) : null,
+    data && !data.nativeAvailable ? hint(t('asset.unavailable')) : null,
+    automation ? h(SkillAutomation, { data, manage, t }) : null,
+    form?.mode === 'import' ? h('div', { className: 'tg-dsh-workStack' },
+      field(t('asset.paste'), form.text, text => setForm(prev => ({ ...prev, text, edit: prev.edit + 1 })), true),
+      row(h(Confirm, {
+        key: form.edit, t, approval: data, label: t('asset.submitImport'), disabled: manageDisabled || !form.text.trim(),
+        confirm: () => run('skills.manage', { action: 'import', version: automation.version,
+          confirmed: true, text: form.text, selectedKey: data.target }, () => setForm(null)),
+      }), button(t('work.cancel'), () => setForm(null), busy)))
+    : form ? h('div', { className: 'tg-dsh-workStack' },
+      ...['name', 'description', 'source', 'license', 'revision', 'tools', 'body'].map(k =>
+        h(React.Fragment, { key: k }, field(t('asset.' + k), form[k], change(k), k === 'body'))),
+      row(button(t('asset.draft'), save, disabled || !form.name.trim() || !form.license.trim() || !form.body.trim(), 'Primary'),
+        button(t('work.cancel'), () => setForm(null), busy))) : null,
+    ...(data?.versions ?? []).map(v => {
+      const { auto, conflicts = [] } = v;
+      const checked = permission?.data === data && permission.id === v.id;
+      const running = auto && v.current && ['trial', 'stable'].includes(auto.stage);
+      const rollback = data.versions.find(x => x.id === v.rollbackId);
+      const manualRollback = !auto && v.rollbackId && !rollback?.auto;
+      return h('article', { className: 'tg-dsh-workItem', key: v.id },
+        row(h('strong', null, v.name), badge(t('asset.status.' + v.status)), badge(v.revision),
+          auto ? badge(t('asset.auto.' + auto.stage)) : null),
+        v.mountedIn ? hint(t('asset.target') + ' ' + v.mountedIn) : null,
+        hint([v.description, v.source, v.license, v.tools?.join(', ')].filter(Boolean).join(' · ')),
+        auto ? row(hint(t('asset.auto.evidence', auto)), hint(t('asset.auto.comparison', auto)),
+          hint(t('asset.auto.results', auto))) : null,
+        v.body ? h('details', null, h('summary', null, t('asset.body')), h('p', { className: 'tg-dsh-workText' }, v.body)) : null,
+        v.portable ? h(SkillExport, { t, text: v.portable }) : null,
+        conflicts.length ? hint(t('asset.conflict') + ' · ' + conflicts.join(', ')) : null,
+        v.preview ? h('details', null, h('summary', null, t('asset.diff')),
+          ...['base', 'local', 'remote'].map(k => h('p', { key: k, className: 'tg-dsh-workText' }, t('asset.' + k) + ' · ' + v.preview[k]))) : null,
+        v.rollbackId ? hint(t('asset.rollback') + ' · ' + (rollback?.revision ?? '—')) : null,
+        !auto && (v.permissionsChanged && (v.status === 'draft' || v.current) || manualRollback) ? h('label', null,
+          h('input', { type: 'checkbox', checked, disabled, onChange: e => setPermission(e.target.checked ? { data, id: v.id } : null) }),
+          t('asset.permissions')) : null,
+        row(!auto && (v.status === 'draft' || v.current && v.status === 'inactive') ? decide(v, 'publish', checked) : null,
+          !auto && ['draft', 'conflict'].includes(v.status) ? decide(v, 'reject', checked) : null,
+          v.status === 'active' || v.interrupted || running ? decide(v, 'disable', checked) : null,
+          manualRollback ? decide(v, 'rollback', checked) : null,
+          running ? manage('degrade', v) : null,
+          running && auto.stage === 'stable' && auto.promotable === true && !conflicts.length
+            ? manage('promote', v, false, t('asset.auto.promoteDetail', v)) : null,
+          !auto && v.status === 'active' ? button(t('asset.local'), () => start(v, 'local'), !!form || disabled) : null,
+          !auto && v.status === 'active' ? button(t('asset.remote'), () => start(v), !!form || disabled) : null,
+          !auto && conflicts.includes('overlap') ? button(t('asset.resolve'), () => start(v, 'resolve'), !!form || disabled) : null));
+    }));
+}
+
+function MemoryMaintenance({ data, run, locked, t }) {
+  const { workspaceId, workspaceRoot, maintenance } = data;
+  const { enabled, available, version, lastRunMs, stats, adjustments = [] } = maintenance;
+  const disabled = locked || !workspaceId || !workspaceRoot || version == null || version === '';
+  const control = (action, item) => h(Confirm, {
+    // 调整或工作区发生变化后，不把上一次点击沿用到新的目标。
+    key: JSON.stringify([workspaceId, workspaceRoot, version, enabled, available, data.readOnly, action, item]),
+    t, label: t('maintenance.' + action), disabled: disabled || (action === 'enable' && !available),
+    confirm: () => run('review.maintain', {
+      action, workspaceRoot, version, confirmed: true, ...(item ? { id: item.id } : {}),
+    }),
+  });
+  return card(
+    row(heading(t('maintenance.title')), badge(t(enabled ? 'maintenance.enabled' : 'maintenance.disabled')),
+      control(enabled ? 'disable' : 'enable')),
+    hint(t('maintenance.description')),
+    !available ? hint(t('maintenance.unavailable')) : null,
+    row(hint(t('maintenance.lastRun', { time: date(lastRunMs) })),
+      ...['duplicate', 'conflict', 'stale', 'onDemand', 'archived'].map(key =>
+        badge(t('maintenance.stat.' + key) + ' ' + (stats?.[key] ?? '—')))),
+    adjustments.length ? h('details', { className: 'tg-dsh-boardPreview' },
+      h('summary', null, t('maintenance.adjustments', { count: adjustments.length })),
+      adjustments.map(item => h('article', { className: 'tg-dsh-workItem', key: item.id },
+        row(h('strong', null, item.title), badge(t('review.' + item.scope)), date(item.at)),
+        row(badge(t('maintenance.reason.' + item.reason)),
+          t('maintenance.state.' + item.previous) + ' → ' + t('maintenance.state.' + item.current),
+          item.canUndo === true && item.id ? control('undo', item) : hint(t('maintenance.cannotUndo')))))) : null);
 }
 
 function MemoryReview({ data, run, locked, t, connection }) {
@@ -200,7 +320,9 @@ function MemoryReview({ data, run, locked, t, connection }) {
     hint(t('review.description')),
     row(...['active', 'disabled', 'stale', 'duplicate', 'unused', 'pending'].map(key =>
       badge(t('review.' + key) + ' ' + (stats[key] ?? 0))))),
-    library ? h(SkillLibrary,{connection,t,workspaceId:data.workspaceId,workspaceRoot:data.workspaceRoot}) : null,
+    data.maintenance ? h(MemoryMaintenance, { data, run, locked, t }) : null,
+    library ? h(SkillLibrary, { key: JSON.stringify([data.workspaceId, data.workspaceRoot, data.readOnly]),
+      connection, t, workspaceId: data.workspaceId, workspaceRoot: data.workspaceRoot, parentLocked: locked }) : null,
     data.evolution ? card(heading(t('evolution.title')),
       hint(t('evolution.stats',data.evolution.stats)),
       ...data.evolution.groups.slice(0,20).map(group=>{
@@ -226,7 +348,8 @@ function MemoryReview({ data, run, locked, t, connection }) {
         button(t('work.cancel'), () => setDraft(null), locked))) : null,
     card(heading(t('review.proposals')), !data.proposals?.length ? hint(t('review.noProposals')) : null,
       (data.proposals ?? []).map(p => h('article', { className: 'tg-dsh-workItem', key: p.id },
-        row(h('strong', null, p.title), badge(t('review.' + p.status)), badge(t('review.' + p.scope)), date(p.createdMs)),
+        row(h('strong', null, p.title), badge(t(p.status === 'approved' && p.kind === 'experience' && /^(用户偏好|用户纠正) · [0-9a-f]{64}$/.test(p.source)
+          ? 'review.autoSaved' : 'review.' + p.status)), badge(t('review.' + p.scope)), date(p.createdMs)),
         p.previousBody ? hint(t('review.before') + ' · ' + p.previousBody) : null,
         h('p', { className: 'tg-dsh-workText' }, p.body), hint([p.source, p.reason].filter(Boolean).join(' · ')),
         p.sourceInvalid?hint(t('evolution.invalid')):null,
@@ -277,8 +400,9 @@ function ResourcePanel({ connection, t, data }) {
   const asSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
   const graph = sample?.local;
   return h('section', { className: 'tg-dsh-card tg-dsh-workStack tg-dsh-resources', 'aria-busy': busy },
-    row(heading(title('open')), button(title('load'), () => load(false), busy || !data.workspaceRoot),
-      sample || busy ? button(title('hide'), hide) : null, status ? hint(t('work.' + status)) : null),
+    h('div', { className: 'tg-dsh-cardHeader' }, heading(title('open')),
+      row(button(title('load'), () => load(false), busy || !data.workspaceRoot),
+        sample || busy ? button(title('hide'), hide) : null, status ? hint(t('work.' + status)) : null)),
     sample ? h(React.Fragment, null,
       h('div', { className: 'tg-dsh-coopGrid' },
         metric('rss', asSize(sample.memory.rss)), metric('heap', asSize(sample.memory.heapUsed)),
@@ -305,7 +429,8 @@ function ResourcePanel({ connection, t, data }) {
 
 function ProjectHints({ hints, t }) {
   if (!hints) return null;
-  const { board, principles, entries } = hints;
+  const { principles, entries } = hints;
+  const board = hints.board?.path === '.tiangong-dsh/task-board.md' ? null : hints.board;
   if (!board && !principles.length && !entries.length) return null;
   return h('section', { className: 'tg-dsh-card tg-dsh-workStack tg-dsh-projectHints' },
     row(heading(t('projectHints.title')), badge(t('projectHints.readOnly'))),
@@ -319,31 +444,101 @@ function ProjectHints({ hints, t }) {
       entries.map(cmd => h('div',{ key:cmd },h('code',null,cmd)))) : null);
 }
 
-function Engineering({ data, run, locked, t, connection }) {
+function LegacyPreview({ board, disabled, run, t }) {
+  const [ids, setIds] = React.useState([]);
+  const recover = async () => {
+    if (await run('engineering.boardRecover', { version: board.version, ids, confirmed: true })) setIds([]);
+  };
+  return h('details', { className: 'tg-dsh-boardPreview' },
+    h('summary', null, t('board.legacy', { count: board.legacy.length })),
+    hint(t('board.legacyHint')),
+    board.legacy.map(item => h('div', { className: 'tg-dsh-workItem', key: item.id },
+      h('label', { className: 'tg-dsh-boardCheck' },
+        h('input', { type: 'checkbox', disabled, checked: ids.includes(item.id),
+        onChange: e => setIds(e.target.checked ? [...ids, item.id] : ids.filter(id => id !== item.id)) }),
+        h('strong', null, item.id + ' · ' + item.title), badge(t('board.status.' + item.status))),
+      item.dependsOn?.length ? hint(t('engineering.dependsOn') + ' · ' + item.dependsOn.join(', ')) : null)),
+    row(h(Confirm, { key: JSON.stringify(ids), label: t('board.recover'), confirm: recover,
+      disabled: disabled || !ids.length, t })));
+}
+
+function TaskBoard({ board, locked, run, t }) {
   const [draft, setDraft] = React.useState(null);
+  const [undo, setUndo] = React.useState(null);
+  // 只记录刚写入的准确版本。读到外部修改时不把它当作可以撤销的本次写入。
+  const change = (method, input) => run(method, input, result => {
+    setUndo(board.exists && result?.version && result.version !== board.version
+      ? { version: result.version, text: board.text } : null);
+  });
+  const text = draft?.text ?? board.text;
+  const stale = draft && draft.version !== board.version;
+  const editing = draft?.editing || stale;
+  const readOnly = board.readOnly || board.version == null;
+  const disabled = locked || readOnly;
+  const save = async () => {
+    if (await change('engineering.boardWrite', { version: draft.version, text })) setDraft(null);
+  };
+
+  // 只使用 Host 对本版 Markdown 标出的勾选位置。手工编辑后，重新保存才能取得新的位置。
+  const checks = board.checks ?? [];
+  const total = board.done + board.pending;
+  function toggle(offset, checked) {
+    const next = text.slice(0, offset) + (checked ? 'x' : ' ') + text.slice(offset + 1);
+    setDraft(next === board.text ? null : { version: board.version, text: next });
+  }
+  const raw = source => h('p', { className: 'tg-dsh-workText tg-dsh-boardText' }, source);
+  return card(
+    h('div', { className: 'tg-dsh-cardHeader' },
+      row(heading(t('board.title')), readOnly ? badge(t('work.readOnly')) : null,
+        !draft && total > 0 ? badge(t('projectHints.checked') + ' ' + board.done + '/' + total) : null),
+      !editing && !readOnly ? button(t(text ? 'board.edit' : 'board.create'),
+        () => setDraft({ version: board.version, text, editing: true }), disabled) : null),
+    readOnly ? hint(t('board.reason.' + (board.reason || 'read-only'))) : null,
+    stale ? h('div', { className: 'tg-dsh-workItem', role: 'alert' },
+      hint(t('board.conflict')), raw(board.text)) : null,
+    editing ? h('label', { className: 'tg-dsh-workField' }, t('board.markdown'),
+      h('textarea', { className: 'tg-dsh-input', rows: 7, value: text, placeholder: t('board.placeholder'),
+        readOnly: disabled || !!stale, onChange: e => setDraft({ ...draft, text: e.target.value }) }))
+      : checks.length ? h('div', { className: 'tg-dsh-workStack' },
+        checks.map(({ offset, title }) => h('label', { key: offset, className: 'tg-dsh-boardCheck' },
+          h('input', { type: 'checkbox', checked: text[offset] !== ' ', disabled,
+            onChange: e => toggle(offset, e.target.checked) }), title)),
+        total > checks.length ? hint(t('board.more', { count: total - checks.length })) : null,
+        h('details', { className: 'tg-dsh-boardPreview' }, h('summary', null, t('board.markdown')), raw(text)))
+      : text ? raw(text) : !readOnly ? hint(t('board.empty')) : null,
+    text || draft ? hint(t('board.hint')) : null,
+    draft ? row(button(t('board.save'), save, disabled || stale || text === board.text || (!board.text && !text.trim()), 'Primary'),
+      button(t('work.cancel'), () => setDraft(null), locked)) : null,
+    !draft && undo && undo.version === board.version ? h(Confirm, {
+      key: undo.version, label: t('board.undo'), disabled, t,
+      confirm: () => run('engineering.boardWrite', undo, () => setUndo(null)) }) : null,
+    board.legacy?.length ? h(LegacyPreview, { key: board.version, board, t, run: change, disabled: disabled || !!draft }) : null);
+}
+
+function EvidencePanel({ data, run, locked, t }) {
+  const [open, setOpen] = React.useState(false);
+  const [command, setCommand] = React.useState('node --test');
   const [lesson, setLesson] = React.useState(null);
   const submitLesson = async () => {
     if (await run('review.propose', lesson)) setLesson(null);
   };
-  const start = () => setDraft({
-    workspaceRoot: data.workspaceRoot, revision: data.revision, title: data.title,
-    tasks: data.tasks.map(({ id, title, dependsOn, files, acceptance, command, resources, liveRequired }) =>
-      ({ id, title, dependsOn: dependsOn.join(', '), files: files.join(', '), acceptance, command,
-        resources:resources?.join(', ')??'', liveRequired:!!liveRequired })),
+  const prepare = () => run('engineering.prepare', {
+    revision: data.revision, command: command.trim(), confirmed: true,
   });
-  const save = async () => {
-    const tasks = draft.tasks.map(item => ({ ...item, files: splitList(item.files), dependsOn: splitList(item.dependsOn),
-      resources:splitList(item.resources??'') }));
-    if (await run('engineering.save', { ...draft, tasks })) setDraft(null);
-  };
-  const list = (title, entries) => card(heading(title), !entries.length ? hint(t('engineering.empty')) : null,
+  const list = (title, entries) => h('details', { className: 'tg-dsh-boardPreview' },
+    h('summary', null, title + ' · ' + entries.length),
     entries.map(x => h('div', { key: x.id, className: 'tg-dsh-workItem' },
       row(h('strong', null, x.name || x.command), badge(x.status ? t('engineering.status.' + x.status) : t(x.valid ? 'engineering.valid' : 'engineering.stale')),
         x.at ? date(x.at) : null))));
-  return h(React.Fragment, null,
-    !draft && !lesson ? h(ProjectHints, { hints: data.hints, t }) : null,
-    card(row(heading(data.title || t('engineering.new')), badge(t('engineering.revision') + ' ' + data.revision),
-      button(t('engineering.edit'), start, locked || Boolean(draft || lesson), 'Primary')), hint(t('engineering.description')),
+  return card(h('div', { className: 'tg-dsh-cardHeader' },
+    heading(t('evidence.title')),
+    h('button', { type: 'button', className: 'tg-dsh-button', 'aria-expanded': open,
+      onClick: () => setOpen(!open) }, t(open ? 'evidence.collapse' : 'evidence.expand'))),
+  open ? h(React.Fragment, null,
+    hint(t('evidence.prepareHint')),
+    row(field(t('engineering.command'), command, setCommand),
+      h(Confirm, { key: JSON.stringify([data.revision, command]), label: t('evidence.prepare'), t,
+        disabled: locked || !!lesson || !command.trim(), confirm: prepare })),
     lesson ? card(heading(t('review.experience')), hint(t('engineering.lessonHint')),
       field(t('work.title'), lesson.title, title => setLesson({ ...lesson, title })),
       field(t('review.body'), lesson.body, body => setLesson({ ...lesson, body }), true),
@@ -351,42 +546,22 @@ function Engineering({ data, run, locked, t, connection }) {
         locked || !lesson.body.trim() || !lesson.title.trim()
           || !data.tasks.some(item => item.id === lesson.taskId && item.receiptId === lesson.source && item.status === 'verified')),
       button(t('work.cancel'), () => setLesson(null), locked))) : null,
-    !draft && !lesson ? h(CollabPanel, { connection, t, data, refresh: () => run() }) : null,
-    draft ? h('div', { className: 'tg-dsh-workStack' },
-      field(t('work.title'), draft.title, title => setDraft({ ...draft, title })),
-      draft.tasks.map((task, i) => {
-        const change = key => value => setDraft({ ...draft,
-          tasks: draft.tasks.map((x, j) => i === j ? { ...x, [key]: value } : x) });
-        return h('div', { key: i, className: 'tg-dsh-workItem' },
-          row(field(t('engineering.id'), task.id, change('id')), field(t('work.title'), task.title, change('title')),
-            field(t('engineering.dependsOn'), task.dependsOn, change('dependsOn'))),
-          row(field(t('engineering.files'), task.files, change('files')),
-            field(t('engineering.resources'), task.resources, change('resources')),
-            field(t('engineering.command'), task.command, change('command'))),
-          field(t('engineering.acceptance'), task.acceptance, change('acceptance')),
-          h('label',null,h('input',{type:'checkbox',checked:!!task.liveRequired,onChange:e=>change('liveRequired')(e.target.checked)}),
-            t('engineering.liveRequired')),
-          button(t('engineering.remove'), () => setDraft({ ...draft, tasks: draft.tasks.filter((_, j) => i !== j) }), locked));
-      }),
-      row(button(t('engineering.add'), () => setDraft({ ...draft, tasks: [...draft.tasks, {
-        id: '', title: '', dependsOn: '', files: '', command: 'npm test', acceptance: '',
-      }] }), locked), button(t('engineering.save'), save, locked || !draft.title.trim() || !draft.tasks.length, 'Primary'),
-      button(t('work.cancel'), () => setDraft(null), locked)))
-      : data.tasks.map(task => h('article', { key: task.id, className: 'tg-dsh-workItem' },
+    data.tasks.map(task => h('article', { key: task.id, className: 'tg-dsh-workItem' },
         row(badge(t('engineering.' + task.status)), h('strong', null, task.id + ' · ' + task.title),
           task.verifiedAt ? date(task.verifiedAt) : null,
           task.status === 'verified' ? button(t('review.create'), () => setLesson({
             kind: 'experience', scope: 'project', workspaceRoot: data.workspaceRoot,
             taskId: task.id, title: task.title, body: '', source: task.receiptId, reason: task.acceptance.slice(0, 300),
           }), locked || Boolean(lesson)) : null,
-          task.canVerify ? h(Confirm, { key: task.receiptId, label: t('engineering.verify'), disabled: locked, t,
+          task.canVerify ? h(Confirm, { key: JSON.stringify([data.revision, task.receiptId]), label: t('engineering.verify'), disabled: locked, t,
             confirm: () => run('engineering.verify', { taskId: task.id, receiptId: task.receiptId,
               revision: data.revision, workspaceRoot: data.workspaceRoot }) }) : null),
         hint(task.acceptance), row(h('code', null, task.command), ...task.files.map(badge)),
         task.resources?.length ? hint(t('engineering.resources')+' · '+task.resources.join(', ')) : null,
         data.workspaceId ? row(button(t('evidence.check'),()=>run('engineering.audit',
           {taskId:task.id,revision:data.revision,workspaceRoot:data.workspaceRoot}),locked),
-          task.delivery?.eligible && !task.delivery.accepted ? h(Confirm,{t,disabled:locked,label:t('evidence.accept'),
+          task.delivery?.eligible && !task.delivery.stale && !task.delivery.accepted && task.delivery.contract
+            ? h(Confirm,{key:JSON.stringify([data.revision, task.delivery.contract]),t,disabled:locked,label:t('evidence.accept'),
             confirm:()=>run('engineering.audit',{workspaceRoot:data.workspaceRoot,taskId:task.id,revision:data.revision,
               confirmed:true,accept:true,contract:task.delivery.contract})}) : null,
           task.delivery ? badge(t('evidence.'+(task.delivery.stale?'stale':task.delivery.accepted?'accepted':
@@ -396,15 +571,26 @@ function Engineering({ data, run, locked, t, connection }) {
           +(task.delivery.live.issuer?' · '+task.delivery.live.issuer:'')) : null,
         task.delivery ? hint([...task.delivery.reasons.map(r=>t('evidence.'+r)),
           ...(task.delivery.coverage??[]).map(f=>task.files[f.index]+' '+f.covered+'/'+(f.total??'?'))].join(' · ')) : null,
+        task.delivery?.reasons?.some(reason => reason === 'review' || reason === 'separation')
+          ? hint(t('evidence.reviewHint')) : null,
         task.dependsOn?.length ? hint(t('engineering.dependsOn') + ' · ' + task.dependsOn.join(', ')) : null,
         task.sharedWith?.length ? hint(t('engineering.shared') + ' · ' + task.sharedWith.join(', ')) : null,
         task.snapshotUnavailable ? hint(t('engineering.unavailable')) : null,
         task.status === 'stale' && !task.changedFiles?.length ? hint(t('engineering.recheck')) : null,
         task.reusedFiles?.length ? hint(t('engineering.reused') + ' · ' + task.reusedFiles.join(', ')) : null,
-        task.changedFiles?.length ? hint(t('engineering.changed') + ' · ' + task.changedFiles.join(', ')) : null))),
+        task.changedFiles?.length ? hint(t('engineering.changed') + ' · ' + task.changedFiles.join(', ')) : null)),
     list(t('engineering.receipts'), data.receipts), list(t('engineering.teams'), data.teams),
-    list(t('engineering.jobs'), data.jobs),
-    !draft && !lesson ? h(ResourcePanel, { connection, t, data, key: data.revision }) : null);
+    list(t('engineering.jobs'), data.jobs)) : null);
+}
+
+function Engineering({ data, run, locked, busy, t, connection }) {
+  const disabled = locked || !data.workspaceId || !data.workspaceRoot;
+  return h(React.Fragment, null,
+    data.board ? h(TaskBoard, { board: data.board, run, locked: disabled, t }) : null,
+    h(ProjectHints, { hints: data.hints, t }),
+    h(EvidencePanel, { data, run, locked: disabled, t }),
+    h(CollabPanel, { connection, t, data, busy, refresh: () => run() }),
+    h(ResourcePanel, { connection, t, data, key: data.revision }));
 }
 
 const panels = {

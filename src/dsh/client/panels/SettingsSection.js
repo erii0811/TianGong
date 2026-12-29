@@ -19,6 +19,7 @@ import {
 } from '../../shared/constants.mjs';
 import { callTiangongRpc } from '../../rpc/carrier.mjs';
 import { getDeepSeekPricePreset } from '../../usage/pricing.mjs';
+import { Updates } from './Updates.js';
 
 const h = React.createElement;
 
@@ -1052,6 +1053,7 @@ export function SettingsSection({
         ),
       ),
     ),
+    h(Updates, { ctx, t, renderToggleSwitch }),
     h(
       'div',
       { className: 'tg-dsh-card' },

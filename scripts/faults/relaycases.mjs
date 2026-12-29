@@ -9,7 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { plan } from '../../src/dsh/engineering/blueprint.mjs';
+import { validateScopes as plan } from '../../src/dsh/engineering/scopes.mjs';
 import { createCoordination } from '../../src/dsh/engineering/coordination.mjs';
 import { digest, workspaceLedger } from '../../src/dsh/engineering/ledger.mjs';
 import { entity, initial } from '../../src/dsh/engineering/orchestration.mjs';
@@ -193,7 +193,7 @@ function fixture(dir) {
     { id: 'one', title: 'Check entry', files: ['source.js'], dependsOn: [],
       command: 'node --test entry.test.mjs', acceptance: 'Export exists' },
   ] }), { binding: entity(root, workspaceId), revision: 1, coordination: initial() }), { create: true });
-  const folder = join(dir, 'tiangong', 'engineering');
+  const folder = join(dir, 'tiangong', 'delivery');
   const file = join(folder, readdirSync(folder).find(name => name.endsWith('.json')));
   return () => {
     const raw = read(file).data;

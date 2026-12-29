@@ -159,16 +159,23 @@ export function listRootMemories(rootDir, scope, includeKey) {
   for (const name of names) {
     if (isSkippableFileName(name)) continue;
     if (includeKey && !includeKey(normalizedScope + ':' + name)) continue;
-    const filePath = join(rootAbs, name);
-    if (!isSafeMemoryPath(rootAbs, filePath, { allowMissing: false, expectDirectory: false })) continue;
-    const st = lstatSync(filePath, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) continue;
-    const parsed = readMemoryFile(filePath);
-    if (!parsed || parsed.encodingBlocked) continue;
-    records.push(buildRecordFromParsed(parsed, st, { scope: normalizedScope, fileName: name, filePath }));
+    const record = readNativeRecord(rootAbs,normalizedScope,name);
+    if (record) records.push(record);
   }
-
   return records;
+}
+
+// 维护扫描逐文件让出执行权，沿用前台的安全目录、大小、编码和脱敏限制。
+export function readNativeRecord(rootAbs,scope,name,charge) {
+  if (isSkippableFileName(name) || basename(name)!==name) return null;
+  const filePath = join(rootAbs,name);
+  if (!isSafeMemoryPath(rootAbs,filePath,{allowMissing:false,expectDirectory:false})) return null;
+  const st = lstatSync(filePath,{throwIfNoEntry:false});
+  if (!st || !st.isFile() || st.size <= 0 || st.size > MAX_MEMORY_FILE_BYTES) return null;
+  charge?.(st.size);
+  const parsed = readMemoryFile(filePath);
+  if (!parsed || parsed.encodingBlocked) return null;
+  return buildRecordFromParsed(parsed,st,{scope,fileName:name,filePath});
 }
 
 function prepareIndexEntries(sourceEntries) {

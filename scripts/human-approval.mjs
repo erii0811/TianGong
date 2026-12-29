@@ -136,8 +136,7 @@ async function run() {
     return body.result.value;
   }
   stageName = 'plan';
-  const plan = await rpc('save', { title: 'offline', revision: 0, tasks: [{ id: 'sample', title: 'example', files: ['src/example.js'],
-    dependsOn: [], acceptance: 'fixture', command: 'node --test fixture.test.mjs' }] });
+  const plan = await rpc('prepare', { revision:0, confirmed:true, command:'node --test fixture.test.mjs' });
   let view = await rpc('coordinate', { lead });
   assert.equal(view.lead, lead);
   for (const action of ['freeze', 'restore']) {
@@ -163,7 +162,7 @@ async function run() {
     stageName = action;
     if (action === 'reuse') assert.notEqual(stage(2), tree);
     else {
-      const preview = await rpc('previewException', { taskId: 'sample', lead, revision: plan.revision });
+      const preview = await rpc('previewException', { taskId:plan.tasks[0].id, lead, revision: plan.revision });
       await rpc('armException', { confirmed: true, id: preview.id, candidate: preview.candidate });
     }
     start(action);

@@ -1,3 +1,4 @@
+import { staged, indexVersion } from './index-scope.mjs';
 import { workspaceIdentity } from './claims.mjs';
 import { projectInputs } from './inspection.mjs';
 import { opendirSync } from 'node:fs';
@@ -18,20 +19,20 @@ const MANIFESTS = {
   go: ['go.mod', 'go.sum'],
 };
 
-function text(value, max) {
+export function text(value, max) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) reject();
   if (/[\x00-\x1f\x7f]/.test(value) || value !== stripControlAndBidi(value)
     || findCredentialsWithBidiCuts(value).length || redactSensitiveText(value) !== value) reject('secret-detected');
   return value.trim();
 }
 
-function key(value) {
+export function key(value) {
   const id = text(value, 64);
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || Object.hasOwn(Object.prototype, id)) reject();
   return id;
 }
 
-function fileName(value) {
+export function fileName(value) {
   const path = text(value, 240).replaceAll('\\', '/');
   if (/[<>:"|?*]/.test(path) || path.split('/').some((part) => !part
     || /[. ]$/.test(part) || /^(?:\.git|\.tiangong(?:-dsh)?|\.env(?:\..*)?|con|prn|aux|nul|com\d|lpt\d)$/i.test(part))) {
@@ -40,7 +41,7 @@ function fileName(value) {
   return path;
 }
 
-function list(raw, parse) {
+export function list(raw, parse) {
   if (!Array.isArray(raw) || raw.length > 64) reject();
   const values = raw.map(parse);
   if (values.length !== new Set(values).size) reject();
@@ -53,42 +54,6 @@ export function testCommand(value) {
   if (!result || (result[0].includes('--test-isolation=none') && !result[1]) || result[1]?.startsWith('-')) return '';
   if (result[1]) fileName(result[1]);
   return result[0];
-}
-
-export function plan(root, payload) {
-  const title = text(payload.title, 160);
-  if (!Array.isArray(payload.tasks) || payload.tasks.length > 64) reject();
-  let totalFiles = 0;
-  const tasks = payload.tasks.map((item) => {
-    const id = key(item?.id);
-    const files = list(item.files, fileName);
-    const resources = list(item.resources ?? [], value => {
-      const name = text(value,96).toLowerCase();
-      if (!/^[\w.-]+:[\w./-]+$/.test(name) || name.includes('..')) reject();
-      return name;
-    });
-    const command = testCommand(text(item.command ?? 'npm test', 256));
-    totalFiles += files.length;
-    if (!files.length || !command || totalFiles > 128) reject();
-    for (const path of files) assertSafeMemoryPath(root, path);
-    return { id, title: text(item.title, 160), acceptance: text(item.acceptance, 512),
-      dependsOn: list(item.dependsOn ?? [], key), command, files,
-      ...(resources.length ? {resources}:{}), ...(item.liveRequired === true ? {liveRequired:true}:{}) };
-  });
-  const byId = new Map(tasks.map((item) => [item.id, item]));
-  if (byId.size !== tasks.length) reject();
-  const done = new Set();
-  const stack = new Set();
-  function visit(id) {
-    if (done.has(id)) return;
-    if (stack.has(id) || !byId.has(id)) reject('invalid-dependency');
-    stack.add(id);
-    for (const dependency of byId.get(id).dependsOn) visit(dependency);
-    stack.delete(id);
-    done.add(id);
-  }
-  for (const task of tasks) visit(task.id);
-  return { title, tasks };
 }
 
 function manifests(command) {
@@ -147,11 +112,15 @@ function discoverTests(root, command) {
   return chosen.sort();
 }
 
-// 只在总览、蓝图写入和明确命中声明命令时采样。一个文件在本次采样内最多读一次。
+// 只在总览、候选准备和明确命中声明命令时采样。一个文件在本次采样内最多读一次。
 export function snapshot(root, tasks, command = '') {
   const files = new Map();
   const proofs = new Map();
   const byId = new Map(tasks.map((task) => [task.id, task]));
+  let index;
+  if (tasks.some(t => t.indexVersion)) {
+    try { index = staged(root); } catch { /* 暂存区不可核实，拒绝沿用先前回执。 */ }
+  }
   let remaining = 16 * 1024 * 1024;
   let safeNpm = false;
   const entries = new Map();
@@ -204,7 +173,9 @@ export function snapshot(root, tasks, command = '') {
     const tests = extraTest ? [] : entriesFor(task.command)?.map(name => [name, hash(name)]) ?? null;
     const valid = tests && tests.every(([, value]) => value) && dependencies.every(Boolean) && inputs.every(Boolean) && !config.includes('')
       && (task.command !== 'npm test' || safeNpm);
-    const value = valid ? digest(JSON.stringify([task, inputs, config, dependencies, tests])) : '';
+    const exact = !task.indexVersion || (index && task.indexVersion === indexVersion(index)
+      && index.items.length === task.files.length && index.items.every(([name,bytes])=>task.files.includes(name) && files.get(name)===bytes));
+    const value = valid && exact ? digest(JSON.stringify([task, inputs, config, dependencies, tests])) : '';
     proofs.set(task.id, value);
     return value;
   }

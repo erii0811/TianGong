@@ -1297,6 +1297,7 @@ export function createDevServerSupervisor({ logger, waitForServerReady: waitRead
   };
 
   return {
+    busy: () => [...runtimes.values()].some(rt => rt.status === 'starting' || isLiveRuntime(rt)),
     list,
     configure,
     start,

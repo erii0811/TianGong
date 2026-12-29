@@ -754,7 +754,13 @@ export function createMemoryToolDefinitions({
         ids: args?.ids,
         workspaceRoot,
       });
-      const items = (Array.isArray(res?.items) ? res.items : []).map(toFullMemoryItem);
+      const raw = Array.isArray(res?.items) ? res.items : [];
+      const items = raw.map(toFullMemoryItem);
+      const expectedByKey = new Map(raw.filter(i=>!i.readOnly && !i.disabled).map(i=>[i.key,i]));
+      if (expectedByKey.size && typeof svc.recordHits==='function') {
+        try { await svc.recordHits([...expectedByKey.keys()],{workspaceRoot,expectedByKey,explicit:true}); }
+        catch { /* 命中统计不改变读取结果。 */ }
+      }
       return {
         found: items.length > 0,
         item: items[0] ?? null,
@@ -918,7 +924,7 @@ function isToolAlreadyRegistered(toolsService, toolName) {
  */
 export function installMemoryTools(
   ctx,
-  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, logger } = {},
+  { store, memoryService, defaultWorkspaceRoot = '', onWorkspaceResolved, fallbackCtx, logger, onSaveResult } = {},
 ) {
   const activeLogger = logger ?? (typeof ctx?.logger === 'function' ? ctx.logger('tiangong-tools') : ctx?.logger);
   const toolsService = getService(ctx, 'tools');
@@ -947,7 +953,20 @@ export function installMemoryTools(
     }
 
     try {
-      const cleanup = toolsService.register(def);
+      const tool = def.name === 'memory_save' && onSaveResult ? {
+        ...def,
+        async execute(args, exec) {
+          try {
+            const result = await def.execute(args, exec);
+            onSaveResult(exec, 'saved');
+            return result;
+          } catch (error) {
+            onSaveResult(exec, error?.code);
+            throw error;
+          }
+        },
+      } : def;
+      const cleanup = toolsService.register(tool);
       disposers.push(() => {
         if (typeof cleanup === 'function') {
           cleanup();

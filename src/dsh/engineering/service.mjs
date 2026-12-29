@@ -1,7 +1,7 @@
-/**
- * 工程蓝图是工作区级人工验收清单。仅凭本机宿主的真实测试终态开放验收，
- * 团队派工另经显式确认，不运行蓝图中的命令，也不把团队状态当作测试通过。
- */
+/** 原生工具取证和显式协作。日常会话无需创建任务或加入团队。 */
+import { boardOverview, writeBoard, recoverBoard } from './board.mjs';
+import { indexScope, indexVersion } from './index-scope.mjs';
+import { frozen, unresolved } from './orchestration.mjs';
 import { createCoordination, recordVerified, scopeKey, assertPlanWritable } from './coordination.mjs';
 import { deliveryPolicy, staged, evidenceVersion } from './delivery.mjs';
 import { createExceptions } from './exception.mjs';
@@ -9,10 +9,19 @@ import { createLiveVerifier } from './live-proof.mjs';
 import { workspaceIdentity, needsLive, liveDependencies } from './claims.mjs';
 import { resources } from './resources.mjs';
 import { resolveDshHome } from '../config/store.mjs';
-import { evaluate, plan } from './blueprint.mjs';
-import { reject, workspaceLedger } from './ledger.mjs';
+import { evaluate, snapshot } from './evidence.mjs';
+import { validateScopes } from './scopes.mjs';
+import { digest, reject, workspaceLedger, readHistory } from './ledger.mjs';
 import { boundWorkspace } from '../host/workspaces.mjs';
 import { installEvidence, observe, resolveWorkspace } from './observers.mjs';
+
+const fileKey = file => file.replaceAll('\\','/').normalize('NFC').toLowerCase();
+function protectedBy(data, files) {
+  const selected = new Set(files.map(fileKey));
+  const required = new Set(data.livePaths ?? []);
+  if ([...selected].some(name => required.has(digest(name)))) return true;
+  return data.tasks.some(task => needsLive(task) && task.files.some(file => selected.has(fileKey(file))));
+}
 
 function transientLedger() {
   let current = { revision: 0, title: '', tasks: [], accepted: {}, runs: [] };
@@ -26,7 +35,7 @@ function transientLedger() {
   };
 }
 
-export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dshHome, logger, feedback, finalCheck, getActiveTurn, liveAuthority } = {}) {
+export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dshHome, logger, feedback, learning, finalCheck, getActiveTurn, liveAuthority } = {}, candidateSource = indexScope) {
   let disposed = false;
   const home = resolveDshHome({ dshHome });
   const ephemeral = new Map();
@@ -49,7 +58,7 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
     async beforeDispatch(exec) {
       await delivery.beforeDispatch(exec);
       await exceptions.consume(exec);
-    }, feedback, finalCheck });
+    }, feedback, learning, finalCheck });
 
   async function perform(method, payload = {}, signal) {
     if (disposed || signal?.aborted) reject('cancelled');
@@ -73,16 +82,63 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
     if (method === 'coordinate') return coordination.coordinate(root, ledger, payload, signal);
     if (method !== 'overview' && !writable()) reject('read-only');
 
-    // 保存和验收使用同一乐观版本，原生回执不改写用户编辑版本。
+    const history = () => {
+      const old = readHistory(home, root);
+      if (old.binding && old.binding !== identity) reject('workspace-required');
+      return old;
+    };
+    function legacyRows() {
+      const old = history();
+      if (!old.tasks.length) return [];
+      const { tasks } = validateScopes(root, old);
+      return tasks.filter(({id}) => !old.claims?.[id]?.accepted || old.coordination?.records.some(r =>
+        r.id === id && (unresolved(r) || r.end === 'paused'))).map(({id,title,dependsOn}) => {
+        const record = old.coordination?.records.find(row => row.id === id);
+        const status = record?.end === 'paused' || frozen(old.coordination) ? 'paused'
+          : (record && unresolved(record)) || dependsOn.length ? 'blocked' : 'pending';
+        return {id,title,dependsOn,status,source:'engineering',revision:old.revision};
+      });
+    }
+    const busy = state => frozen(state.coordination) || state.coordination?.records.some(unresolved)
+      || state.coordination?.rootLeases?.length;
+    if (method === 'boardWrite' || method === 'boardRecover') {
+      const rows = legacyRows();
+      const recheck = () => {
+        const state = ledger.read();
+        if (signal?.aborted || !writable() || busy(state) || (state.binding && state.binding !== identity)
+          || workspaceIdentity(root,payload.workspaceId) !== identity
+          || (boundWorkspace(ctx,payload) ?? resolveWorkspace(ctx,defaultWorkspaceRoot,payload.workspaceRoot)) !== root
+          || JSON.stringify(legacyRows()) !== JSON.stringify(rows)) reject('conflict');
+      };
+      if (!payload.workspaceId && !payload.workspaceRoot) reject('workspace-required');
+      return (method === 'boardWrite' ? writeBoard : recoverBoard)(root,payload,rows,home,recheck);
+    }
+    // 一个显式请求绑定一个真实提交候选。日常工作和 Markdown 看板无需生成证据记录。
     let data;
-    if (method === 'save') {
-      const next = plan(root, payload);
+    if (method === 'prepare') {
+      const source = candidateSource(root, payload);
+      const next = validateScopes(root, source);
+      if (source.index) {
+        const scope = next.tasks[0];
+        scope.indexVersion = indexVersion(source.index);
+        if (protectedBy(history(),scope.files) || protectedBy(existing,scope.files)) scope.liveRequired = true;
+        if (!snapshot(root,next.tasks).proofs.get(scope.id)) reject('evidence-unavailable');
+      }
       data = ledger.update((state) => {
         assertPlanWritable(state.coordination);
+        if (state.coordination?.rootLeases?.length) reject('conflict');
+        if (source.index && indexVersion(staged(root)) !== next.tasks[0].indexVersion) reject('conflict');
         if (state.binding && state.binding !== identity) reject('workspace-required');
         if (payload.workspaceId) state.binding = identity;
         if (state.revision !== payload.revision) reject('conflict');
         if (state.coordination?.records.some(r => !r.end || r.end === 'uncertain')) reject('conflict');
+        // 显式加严按文件单独保留。更换候选、取消勾选或重启均不代表撤销。
+        // 只记显式选择的范围，避免继承要求扩散至同批次的无关文件。
+        if (source.index && payload.liveRequired === true) {
+          const paths = new Set(state.livePaths ?? []);
+          for (const file of next.tasks[0].files) paths.add(digest(fileKey(file)));
+          state.livePaths = [...paths].sort();
+        }
         const keys = new Map(next.tasks.map(task => [task.id, scopeKey(task)]));
         // 修改或移除暂停项前先接管或取消，避免原生任务失去控制入口。
         const control = state.coordination;
@@ -139,7 +195,17 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
         coverage:claim.review.files,reviewReason:claim.review.reason,testReason:claim.test.reason};
     }
     if (readOnly) for (const task of tasks) task.canVerify = false;
-    return { workspaceRoot: root, revision: data.revision, title: data.title, tasks, receipts, readOnly, ...observe(ctx, root) };
+    let board;
+    try {
+      board = boardOverview(root,legacyRows());
+      if (readOnly || busy(data)) {
+        board.readOnly = true;
+        board.reason ||= readOnly ? 'read-only' : 'busy';
+      }
+    } catch {
+      board = {text:'',checks:[],legacy:[],version:'',reason:'unsafe',readOnly:true};
+    }
+    return { workspaceRoot: root, revision: data.revision, title: data.title, tasks, receipts, readOnly, board, ...observe(ctx, root) };
   }
 
   return {
@@ -153,9 +219,8 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
       }
     },
     requiresLive(root,files) {
-      const selected=new Set(files.map(file=>file.toLowerCase()));
-      return ledgerFor(root).read().tasks.some(task=>needsLive(task)
-        && task.files.some(file=>selected.has(file.toLowerCase())));
+      if (needsLive({files})) return true;
+      return protectedBy(ledgerFor(root).read(), files) || protectedBy(readHistory(home, root), files);
     },
     reviewPolicy(input) {
       if (!cleanup.registered || !writable()) return {approved:false};
@@ -169,7 +234,9 @@ export function createEngineeringService(ctx, { store, defaultWorkspaceRoot, dsh
     resources: (payload, signal) => perform('resources', payload, signal),
     coordinate: (payload, signal) => perform('coordinate', payload, signal),
     overview: (payload, signal) => perform('overview', payload, signal),
-    save: (payload, signal) => perform('save', payload, signal),
+    prepare: (payload, signal) => perform('prepare', payload, signal),
+    boardWrite: (payload, signal) => perform('boardWrite', payload, signal),
+    boardRecover: (payload, signal) => perform('boardRecover', payload, signal),
     verify: (payload, signal) => perform('verify', payload, signal),
     dispose() {
       if (disposed) return;

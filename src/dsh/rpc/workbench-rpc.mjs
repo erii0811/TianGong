@@ -40,6 +40,7 @@ export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, i
   }]));
   const workbench = {
     'skills.overview': (p,signal) => skills.overview(p,signal),
+    'skills.manage': (p,signal) => skills.manage(p,signal),
     'skills.draft': (p,signal) => skills.draft(p,signal),
     'skills.decide': (p,signal) => skills.decide({...p,viaRpc:true},signal),
     'engineering.audit': (p,signal) => engineering.audit(p,signal),
@@ -51,8 +52,14 @@ export function installWorkbenchRpc(ctx, { audit, engineering, review, skills, i
     'engineering.resources': (p, signal) => engineering.resources(p, signal),
     'engineering.coordinate': (p, signal) => engineering.coordinate(p, signal),
     'engineering.overview': (p, signal) => engineering.overview(p, signal),
-    'engineering.save': (p, signal) => engineering.save(p, signal),
+    'engineering.prepare': (p, signal) => engineering.prepare(p, signal),
+    'engineering.boardWrite': (p, signal) => engineering.boardWrite(p, signal),
+    'engineering.boardRecover': (p, signal) => engineering.boardRecover(p, signal),
     'engineering.verify': (p, signal) => engineering.verify(p, signal),
+    'review.maintain': (p,signal) => {
+      if (!p.workspaceId || !p.workspaceRoot) throw new Error('workspace');
+      return review.maintain(p,signal);
+    },
     'review.overview': (p, signal) => review.overview(p, signal),
     'review.propose': (p, signal) => review.propose(p, signal),
     'review.decide': (p, signal) => review.decide(p, signal),

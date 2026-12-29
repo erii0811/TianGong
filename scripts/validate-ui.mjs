@@ -72,6 +72,82 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           tabs.add(id);
           return panel;
         };
+        if (process.argv.includes('--skill-ui')) {
+          const panel=await show('review','项目技能库');
+          const button=name=>panel.getByRole('button',{name,exact:true}).first();
+          await button('项目技能库').click();
+          await panel.getByText('项目自动试用',{exact:true}).waitFor();
+          const row=panel.locator('article').filter({hasText:'check-node-file'}).first();
+          await row.getByText('试用成功 1 次 · 失败 0 次',{exact:true}).waitFor();
+          await row.locator('summary').filter({hasText:'导出技能 JSON'}).click();
+          const item=JSON.parse(await row.getByLabel('导出技能 JSON').inputValue());
+          if (item.name!=='check-node-file' || item.tools.length) throw Error('unexpected-export');
+          if (!restored) {
+            if (!process.argv.includes('--skill-trials') || profile!=='tgstage4') throw Error('fixture-only');
+            const mounted=(await row.getByText(/技能生效的主会话 [0-9a-f]+/).textContent()).split(' ').at(-1);
+            const select=panel.locator('label').filter({hasText:'技能生效的主会话'}).locator('select');
+            const labels=await select.locator('option').allTextContents();
+            console.log(JSON.stringify({sessionSelector:{count:labels.length,matched:labels.includes(mounted)}}));
+            await select.selectOption({label:mounted});
+            const action='晋升到本机全局技能库';
+            await button(action).click();
+            await button('确认 · '+action).waitFor();
+            await row.screenshot({path:join(lab,'skill-confirm.png')});
+            await button('确认 · '+action).click();
+            await panel.locator('summary').filter({hasText:'本机已批准共享'}).click();
+            await button('撤销共享').click();
+            await button('确认 · 撤销共享').click();
+            await panel.locator('summary').filter({hasText:'本机已批准共享'}).waitFor({state:'detached'});
+          }
+          if (errors.length) throw Error('skill-ui-errors');
+          console.log(JSON.stringify({trialUI:{restored,exported:true,errors:errors.length}}));
+          return false;
+        }
+        if (process.argv.includes('--maintenance-ui')) {
+          const panel = await show('review','空闲记忆维护');
+          const button = name=>panel.getByRole('button',{name,exact:true}).first();
+          const card=panel.locator('section.tg-dsh-card').filter({hasText:'空闲记忆维护'});
+          const snap = async label=>card.screenshot({path:join(lab,profile+'-maintenance-'+label+'.png')});
+          if (!restored) {
+            await panel.locator('summary').filter({hasText:'查看和撤销调整'}).click();
+            await panel.getByText('内容重复',{exact:true}).first().waitFor();
+            await button('关闭维护').click();
+            await button('确认 · 关闭维护').waitFor();
+            await snap('confirm');
+            await button('确认 · 关闭维护').click();
+            await button('开启维护').waitFor();
+            await button('撤销调整').click();
+            await button('确认 · 撤销调整').waitFor();
+            await snap('undo');
+            await button('确认 · 撤销调整').click();
+            await panel.locator('summary').filter({hasText:'查看和撤销调整'}).waitFor({state:'detached'});
+          }
+          await button('开启维护').waitFor();
+          await snap(restored?'restart':'restored');
+          console.log(JSON.stringify({maintenanceUI:true,restored,errors:errors.length}));
+          return false;
+        }
+        if (process.argv.includes('--board-ui')) {
+          const panel = await show('engineering','任务看板');
+          const check = panel.getByRole('checkbox',{name:'隔离回归项',exact:true});
+          if (!restored) {
+            await panel.getByRole('button',{name:'新建看板',exact:true}).click();
+            await panel.getByLabel(/看板原文/).fill('- [ ] 隔离回归项');
+            const save = panel.getByRole('button',{name:'保存看板',exact:true});
+            await save.click();
+            await check.check();
+            await save.click();
+            await save.waitFor({state:'hidden'});
+          }
+          await check.waitFor();
+          if (!(await check.isChecked())) throw Error('勾选未保存');
+          await panel.getByRole('button',{name:/展开.*(取证|验收)/}).click();
+          if (restored) await panel.getByText('本地测试已验收', { exact: true }).first().waitFor();
+          if (errors.length) throw Error('宿主页面异常');
+          await page.screenshot({path:join(lab,profile+'-board.png')});
+          console.log(JSON.stringify({boardUI:true,restored,errors:errors.length}));
+          return false;
+        }
         await page.locator('#tg-dsh-tab-search').click();
         const search = page.getByPlaceholder('输入关键词检索历史会话内容…');
         await search.fill('tgbenchsample');
@@ -101,10 +177,11 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           await proposal.getByRole('button', { name: '确认 · ' + action, exact: true }).click();
           await proposal.getByText('已' + action, { exact: true }).waitFor();
         }
-        const engineering = await show('engineering', '编辑蓝图');
+        const engineering = await show('engineering', '任务看板');
         if (process.argv.includes('--evolution')) {
           const hints = engineering.locator('.tg-dsh-projectHints');
-          for (const label of ['检查任务恢复','已勾选 1/2','docs/DESIGN.md','npm run smoke:live']) {
+          await engineering.getByText('检查任务恢复').first().waitFor();
+          for (const label of ['docs/DESIGN.md','npm run smoke:live']) {
             await hints.getByText(label).waitFor();
           }
           for (const colorScheme of ['light','dark']) {
@@ -113,6 +190,7 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           }
           await page.emulateMedia({colorScheme:'light'});
         }
+        await engineering.getByRole('button',{name:/展开.*(取证|验收)/}).click();
         if (restored) await engineering.getByText('本地测试已验收', { exact: true }).first().waitFor();
         if (await engineering.getByText('本地测试已验收', { exact: true }).count()) {
           await page.screenshot({ path: join(lab, profile + '-evidence.png') });
@@ -124,12 +202,12 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           await engineering.getByLabel('建议正文').waitFor({ state: 'hidden' });
           const again = await show('review', '提炼经验');
           const linked = again.locator('article').filter({ hasText: title });
-          await linked.getByText(/entry-[a-f0-9]+ · [a-f0-9-]+/).waitFor();
+          await linked.getByText(/git-[a-f0-9]+ · [a-f0-9-]+/).waitFor();
           await page.screenshot({ path: join(lab, profile + '-linked.png') });
           for (const name of ['驳回', '确认 · 驳回']) await linked.getByRole('button', { name, exact: true }).click();
           await linked.getByText('已驳回', { exact: true }).waitFor();
           linkedReview = true;
-          await show('engineering', '编辑蓝图');
+          await show('engineering', '任务看板');
         }
         if (/^tgstage[67]$/.test(profile)) {
           const pane = engineering.locator('.tg-dsh-coop');
@@ -162,9 +240,8 @@ export async function verifyUI(url, lab, profile, restored = false, dispatchTask
           await click(pane,'收起协作中心');
           console.log(JSON.stringify({ resourceUI:true, checkpointUI:restored }));
         }
-        await engineering.getByText('编辑蓝图').click();
-        await engineering.getByText('添加任务').click();
-        await engineering.getByLabel('任务 ID', { exact: true }).last().fill('preview');
+        await engineering.getByRole('button',{name:/新建看板|编辑 Markdown/}).click();
+        await engineering.getByLabel(/看板原文/).fill('- [ ] preview');
         await page.screenshot({ path: join(lab, profile + '-engineering.png') });
         await engineering.getByText('取消', { exact: true }).click();
       }

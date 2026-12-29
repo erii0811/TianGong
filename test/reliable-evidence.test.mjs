@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { digest } from '../src/dsh/engineering/ledger.mjs';
-import { snapshot } from '../src/dsh/engineering/blueprint.mjs';
+import { snapshot } from '../src/dsh/engineering/evidence.mjs';
 import { inspectReview, inspectTest, workspaceIdentity, gate } from '../src/dsh/engineering/claims.mjs';
 
 function fixture(t) {

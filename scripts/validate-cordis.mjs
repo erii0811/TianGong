@@ -17,7 +17,8 @@ function assertOffline({ provider, model }) {
 // 只提供可重放的文本响应，不读取请求内容，也不连接模型服务。
 let waiting = false;
 let comparing = false;
-let testing = false;
+let testing = false, saveOnce = false, recoveryRuns = 0;
+const learning = process.env.TG_VALIDATION_LEARNING === '1';
 const positive = process.env.TG_VALIDATION_PROOF === '1';
 const offlineAdapter = {
   providerInfo: id => ({ id, name: id }),
@@ -44,6 +45,26 @@ const offlineAdapter = {
       const cancel = AbortSignal.any([options.signal, AbortSignal.timeout(15000)].filter(Boolean));
       if (!cancel.aborted) await new Promise(done => cancel.addEventListener('abort',done,{once:true}));
       cancel.throwIfAborted();
+    }
+    if (learning) {
+      if (saveOnce || recoveryRuns) {
+        saveOnce = false;
+        const id='tg-learn-'+randomUUID(), name=recoveryRuns?'pwsh':'memory_save';
+        if (recoveryRuns) recoveryRuns--;
+        const args=JSON.stringify(name==='pwsh'
+          ? {description:'固定重试夹具',command:'node --test --test-isolation=none recovery.test.mjs'}
+          : {scope:'project',memoryType:'lesson',title:'工具已保存',body:'本项目的格式化工具为 Prettier。'});
+        yield {type:'block-start',index:0,blockType:'tool-call'};
+        yield {type:'tool-call-delta',index:0,id,name,argumentsDelta:args};
+        yield {type:'block-end',index:0,block:{type:'tool-call',id,name,arguments:args}};
+        yield {type:'finish',reason:{kind:'tool-calls'}};
+        return;
+      }
+      yield {type:'block-start',index:0,blockType:'text'};
+      yield {type:'text-delta',index:0,text:'ok'};
+      yield {type:'block-end',index:0,block:{type:'text',text:'ok'}};
+      yield {type:'finish',reason:{kind:'stop'}};
+      return;
     }
     const hasResult = options.messages?.some(m => m.role === 'tool' || m.content?.some?.(b => b.type === 'tool-result'));
     if (!hasResult) {
@@ -176,7 +197,7 @@ export function apply(ctx) {
     || existsSync(join(lab, 'plugin', '.git'))) throw Error('非隔离目录');
   const team = process.env.TG_VALIDATION_TEAM === '1';
   let unregister;
-  if (team) ctx.on('llm/stream', (options, next) => {
+  if (team || learning) ctx.on('llm/stream', (options, next) => {
     if (!unregister) throw Error('offline-unavailable');
     assertOffline(options);
     return next();
@@ -193,7 +214,7 @@ export function apply(ctx) {
         if (readFileSync(join(work, 'fixture.test.mjs'), 'utf8') !== "import {test} from 'node:test';import assert from 'node:assert/strict';import {sample} from './fixture.js';test('fixture',()=>assert.equal(sample,1));\n") {
           throw Error('fixture');
         }
-        if (team) {
+        if (team || learning) {
           phase = 'adapter';
           unregister = ctx.get('llm').registerAdapter([route.provider], offlineAdapter);
         }
@@ -204,10 +225,148 @@ export function apply(ctx) {
         const setup = async target => { await ctx.agentPresets.mount(target, 'standard'); };
         handle = team && rootRun !== key
           ? await ctx.agents.resume({resumeSessionId:sessionId,agentOptions:route,setup})
-          : await ctx.agents.create({sessionId,meta:{cwd:work,agentPreset:'standard'},...(team?{agentOptions:route}:{}),setup});
+          : await ctx.agents.create({sessionId,meta:{cwd:work,agentPreset:'standard'},...(team || learning?{agentOptions:route}:{}),setup});
         if (handle.agent.id!==sessionId) throw Error('wrong-root');
         data.created = true;
         const agent = handle.agent;
+        if (learning) {
+          phase = 'learning';
+          assertOffline(agent.model.current());
+          // 在隔离宿主核对公开的状态、收件箱和授权能力，绝不请求账户余额或额外推理。
+          const native = name=>{try{return ctx.get(name)}catch{return null}};
+          const available = (svc,names)=>names.filter(name=>typeof svc?.[name]==='function');
+          const idle = ()=>ctx.agents.list().every(a=>a.status==='idle'
+            && a.inbox.nextTurn.length===0 && a.inbox.nextStep.length===0);
+          const cancel = new AbortController();
+          const probe = data.idleProbe = {listed:ctx.agents.list().includes(agent),before:idle(),
+            running:0,idle:0,queued:0,cancelled:false,invalidIdle:0,
+            quotaServices:['budget','quota','modelBudget'].filter(k=>native(k)!=null),
+            quotas:available(native('llm'),['getBudget','remainingBudget','getQuota','getAuthorizedBudget']),
+            schedule:available(native('schedule'),['run','cancel','list']),
+            llm:available(native('llm'),['stream','complete','invoke'])};
+          const off = ctx.on('agent/status',({agent:a,status})=>{
+            if (a!==agent) return;
+            if (status==='running') {
+              probe.running++;
+              if (idle()) probe.invalidIdle++;
+              cancel.abort();
+            }
+            if (status==='idle') probe.idle++;
+          });
+          const offInput = ctx.on('agent/inbox/inserted',({agent:a})=>{if (a===agent) probe.queued++});
+          const registry=agent.ctx.get('skills'), label='tiangong-probe-'+key.slice(0,8);
+          const view={cwd:work,scope:agent,signal:shutdown.signal};
+          const before=await registry.snapshot(view);
+          const def={name:label,description:'隔离核对',content:'仅检查文本可见性。',source:'tiangong-dsh',
+            provider:'runtime',invocation:{userInvocable:true,modelInvocable:false},metadata:{registration:randomUUID()}};
+          const remove=registry.register(def);
+          try {
+            const duplicate=registry.register({...def,content:'重复项'});
+            duplicate();
+            const local=await registry.get(label,view);
+            const capabilities=ctx.tools.getAll(agent).map(tool=>tool.name);
+            data.skillProbe={isolated:agent.ctx!==ctx && agent.scope?.ctx===agent.ctx,
+              complete:before.complete,scoped:local?.metadata?.registration===def.metadata.registration && local?.content===def.content,
+              global:!!await registry.get(label,{cwd:work,signal:shutdown.signal}),
+              user:local?.invocation?.userInvocable,model:local?.invocation?.modelInvocable,
+              image:capabilities.some(n=>['generate_image','image_generate','text_to_image'].includes(n)),
+              model3d:capabilities.some(n=>['generate_3d','text_to_3d','image_to_3d'].includes(n))};
+          } finally { remove(); }
+          data.skillProbe.cleaned=!await registry.get(label,view);
+          const inputs = new Set();
+          try {
+            const messages = ['记住，本项目使用 pnpm 管理依赖。','纠正一下，今后本项目的测试统一使用 vitest。',
+              '以后都用中文写本项目的提交说明。','仅这一次用英文总结。','记住，本项目使用 yarn 管理依赖。',
+              '记住，本项目使用 Prettier 统一格式化。','对隔离夹具运行两次前台测试。'];
+            for (const [i,text] of messages.entries()) {
+              saveOnce = i === 5;
+              recoveryRuns = i === 6 ? 2 : 0;
+              const id = randomUUID();
+              inputs.add(id);
+              agent.followup({id,role:'user',content:[{type:'text',text}],
+                source:i===4?{kind:'tg-validation',form:'notice',summary:'隔离通知'}:{kind:'user'}});
+              await agent.whenIdle();
+            }
+          } finally { offInput(); off(); }
+          Object.assign(probe,{after:idle(),cancelled:cancel.signal.aborted,agentCount:ctx.agents.list().length});
+          if (process.env.TG_VALIDATE_MAINTENANCE==='1') {
+            const duplicate=await ctx.tools.execute({agent,signal:AbortSignal.timeout(5000),
+              calls:[{type:'toolCall',id:randomUUID(),name:'memory_save',arguments:JSON.stringify({
+                scope:'project',memoryType:'lesson',title:'隔离人工副本',body:'本项目使用 pnpm 管理依赖。'})}]});
+            if (duplicate.results[0].result.isError) throw Error('duplicate');
+            probe.quietSince=Date.now();
+            let streams=0,created=0;
+            const offStreams=ctx.on('llm/stream',(options,next)=>{streams++;return next()});
+            const offCreated=ctx.on('agent/created',()=>{created++});
+            try {
+              await new Promise(done=>setTimeout(done,18000));
+              Object.assign(probe,{streams,created,stillIdle:idle()});
+            } finally { offStreams(); offCreated(); }
+          }
+          const logs = await agent.session.readEvents();
+          data.learning = {users:logs.filter(e=>e.type==='user/message' && inputs.has((e.data.message ?? e.data).id)).length,
+            native:logs.filter(e=>e.type==='user/message' && inputs.has((e.data.message ?? e.data).id) && (e.data.message ?? e.data).source?.kind==='user').length,
+            runs:logs.filter(e=>e.type==='tool/call' && e.data.name==='pwsh').length,
+            saves:logs.filter(e=>e.type==='tool/call' && e.data.name==='memory_save').length,
+            turns:logs.filter(e=>e.type==='turn/end').length};
+        }
+        if (learning && process.env.TG_VALIDATE_TRIALS==='1') {
+          phase='skill-trial';
+          const send=async a=>{
+            assertOffline(a.model.current());
+            const before=(await a.session.readEvents()).length;
+            recoveryRuns=1;
+            a.followup({id:randomUUID(),role:'user',content:[{type:'text',text:'核验 Node.js 文件测试结果'}],
+              source:{kind:'user'}});
+            await a.whenIdle();
+            const events=(await a.session.readEvents()).slice(before);
+            const calls=events.filter(e=>e.type==='tool/call');
+            return {advice:JSON.stringify(events).includes('项目技能 · 仅复核已有'),
+              success:calls.length===1 && calls[0].data.name==='pwsh' && events.some(e=>e.type==='tool/result'
+                && e.data.message.source?.callId===calls[0].data.callId && e.data.message.isError===false)};
+          };
+          const name='tiangong-check-node-file', registry=agent.ctx.get('skills');
+          const view={cwd:work,scope:agent,signal:shutdown.signal};
+          const control=await send(agent);
+          const other=await ctx.agents.create({sessionId:'session-tgflows-'+randomUUID(),
+            meta:{cwd:work,agentPreset:'standard'},agentOptions:route,setup});
+          try { await send(other.agent); } finally { await other.dispose(); }
+          let streams=0,created=0;
+          const stop=ctx.on('llm/stream',(opts,next)=>{streams++;return next()});
+          const detach=ctx.on('agent/created',()=>{created++});
+          const start=Date.now();
+          try {
+            for (let i=0;i<44 && !await registry.get(name,view);i++) await new Promise(done=>setTimeout(done,500));
+          } finally { stop();detach(); }
+          const skill=await registry.get(name,view);
+          data.trial={streams,created,wait:Date.now()-start,mounted:!!skill,model:skill?.invocation?.modelInvocable,
+            global:!!await registry.get(name,{cwd:work,signal:shutdown.signal})};
+          data.trial.control=control;
+          data.trial.assisted=await send(agent);
+          if (process.env.TG_VALIDATE_RELEVANCE==='1') {
+            const ask=async text=>{
+              const before=(await agent.session.readEvents()).length;
+              agent.followup({id:randomUUID(),role:'user',content:[{type:'text',text}],source:{kind:'user'}});
+              await agent.whenIdle();
+              return (await agent.session.readEvents()).slice(before)
+                .filter(e=>e.type==='user/message').map(e=>e.data.message??e.data)
+                .filter(m=>m.source?.kind==='plugin:tiangong-dsh' && m.source.form==='notice');
+            };
+            const counts=data.relevance={};
+            counts.repeated=(await ask('帮我复查一下 Node.js 单文件的测试报告')).length;
+            counts.quiet=(await ask('本会话别再提醒我')).length;
+            counts.muted=(await ask('帮我装一下依赖包')).length;
+            counts.resumed=(await ask('恢复本会话提醒')).length;
+            const advice=await ask('帮我装一下依赖包');
+            counts.preference=advice.length;
+            counts.correct=JSON.stringify(advice).includes('pnpm') && !JSON.stringify(advice).includes('vitest');
+            counts.feedback=(await ask('这条提醒有用')).length;
+            counts.duplicate=(await ask('安装依赖')).length;
+            counts.quote=(await ask('示例“单元测试”')).length;
+            const stats=JSON.stringify(await ask('/tiangong stats'));
+            counts.stats=stats.includes('已核实送达') && stats.includes('明确反馈有用 1 次');
+          }
+        }
         phase = 'prompt';
         const prompt = await ctx.systemPrompt.assemble({ scope: agent, modelSelection: team ? route : { model: 'offline-fixture' }, session: agent.session });
         data.protocol = JSON.stringify(prompt).includes('【天工工程约定】');
@@ -261,6 +420,7 @@ export function apply(ctx) {
         data.code = result.error?.info?.code;
         data.exit = result.value?.exitCode;
         data.foreground = result.value?.kind === 'foreground';
+        if (learning && process.env.TG_VALIDATE_TRIALS==='1') parent=handle;
         data.summary = /(?:ℹ|#) pass 1/.test(result.value?.stdout?.text ?? '');
         if (team) {
           phase = 'team';

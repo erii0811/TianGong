@@ -9,6 +9,8 @@ import { RPC_PREFIX } from '../shared/constants.mjs';
 import { redactTextForOutput } from '../memory/types.mjs';
 
 const VALID_CHANNEL_RE = /^\/[A-Za-z0-9._~-]+$/;
+const active = new WeakMap();
+export const rpcBusy = ctx => Boolean(active.get(ctx));
 const INVALID_AUTHORITY_RE = /[\u0000-\u0020\u007f/@?#\\]/;
 const INVALID_ORIGIN_CHAR_RE = /[\u0000-\u0020\u007f@?#\\]/;
 
@@ -144,8 +146,17 @@ export function registerTiangongRpc(ctx, channel, handler, options = {}) {
       }
 
       try {
-        const result = await handler(call.method, call.payload, request.signal);
-        return makeRpcResponse(rpcId, result);
+        if (channel !== '/updates' && typeof ctx.emit === 'function') {
+          let frozen = false;
+          ctx.emit('tiangong-dsh/update-freeze', () => { frozen = true; });
+          if (frozen) return new Response('maintenance', { status: 503 });
+        }
+        active.set(ctx, (active.get(ctx) ?? 0) + 1);
+        try {
+          return makeRpcResponse(rpcId, await handler(call.method, call.payload, request.signal));
+        } finally {
+          active.set(ctx, active.get(ctx) - 1);
+        }
       } catch (err) {
         const safeMethod = redactTextForOutput(String(call.method));
         const safeMessage = redactTextForOutput(err instanceof Error ? err.message : String(err));

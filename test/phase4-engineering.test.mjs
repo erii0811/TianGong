@@ -6,11 +6,13 @@ import { test } from 'node:test';
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { createEngineeringService } from '../src/dsh/engineering/service.mjs';
+import { createEngineeringService as createNativeService } from '../src/dsh/engineering/service.mjs';
+// 用固定范围独立回归取证与协作。公开入口的 Git 候选另由 autonomy-gates 测试。
+const createEngineeringService = (ctx, options) => createNativeService(ctx, options, (_, input) => input);
 
 const command = 'node --test sample.test.mjs';
 const task = { id: 'A', title: '验证入口', command, files: ['source.js', 'style.css'], dependsOn: [], acceptance: '读取完成' };
-const plan = { revision: 0, title: '工作区蓝图', tasks: [task] };
+const plan = { revision: 0, title: '工作区范围', tasks: [task] };
 
 function harness(t, { backend = 'json-file' } = {}) {
   const base = mkdtempSync(join(tmpdir(), 'tg-eng-'));
@@ -63,7 +65,7 @@ function harness(t, { backend = 'json-file' } = {}) {
 test('DSH foreground test evidence, explicit acceptance, restart, and file-level incremental review', async (t) => {
   const h = harness(t);
   let service = h.start();
-  const initial = await service.save({ ...plan, tasks: [
+  const initial = await service.prepare({ ...plan, tasks: [
     task,
     { ...task, id: 'B', dependsOn: ['A'], files: ['style.css'] },
     { ...task, id: 'C', files: ['style.css'] },
@@ -108,7 +110,7 @@ test('DSH foreground test evidence, explicit acceptance, restart, and file-level
 test('reject command substitution, spurious results, wrong working directory, failure and background', async (t) => {
   const h = harness(t);
   const service = h.start();
-  await service.save(plan);
+  await service.prepare(plan);
   h.hooks.get('tools/result')(h.exec(), h.result());
   for (const name of ['npm test', 'echo # pass 1', command + '; echo OK', 'node --test', command + ' | cat']) {
     await h.run(h.exec(name));
@@ -144,7 +146,7 @@ test('reject command substitution, spurious results, wrong working directory, fa
 test('late successful completions cannot override newer failures or changes during execution', async (t) => {
   const h = harness(t);
   const service = h.start();
-  await service.save(plan);
+  await service.prepare(plan);
   const first = h.exec();
   const value = await h.hooks.get('tools/execute')(first, async () => h.result());
   await h.run(h.exec(), h.result({ exitCode: 1 }));
@@ -155,9 +157,9 @@ test('late successful completions cannot override newer failures or changes duri
   h.hooks.get('tools/result')(second, value);
   assert.deepEqual((await service.overview()).receipts, []);
   await h.run();
-  const updated = await service.save({ ...plan, revision: 1, tasks: [{ ...task, acceptance: 'new criterion' }] });
+  const updated = await service.prepare({ ...plan, revision: 1, tasks: [{ ...task, acceptance: 'new criterion' }] });
   assert.equal(updated.tasks[0].canVerify, false);
-  await assert.rejects(service.save(plan), { code: 'tiangong/conflict' });
+  await assert.rejects(service.prepare(plan), { code: 'tiangong/conflict' });
 });
 
 test('workspace ownership and native Team/job views exclude unowned, remote and unrelated tasks', async (t) => {
@@ -174,7 +176,7 @@ test('workspace ownership and native Team/job views exclude unowned, remote and 
       { kind: 'unowned', id: 'u', status: 'running' }, { owner: 'ghost', kind: 'other', status: 'running' }];
   } };
   const service = h.start();
-  const view = await service.save(plan);
+  const view = await service.prepare(plan);
   assert.deepEqual(view.teams.map((x) => x.name), ['session-one subject']);
   assert.deepEqual(view.jobs.map((x) => x.name), ['bash']);
   assert.equal(view.receipts.length, 0);
@@ -182,16 +184,16 @@ test('workspace ownership and native Team/job views exclude unowned, remote and 
   assert.equal((await service.overview({ workspaceRoot: h.other })).revision, 0);
   await assert.rejects(service.overview({ workspaceRoot: h.dshHome }), { code: 'tiangong/workspace-required' });
   h.store.readOnly = true;
-  await assert.rejects(service.save({ ...plan, revision: 1 }), { code: 'tiangong/read-only' });
+  await assert.rejects(service.prepare({ ...plan, revision: 1 }), { code: 'tiangong/read-only' });
   await h.run();
   assert.equal((await service.overview()).receipts.length, 0);
   service.dispose();
   const noWorkspace = h.start({ defaultWorkspaceRoot: () => '' });
   assert.equal((await noWorkspace.overview()).readOnly, true);
-  await assert.rejects(noWorkspace.save(plan), { code: 'tiangong/workspace-required' });
+  await assert.rejects(noWorkspace.prepare(plan), { code: 'tiangong/workspace-required' });
 });
 
-test('reject forged blueprint facts, cycles, path traversal, command chains and ledger tampering', async (t) => {
+test('reject forged evidence facts, cycles, path traversal, command chains and ledger tampering', async (t) => {
   const h = harness(t);
   const service = h.start();
   for (const tasks of [
@@ -199,13 +201,13 @@ test('reject forged blueprint facts, cycles, path traversal, command chains and 
     [{ ...task, dependsOn: ['B'] }, { ...task, id: 'B', dependsOn: ['A'] }],
     [{ ...task, files: ['../other/file'] }], [{ ...task, files: ['.env'] }],
     [{ ...task, command: 'node --test ; exit 0' }], [{ ...task, title: 'ghp_' + 'aB9v1r'.repeat(6) }],
-  ]) await assert.rejects(service.save({ ...plan, tasks }));
+  ]) await assert.rejects(service.prepare({ ...plan, tasks }));
   symlinkSync(h.other, join(h.root, 'link'), 'junction');
-  await assert.rejects(service.save({ ...plan, tasks: [{ ...task, files: ['link/item.js'] }] }));
-  const view = await service.save({ ...plan, tasks: [{ ...task, status: 'verified', canVerify: true }], receipts: [{}] });
+  await assert.rejects(service.prepare({ ...plan, tasks: [{ ...task, files: ['link/item.js'] }] }));
+  const view = await service.prepare({ ...plan, tasks: [{ ...task, status: 'verified', canVerify: true }], receipts: [{}] });
   assert.equal(view.tasks[0].status, 'ready');
   assert.equal(view.tasks[0].canVerify, false);
-  const dir = join(h.dshHome, 'tiangong', 'engineering');
+  const dir = join(h.dshHome, 'tiangong', 'delivery');
   const file = join(dir, readdirSync(dir).find((item) => item.endsWith('.json')));
   const raw = readFileSync(file, 'utf8');
   assert.equal(raw.includes(h.root), false);
@@ -214,14 +216,14 @@ test('reject forged blueprint facts, cycles, path traversal, command chains and 
   tampered.data.revision = 78;
   writeFileSync(file, JSON.stringify(tampered));
   await assert.rejects(service.overview(), { code: 'tiangong/corrupt-evidence' });
-  await assert.rejects(service.save({ ...plan, revision: 78 }), { code: 'tiangong/corrupt-evidence' });
+  await assert.rejects(service.prepare({ ...plan, revision: 78 }), { code: 'tiangong/corrupt-evidence' });
   assert.equal(readFileSync(file, 'utf8'), JSON.stringify(tampered));
 });
 
 test('memory-only backend, npm script verification and locked input manifest changes', async (t) => {
   const h = harness(t, { backend: 'memory' });
   const service = h.start();
-  await service.save({ ...plan, tasks: [{ ...task, command: 'npm test' }] });
+  await service.prepare({ ...plan, tasks: [{ ...task, command: 'npm test' }] });
   h.change('package.json', JSON.stringify({ scripts: { test: 'echo pass' } }));
   await h.run(h.exec('npm test'));
   assert.equal((await service.overview()).tasks[0].canVerify, false);
@@ -238,7 +240,7 @@ test('memory-only backend, npm script verification and locked input manifest cha
 test('expired receipts are not accepted and disposal during a command cannot seal a new receipt', async (t) => {
   const h = harness(t);
   const service = h.start();
-  await service.save(plan);
+  await service.prepare(plan);
   await h.run();
   const at = (await service.overview()).receipts[0].at;
   const original = Date.now;
@@ -260,8 +262,8 @@ test('expired receipts are not accepted and disposal during a command cannot sea
 test('corrupt storage and observer registration failures cannot block tools or leave a dangling hook', async (t) => {
   const h = harness(t);
   const service = h.start({ logger: { warn() { throw new Error('logger unavailable'); } } });
-  await service.save(plan);
-  const dir = join(h.dshHome, 'tiangong', 'engineering');
+  await service.prepare(plan);
+  const dir = join(h.dshHome, 'tiangong', 'delivery');
   const key = join(dir, readdirSync(dir).find((item) => item.endsWith('.key')));
   writeFileSync(key, 'corrupt');
   await h.run();
@@ -281,11 +283,11 @@ test('自动发现和包脚本锁定入口，重跑需要重新验收，中止�
   const tasks = ['node --test', 'npm test'].map((command, i) => ({ ...task, command, id: 't' + i }));
   h.change('package.json', JSON.stringify({ scripts: { test: 'node --test sample.test.mjs' } }));
   const signal = new AbortController();
-  const waiting = service.save({ ...plan, tasks }, signal.signal);
+  const waiting = service.prepare({ ...plan, tasks }, signal.signal);
   signal.abort();
   await assert.rejects(waiting, { code: 'tiangong/cancelled' });
   assert.equal((await service.overview()).revision, 0);
-  await service.save({ ...plan, tasks });
+  await service.prepare({ ...plan, tasks });
   for (const item of tasks) await h.run(h.exec(item.command));
   assert.ok((await service.overview()).tasks.every(x => x.canVerify));
   await service.verify({ taskId: 't0', revision: 1, receiptId: (await service.overview()).tasks[0].receiptId });
@@ -298,7 +300,7 @@ test('自动发现和包脚本锁定入口，重跑需要重新验收，中止�
 test('真实空 Node 文件、非终态与缺少用例名的汇总不能验收', async t => {
   const h = harness(t);
   const service = h.start();
-  await service.save(plan);
+  await service.prepare(plan);
   h.change('sample.test.mjs', '// empty\n');
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
@@ -313,10 +315,10 @@ test('真实空 Node 文件、非终态与缺少用例名的汇总不能验收',
   if (Number(process.versions.node.split('.')[0]) >= 24) {
     const text = execFileSync(process.execPath, ['--test'], { cwd: h.root, encoding: 'utf8', windowsHide: true, env });
     assert.match(text, /sample\.test\.mts/);
-    await service.save({ ...plan, revision: 1, tasks: [{ ...task, command: 'node --test' }] });
+    await service.prepare({ ...plan, revision: 1, tasks: [{ ...task, command: 'node --test' }] });
     await h.run(h.exec('node --test'), h.result({ stdout: { text, truncated: false } }));
     assert.equal((await service.overview()).tasks[0].canVerify, false);
-    await service.save({ ...plan, revision: 2 });
+    await service.prepare({ ...plan, revision: 2 });
   }
   for (const flags of [{ status: 'running' }, { cancelled: true }, { ok: false }, { aborted: true }]) {
     await h.run(h.exec(), { ...h.result(), ...flags });
@@ -329,7 +331,7 @@ test('真实空 Node 文件、非终态与缺少用例名的汇总不能验收',
 test('同一回执逐任务验收，旧草稿、缺失回执和过期重跑不能借用其他任务', async t => {
   const h = harness(t);
   const service = h.start();
-  await service.save({ ...plan, tasks: [task, { ...task, id: 'B', files: ['style.css'] },
+  await service.prepare({ ...plan, tasks: [task, { ...task, id: 'B', files: ['style.css'] },
     { ...task, id: 'C', dependsOn: ['A','B'] }] });
   await h.run();
   const { tasks } = await service.overview();
@@ -356,7 +358,7 @@ test('Jest 和 Vitest 的根配置改变时使已经确认的回执失效', asyn
     const h = harness(t);
     const service = h.start();
     h.change('package.json', JSON.stringify({ scripts: { test: runner } }));
-    await service.save({ ...plan, tasks: [{ ...task, command: 'npm test' }] });
+    await service.prepare({ ...plan, tasks: [{ ...task, command: 'npm test' }] });
     await h.run(h.exec('npm test'), h.result({ stdout: { text: 'Tests: 1 passed, 1 total', truncated: false } }));
     const { tasks } = await service.overview();
     await service.verify({ revision: 1, taskId: 'A', receiptId: tasks[0].receiptId });
@@ -371,7 +373,7 @@ test('Node 自动发现包含 target 内实际执行的测试文件，修改后�
   const entry = 'target/second.test.mjs';
   h.change(entry, "import {test} from 'node:test'; test('nested sample', () => {});");
   const service = h.start();
-  await service.save({ ...plan, tasks: [{ ...task, command: 'node --test' }] });
+  await service.prepare({ ...plan, tasks: [{ ...task, command: 'node --test' }] });
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const text = execFileSync(process.execPath, ['--test'], { env, cwd: h.root, encoding: 'utf8', windowsHide: true });

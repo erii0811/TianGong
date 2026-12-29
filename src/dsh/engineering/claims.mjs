@@ -138,8 +138,8 @@ export async function inspectTest(ctx,root,task,proof,run,signal) {
   },signal);
 }
 
-export const needsLive = task => task.liveRequired===true || task.files.some(f=>
-  /^(?:src\/dsh\/(?:client|host|rpc|guards|engineering|memory|skills)\/|scripts\/|(?:package|plugin)\.json$|cordis\.patch\.yml$)/i.test(f));
+export const needsLive = task => task.liveRequired===true || task.files.some(file=>
+  /^(?:src\/dsh\/(?:client|host|rpc|guards|engineering|memory|skills|context|config|shared)\/|scripts\/|(?:package|plugin)\.json$|cordis\.patch\.yml$)/i.test(file.replaceAll('\\','/').normalize('NFC')));
 
 // Local verification permits scheduling. Delivery also requires every high-risk
 // ancestor to retain its own accepted, current environment proof.
